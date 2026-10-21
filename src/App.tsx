@@ -80,7 +80,7 @@ function createDefaultInitialState(): InitialState {
   return {
     info: {
       name: "Nexora Game Studio",
-      version: "0.2.10",
+      version: "0.2.11",
       foundationStatus: "Operational",
       localFirst: true,
       telemetryEnabled: false,
