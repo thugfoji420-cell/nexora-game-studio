@@ -13,6 +13,42 @@ Detailed narrative notes for a release live alongside it as
 
 <!-- New changes accumulate here until a release is cut. -->
 
+## [0.2.11] - 2026-10-21
+
+The self-coding studio. Seeded from
+[docs/release-notes-v0.2.11.md](docs/release-notes-v0.2.11.md) (`579c0d5`).
+
+### Added
+
+- **Self-coding maintenance loop:** red self-checks open a
+  git-checkpointed code-agent fix run with one backoff retry and one-click
+  rollback; the Autopilot self-fix watch starts it automatically.
+- **Full Unity game builds:** six-pass game builder with the bundled
+  NexoraKit graphics kit (+ optional URP pass), post-build graphics report,
+  and a game-look preview panel in chat.
+- **Runtime-only code guard:** generated game code referencing `UnityEditor`
+  or editor-only APIs is rejected before any project write, with the exact
+  reason fed back to the model's retry.
+- **One-click Open in Unity launcher:** batchmode compile check first, then
+  the matching Unity Editor opens the generated project; already-open
+  Editors are focused instead of duplicated.
+- **Code workspace + Code Studio:** project-type detection, approved command
+  runs behind a policy + approval flow, file browsing, checkpoints.
+- **Autopilot** self-maintenance (model refresh, engine heal, job recovery,
+  engine update) with the Diagnostics page and log viewer.
+- Chat history persistence/restore, research-backed replies with web
+  sources, Midjourney prompt mode, work-step trace UI.
+- Online-first/local-fallback model strategy with a connectivity probe, REA
+  integration, live ComfyUI queue progress, Respan tracing + server,
+  Playwright visual suite, and the Nexora Unity asset-importer UPM package.
+
+### Fixed
+
+- Chat history survives restarts and restores with its cards intact.
+- `cargo clippy -D warnings` clean again; a duplicated `#[test]` attribute
+  had silently disabled the missing-database open/reset test, which now runs
+  and passes.
+
 ## [0.2.10] - 2026-10-14
 
 Tooling checkpoint. Seeded from
