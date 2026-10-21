@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openDirectoryDialog } from "@tauri-apps/plugin-dialog";
 import { Sidebar } from "./components/Sidebar";
 import { StartupScreen } from "./components/StartupScreen";
+import { CodeStudioPage } from "./pages/CodeStudioPage";
 import { DiagnosticsPage } from "./pages/DiagnosticsPage";
 import { PlaceholderPage } from "./pages/PlaceholderPage";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -18,8 +19,9 @@ const HunyuanGeneratorPage = lazy(() => import("./pages/HunyuanGeneratorPage").t
 import LlmSettingsPage from "./pages/LlmSettingsPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { resolveWorkspaceId, workspaces, type WorkspaceId } from "./pages/workspaces";
-import { archiveProject, closeProject, createProject, deleteProject, getAppInfo, getCurrentProject, getLogLocation, getRecentProjects, loadSettings, openProject, saveSettings } from "./services/core";
-import type { AppInfo, AppSettings, EngineProjectScope, ProjectInfo, RecentProjectInfo } from "./types/core";
+import { archiveProject, closeProject, createProject, deleteProject, diagnoseProjectOpen, getAppInfo, getCurrentProject, getLogLocation, getRecentProjects, loadSettings, openProject, openRecoveryOptions, projectDiagnosisSummary, saveSettings, setProjectAutoSelfEdit } from "./services/core";
+import { defaultAutopilotSettings } from "./services/autopilot";
+import type { AppInfo, AppSettings, EngineProjectScope, ProjectDiagnosis, ProjectInfo, ProjectRecoveryAction, ProjectRecoveryOption, RecentProjectInfo } from "./types/core";
 
 interface InitialState {
   info: AppInfo;
@@ -94,6 +96,8 @@ function createDefaultInitialState(): InitialState {
       unityTargets: {},
       activeUnityTarget: null,
       skipRuntimeStartupOnLaunch: false,
+      commandExecution: { mode: "ask", trustedCommands: [] },
+      autopilot: defaultAutopilotSettings(),
     },
     logLocation: "",
     currentProject: null,
@@ -102,18 +106,52 @@ function createDefaultInitialState(): InitialState {
   };
 }
 
+// Set once the user explicitly picks a sidebar state (chevron toggle or the
+// Settings page toggle). Until then the first-run width heuristic may decide.
+const SIDEBAR_PREF_KEY = "nexora.sidebarPrefChosen";
+
 export function App() {
   const [active, setActive] = useState<WorkspaceId>(workspaceFromHash);
   // Keep visited workspaces mounted while switching routes. This gives each
   // studio an independent session without turning the Dashboard into a
   // parent/container for another studio.
   const [initial, setInitial] = useState<InitialState | null>(null);
+
+  /** Per-project self-edit opt-out (Settings): persists in the project
+   *  manifest and refreshes the in-memory project so the chat's self-fix
+   *  gates follow immediately. */
+  const handleProjectSelfEditToggle = async (enabled: boolean): Promise<boolean> => {
+    try {
+      await setProjectAutoSelfEdit(enabled);
+      setInitial((state) => {
+        if (!state) return state;
+        const currentProject = state.currentProject
+          ? {
+              ...state.currentProject,
+              manifest: { ...state.currentProject.manifest, autoSelfEdit: enabled },
+            }
+          : state.currentProject;
+        return {
+          ...state,
+          currentProject,
+          engineProjects: buildEngineProjects(state.recentProjects, currentProject),
+        };
+      });
+      return true;
+    } catch (error) {
+      console.error("Failed to save self-edit preference:", error);
+      return false;
+    }
+  };
   const [fatalError, setFatalError] = useState("");
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState("Preferences are stored locally.");
   const [showStartupScreen, setShowStartupScreen] = useState(true);
   const [startupComplete, setStartupComplete] = useState(false);
   const [sidebarCompact, setSidebarCompact] = useState(false);
+  /** Whether the Dashboard's top-bar "Clear history" action can run now
+   *  (reported by StudioChatPage — it owns the chat state). */
+  const [canClearHistory, setCanClearHistory] = useState(false);
   const [showProjectModal, setShowProjectModal] = useState<"create" | "open" | null>(null);
   const [projectModalScope, setProjectModalScope] = useState<EngineProjectScope | null>(null);
   // Workspace to return to after a project is created/opened from the modal.
@@ -137,7 +175,13 @@ export function App() {
         ]);
         if (mounted) {
           setInitial({ info, settings, logLocation, currentProject, recentProjects, engineProjects: buildEngineProjects(recentProjects, currentProject) });
-          setSidebarCompact(settings.compactSidebar);
+          // First run on a small laptop (no explicit choice yet): start
+          // collapsed so the chat gets the full width. Once the user toggles
+          // the sidebar, the saved choice always wins.
+          const sidebarChosen = window.localStorage.getItem(SIDEBAR_PREF_KEY) === "1";
+          setSidebarCompact(
+            settings.compactSidebar || (!sidebarChosen && window.innerWidth < 1500),
+          );
         }
       } catch {
         if (mounted) setInitial(createDefaultInitialState());
@@ -195,13 +239,20 @@ export function App() {
     window.location.hash = workspace;
     setActive(workspace);
   };
-  const toggleSidebar = useCallback(() => {
-    setSidebarCompact(prev => !prev);
-  }, []);
-
   const updateSettings = async (settings: AppSettings) => {
     if (!initial) return;
+    if (settings.compactSidebar !== initial.settings.compactSidebar) {
+      // The sidebar choice is now explicit and must win over the first-run
+      // width heuristic above. Best-effort: if storage is unavailable the
+      // heuristic may re-apply on the next start.
+      try {
+        window.localStorage.setItem(SIDEBAR_PREF_KEY, "1");
+      } catch {
+        // localStorage unavailable in this webview session.
+      }
+    }
     setInitial({ ...initial, settings });
+    setSidebarCompact(settings.compactSidebar);
     setSaving(true);
     setSaveMessage("");
     try {
@@ -214,6 +265,34 @@ export function App() {
       setSaving(false);
     }
   };
+
+  // Chevron toggle persists through updateSettings so it can never disagree
+  // with the Settings page toggle, and the choice survives restarts.
+  const toggleSidebar = useCallback(() => {
+    if (initial) {
+      void updateSettings({ ...initial.settings, compactSidebar: !sidebarCompact });
+    } else {
+      setSidebarCompact(prev => !prev);
+    }
+  }, [initial, sidebarCompact]);
+
+  // VS Code-style quick toggle so chat can claim the full width on small
+  // laptops without reaching for the chevron.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "b"
+      ) {
+        event.preventDefault();
+        toggleSidebar();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [toggleSidebar]);
 
   const openProjectModal = (mode: "create" | "open", scope?: EngineProjectScope, returnWorkspace?: WorkspaceId) => {
     // Prefer the explicitly requested return workspace; otherwise fall back to
@@ -250,8 +329,8 @@ export function App() {
     setProjectModalReturnWorkspace(null);
   };
 
-  const handleOpenProject = async (root: string, scope?: EngineProjectScope) => {
-    const result = await openProject(root, scope);
+  const handleOpenProject = async (root: string, scope?: EngineProjectScope, recoveries?: ProjectRecoveryAction[]) => {
+    const result = await openProject(root, scope, recoveries);
     updateProjectState(result);
     setShowProjectModal(null);
     const projectScope = result.project.manifest.engineScope;
@@ -378,10 +457,11 @@ export function App() {
         </div>
       );
     }
-    if (workspaceId === "studio-chat") return <StudioChatPage key={projectKey} currentProject={engineProject} onOpenProjectModal={openProjectModal} />;
+    if (workspaceId === "studio-chat") return <StudioChatPage key={projectKey} currentProject={engineProject} onOpenProjectModal={openProjectModal} settings={initial.settings} onClearAvailabilityChange={setCanClearHistory} />;
     if (workspaceId === "projects") return <ProjectsPage currentProject={initial.currentProject} recentProjects={initial.recentProjects} onCreate={handleCreateProject} onOpen={handleOpenProject} onClose={handleCloseProject} onDelete={handleDeleteProject} onRemove={handleRemoveProject} />;
-    if (workspaceId === "settings") return <SettingsPage settings={initial.settings} saving={saving} message={saveMessage} onChange={updateSettings} />;
-    if (workspaceId === "diagnostics") return <DiagnosticsPage logLocation={initial.logLocation} />;
+    if (workspaceId === "settings") return <SettingsPage settings={initial.settings} saving={saving} message={saveMessage} onChange={updateSettings} projectAutoSelfEdit={initial.currentProject ? initial.currentProject.manifest.autoSelfEdit !== false : null} onProjectSelfEditToggle={handleProjectSelfEditToggle} />;
+    if (workspaceId === "diagnostics") return <DiagnosticsPage logLocation={initial.logLocation} settings={initial.settings} onSettingsChange={updateSettings} />;
+    if (workspaceId === "code-studio") return <CodeStudioPage settings={initial.settings} />;
     if (workspaceId === "assets") return <AssetsPage />;
     if (workspaceId === "jobs") return <JobsPage />;
     if (workspaceId === "providers") return <ProvidersPage />;
@@ -410,10 +490,31 @@ export function App() {
             <div className="workspace__breadcrumb">
               <span className="workspace__breadcrumb-label">NEXORA</span>
               <span className="workspace__breadcrumb-sep">/</span>
-              <span className="workspace__breadcrumb-title">{workspace.title}</span>
+              <span className="workspace__breadcrumb-title">
+                {active === "studio-chat" ? "What shall we build?" : workspace.title}
+              </span>
             </div>
           </div>
           <div className="workspace__actions">
+            {active === "studio-chat" && (
+              <>
+                <button
+                  className="btn btn--ghost btn--sm"
+                  type="button"
+                  title="Clear saved history"
+                  aria-label="Clear saved history"
+                  disabled={!canClearHistory}
+                  onClick={() => window.dispatchEvent(new CustomEvent("nexora::clear-chat-history"))}
+                >
+                  Clear history
+                </button>
+                {!initial.currentProject && (
+                  <button className="btn btn--primary btn--sm" type="button" onClick={() => openProjectModal("open")}>
+                    Open Project
+                  </button>
+                )}
+              </>
+            )}
             <button className="btn btn--ghost btn--sm" type="button" onClick={() => navigate("projects")}>Projects</button>
             <button className="btn btn--ghost btn--sm" type="button" onClick={() => navigate("jobs")}>Jobs</button>
             {active !== "studio-chat" && (
@@ -460,7 +561,7 @@ export function App() {
                 recentProjects={initial.recentProjects}
                 scope={projectModalScope ?? undefined}
                 currentProject={initial.currentProject}
-                onOpen={(root) => handleOpenProject(root, projectModalScope ?? undefined)}
+                onOpen={(root, recoveries) => handleOpenProject(root, projectModalScope ?? undefined, recoveries)}
                 onDelete={handleDeleteProject}
                 onRemove={handleRemoveProject}
                 onClose={() => setShowProjectModal(null)}
@@ -550,7 +651,7 @@ function ProjectPicker({
   recentProjects: RecentProjectInfo[];
   scope?: EngineProjectScope;
   currentProject: ProjectInfo | null;
-  onOpen: (root: string) => Promise<void>;
+  onOpen: (root: string, recoveries?: ProjectRecoveryAction[]) => Promise<void>;
   onDelete: (root: string) => Promise<void>;
   /** List-only remove: keeps the folder on disk. */
   onRemove: (root: string) => Promise<void>;
@@ -559,6 +660,9 @@ function ProjectPicker({
   const [busyRoot, setBusyRoot] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [initCandidate, setInitCandidate] = useState<string | null>(null);
+  // Open failed in a repairable way: diagnosis + the user-facing restore
+  // options for this root (stale/locked lock, missing or damaged files).
+  const [recovery, setRecovery] = useState<{ root: string; diagnosis: ProjectDiagnosis } | null>(null);
   // Pending removal dialog: which project, and which confirm text is filled.
   const [removeTarget, setRemoveTarget] = useState<RecentProjectInfo | null>(null);
   const [removeConfirmText, setRemoveConfirmText] = useState("");
@@ -576,17 +680,31 @@ function ProjectPicker({
     setInitCandidate(null);
   };
 
-  const openRoot = async (root: string) => {
+  const openRoot = async (root: string, recoveries?: ProjectRecoveryAction[]) => {
     setBusyRoot(root);
     setError("");
     setInitCandidate(null);
+    if (!recoveries) setRecovery(null);
     try {
-      await onOpen(root);
+      await onOpen(root, recoveries);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const normalized = message.toLowerCase();
-      if (normalized.includes("manifest") || normalized.includes("nexora project")) {
-        // Auto-initialize: selecting ANY folder just works — no extra click.
+      const presentable = message && message !== "[object Object]" ? message : "Could not open this project";
+      // Ask the backend what exactly is broken before offering any repair:
+      // missing/damaged project files and held locks each get their own
+      // user-approved restore option instead of a silent re-init.
+      let diagnosis: ProjectDiagnosis | null = null;
+      try {
+        diagnosis = await diagnoseProjectOpen(root);
+      } catch {
+        diagnosis = null;
+      }
+      const options = diagnosis ? openRecoveryOptions(diagnosis) : [];
+      if (diagnosis && options.length > 0) {
+        setRecovery({ root, diagnosis });
+        setError("");
+      } else if (diagnosis && !diagnosis.manifestPresent && !diagnosis.databasePresent) {
+        // Plain folder, not a broken project — auto-initialize in one click.
         try {
           await initializeAndOpen(root);
         } catch (initErr) {
@@ -599,11 +717,20 @@ function ProjectPicker({
           );
         }
       } else {
-        setError(message && message !== "[object Object]" ? `Project could not be opened: ${message}` : "Could not open this project");
+        setError(`Project could not be opened: ${presentable}`);
       }
     } finally {
       setBusyRoot(null);
     }
+  };
+
+  /** Apply the user-picked restore, then reopen in one confirmation. Clear
+   *  the panel first so a failed repair re-diagnoses from a clean slate. */
+  const applyRecovery = async (option: ProjectRecoveryOption) => {
+    if (!recovery) return;
+    const root = recovery.root;
+    setRecovery(null);
+    await openRoot(root, option.actions);
   };
 
   const initializeHere = async (root: string) => {
@@ -677,6 +804,34 @@ function ProjectPicker({
   return (
     <div className="project-picker">
       {error && <div className="error-banner" role="alert">{error}</div>}
+      {recovery && (
+        <div className="project-recovery" role="alertdialog" aria-label="Project repair options">
+          <div className="panel-label">PROJECT NEEDS REPAIR</div>
+          <p className="muted">{projectDiagnosisSummary(recovery.diagnosis) || "This project cannot be opened as-is."}</p>
+          <code className="project-recovery__root">{recovery.root}</code>
+          <div className="project-recovery__options">
+            {openRecoveryOptions(recovery.diagnosis).map((option) => (
+              <div key={option.action} className={option.danger ? "project-recovery__option project-recovery__option--danger" : "project-recovery__option"}>
+                <div>
+                  <strong>{option.label}</strong>
+                  <span>{option.detail}</span>
+                </div>
+                <button
+                  className={option.danger ? "btn btn--danger btn--sm" : "btn btn--primary btn--sm"}
+                  type="button"
+                  disabled={busyRoot !== null}
+                  onClick={() => void applyRecovery(option)}
+                >
+                  {busyRoot === recovery.root ? "Repairing..." : "Fix & Open"}
+                </button>
+              </div>
+            ))}
+          </div>
+          <button className="btn btn--ghost btn--sm" type="button" disabled={busyRoot !== null} onClick={() => setRecovery(null)}>
+            Cancel
+          </button>
+        </div>
+      )}
       {initCandidate && (
         <div className="project-picker__init" style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 10 }}>
           <code style={{ flex: 1, fontSize: 12 }}>{initCandidate}</code>

@@ -18,7 +18,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 use crate::hardware::HardwareSnapshot;
-use crate::hunyuan_generation::{HunyuanGenerationRequest, HunyuanMode, HUNYUAN_PROFILE_ID};
+use crate::hunyuan_generation::{HUNYUAN_PROFILE_ID, HunyuanGenerationRequest, HunyuanMode};
 use crate::jobs::{self, CreateHunyuanGenerationJobInput, JobError};
 use crate::project::ProjectState;
 use crate::providers::ProviderRegistry;
@@ -151,7 +151,8 @@ pub fn recover_interrupted(project: &ProjectState) -> Vec<String> {
         };
         if manifest.status == BatchStatus::Running {
             manifest.status = BatchStatus::Paused;
-            manifest.note = Some("App restarted while the batch was running — resume to continue.".into());
+            manifest.note =
+                Some("App restarted while the batch was running — resume to continue.".into());
             manifest.updated_at_ms = now_ms();
             for item in &mut manifest.items {
                 if item.status == BatchItemStatus::Running {
@@ -268,7 +269,10 @@ pub fn spawn_runner(
 
 /// Pause at the next item boundary (an in-flight generation finishes and is
 /// recorded before the runner exits).
-pub fn pause_batch(project: &ProjectState, shared: &Arc<Mutex<BatchManifest>>) -> Result<(), String> {
+pub fn pause_batch(
+    project: &ProjectState,
+    shared: &Arc<Mutex<BatchManifest>>,
+) -> Result<(), String> {
     let mut m = shared.lock().unwrap();
     if m.status != BatchStatus::Running {
         return Err("batch is not running".into());
@@ -282,7 +286,10 @@ pub fn pause_batch(project: &ProjectState, shared: &Arc<Mutex<BatchManifest>>) -
 }
 
 /// Cancel at the next item boundary; completed items are kept.
-pub fn cancel_batch(project: &ProjectState, shared: &Arc<Mutex<BatchManifest>>) -> Result<(), String> {
+pub fn cancel_batch(
+    project: &ProjectState,
+    shared: &Arc<Mutex<BatchManifest>>,
+) -> Result<(), String> {
     let mut m = shared.lock().unwrap();
     m.status = BatchStatus::Cancelled;
     m.note = Some("Cancelled — completed items are kept.".into());
@@ -318,12 +325,21 @@ fn run_loop(
             if m.status != BatchStatus::Running {
                 break;
             }
-            match m.items.iter().position(|item| item.status == BatchItemStatus::Pending) {
+            match m
+                .items
+                .iter()
+                .position(|item| item.status == BatchItemStatus::Pending)
+            {
                 Some(index) => {
                     m.items[index].status = BatchItemStatus::Running;
                     m.updated_at_ms = now_ms();
                     let snapshot_manifest = m.clone();
-                    (index, m.items[index].prompt.clone(), m.quality.clone(), snapshot_manifest)
+                    (
+                        index,
+                        m.items[index].prompt.clone(),
+                        m.quality.clone(),
+                        snapshot_manifest,
+                    )
                 }
                 None => {
                     m.status = BatchStatus::Completed;
@@ -384,11 +400,12 @@ fn run_item(
     };
     let created = {
         let registry = registry.lock().unwrap();
-        jobs::create_hunyuan_generation(project, &registry, snapshot, input)
-            .map_err(|error| match error {
+        jobs::create_hunyuan_generation(project, &registry, snapshot, input).map_err(|error| {
+            match error {
                 JobError::InvalidInput(message) => format!("blocked: {message}"),
                 other => other.to_string(),
-            })?
+            }
+        })?
     };
     let job_id = created.job.job_id.clone();
 
@@ -432,7 +449,9 @@ fn run_item(
 
 #[cfg(test)]
 pub fn next_pending_index(items: &[BatchItem]) -> Option<usize> {
-    items.iter().position(|item| item.status == BatchItemStatus::Pending)
+    items
+        .iter()
+        .position(|item| item.status == BatchItemStatus::Pending)
 }
 
 #[cfg(test)]

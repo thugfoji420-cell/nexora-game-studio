@@ -88,6 +88,165 @@ export function configuredPingTargets(config: LlmConfig): string[] {
     .map(([pid]) => pid);
 }
 
+/** Summary buckets for the Test-all card. `quota` still means the KEY is fine —
+ *  only the model's free quota ran out. */
+export type PingCategory = "valid" | "quota" | "bad-key" | "bad-url" | "other";
+
+/** Fixed section order for the summary card. */
+export const PING_CATEGORY_ORDER: PingCategory[] = [
+  "valid",
+  "quota",
+  "bad-url",
+  "bad-key",
+  "other",
+];
+
+export const PING_CATEGORY_META: Record<
+  PingCategory,
+  { title: string; icon: string; hint: string }
+> = {
+  valid: {
+    title: "Keys valid",
+    icon: "✅",
+    hint: "key accepted and the endpoint answered",
+  },
+  quota: {
+    title: "Quota-limited (key accepted)",
+    icon: "⏳",
+    hint: "the key is fine — this model's free quota is spent; the app auto-picks a free-quota model",
+  },
+  "bad-url": {
+    title: "Wrong base URL / unreachable",
+    icon: "🔌",
+    hint: "the endpoint path or host:port is wrong — check the Base URL (the preset buttons help)",
+  },
+  "bad-key": {
+    title: "Key rejected",
+    icon: "🔑",
+    hint: "the provider refused the key — re-copy it from the provider's console",
+  },
+  other: {
+    title: "Other issues",
+    icon: "⚠️",
+    hint: "",
+  },
+};
+
+/** Classify one settled ping from its message text (the friendly backend
+ *  messages are contract-pinned in llm.rs tests). Quota is checked first on
+ *  purpose: its text says "API key accepted" and must never read as a key
+ *  problem. Timeouts stay in `other` — a slow endpoint is not a wrong URL. */
+export function classifyPing(ping: PingStatus): PingCategory {
+  if (ping.state === "ok") return "valid";
+  const message = ping.message.toLowerCase();
+  if (/quota|resource_exhausted|rate limit|rate limited|\(429/.test(message)) {
+    return "quota";
+  }
+  if (
+    /api key rejected|check the key|unauthorized|\b401\b|\b403\b|invalid (api )?key|invalid.{0,20}credentials/.test(
+      message,
+    )
+  ) {
+    return "bad-key";
+  }
+  if (
+    /base url|endpoint returned 404|endpoint does not exist|connection refused|actively refused|failed to connect|could not connect|dns|no route to host|unreachable|not reachable/.test(
+      message,
+    )
+  ) {
+    return "bad-url";
+  }
+  return "other";
+}
+
+export interface SummaryItem {
+  pid: LlmProviderId;
+  label: string;
+  model: string;
+  ms: number | null;
+  detail: string;
+}
+
+export interface SummaryGroup {
+  category: PingCategory;
+  items: SummaryItem[];
+}
+
+/** Group settled pings into the summary card's fixed category order, omitting
+ *  empty categories and skipping in-flight pings. */
+export function summarizePings(pings: Record<string, PingStatus>): SummaryGroup[] {
+  const buckets = new Map<PingCategory, SummaryItem[]>();
+  for (const [pid, ping] of Object.entries(pings)) {
+    if (!ping || ping.state === "testing") continue;
+    const category = classifyPing(ping);
+    const items = buckets.get(category) ?? [];
+    items.push({
+      pid: pid as LlmProviderId,
+      label: providerDisplayName(pid),
+      model: ping.model,
+      ms: ping.ms,
+      detail: ping.message.trim(),
+    });
+    buckets.set(category, items);
+  }
+  return PING_CATEGORY_ORDER.filter((category) => buckets.has(category)).map(
+    (category) => ({ category, items: buckets.get(category)! }),
+  );
+}
+
+/** Test-all summary card: the whole provider slate at a glance — which keys
+ *  are valid, which are quota-limited, and which endpoints have wrong base
+ *  URLs (plus key rejections and anything else, never swallowed). */
+export function TestAllSummary({
+  pings,
+  testing,
+}: {
+  pings: Record<string, PingStatus>;
+  testing: boolean;
+}) {
+  const groups = summarizePings(pings);
+  if (groups.length === 0) return null;
+  return (
+    <div className="llm-test-summary" role="status" aria-live="polite">
+      <div className="llm-test-summary__head">
+        <span className="llm-test-summary__title">Test-all summary</span>
+        {testing && (
+          <span className="llm-test-summary__running">
+            Testing… results update live
+          </span>
+        )}
+      </div>
+      {groups.map(({ category, items }) => {
+        const meta = PING_CATEGORY_META[category];
+        return (
+          <div
+            key={category}
+            className={`llm-test-summary__group llm-test-summary__group--${category}`}
+          >
+            <div className="llm-test-summary__group-title">
+              {meta.icon} {meta.title} ({items.length})
+            </div>
+            {meta.hint && <div className="llm-test-summary__hint">{meta.hint}</div>}
+            <ul className="llm-test-summary__list">
+              {items.map((item) => (
+                <li key={item.pid} className="llm-test-summary__item">
+                  <span aria-hidden>{providerIcon(item.pid)}</span>
+                  <span className="llm-test-summary__name">{item.label}</span>
+                  <span className="llm-test-summary__model">{item.model}</span>
+                  {item.ms != null && (
+                    <span className="llm-test-summary__ms">{item.ms} ms</span>
+                  )}
+                  <span className="llm-test-summary__detail">{item.detail}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 /** One provider's live ping row: colored status dot + result text. */
 export function ProviderPingRow({ ping }: { ping: PingStatus | undefined }) {
   const state = ping?.state ?? "idle";
@@ -205,11 +364,17 @@ export default function LlmSettingsPage() {
     return () => { unlisten?.(); };
   }, [refreshLocal]);
 
+  /** The model setup must install: the Local provider's configured model
+   *  (falls back to the active provider's). Setup used to ignore it and only
+   *  install the default — the "setup succeeds but chat 404s" loop. */
+  const configuredLocalModel =
+    config.providers.local?.model || config.providers[config.activeProvider]?.model;
+
   const handleGuidedSetup = async () => {
     setSetupBusy(true);
     setSetupStage({ stage: "probe", status: "running", detail: "Starting guided setup…" });
     try {
-      await localAiSetup();
+      await localAiSetup(configuredLocalModel);
       await refreshLocal();
     } catch (e) {
       setSetupStage((prev) => prev && prev.status === "error" ? prev : {
@@ -240,7 +405,7 @@ export default function LlmSettingsPage() {
   const handleLocalStart = async () => {
     setLocalBusy(true);
     try {
-      await localAiStart();
+      await localAiStart(configuredLocalModel);
       await refreshLocal();
     } catch (e) {
       setLocalInfo((prev) => prev ?? {
@@ -323,7 +488,7 @@ export default function LlmSettingsPage() {
     }));
     const startedAt = Date.now();
     try {
-      const resp = await testLlmConnection(pid, prov.apiKey, prov.model);
+      const resp = await testLlmConnection(pid, prov.apiKey, prov.model, prov.baseUrl);
       setPings((prev) => ({
         ...prev,
         [pid]: pingStatusFromResponse(resp, Date.now() - startedAt, prov.model),
@@ -376,6 +541,10 @@ export default function LlmSettingsPage() {
         </p>
       </header>
 
+      {/* Test-all summary: the whole slate at a glance — valid keys,
+          quota-limited keys, wrong base URLs. */}
+      <TestAllSummary pings={pings} testing={anyPingTesting} />
+
       {/* Active Provider Summary */}
       <div className="llm-settings-active">
         <div>
@@ -391,7 +560,7 @@ export default function LlmSettingsPage() {
       </div>
 
       {/* Offline local AI — no key, no internet */}
-      <div className="llm-provider-card llm-provider-card--local" style={{ marginBottom: 18 }}>
+      <div className="llm-provider-card llm-provider-card--local" style={{ marginBottom: 15 }}>
         <div className="llm-provider-card__head">
           <span className="llm-provider-card__icon" aria-hidden>🏠</span>
           <span className="llm-provider-card__name">Offline local model (self-coding without any API key)</span>
@@ -402,7 +571,7 @@ export default function LlmSettingsPage() {
           </span>
         </div>
         <div className="llm-provider-card__body">
-          <p style={{ margin: "6px 0 10px", fontSize: 13 }}>
+          <p style={{ margin: "6px 0 10px", fontSize: 14 }}>
             A bundled offline engine (llama.cpp) runs a Qwen2.5-Coder coding model
             entirely on this PC — no API key, no Ollama install, no internet after
             the one-time model download. Falls back to Ollama automatically if found.
@@ -619,7 +788,7 @@ export default function LlmSettingsPage() {
       </div>
 
       {/* Auto-switch toggle */}
-      <div className="llm-settings-active" style={{ marginTop: 18 }}>
+      <div className="llm-settings-active" style={{ marginTop: 15 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
           <input
             id="llm-auto-switch"
@@ -631,7 +800,7 @@ export default function LlmSettingsPage() {
           />
           <label htmlFor="llm-auto-switch" style={{ cursor: "pointer" }}>
             <strong>Auto-switch on quota hit</strong>
-            <span className="muted" style={{ display: "block", fontSize: 12 }}>
+            <span className="muted" style={{ display: "block", fontSize: 13 }}>
               When the active model's limit trips (429) or it hangs, automatically retry on
               the next best configured provider — free tiers first. Turn off to always use
               only the active provider.
@@ -641,10 +810,10 @@ export default function LlmSettingsPage() {
       </div>
 
       {/* Save Button */}
-      <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 12, marginTop: 18 }}>
+      <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 12, marginTop: 15 }}>
         {saveStatus && (
           <span
-            style={{ color: saveStatus.ok ? "#3ddc97" : "#ff6b6b", fontSize: 13 }}
+            style={{ color: saveStatus.ok ? "#3ddc97" : "#ff6b6b", fontSize: 14 }}
             role="status"
           >
             {saveStatus.message}

@@ -1358,18 +1358,16 @@ fn convert_glb_to_fbx_for_unity(master_path: &Path) -> Option<PathBuf> {
 /// Resolves the bundled FBX conversion script: exe-adjacent `blender/`
 /// folder first (installed layout), repo-relative fallback second (dev runs).
 fn resolve_fbx_script_path(_blender_exe: &Path) -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join("blender").join("nexora_fbx_convert.py");
-            if candidate.exists() {
-                return Some(candidate);
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join("blender").join("nexora_fbx_convert.py");
+        if candidate.exists() {
+            return Some(candidate);
         }
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let candidate = manifest_dir
-        .join("blender")
-        .join("nexora_fbx_convert.py");
+    let candidate = manifest_dir.join("blender").join("nexora_fbx_convert.py");
     candidate.exists().then_some(candidate)
 }
 
@@ -1416,9 +1414,26 @@ pub fn deploy_model3d_to_unity(
     target_id: &str,
     category: AssetCategory,
 ) -> Result<UnityDeployment, String> {
-    let (master_path, checksum, filename, media_kind, processing_status, approval_status, approved_job_id) = {
+    let (
+        master_path,
+        checksum,
+        filename,
+        media_kind,
+        processing_status,
+        approval_status,
+        approved_job_id,
+    ) = {
         let db = project.db.lock().map_err(|e| e.to_string())?;
-        let row: (Option<String>, String, String, String, Option<String>, Option<String>, Option<String>) = db
+        type DeployAssetRow = (
+            Option<String>,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let row: DeployAssetRow = db
             .query_row(
                 "SELECT managed_master_path, checksum, original_filename, media_kind, processing_status, (SELECT status FROM asset_approvals WHERE asset_id=assets.asset_id), (SELECT approved_job_id FROM asset_approvals WHERE asset_id=assets.asset_id) FROM assets WHERE asset_id=?1 AND project_id=?2 AND status='ready'",
                 rusqlite::params![asset_id, project.manifest.project_id],
@@ -1428,7 +1443,10 @@ pub fn deploy_model3d_to_unity(
 
         let master = row.0.map(PathBuf::from).unwrap_or_else(|| {
             let ext = if row.3 == "model3d" { "glb" } else { "png" };
-            project.root.join("assets/masters").join(format!("{asset_id}.{ext}"))
+            project
+                .root
+                .join("assets/masters")
+                .join(format!("{asset_id}.{ext}"))
         });
         (master, row.1, row.2, row.3, row.4, row.5, row.6)
     };
@@ -1476,50 +1494,76 @@ pub fn deploy_model3d_to_unity(
     }
 
     if !master_path.exists() {
-        return Err(format!("master asset file not found on disk at {}", master_path.display()));
+        return Err(format!(
+            "master asset file not found on disk at {}",
+            master_path.display()
+        ));
     }
 
     let unity_root = if target_id.is_empty() {
-        discover_unity_project_path()
-            .ok_or_else(|| "no unity project discovered".to_string())?
+        discover_unity_project_path().ok_or_else(|| "no unity project discovered".to_string())?
     } else {
         PathBuf::from(target_id)
     };
 
     if !is_valid_unity_project(&unity_root) {
         if !unity_root.exists() {
-            return Err(format!("Unity project directory does not exist: {}", unity_root.display()));
+            return Err(format!(
+                "Unity project directory does not exist: {}",
+                unity_root.display()
+            ));
         }
         if !unity_root.join("Assets").exists() {
-            return Err(format!("path is not a valid Unity project (missing Assets/ folder): {}", unity_root.display()));
+            return Err(format!(
+                "path is not a valid Unity project (missing Assets/ folder): {}",
+                unity_root.display()
+            ));
         }
         if !unity_root.join("ProjectSettings").exists() {
-            return Err(format!("path is not a valid Unity project (missing ProjectSettings/ folder): {}", unity_root.display()));
+            return Err(format!(
+                "path is not a valid Unity project (missing ProjectSettings/ folder): {}",
+                unity_root.display()
+            ));
         }
-        return Err(format!("path is not a valid Unity project: {}", unity_root.display()));
+        return Err(format!(
+            "path is not a valid Unity project: {}",
+            unity_root.display()
+        ));
     }
 
     let destination_folder = resolve_unity_destination_folder(&unity_root, category);
-    std::fs::create_dir_all(&destination_folder).map_err(|e| format!("failed to create destination folder: {e}"))?;
+    std::fs::create_dir_all(&destination_folder)
+        .map_err(|e| format!("failed to create destination folder: {e}"))?;
 
     let stem = PathBuf::from(&filename)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| asset_id.to_string());
-    let safe_stem = stem.replace(' ', "_").replace(|c: char| !c.is_alphanumeric() && c != '_' && c != '-', "");
-    let ext = if media_kind == "model3d" { "glb" } else { "png" };
+    let safe_stem = stem
+        .replace(' ', "_")
+        .replace(|c: char| !c.is_alphanumeric() && c != '_' && c != '-', "");
+    let ext = if media_kind == "model3d" {
+        "glb"
+    } else {
+        "png"
+    };
 
-    let deployed_path = resolve_unique_destination_path(&destination_folder, &safe_stem, ext, &checksum);
+    let deployed_path =
+        resolve_unique_destination_path(&destination_folder, &safe_stem, ext, &checksum);
 
     // Deploy main master model
-    std::fs::copy(&master_path, &deployed_path).map_err(|e| format!("failed to copy asset: {e}"))?;
-    let file_size = std::fs::metadata(&deployed_path).map(|m| m.len()).unwrap_or(0);
+    std::fs::copy(&master_path, &deployed_path)
+        .map_err(|e| format!("failed to copy asset: {e}"))?;
+    let file_size = std::fs::metadata(&deployed_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
 
     let meta_path = deployed_path.with_extension(format!("{ext}.meta"));
     let guid = if meta_path.exists() {
         // Preserve existing GUID from meta file if present
         let existing = std::fs::read_to_string(&meta_path).unwrap_or_default();
-        existing.lines()
+        existing
+            .lines()
             .find(|l| l.starts_with("guid: "))
             .map(|l| l.trim_start_matches("guid: ").trim().to_string())
             .unwrap_or_else(|| Uuid::now_v7().simple().to_string())
@@ -1527,14 +1571,16 @@ pub fn deploy_model3d_to_unity(
         Uuid::now_v7().simple().to_string()
     };
 
-    let meta_content = format!("fileFormatVersion: 2
+    let meta_content = format!(
+        "fileFormatVersion: 2
 guid: {guid}
 ModelImporter:
   serializedVersion: 22200
   materials:
     materialImportMode: 2
     useSRGBColors: 1
-");
+"
+    );
     let _ = std::fs::write(&meta_path, meta_content);
 
     // Unity-native FBX twin with textures EMBEDDED: when the target project    // has no glTF importer (glbImporterAvailable=false), plain GLBs import    // as inert files. Blender converts the processed master to FBX with    // packed images so Unity's native importer shows colors/graphics.
@@ -1546,16 +1592,25 @@ ModelImporter:
                     Ok(bytes) => {
                         let _ = std::fs::write(
                             destination_folder.join(format!("{safe_stem}.fbx.meta")),
-                            format!("fileFormatVersion: 2
+                            format!(
+                                "fileFormatVersion: 2
 guid: {}
 ModelImporter:
   serializedVersion: 22200
   materialImportMode: 2
-", Uuid::now_v7().simple()),
+",
+                                Uuid::now_v7().simple()
+                            ),
                         );
-                        println!("[deploy] FBX twin deployed ({} bytes): {}", bytes, fbx_deployed.display());
+                        println!(
+                            "[deploy] FBX twin deployed ({} bytes): {}",
+                            bytes,
+                            fbx_deployed.display()
+                        );
                     }
-                    Err(error) => eprintln!("[deploy] FBX copy failed (continuing with GLB): {error}"),
+                    Err(error) => {
+                        eprintln!("[deploy] FBX copy failed (continuing with GLB): {error}")
+                    }
                 }
             }
             None => eprintln!("[deploy] FBX conversion unavailable (continuing with GLB only)"),
@@ -1589,13 +1644,18 @@ ModelImporter:
                 Ok(_) => {
                     let lod1_meta = destination_folder.join(format!("{safe_stem}_LOD1.glb.meta"));
                     let lod1_guid = Uuid::now_v7().simple().to_string();
-                    let _ = std::fs::write(&lod1_meta, format!("fileFormatVersion: 2
+                    let _ = std::fs::write(
+                        &lod1_meta,
+                        format!(
+                            "fileFormatVersion: 2
 guid: {lod1_guid}
 ModelImporter:
   serializedVersion: 22200
   materials:
     materialImportMode: 2
-"));
+"
+                        ),
+                    );
                 }
                 Err(error) => eprintln!("[deploy] LOD1 copy failed: {error}"),
             }
@@ -1609,13 +1669,18 @@ ModelImporter:
                 Ok(_) => {
                     let lod2_meta = destination_folder.join(format!("{safe_stem}_LOD2.glb.meta"));
                     let lod2_guid = Uuid::now_v7().simple().to_string();
-                    let _ = std::fs::write(&lod2_meta, format!("fileFormatVersion: 2
+                    let _ = std::fs::write(
+                        &lod2_meta,
+                        format!(
+                            "fileFormatVersion: 2
 guid: {lod2_guid}
 ModelImporter:
   serializedVersion: 22200
   materials:
     materialImportMode: 2
-"));
+"
+                        ),
+                    );
                 }
                 Err(error) => eprintln!("[deploy] LOD2 copy failed: {error}"),
             }
@@ -1627,15 +1692,21 @@ ModelImporter:
             let col_dst = destination_folder.join(format!("{safe_stem}_Collider.glb"));
             match std::fs::copy(&col_src, &col_dst) {
                 Ok(_) => {
-                    let col_meta = destination_folder.join(format!("{safe_stem}_Collider.glb.meta"));
+                    let col_meta =
+                        destination_folder.join(format!("{safe_stem}_Collider.glb.meta"));
                     let col_guid = Uuid::now_v7().simple().to_string();
-                    let _ = std::fs::write(&col_meta, format!("fileFormatVersion: 2
+                    let _ = std::fs::write(
+                        &col_meta,
+                        format!(
+                            "fileFormatVersion: 2
 guid: {col_guid}
 ModelImporter:
   serializedVersion: 22200
   materials:
     materialImportMode: 2
-"));
+"
+                        ),
+                    );
                 }
                 Err(error) => eprintln!("[deploy] Collider copy failed: {error}"),
             }
@@ -1653,14 +1724,15 @@ ModelImporter:
     let master_guid = guid; // from master model meta
     let lod1_guid = Uuid::now_v7().simple().to_string(); // will match LOD1 meta
     let lod2_guid = Uuid::now_v7().simple().to_string(); // will match LOD2 meta
-    let col_guid = Uuid::now_v7().simple().to_string();   // will match Collider meta
+    let col_guid = Uuid::now_v7().simple().to_string(); // will match Collider meta
 
     // External mesh references: Unity's ModelImporter exposes the first mesh
     // of an imported model file as sub-asset fileID 4300000. Prefab MeshFilter
     // fields must point at it with {fileID, guid, type: 3} - a bare fileID
     // (no guid) dangles and the prefab renders nothing.
 
-let prefab_yaml = format!(r####"%YAML 1.1
+    let prefab_yaml = format!(
+        r####"%YAML 1.1
 %TAG !u! tag:unity3d.com,2011:
 --- !u!1 &1000000000000000
 GameObject:
@@ -1977,46 +2049,64 @@ MeshFilter:
   m_PrefabAsset: {{fileID: 0}}
   m_GameObject: {{fileID: 4000000000000000}}
   m_Mesh: {{fileID: 4300000, guid: {lod2_guid}, type: 3}}
-"####);
+"####
+    );
 
     // Write LOD1 meta with correct GUID
     let lod1_meta = destination_folder.join(format!("{safe_stem}_LOD1.glb.meta"));
-    let _ = std::fs::write(&lod1_meta, format!("fileFormatVersion: 2
+    let _ = std::fs::write(
+        &lod1_meta,
+        format!(
+            "fileFormatVersion: 2
 guid: {lod1_guid}
 ModelImporter:
   serializedVersion: 22200
   materials:
     materialImportMode: 2
-"));
+"
+        ),
+    );
 
     // Write LOD2 meta with correct GUID
     let lod2_meta = destination_folder.join(format!("{safe_stem}_LOD2.glb.meta"));
-    let _ = std::fs::write(&lod2_meta, format!("fileFormatVersion: 2
+    let _ = std::fs::write(
+        &lod2_meta,
+        format!(
+            "fileFormatVersion: 2
 guid: {lod2_guid}
 ModelImporter:
   serializedVersion: 22200
   materials:
     materialImportMode: 2
-"));
+"
+        ),
+    );
 
     // Write Collider meta with correct GUID
     let col_meta = destination_folder.join(format!("{safe_stem}_Collider.glb.meta"));
-    let _ = std::fs::write(&col_meta, format!("fileFormatVersion: 2
+    let _ = std::fs::write(
+        &col_meta,
+        format!(
+            "fileFormatVersion: 2
 guid: {col_guid}
 ModelImporter:
   serializedVersion: 22200
   materials:
     materialImportMode: 2
-"));
+"
+        ),
+    );
 
-    let prefab_meta_content = format!("fileFormatVersion: 2
+    let prefab_meta_content = format!(
+        "fileFormatVersion: 2
 guid: {prefab_guid}
 PrefabImporter:
   externalObjects: {{}}
   userData: 
   assetBundleName: 
   assetBundleVariant: 
-");
+"
+    );
 
     let _ = std::fs::write(&prefab_path, prefab_yaml);
     let _ = std::fs::write(&prefab_meta, prefab_meta_content);

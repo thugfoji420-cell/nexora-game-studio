@@ -140,7 +140,7 @@ export interface CreateProviderDiagnosticJobInput {
 export type ProviderDiagnosticJob = JobInfo;
 
 // Runtime Manager Types
-export type RuntimeType = "automatic1111" | "hunyuan3d" | "blender";
+export type RuntimeType = "automatic1111" | "hunyuan3d" | "blender" | "comfyui";
 export type RuntimeStatus = "notConfigured" | "notInstalled" | "stopped" | "starting" | "ready" | "degraded" | "failed" | "unavailable";
 export type RuntimeKind = "longRunningService" | "onDemandExecutable";
 

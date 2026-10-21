@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AppInfo, AppSettings, CreateProjectResult, EngineProjectScope, ProjectInfo, RecentProjectInfo } from "../types/core";
+import type { AppInfo, AppSettings, CreateProjectResult, EngineProjectScope, ProjectDiagnosis, ProjectInfo, ProjectRecoveryAction, ProjectRecoveryOption, RecentProjectInfo } from "../types/core";
 
 export const getAppInfo = () => invoke<AppInfo>("get_app_info");
 
@@ -13,14 +13,24 @@ export const getLogLocation = () => invoke<string>("get_log_location");
 export const createProject = (root: string, name: string, scope?: EngineProjectScope) =>
   invoke<CreateProjectResult>("create_project", { root, name, engineScope: scope ?? null });
 
-export const openProject = (root: string, scope?: EngineProjectScope) =>
-  invoke<CreateProjectResult>("open_project", { root, engineScope: scope ?? null });
+export const openProject = (root: string, scope?: EngineProjectScope, recoveries?: ProjectRecoveryAction[]) =>
+  invoke<CreateProjectResult>("open_project", { root, engineScope: scope ?? null, recoveries: recoveries ?? null });
+
+/** Read-only: why can't this root be opened, and which repairs would fix it? */
+export const diagnoseProjectOpen = (root: string) =>
+  invoke<ProjectDiagnosis>("project_open_diagnose", { root });
 
 export const closeProject = () =>
   invoke<boolean>("close_project");
 
 export const getCurrentProject = () =>
   invoke<ProjectInfo | null>("get_current_project");
+
+/** Per-project self-edit opt-out: false = this repo never self-edits (no
+ *  automatic self-fix loop, no Fix card). Persisted in the project manifest
+ *  so the choice follows the repo across restarts. */
+export const setProjectAutoSelfEdit = (enabled: boolean) =>
+  invoke<boolean>("set_project_auto_self_edit", { enabled });
 
 export const getRecentProjects = () =>
   invoke<RecentProjectInfo[]>("get_recent_projects");
@@ -30,6 +40,65 @@ export const archiveProject = (root: string) =>
 
 export const deleteProject = (root: string) =>
   invoke<boolean>("delete_project", { root });
+
+/**
+ * Pure: one user-facing repair choice per primary problem, in the safest
+ * order. A blocked lock is folded into every repair (the open needs it), and
+ * gets its own "take over" option only when nothing else is broken.
+ */
+export const openRecoveryOptions = (diagnosis: ProjectDiagnosis): ProjectRecoveryOption[] => {
+  const lockBlocks = diagnosis.lock?.blocking === true;
+  const withUnlock = (actions: ProjectRecoveryAction[]): ProjectRecoveryAction[] =>
+    lockBlocks && !actions.includes("force_unlock") ? [...actions, "force_unlock"] : actions;
+
+  const options: ProjectRecoveryOption[] = [];
+  if (diagnosis.recoveries.includes("restore_manifest")) {
+    options.push({
+      action: "restore_manifest",
+      actions: withUnlock(["restore_manifest"]),
+      label: "Restore project file",
+      detail: diagnosis.recoverableProjectId
+        ? `Rebuilds nexora.project.json from the database — project id ${diagnosis.recoverableProjectId} is kept, so existing assets stay linked.`
+        : "Rebuilds nexora.project.json from the database so existing assets stay linked.",
+      danger: false,
+    });
+  }
+  if (diagnosis.recoveries.includes("reset_database")) {
+    options.push({
+      action: "reset_database",
+      actions: withUnlock(["reset_database"]),
+      label: "Start a fresh database",
+      detail: "The old database is archived aside (never deleted) and an empty one takes its place. Assets recorded in the old database will not appear.",
+      danger: true,
+    });
+  }
+  const fileRepair = diagnosis.recoveries.includes("restore_manifest") || diagnosis.recoveries.includes("reset_database");
+  if (diagnosis.recoveries.includes("force_unlock") && !fileRepair) {
+    options.push({
+      action: "force_unlock",
+      actions: ["force_unlock"],
+      label: "Take over the lock and open",
+      detail: diagnosis.lock?.pid != null
+        ? `The lock is held by pid ${diagnosis.lock.pid}. Only continue if that session is gone — taking over a live session can corrupt the project.`
+        : "The lock holder could not be verified. Taking over a live session can corrupt the project.",
+      danger: true,
+    });
+  }
+  return options;
+};
+
+/** Pure: short human summary of what is actually wrong with the project. */
+export const projectDiagnosisSummary = (diagnosis: ProjectDiagnosis): string => {
+  const problems: string[] = [];
+  if (!diagnosis.manifestPresent) problems.push("The project file (nexora.project.json) is missing.");
+  else if (!diagnosis.manifestOk) problems.push("The project file (nexora.project.json) is damaged.");
+  if (!diagnosis.databasePresent) problems.push("The project database (nexora.db) is missing.");
+  else if (!diagnosis.databaseOk) problems.push("The project database (nexora.db) is damaged.");
+  if (diagnosis.lock?.blocking) {
+    problems.push(`Another Nexora session holds this project (pid ${diagnosis.lock.pid ?? "unknown"}).`);
+  }
+  return problems.join(" ");
+};
 
 export const presentProjectError = (error: unknown): string => {
   if (error instanceof Error) return error.message;

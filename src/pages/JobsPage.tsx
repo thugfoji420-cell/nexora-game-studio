@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import {
   canCancelJob,
+  canDeleteJob,
   canRetryJob,
   createDiagnosticJob,
+  deleteJob,
   formatJobProgress,
   listJobs,
   presentJobFailure,
@@ -93,6 +95,24 @@ export function JobsPage() {
     }
   };
 
+  const handleDelete = async (job: JobInfo) => {
+    const confirmed = window.confirm(
+      `Delete job ${job.jobId.slice(0, 8)} and its logs? This cannot be undone.`
+    );
+    if (!confirmed) return;
+    ++requestVersion.current;
+    setPendingJobId(job.jobId);
+    setError("");
+    try {
+      await deleteJob(job.jobId);
+      setJobs((current) => current.filter((item) => item.jobId !== job.jobId));
+    } catch (nextError) {
+      setError(presentJobServiceError(nextError));
+    } finally {
+      setPendingJobId(null);
+    }
+  };
+
   const handleAction = async (job: JobInfo, action: "cancel" | "retry") => {
     ++requestVersion.current;
     setPendingJobId(job.jobId);
@@ -156,7 +176,7 @@ export function JobsPage() {
                       <td><div className="job-progress"><span style={{ width: formatJobProgress(job.progress) }} /><small>{formatJobProgress(job.progress)}</small></div></td>
                       <td>{job.attemptCount} / {job.maxAttempts}</td>
                       <td className="job-timestamps"><span>Created {formatTimestamp(job.createdAtMs)}</span><span>Updated {formatTimestamp(job.updatedAtMs)}</span></td>
-                      <td className="job-actions">{canCancelJob(job) && <button className="btn btn--secondary" type="button" disabled={pending} onClick={() => void handleAction(job, "cancel")}>Cancel</button>}{canRetryJob(job) && <button className="btn btn--secondary" type="button" disabled={pending} onClick={() => void handleAction(job, "retry")}>Retry</button>}</td>
+                      <td className="job-actions">{canCancelJob(job) && <button className="btn btn--secondary" type="button" disabled={pending} onClick={() => void handleAction(job, "cancel")}>Cancel</button>}{canRetryJob(job) && <button className="btn btn--secondary" type="button" disabled={pending} onClick={() => void handleAction(job, "retry")}>Retry</button>}{canDeleteJob(job) && <button className="btn btn--secondary" type="button" disabled={pending} onClick={() => void handleDelete(job)}>Delete</button>}</td>
                     </tr>
                   );
                 })}

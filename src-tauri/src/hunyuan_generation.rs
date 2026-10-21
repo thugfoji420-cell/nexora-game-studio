@@ -195,17 +195,17 @@ pub fn get_result(
             [job_id],
             |row| row.get(0),
         )
-        .map_err(|e| HunyuanError::Database(e))?;
+        .map_err(HunyuanError::Database)?;
     let mut statement = db
         .prepare(
             "SELECT asset_id FROM asset_provenance WHERE generating_job_id=?1 ORDER BY asset_id",
         )
-        .map_err(|e| HunyuanError::Database(e))?;
+        .map_err(HunyuanError::Database)?;
     let asset_ids = statement
         .query_map([job_id], |row| row.get(0))
-        .map_err(|e| HunyuanError::Database(e))?
+        .map_err(HunyuanError::Database)?
         .collect::<Result<Vec<String>, _>>()
-        .map_err(|e| HunyuanError::Database(e))?;
+        .map_err(HunyuanError::Database)?;
     Ok(HunyuanGenerationResult {
         job_id: job_id.into(),
         status,
@@ -359,7 +359,7 @@ pub fn run_hunyuan_generation(
             let scaled = 5 + ((elapsed_ms * 80) / window_ms).min(80);
             let _ = project.db.lock().unwrap().execute(
                 "UPDATE jobs SET progress=?1, updated_at_ms=?2 WHERE job_id=?3 AND status='running' AND owner_token=?4",
-                rusqlite::params![scaled as i64, now_ms(), job_id, owner],
+                rusqlite::params![{ scaled }, now_ms(), job_id, owner],
             );
             last_progress_update = std::time::Instant::now();
         }
@@ -383,7 +383,7 @@ pub fn run_hunyuan_generation(
         // brief crash-restart) must not kill the job, but a persistently dead
         // server should. Timeouts on the client bound each attempt.
         let status_json: serde_json::Value = match client
-            .get(&format!("http://127.0.0.1:8081/status/{}", uid))
+            .get(format!("http://127.0.0.1:8081/status/{}", uid))
             .send()
             .and_then(|r| r.error_for_status())
             .and_then(|r| r.json())
@@ -391,7 +391,9 @@ pub fn run_hunyuan_generation(
             Ok(value) => value,
             Err(error) => {
                 poll_failures += 1;
-                eprintln!("[hunyuan-job {job_id}] /status failed ({poll_failures} consecutive): {error}");
+                eprintln!(
+                    "[hunyuan-job {job_id}] /status failed ({poll_failures} consecutive): {error}"
+                );
                 // ~2 minutes of consecutive failures means the server is gone
                 // (observed crash during mesh export on 4 GB GPUs).
                 if poll_failures >= 24 || start_time.elapsed() > max_poll_duration {

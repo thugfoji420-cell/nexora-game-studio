@@ -20,6 +20,7 @@ pub enum RuntimeType {
     Automatic1111,
     Hunyuan3D,
     Blender,
+    Comfyui,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -133,6 +134,9 @@ pub struct RuntimeManager {
     runtimes: Arc<AsyncMutex<HashMap<String, RuntimeState>>>,
     child_processes: Arc<AsyncMutex<HashMap<String, std::process::Child>>>,
     app_handle: Option<tauri::AppHandle>,
+    /// App JSONL log — engine recovery events persist here so the
+    /// Diagnostics page can surface them after the fact.
+    logger: Option<Arc<crate::logging::JsonLogger>>,
     /// Runtimes the GPU guard temporarily parks (skipped by the watchdog).
     suppressed: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     last_restart_attempt: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
@@ -144,6 +148,7 @@ impl RuntimeManager {
             runtimes: Arc::new(AsyncMutex::new(HashMap::new())),
             child_processes: Arc::new(AsyncMutex::new(HashMap::new())),
             app_handle: None,
+            logger: None,
             suppressed: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             last_restart_attempt: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
@@ -151,6 +156,23 @@ impl RuntimeManager {
 
     pub fn set_app_handle(&mut self, handle: tauri::AppHandle) {
         self.app_handle = Some(handle);
+    }
+
+    pub fn set_logger(&mut self, logger: Arc<crate::logging::JsonLogger>) {
+        self.logger = Some(logger);
+    }
+
+    /// Persist an engine-recovery line to the app's JSONL log. Paired with
+    /// `emit_init_log` at recovery sites so the in-app runtime feed and the
+    /// Diagnostics page tell the same story.
+    fn persist_recovery_log(&self, level: &str, message: &str) {
+        if let Some(logger) = &self.logger {
+            match level {
+                "error" => logger.error("engine_recovery", message),
+                "warn" => logger.warn("engine_recovery", message),
+                _ => logger.info("engine_recovery", message),
+            }
+        }
     }
 
     fn emit_status_changed(&self, runtime_id: &str, status: RuntimeStatus) {
@@ -275,6 +297,7 @@ impl RuntimeManager {
                     RuntimeType::Automatic1111 => self.check_a1111_health(&config).await,
                     RuntimeType::Hunyuan3D => self.check_hunyuan_health(&config).await,
                     RuntimeType::Blender => self.check_blender_health(&config).await,
+                    RuntimeType::Comfyui => self.check_comfyui_health(&config).await,
                 };
                 match health {
                     Ok(()) => {
@@ -304,14 +327,10 @@ impl RuntimeManager {
                         if !due {
                             continue;
                         }
-                        self.emit_init_log(
-                            "warn",
-                            &format!(
-                                "[watchdog] {} unhealthy — restarting",
-                                config.display_name
-                            ),
-                            Some(&runtime_id),
-                        );
+                        let recovery_message =
+                            format!("[watchdog] {} unhealthy — restarting", config.display_name);
+                        self.emit_init_log("warn", &recovery_message, Some(&runtime_id));
+                        self.persist_recovery_log("warn", &recovery_message);
                         // Clear a stale Ready/Stopped flag so start_runtime
                         // actually spawns a new process.
                         let _ = self
@@ -321,12 +340,21 @@ impl RuntimeManager {
                                 }
                             })
                             .await;
-                        if let Err(error) = self.start_runtime(&runtime_id).await {
-                            self.emit_init_log(
-                                "error",
-                                &format!("[watchdog] {} restart failed: {error}", config.display_name),
-                                Some(&runtime_id),
-                            );
+                        match self.start_runtime(&runtime_id).await {
+                            Ok(()) => {
+                                self.persist_recovery_log(
+                                    "info",
+                                    &format!("[watchdog] {} restarted", config.display_name),
+                                );
+                            }
+                            Err(error) => {
+                                let failure_message = format!(
+                                    "[watchdog] {} restart failed: {error}",
+                                    config.display_name
+                                );
+                                self.emit_init_log("error", &failure_message, Some(&runtime_id));
+                                self.persist_recovery_log("error", &failure_message);
+                            }
                         }
                     }
                 }
@@ -340,22 +368,35 @@ impl RuntimeManager {
             state.config
         };
 
-        self.emit_init_log("info", &format!("Checking {} health", config.display_name), Some(runtime_id));
+        self.emit_init_log(
+            "info",
+            &format!("Checking {} health", config.display_name),
+            Some(runtime_id),
+        );
 
         let status = match config.runtime_type {
             RuntimeType::Automatic1111 => self.check_a1111_health(&config).await,
             RuntimeType::Hunyuan3D => self.check_hunyuan_health(&config).await,
             RuntimeType::Blender => self.check_blender_health(&config).await,
+            RuntimeType::Comfyui => self.check_comfyui_health(&config).await,
         };
 
         let (new_status, error_str) = match &status {
             Ok(()) => {
-                self.emit_init_log("info", &format!("{} health check passed", config.display_name), Some(runtime_id));
+                self.emit_init_log(
+                    "info",
+                    &format!("{} health check passed", config.display_name),
+                    Some(runtime_id),
+                );
                 (RuntimeStatus::Ready, None)
             }
             Err(e) => {
                 let err_str = e.to_string();
-                self.emit_init_log("error", &format!("{} health check failed: {}", config.display_name, err_str), Some(runtime_id));
+                self.emit_init_log(
+                    "error",
+                    &format!("{} health check failed: {}", config.display_name, err_str),
+                    Some(runtime_id),
+                );
                 if err_str.contains("timeout") || err_str.contains("connection") {
                     (RuntimeStatus::Unavailable, Some(err_str))
                 } else {
@@ -398,6 +439,31 @@ impl RuntimeManager {
         }
     }
 
+    async fn check_comfyui_health(&self, config: &RuntimeConfig) -> Result<(), RuntimeError> {
+        let base_url = config
+            .base_url
+            .as_deref()
+            .unwrap_or("http://127.0.0.1:8188");
+        let endpoint = config.health_endpoint.as_deref().unwrap_or("/system_stats");
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+
+        let response = client
+            .get(format!("{}{}", base_url, endpoint))
+            .send()
+            .await?;
+
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(RuntimeError::HealthCheck(format!(
+                "ComfyUI returned {}",
+                response.status()
+            )))
+        }
+    }
+
     async fn check_hunyuan_health(&self, config: &RuntimeConfig) -> Result<(), RuntimeError> {
         let base_url = config
             .base_url
@@ -417,7 +483,7 @@ impl RuntimeManager {
                 return Err(RuntimeError::HealthCheck(format!(
                     "Hunyuan3D returned {}",
                     response.status()
-                )))
+                )));
             }
             Err(_) => {
                 // HTTP check failed (timeout or connect error). Fall back to a
@@ -476,6 +542,45 @@ impl RuntimeManager {
         }
     }
 
+    /// Self-healing entry point for the sync failover chains: bring an
+    /// unreachable engine back and wait for its health probe. Returns true
+    /// when the engine answers within `max_wait`. Blocks the calling thread
+    /// (call it from a plain worker thread, never from async code). A
+    /// GPU-suppressed engine is never started — the 3D pipeline owns the
+    /// GPU until its guard drops (see `gpu_guard`).
+    pub fn heal_blocking(&self, runtime_id: &str, max_wait: Duration) -> bool {
+        if self.is_suppressed(runtime_id) {
+            return false;
+        }
+        tauri::async_runtime::block_on(async move {
+            let is_up = |status: &Result<RuntimeStatus, RuntimeError>| {
+                matches!(
+                    status,
+                    Ok(RuntimeStatus::Ready) | Ok(RuntimeStatus::Degraded)
+                )
+            };
+            // Already up (transient network blip) — nothing to heal.
+            if is_up(&self.check_health(runtime_id).await) {
+                return true;
+            }
+            // `start_runtime` is idempotent: the watchdog may be restarting
+            // the engine already — kicking again is harmless.
+            if self.start_runtime(runtime_id).await.is_err() {
+                return false;
+            }
+            let deadline = std::time::Instant::now() + max_wait;
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if is_up(&self.check_health(runtime_id).await) {
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+            }
+        })
+    }
+
     pub async fn start_runtime(&self, runtime_id: &str) -> Result<(), RuntimeError> {
         let (config, status) = {
             let state = self.get_runtime(runtime_id).await?;
@@ -492,7 +597,11 @@ impl RuntimeManager {
             ));
         }
 
-        self.emit_init_log("info", &format!("Starting {} service", config.display_name), Some(runtime_id));
+        self.emit_init_log(
+            "info",
+            &format!("Starting {} service", config.display_name),
+            Some(runtime_id),
+        );
 
         self.update_runtime_state(runtime_id, |state| {
             state.status = RuntimeStatus::Starting;
@@ -519,7 +628,11 @@ impl RuntimeManager {
             return Err(RuntimeError::ProcessSpawn(error_msg));
         }
 
-        self.emit_init_log("info", &format!("Launcher found: {}", launcher_path.display()), Some(runtime_id));
+        self.emit_init_log(
+            "info",
+            &format!("Launcher found: {}", launcher_path.display()),
+            Some(runtime_id),
+        );
 
         let working_dir = config
             .working_directory
@@ -536,8 +649,12 @@ impl RuntimeManager {
         cmd.current_dir(&working_dir);
         cmd.args(&config.startup_args);
         cmd.envs(&config.environment);
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
+        // Discard service output. Nothing reads these streams, and an unread
+        // pipe fills its 64 KiB buffer: Hunyuan3D stalls on blocked writes and
+        // ComfyUI crashes sampling (tqdm flushing stderr raises Errno 22 once
+        // the pipe backs up). Same treatment as the Blender version check.
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::null());
         #[cfg(windows)]
         cmd.creation_flags(0x08000200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
 
@@ -547,7 +664,11 @@ impl RuntimeManager {
 
         let pid = child.id();
 
-        self.emit_init_log("info", &format!("Process started (PID: {})", pid), Some(runtime_id));
+        self.emit_init_log(
+            "info",
+            &format!("Process started (PID: {})", pid),
+            Some(runtime_id),
+        );
 
         {
             let mut processes = self.child_processes.lock().await;
@@ -569,12 +690,24 @@ impl RuntimeManager {
             tokio::time::sleep(poll_interval).await;
             poll_count += 1;
 
-            self.emit_init_log("info", &format!("Health check attempt {} ({}s elapsed)", poll_count, start_time.elapsed().as_secs()), Some(runtime_id));
+            self.emit_init_log(
+                "info",
+                &format!(
+                    "Health check attempt {} ({}s elapsed)",
+                    poll_count,
+                    start_time.elapsed().as_secs()
+                ),
+                Some(runtime_id),
+            );
 
             let health = self.check_health(runtime_id).await?;
             if health == RuntimeStatus::Ready {
                 let readiness_ms = start_time.elapsed().as_millis() as u64;
-                self.emit_init_log("info", &format!("{} ready ({}ms)", config.display_name, readiness_ms), Some(runtime_id));
+                self.emit_init_log(
+                    "info",
+                    &format!("{} ready ({}ms)", config.display_name, readiness_ms),
+                    Some(runtime_id),
+                );
                 self.update_runtime_state(runtime_id, |state| {
                     state.readiness_time_ms = Some(readiness_ms);
                 })
@@ -583,7 +716,10 @@ impl RuntimeManager {
             }
         }
 
-        let error_msg = format!("Timeout waiting for {} to become ready (180s)", config.display_name);
+        let error_msg = format!(
+            "Timeout waiting for {} to become ready (180s)",
+            config.display_name
+        );
         self.emit_init_log("error", &error_msg, Some(runtime_id));
         self.update_runtime_state(runtime_id, |state| {
             state.status = RuntimeStatus::Failed;
@@ -631,7 +767,11 @@ impl RuntimeManager {
             runtimes.keys().cloned().collect()
         };
 
-        self.emit_init_log("info", &format!("Found {} registered runtimes", runtime_ids.len()), None);
+        self.emit_init_log(
+            "info",
+            &format!("Found {} registered runtimes", runtime_ids.len()),
+            None,
+        );
 
         let mut results = Vec::new();
         for runtime_id in runtime_ids {
@@ -640,16 +780,28 @@ impl RuntimeManager {
                 state.config.clone()
             };
 
-            self.emit_init_log("info", &format!("Processing {}", config.display_name), Some(&runtime_id));
+            self.emit_init_log(
+                "info",
+                &format!("Processing {}", config.display_name),
+                Some(&runtime_id),
+            );
 
             if !config.auto_start {
-                self.emit_init_log("info", &format!("{} is on-demand, checking health", config.display_name), Some(&runtime_id));
+                self.emit_init_log(
+                    "info",
+                    &format!("{} is on-demand, checking health", config.display_name),
+                    Some(&runtime_id),
+                );
                 let status = self
                     .check_health(&runtime_id)
                     .await
                     .unwrap_or(RuntimeStatus::Failed);
                 self.emit_init_log(
-                    if status == RuntimeStatus::Ready { "info" } else { "warn" },
+                    if status == RuntimeStatus::Ready {
+                        "info"
+                    } else {
+                        "warn"
+                    },
                     &format!("{} status: {:?}", config.display_name, status),
                     Some(&runtime_id),
                 );
@@ -657,14 +809,22 @@ impl RuntimeManager {
                 continue;
             }
 
-            self.emit_init_log("info", &format!("Checking if {} is already running", config.display_name), Some(&runtime_id));
+            self.emit_init_log(
+                "info",
+                &format!("Checking if {} is already running", config.display_name),
+                Some(&runtime_id),
+            );
             let health = self
                 .check_health(&runtime_id)
                 .await
                 .unwrap_or(RuntimeStatus::Failed);
 
             if health == RuntimeStatus::Ready {
-                self.emit_init_log("info", &format!("{} is already running", config.display_name), Some(&runtime_id));
+                self.emit_init_log(
+                    "info",
+                    &format!("{} is already running", config.display_name),
+                    Some(&runtime_id),
+                );
                 self.update_runtime_state(&runtime_id, |state| {
                     state.started_by_nexora = false;
                 })
@@ -672,7 +832,11 @@ impl RuntimeManager {
                 .ok();
                 results.push((runtime_id, RuntimeStatus::Ready));
             } else {
-                self.emit_init_log("info", &format!("{} not running, starting...", config.display_name), Some(&runtime_id));
+                self.emit_init_log(
+                    "info",
+                    &format!("{} not running, starting...", config.display_name),
+                    Some(&runtime_id),
+                );
                 let start_result = self.start_runtime(&runtime_id).await;
                 let final_status = if start_result.is_ok() {
                     RuntimeStatus::Ready
@@ -680,7 +844,11 @@ impl RuntimeManager {
                     RuntimeStatus::Failed
                 };
                 self.emit_init_log(
-                    if final_status == RuntimeStatus::Ready { "info" } else { "error" },
+                    if final_status == RuntimeStatus::Ready {
+                        "info"
+                    } else {
+                        "error"
+                    },
                     &format!("{} initialization: {:?}", config.display_name, final_status),
                     Some(&runtime_id),
                 );
@@ -688,8 +856,19 @@ impl RuntimeManager {
             }
         }
 
-        let ready_count = results.iter().filter(|(_, s)| *s == RuntimeStatus::Ready).count();
-        self.emit_init_log("info", &format!("Runtime initialization completed: {}/{} ready", ready_count, results.len()), None);
+        let ready_count = results
+            .iter()
+            .filter(|(_, s)| *s == RuntimeStatus::Ready)
+            .count();
+        self.emit_init_log(
+            "info",
+            &format!(
+                "Runtime initialization completed: {}/{} ready",
+                ready_count,
+                results.len()
+            ),
+            None,
+        );
         results
     }
 
@@ -730,6 +909,12 @@ impl RuntimeManager {
                     "launch.py".to_string(),
                     "--api".to_string(),
                     "--nowebui".to_string(),
+                    // SDXL checkpoints (e.g. Juggernaut XI Lightning) do not
+                    // fit a 4 GB card without offloading — A1111's own SDXL
+                    // guidance for 4 GB Nvidia is --lowvram --xformers. These
+                    // args (not webui-user.bat) are what the app spawns.
+                    "--lowvram".to_string(),
+                    "--xformers".to_string(),
                     "--port".to_string(),
                     "7860".to_string(),
                 ],
@@ -761,7 +946,7 @@ impl RuntimeManager {
         let entrypoint = base_path.join("api_server.py");
 
         if entrypoint.exists() {
-            let python = find_hunyuan_python(&base_path)?;
+            let python = find_service_python(&base_path)?;
             Some(RuntimeConfig {
                 runtime_id: "hunyuan3d".to_string(),
                 display_name: "Hunyuan3D".to_string(),
@@ -781,6 +966,48 @@ impl RuntimeManager {
                     "--limit-model-concurrency".to_string(),
                     "1".to_string(),
                 ],
+                working_directory: Some(base_path.to_string_lossy().to_string()),
+                environment: HashMap::new(),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Local ComfyUI serving the stock Wan 2.1 text-to-video pipeline. The
+    /// install lives next to the other AI engines in `C:\AI\ComfyUI`, so it
+    /// is discovered the same way and auto-started like A1111/Hunyuan3D.
+    pub fn discover_comfyui() -> Option<RuntimeConfig> {
+        let base_path = PathBuf::from(r"C:\AI\ComfyUI");
+        let entrypoint = base_path.join("main.py");
+
+        if entrypoint.exists() {
+            let python = find_service_python(&base_path)?;
+            let mut startup_args = vec![
+                entrypoint.to_string_lossy().to_string(),
+                "--listen".to_string(),
+                "127.0.0.1".to_string(),
+                "--port".to_string(),
+                "8188".to_string(),
+            ];
+            // ComfyUI 0.33 crashes at import without a visible CUDA GPU
+            // (`torch.cuda.current_device()` raises) unless `--cpu` is set.
+            // Wan still works on CPU, just slowly, so probe the venv torch
+            // once and fall back to CPU mode instead of crash-looping.
+            if !comfyui_cuda_available(&python) {
+                startup_args.push("--cpu".to_string());
+            }
+            Some(RuntimeConfig {
+                runtime_id: "comfyui".to_string(),
+                display_name: "ComfyUI".to_string(),
+                runtime_type: RuntimeType::Comfyui,
+                kind: RuntimeKind::LongRunningService,
+                install_path: Some(base_path.to_string_lossy().to_string()),
+                launcher_path: Some(python.to_string_lossy().to_string()),
+                base_url: Some("http://127.0.0.1:8188".to_string()),
+                health_endpoint: Some("/system_stats".to_string()),
+                auto_start: true,
+                startup_args,
                 working_directory: Some(base_path.to_string_lossy().to_string()),
                 environment: HashMap::new(),
             })
@@ -814,7 +1041,27 @@ impl RuntimeManager {
     }
 }
 
-fn find_hunyuan_python(base_path: &Path) -> Option<PathBuf> {
+/// Whether the service python's torch build can see a CUDA GPU. Cached per
+/// process because importing torch takes seconds. A failed probe counts as
+/// "no CUDA" so the runtime degrades to CPU mode instead of crashing.
+fn comfyui_cuda_available(python: &Path) -> bool {
+    use std::sync::OnceLock;
+    static CUDA_OK: OnceLock<bool> = OnceLock::new();
+    *CUDA_OK.get_or_init(|| {
+        let mut cmd = Command::new(python);
+        cmd.args([
+            "-c",
+            "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)",
+        ]);
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        cmd.status().map(|status| status.success()).unwrap_or(false)
+    })
+}
+
+fn find_service_python(base_path: &Path) -> Option<PathBuf> {
     let venv_python = base_path.join(".venv").join("Scripts").join("python.exe");
     if venv_python.exists() {
         return Some(venv_python);
@@ -823,8 +1070,8 @@ fn find_hunyuan_python(base_path: &Path) -> Option<PathBuf> {
     if venv_python.exists() {
         return Some(venv_python);
     }
-    let python = which::which("python").ok();
-    python
+
+    which::which("python").ok()
 }
 
 impl Default for RuntimeManager {
@@ -841,7 +1088,7 @@ mod tests {
     fn test_runtime_config_default() {
         let config = RuntimeConfig::default();
         assert_eq!(config.runtime_id, "");
-        assert_eq!(config.auto_start, false);
+        assert!(!config.auto_start);
     }
 
     #[test]
@@ -881,6 +1128,25 @@ mod tests {
                 .startup_args
                 .iter()
                 .any(|a| a.contains("limit-model-concurrency"))
+        );
+    }
+
+    #[test]
+    fn test_discover_comfyui() {
+        let config = RuntimeManager::discover_comfyui();
+        assert!(config.is_some());
+        let config = config.unwrap();
+        assert_eq!(config.runtime_id, "comfyui");
+        assert_eq!(config.base_url, Some("http://127.0.0.1:8188".to_string()));
+        assert_eq!(config.health_endpoint, Some("/system_stats".to_string()));
+        assert_eq!(config.runtime_type, RuntimeType::Comfyui);
+        assert!(config.auto_start);
+        assert!(config.startup_args.iter().any(|a| a.ends_with("main.py")));
+        // The CPU fallback flag must track the actual CUDA probe result.
+        let python = Path::new(config.launcher_path.as_deref().unwrap());
+        assert_eq!(
+            config.startup_args.iter().any(|a| a == "--cpu"),
+            !comfyui_cuda_available(python)
         );
     }
 

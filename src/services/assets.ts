@@ -63,6 +63,33 @@ export const isDuplicateError = (error: unknown): boolean => {
   return false;
 };
 
+export type AssetTab = "all" | "image" | "video" | "model3d";
+
+export interface AssetTabDef {
+  id: AssetTab;
+  label: string;
+}
+
+/** Asset Library tabs: one per media kind plus an "All" overview. */
+export const ASSET_TABS: AssetTabDef[] = [
+  { id: "all", label: "All" },
+  { id: "image", label: "Images" },
+  { id: "video", label: "Videos" },
+  { id: "model3d", label: "3D Assets" },
+];
+
+/** Assets shown under a tab: the tab's media kind, or everything for "all". */
+export const assetsForTab = (assets: AssetInfo[], tab: AssetTab): AssetInfo[] =>
+  tab === "all" ? assets : assets.filter((asset) => asset.mediaKind === tab);
+
+/** Per-tab counts for the tab-bar badges. */
+export const assetTabCounts = (assets: AssetInfo[]): Record<AssetTab, number> => ({
+  all: assets.length,
+  image: assets.filter((asset) => asset.mediaKind === "image").length,
+  video: assets.filter((asset) => asset.mediaKind === "video").length,
+  model3d: assets.filter((asset) => asset.mediaKind === "model3d").length,
+});
+
 export const formatFileSize = (bytes: number): string => {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;

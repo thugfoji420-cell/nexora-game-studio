@@ -26,17 +26,19 @@ export const API_KEY_URLS = {
 export const localAiStatus = (baseUrl?: string): Promise<LocalAiStatus> =>
   invoke<LocalAiStatus>("local_ai_status", { baseUrl: baseUrl ?? null });
 
-/** Start the detected local runtime (bundled llama-server sidecar / Ollama). */
-export const localAiStart = (): Promise<string> =>
-  invoke<string>("local_ai_start");
+/** Start the detected local runtime (bundled llama-server sidecar / Ollama).
+ *  `model` is the configured model — the one that must actually be installed. */
+export const localAiStart = (model?: string): Promise<string> =>
+  invoke<string>("local_ai_start", { model: model ?? null });
 
 /** One-click GGUF download (streamed, SHA-256 verified) into app data dir. */
 export const localAiDownloadModel = (): Promise<string> =>
   invoke<string>("local_ai_download_model");
 
-/** Guided zero-setup flow: probe → model → engine → ready (emits local-ai-setup). */
-export const localAiSetup = (): Promise<string> =>
-  invoke<string>("local_ai_setup");
+/** Guided zero-setup flow: probe → model → engine → ready (emits local-ai-setup).
+ *  `model` is the configured model — setup installs that one, not just the default. */
+export const localAiSetup = (model?: string): Promise<string> =>
+  invoke<string>("local_ai_setup", { model: model ?? null });
 
 /** One 'local-ai-setup' stage event from the guided flow. */
 export interface SetupStage {
@@ -80,13 +82,21 @@ export const llmChat = (
 export const listLlmProviders = (): Promise<LlmProviderInfo[]> =>
   invoke<LlmProviderInfo[]>("llm_list_providers");
 
-/** Test connection to a specific provider */
+/** Test connection to a specific provider. `baseUrl` is the custom endpoint's
+ *  Base URL — without it the test would hit the provider default, not the
+ *  endpoint the user configured. */
 export const testLlmConnection = (
   provider: string,
   apiKey: string,
-  model?: string
+  model?: string,
+  baseUrl?: string
 ): Promise<ChatResponse> =>
-  invoke<ChatResponse>("llm_test_connection", { provider, apiKey, model });
+  invoke<ChatResponse>("llm_test_connection", {
+    provider,
+    apiKey,
+    model,
+    baseUrl: baseUrl ?? null,
+  });
 
 /**
  * Model lists are now driven by the backend (src-tauri/src/llm.rs —

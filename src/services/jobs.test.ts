@@ -7,8 +7,10 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 import {
   canCancelJob,
+  canDeleteJob,
   canRetryJob,
   createDiagnosticJob,
+  deleteJob,
   formatJobProgress,
   getJobDetails,
   listJobs,
@@ -41,6 +43,14 @@ const job = (overrides: Partial<JobInfo> = {}): JobInfo => ({
 describe("jobs service", () => {
   beforeEach(() => invoke.mockReset());
 
+  it("only offers deletion for finished jobs", () => {
+    expect(canDeleteJob(job({ status: "completed" }))).toBe(true);
+    expect(canDeleteJob(job({ status: "failed" }))).toBe(true);
+    expect(canDeleteJob(job({ status: "cancelled" }))).toBe(true);
+    expect(canDeleteJob(job({ status: "queued" }))).toBe(false);
+    expect(canDeleteJob(job({ status: "running" }))).toBe(false);
+  });
+
   it("uses the exact Tauri command contracts", async () => {
     invoke.mockResolvedValue(undefined);
     const input = { durationMs: 500, failureMode: "retryable" as const, maxAttempts: 3 };
@@ -50,6 +60,7 @@ describe("jobs service", () => {
     await getJobDetails("job-1");
     await requestJobCancellation("job-1");
     await retryJob("job-1");
+    await deleteJob("job-1");
 
     expect(invoke.mock.calls).toEqual([
       ["create_diagnostic_job", { input }],
@@ -57,6 +68,7 @@ describe("jobs service", () => {
       ["get_job_details", { jobId: "job-1" }],
       ["request_job_cancellation", { jobId: "job-1" }],
       ["retry_job", { jobId: "job-1" }],
+      ["delete_job", { jobId: "job-1" }],
     ]);
   });
 

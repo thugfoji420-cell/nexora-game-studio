@@ -1165,15 +1165,15 @@ export function HunyuanGeneratorPage({
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <span className="panel-label" style={{ marginBottom: 0 }}>ACTIVE PIPELINE PROJECT</span>
-              <span className={`status-badge status-badge--${currentProject ? "good" : "muted"}`} style={{ padding: '1px 7px', fontSize: '10px' }}>
+              <span className={`status-badge status-badge--${currentProject ? "good" : "muted"}`} style={{ padding: '1px 7px', fontSize: '11px' }}>
                 {currentProject ? "OPEN" : "NONE"}
               </span>
             </div>
-            <strong style={{ color: currentProject ? '#00f0ff' : '#f8fafc', fontSize: '13px' }}>
+            <strong style={{ color: currentProject ? '#00f0ff' : '#f8fafc', fontSize: '14px' }}>
               {currentProject?.manifest.name || "No Project Open — Assets will be stored in local studio database"}
             </strong>
             {currentProject?.root && (
-              <span style={{ fontSize: '11px', color: '#64748b', display: 'block', fontFamily: 'monospace' }}>
+              <span style={{ fontSize: '12px', color: '#64748b', display: 'block', fontFamily: 'monospace' }}>
                 {currentProject.root}
               </span>
             )}
@@ -1185,7 +1185,7 @@ export function HunyuanGeneratorPage({
           <button
             className="btn btn--primary btn--sm"
             type="button"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '6px 12px', fontSize: '12px' }}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '6px 12px', fontSize: '13px' }}
             onClick={() => onOpenProjectModal?.("create", "studio")}
           >
             <span>+</span> Create New Project
@@ -1195,7 +1195,7 @@ export function HunyuanGeneratorPage({
           <button
             className="btn btn--secondary btn--sm"
             type="button"
-            style={{ padding: '6px 12px', fontSize: '12px' }}
+            style={{ padding: '6px 12px', fontSize: '13px' }}
             onClick={() => onOpenProjectModal?.("open", "studio")}
           >
             📂 Existing Project
@@ -1258,7 +1258,7 @@ export function HunyuanGeneratorPage({
          <span style={{ fontSize: '24px' }}>⚡</span>
          <div>
            <strong style={{ color: '#00f0ff', fontSize: '14px', display: 'block' }}>1-Prompt Full Production Pipeline</strong>
-           <span style={{ fontSize: '12px', color: '#94a3b8' }}>Automated studio flow: Single Prompt ➔ 2D Concept Art ➔ Checkpoint Approval ➔ 3D Neural Reconstruction ➔ Blender Retopology & LODs ➔ Final Verification ➔ Engine Deployment.</span>
+           <span style={{ fontSize: '13px', color: '#94a3b8' }}>Automated studio flow: Single Prompt ➔ 2D Concept Art ➔ Checkpoint Approval ➔ 3D Neural Reconstruction ➔ Blender Retopology & LODs ➔ Final Verification ➔ Engine Deployment.</span>
          </div>
        </div>
 
@@ -1352,7 +1352,7 @@ export function HunyuanGeneratorPage({
                 </div>
               </div>
 
-              <div className="studio-field" style={{ marginTop: 16 }}>
+              <div className="studio-field" style={{ marginTop: 14 }}>
                 <label className="form-field-label" htmlFor="hunyuan-quality-select">Generation Quality</label>
                 <select
                   id="hunyuan-quality-select"
@@ -1368,7 +1368,7 @@ export function HunyuanGeneratorPage({
               </div>
 
               {/* Overnight Batch Queue */}
-              <div className="studio-field" style={{ marginTop: 20, borderTop: "1px solid rgba(128,140,160,0.2)", paddingTop: 16 }}>
+              <div className="studio-field" style={{ marginTop: 16, borderTop: "1px solid rgba(128,140,160,0.2)", paddingTop: 14 }}>
                 <label className="form-field-label">Overnight Batch Queue (one prompt per line)</label>
                 <textarea
                   className="studio-textarea"
@@ -1428,7 +1428,7 @@ export function HunyuanGeneratorPage({
                 )}
               </div>
 
-              <div className="unity-meta-info-grid" style={{ marginTop: 16 }}>
+              <div className="unity-meta-info-grid" style={{ marginTop: 14 }}>
                 <div className="unity-meta-item">
                   <label>Detected Category</label>
                   <strong>{unityCategory || "Auto Detect"}</strong>
@@ -1467,7 +1467,7 @@ export function HunyuanGeneratorPage({
                 <div className="panel-label">STAGE 1: 2D CONCEPT ART</div>
                 <span className="status-badge status-badge--job-running">Synthesizing</span>
               </div>
-              <p style={{ color: "#a5d6a7", fontSize: 13 }}>
+              <p style={{ color: "#a5d6a7", fontSize: 14 }}>
                 🎨 Automatic1111 is generating a high-definition 2D concept of <strong>"{request.prompt.slice(0, 40)}..."</strong>
               </p>
               <div className="job-progress-bar-container">
@@ -1487,7 +1487,7 @@ export function HunyuanGeneratorPage({
                 <span className="status-badge status-badge--job-completed">Concept Ready</span>
               </div>
               <h3>Review & Approve 2D Concept</h3>
-              <p style={{ color: "#9cb0c6", fontSize: 12, marginBottom: 14 }}>
+              <p style={{ color: "#9cb0c6", fontSize: 13, marginBottom: 14 }}>
                 Review the generated concept below. Approving will automatically send it to Hunyuan3D-2mini for 3D reconstruction and Blender mesh optimization.
               </p>
 
@@ -1497,7 +1497,7 @@ export function HunyuanGeneratorPage({
                 ) : (
                   <div className="loading-spinner" />
                 )}
-                <div style={{ fontSize: 11, color: "#64788f" }}>Asset ID: {conceptImageAssetId}</div>
+                <div style={{ fontSize: 12, color: "#64788f" }}>Asset ID: {conceptImageAssetId}</div>
               </div>
 
               <div className="checkpoint-actions-row">
@@ -1533,7 +1533,7 @@ export function HunyuanGeneratorPage({
                 <div className="panel-label">STAGE 2: 3D VOXEL RECONSTRUCTION</div>
                 <span className="status-badge status-badge--job-running">Reconstructing</span>
               </div>
-              <p style={{ color: "#90caf9", fontSize: 13 }}>
+              <p style={{ color: "#90caf9", fontSize: 14 }}>
                 🧊 Hunyuan3D-2mini is generating a high-density 3D surface mesh on GPU from the approved image...
               </p>
               <div className="job-progress-bar-container">
@@ -1553,7 +1553,7 @@ export function HunyuanGeneratorPage({
                 <div className="panel-label">STAGE 3: BLENDER 5.2 OPTIMIZATION</div>
                 <span className="status-badge status-badge--job-running">Optimizing</span>
               </div>
-              <p style={{ color: "#ffe082", fontSize: 13 }}>
+              <p style={{ color: "#ffe082", fontSize: 14 }}>
                 🛠️ Blender 5.2 is cleaning degenerate faces, fixing normals, recalculating transforms, and building LOD0/LOD1/LOD2 hierarchies...
               </p>
               <div className="job-progress-bar-container">
@@ -1571,12 +1571,12 @@ export function HunyuanGeneratorPage({
                   <span className="checkpoint-tag">HUMAN CHECKPOINT B</span>
                   <span className="status-badge status-badge--job-completed">AAA Asset Ready</span>
                 </div>
-                <div style={{ background: "linear-gradient(135deg, #1b5e20, #2e7d32)", padding: "4px 12px", borderRadius: 12, fontWeight: 700, color: "#fff", fontSize: 12, border: "1px solid #4caf50" }}>
+                <div style={{ background: "linear-gradient(135deg, #1b5e20, #2e7d32)", padding: "4px 12px", borderRadius: 12, fontWeight: 700, color: "#fff", fontSize: 13, border: "1px solid #4caf50" }}>
                   🏆 {blenderReport?.qualityScore ?? 96}/100 {blenderReport?.qualityRating?.replace(/_/g, " ") ?? "AAA GAME READY"}
                 </div>
               </div>
                <h3>Final 3D Approval & Engine Deployment</h3>
-               <p style={{ color: "#9cb0c6", fontSize: 12, marginBottom: 12 }}>
+               <p style={{ color: "#9cb0c6", fontSize: 13, marginBottom: 12 }}>
                  Asset has passed Blender cleanup, scale/origin normalization, and LOD/collision generation. Approve the cleaned model before choosing an engine.
                </p>
 
@@ -1621,7 +1621,7 @@ export function HunyuanGeneratorPage({
                   placeholder="e.g. C:\Users\Mak Tech\development\Games\MyGame"
                 />
                 {unityValidation?.isValid && (
-                  <div style={{ color: "#4caf50", fontSize: 11, marginTop: 4 }}>
+                  <div style={{ color: "#4caf50", fontSize: 12, marginTop: 4 }}>
                     ✓ Valid Project (Version: {unityValidation.unityVersion ?? "Detected"})
                   </div>
                 )}

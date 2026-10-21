@@ -153,8 +153,7 @@ pub fn detect(active_project: Option<&Path>) -> HardwareSnapshot {
             && let Ok(gpus) = parse_nvidia_csv(&output.stdout)
             && !gpus.is_empty()
         {
-            snapshot.gpus.retain(|gpu| gpu.vendor != "nvidia");
-            snapshot.gpus.extend(gpus);
+            merge_nvidia_readings(&mut snapshot.gpus, gpus);
             snapshot.sources.push(HardwareSource {
                 name: "nvidia_smi".to_string(),
                 confidence: Confidence::High,
@@ -243,6 +242,24 @@ fn infer_vendor(value: &str) -> String {
         "unknown"
     }
     .to_string()
+}
+
+/// Fold nvidia-smi readings into the CIM adapter list WITHOUT disturbing its
+/// order. Each reading upgrades the next CIM-reported NVIDIA entry in place,
+/// so the primary display adapter stays `gpus[0]` — the slot the hardware
+/// panel shows. A retain+extend merge used to push the discrete card behind
+/// the CPU's integrated graphics, leaving the real GPU invisible in the UI.
+/// Readings beyond the CIM entries (extra NVIDIA cards) are appended.
+fn merge_nvidia_readings(adapters: &mut Vec<GpuSnapshot>, readings: Vec<GpuSnapshot>) {
+    for reading in readings {
+        match adapters
+            .iter_mut()
+            .find(|gpu| gpu.vendor == "nvidia" && gpu.source == "windows_cim")
+        {
+            Some(slot) => *slot = reading,
+            None => adapters.push(reading),
+        }
+    }
 }
 
 fn parse_nvidia_csv(bytes: &[u8]) -> Result<Vec<GpuSnapshot>, String> {
@@ -430,6 +447,55 @@ mod tests {
         assert_eq!(snapshot.cpu_model, "unknown");
         assert_eq!(snapshot.ram_total_mib, None);
         assert_eq!(snapshot.cpu_physical_count, None);
+    }
+
+    #[test]
+    fn nvidia_readings_upgrade_in_place_and_keep_adapter_order() {
+        let mut snapshot = HardwareSnapshot::unknown();
+        apply_cim(
+            &mut snapshot,
+            parse_cim(
+                br#"{"Gpus":[{"Name":"NVIDIA GeForce RTX 3050","AdapterRam":4293918720,"DriverVersion":"1.0","VideoProcessor":"NVIDIA"},{"Name":"Intel UHD","AdapterRam":134217728,"DriverVersion":"2.0","VideoProcessor":"Intel"}]}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(snapshot.gpus[0].vendor, "nvidia");
+        merge_nvidia_readings(
+            &mut snapshot.gpus,
+            parse_nvidia_csv(b"NVIDIA GeForce RTX 3050, 617.42, 4096, 0, 3962\n").unwrap(),
+        );
+        // The discrete card must keep the primary slot, upgraded in place
+        // with the High-confidence nvidia-smi reading.
+        assert_eq!(snapshot.gpus.len(), 2);
+        assert_eq!(snapshot.gpus[0].name, "NVIDIA GeForce RTX 3050");
+        assert_eq!(snapshot.gpus[0].source, "nvidia_smi");
+        assert_eq!(snapshot.gpus[0].confidence, Confidence::High);
+        assert_eq!(snapshot.gpus[0].vram_total_mib, Some(4_096));
+        assert_eq!(snapshot.gpus[0].vram_free_mib, Some(3_962));
+        assert_eq!(snapshot.gpus[1].name, "Intel UHD");
+        assert_eq!(snapshot.gpus[1].source, "windows_cim");
+    }
+
+    #[test]
+    fn nvidia_readings_without_cim_entries_are_appended() {
+        let mut adapters = vec![GpuSnapshot {
+            name: "Intel UHD".to_string(),
+            vendor: "intel".to_string(),
+            vram_total_mib: Some(128),
+            vram_used_mib: None,
+            vram_free_mib: None,
+            driver: None,
+            source: "windows_cim".to_string(),
+            confidence: Confidence::Low,
+        }];
+        merge_nvidia_readings(
+            &mut adapters,
+            parse_nvidia_csv(b"NVIDIA RTX, 1.0, 8192, 0, 8000\n").unwrap(),
+        );
+        assert_eq!(adapters.len(), 2);
+        assert_eq!(adapters[0].vendor, "intel");
+        assert_eq!(adapters[1].vendor, "nvidia");
+        assert_eq!(adapters[1].source, "nvidia_smi");
     }
 
     #[test]

@@ -29,7 +29,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 sha2 = "0.10"
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "stream"] }
-tokio = { version = "1", features = ["time", "sync", "macros"] }
+tungstenite = "0.30"
+tokio = { version = "1", features = ["time", "sync", "macros", "process"] }
 tauri-plugin-shell = "2"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 which = "6"

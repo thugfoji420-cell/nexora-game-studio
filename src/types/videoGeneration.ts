@@ -7,12 +7,19 @@ export const VIDEO_GENERATION_MAX_WORKLOAD = 320 * 192 * 81;
 
 export type VideoGenerationMode = "text_to_video" | "image_to_video";
 
+export interface VideoProviderEndpoint {
+  baseUrl: string;
+  timeoutSeconds: number;
+}
+
 export interface VideoProviderConfig {
   schemaVersion: 1;
   enabled: boolean;
   providerId: typeof VIDEO_PROVIDER_ID;
   baseUrl: string;
   timeoutSeconds: number;
+  /** The backup failover leg's own endpoint (see the failover contract note). */
+  backup?: VideoProviderEndpoint;
 }
 
 export interface VideoGenerationRequest {

@@ -121,9 +121,7 @@ pub fn delete_asset(project: &ProjectState, asset_id: &str) -> Result<DeleteAsse
         let mut processing_job_ids = Vec::new();
         {
             let mut stmt = db
-                .prepare(
-                    "SELECT job_id FROM model3d_processing_jobs WHERE source_asset_id=?1",
-                )
+                .prepare("SELECT job_id FROM model3d_processing_jobs WHERE source_asset_id=?1")
                 .map_err(|error| error.to_string())?;
             let rows = stmt
                 .query_map(rusqlite::params![asset_id], |row| row.get::<_, String>(0))
@@ -142,15 +140,11 @@ pub fn delete_asset(project: &ProjectState, asset_id: &str) -> Result<DeleteAsse
     // Job directories are shared when another asset points at the same job.
     let generation_job_ids = generation_job_ids
         .into_iter()
-        .filter(|job_id| {
-            !generation_job_shared(project, job_id, asset_id).unwrap_or(true)
-        })
+        .filter(|job_id| !generation_job_shared(project, job_id, asset_id).unwrap_or(true))
         .collect::<Vec<_>>();
     let processing_job_ids = processing_job_ids
         .into_iter()
-        .filter(|job_id| {
-            !processing_job_shared(project, job_id, asset_id).unwrap_or(true)
-        })
+        .filter(|job_id| !processing_job_shared(project, job_id, asset_id).unwrap_or(true))
         .collect::<Vec<_>>();
 
     // Rows are removed atomically; only after a successful commit touch files.
@@ -216,9 +210,8 @@ pub fn delete_asset(project: &ProjectState, asset_id: &str) -> Result<DeleteAsse
         )),
     }
 
-    let preview_path = managed_dir(project, &["assets", "previews"]).join(format!(
-        "{asset_id}_preview.png"
-    ));
+    let preview_path =
+        managed_dir(project, &["assets", "previews"]).join(format!("{asset_id}_preview.png"));
     remove_file_reported(&preview_path, &mut deleted_files, &mut skipped_files);
 
     let jobs_root = managed_dir(project, &[".nexora", "jobs"]);
@@ -403,7 +396,11 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let generation_dir = project.root().join(".nexora").join("jobs").join(format!("gen-{asset_id}"));
+        let generation_dir = project
+            .root()
+            .join(".nexora")
+            .join("jobs")
+            .join(format!("gen-{asset_id}"));
         fs::create_dir_all(&generation_dir).unwrap();
         fs::write(generation_dir.join("output.glb"), b"x").unwrap();
         master
@@ -435,9 +432,11 @@ mod tests {
 
         let remaining: i64 = project
             .with_db(|db| {
-                db.query_row("SELECT COUNT(*) FROM assets WHERE asset_id=?1", [&asset_id], |row| {
-                    row.get(0)
-                })
+                db.query_row(
+                    "SELECT COUNT(*) FROM assets WHERE asset_id=?1",
+                    [&asset_id],
+                    |row| row.get(0),
+                )
             })
             .unwrap();
         assert_eq!(remaining, 0);
@@ -476,9 +475,11 @@ mod tests {
         // The asset row survives a refused delete.
         let remaining: i64 = project
             .with_db(|db| {
-                db.query_row("SELECT COUNT(*) FROM assets WHERE asset_id=?1", [&asset_id], |row| {
-                    row.get(0)
-                })
+                db.query_row(
+                    "SELECT COUNT(*) FROM assets WHERE asset_id=?1",
+                    [&asset_id],
+                    |row| row.get(0),
+                )
             })
             .unwrap();
         assert_eq!(remaining, 1);
@@ -580,7 +581,11 @@ mod tests {
         assert_eq!(report.deleted.len(), 2);
         assert_eq!(report.failed.len(), 2);
         assert_eq!(report.failed[0].asset_id, blocked);
-        assert!(report.failed[0].error.contains("delivered to a Unity project"));
+        assert!(
+            report.failed[0]
+                .error
+                .contains("delivered to a Unity project")
+        );
         assert_eq!(report.failed[1].asset_id, "not-a-uuid");
 
         // Both deletable assets really left the database.
@@ -611,8 +616,14 @@ mod tests {
     fn missing_asset_and_bad_ids_are_rejected() {
         let dir = tempdir().unwrap();
         let project = ProjectState::create(&dir.path().join("project"), "Models").unwrap();
-        assert_eq!(delete_asset(&project, "does-not-exist").unwrap_err(), "asset not found");
-        assert_eq!(delete_asset(&project, "../escape").unwrap_err(), "invalid asset id");
+        assert_eq!(
+            delete_asset(&project, "does-not-exist").unwrap_err(),
+            "asset not found"
+        );
+        assert_eq!(
+            delete_asset(&project, "../escape").unwrap_err(),
+            "invalid asset id"
+        );
     }
 
     #[test]
@@ -634,10 +645,15 @@ mod tests {
             .unwrap();
 
         let report = delete_asset(&project, &asset_id).unwrap();
-        assert!(outside.exists(), "file outside managed storage must survive");
-        assert!(report
-            .skipped_files
-            .iter()
-            .any(|note| note.contains("outside managed storage")));
+        assert!(
+            outside.exists(),
+            "file outside managed storage must survive"
+        );
+        assert!(
+            report
+                .skipped_files
+                .iter()
+                .any(|note| note.contains("outside managed storage"))
+        );
     }
 }

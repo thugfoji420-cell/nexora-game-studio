@@ -40,6 +40,10 @@ impl JsonLogger {
         self.write("INFO", event, message);
     }
 
+    pub fn warn(&self, event: &str, message: &str) {
+        self.write("WARN", event, message);
+    }
+
     pub fn error(&self, event: &str, message: &str) {
         self.write("ERROR", event, message);
     }

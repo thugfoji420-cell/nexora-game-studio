@@ -5,7 +5,9 @@ const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 import {
+  canRunProviderDiagnostic,
   createProviderDiagnosticJob,
+  diagnosticCapability,
   filterProvidersByCapability,
   formatCapability,
   formatGib,
@@ -62,6 +64,38 @@ describe("providers service", () => {
     const input = { providerId: "mock.image.basic", capability: "text_to_image" as const, durationMs: 1000 };
     await createProviderDiagnosticJob(input);
     expect(invoke).toHaveBeenCalledWith("create_provider_diagnostic_job", { input });
+  });
+
+  it("gates diagnostics to local mocks and the cloud chat providers", () => {
+    const mock = provider(["text_to_image"]);
+    expect(canRunProviderDiagnostic(mock)).toBe(true);
+    const chatFixture = provider(["prompt_generation"]);
+    for (const [providerId, displayName] of [
+      ["cloud.gemini.chat", "Gemini Chat (Cloud)"],
+      ["cloud.openai.chat", "OpenAI Chat (Cloud)"],
+      ["cloud.anthropic.chat", "Anthropic Chat (Cloud)"],
+    ] as const) {
+      const chat: ProviderView = {
+        ...chatFixture,
+        manifest: {
+          ...chatFixture.manifest,
+          providerId,
+          displayName,
+          providerType: "utility",
+          executionMode: "remoteApi",
+          classification: "remote",
+          nature: "real",
+          healthCheck: "manual",
+        },
+      };
+      expect(canRunProviderDiagnostic(chat)).toBe(true);
+      expect(diagnosticCapability(chat)).toBe("prompt_generation");
+      // Disabled or not-yet-health-checked providers stay gated out.
+      expect(canRunProviderDiagnostic({ ...chat, manifest: { ...chat.manifest, enabled: false } })).toBe(false);
+      expect(canRunProviderDiagnostic({ ...chat, health: { ...chat.health, state: "unknown" } })).toBe(false);
+      // Other remote providers (e.g. the Nano Banana image entry) stay gated out.
+      expect(canRunProviderDiagnostic({ ...chat, manifest: { ...chat.manifest, providerId: "cloud.gemini" } })).toBe(false);
+    }
   });
 
   it("formats capabilities and filters without machine assumptions", () => {

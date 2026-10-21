@@ -36,8 +36,7 @@ pub const LOCAL_ENDPOINTS: [&str; 5] = [
 /// from the Hugging Face file page so a corrupted/partial download can never
 /// be served to the chat pipeline.
 pub const MANAGED_MODEL_NAME: &str = "qwen2.5-coder:7b";
-pub const MANAGED_MODEL_URL: &str =
-    "https://huggingface.co/bartowski/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf";
+pub const MANAGED_MODEL_URL: &str = "https://huggingface.co/bartowski/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf";
 pub const MANAGED_MODEL_SHA256: &str =
     "1664fccab734674a50763490a8c6931b70e3f2f8ec10031b54806d30e5f956b6";
 pub const MANAGED_MODEL_BYTES: u64 = 4_682_290_816; // ~4.68 GiB (HF page)
@@ -76,8 +75,15 @@ fn find_ollama_exe() -> Option<PathBuf> {
     }
     let home = dirs::home_dir()?;
     let candidates = [
-        home.join("AppData").join("Local").join("Programs").join("Ollama").join("ollama.exe"),
-        home.join("AppData").join("Local").join("Ollama").join("ollama.exe"),
+        home.join("AppData")
+            .join("Local")
+            .join("Programs")
+            .join("Ollama")
+            .join("ollama.exe"),
+        home.join("AppData")
+            .join("Local")
+            .join("Ollama")
+            .join("ollama.exe"),
         PathBuf::from(r"C:\Program Files\Ollama\ollama.exe"),
         home.join(".local").join("bin").join("ollama"),
         PathBuf::from("/usr/local/bin/ollama"),
@@ -167,13 +173,20 @@ async fn find_running() -> Option<&'static str> {
 }
 
 async fn ollama_models() -> Vec<String> {
-    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(3)).build() else {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
         return Vec::new();
     };
     #[derive(serde::Deserialize)]
-    struct Models { models: Vec<Name> }
+    struct Models {
+        models: Vec<Name>,
+    }
     #[derive(serde::Deserialize)]
-    struct Name { name: String }
+    struct Name {
+        name: String,
+    }
     match client.get("http://localhost:11434/api/tags").send().await {
         Ok(resp) => resp
             .json::<Models>()
@@ -217,7 +230,8 @@ pub async fn local_ai_status(base_url: Option<String>) -> LocalAiStatus {
         hint = "Engine bundled — download the model once (~4.7 GB), then offline forever.".into();
     } else if find_ollama_exe().is_some() {
         runtime_found = "installed".into();
-        hint = "Ollama installed but not running — enable and start, or use the bundled engine.".into();
+        hint = "Ollama installed but not running — enable and start, or use the bundled engine."
+            .into();
     } else {
         hint = "Click Download to fetch the offline model (~4.7 GB, one time). The engine itself ships with the app.".into();
     }
@@ -238,9 +252,7 @@ pub async fn local_ai_status(base_url: Option<String>) -> LocalAiStatus {
 /// Writes to `<final>.part` and renames only after digest verification, so a
 /// failed/interrupted download never leaves a loadable corrupt model.
 #[tauri::command]
-pub async fn local_ai_download_model(
-    app: tauri::AppHandle,
-) -> Result<String, String> {
+pub async fn local_ai_download_model(app: tauri::AppHandle) -> Result<String, String> {
     if model_ready_now() {
         return Ok("already downloaded".into());
     }
@@ -261,26 +273,59 @@ async fn download_managed_model(app: &tauri::AppHandle) -> Result<String, String
         let final_path = managed_model_path()?;
         let part_path = dir.join("qwen2.5-coder-7b-instruct-q4_k_m.gguf.part");
 
-        let resp = reqwest::Client::builder()
+        let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(3600))
             .connect_timeout(Duration::from_secs(30))
             .build()
-            .map_err(|e| format!("http client: {e}"))?
-            .get(MANAGED_MODEL_URL)
+            .map_err(|e| format!("http client: {e}"))?;
+        // Resume: a 4.68 GB fetch must not restart from zero after an
+        // interruption — reuse the partial file with an HTTP Range request.
+        let existing = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let mut request = client.get(MANAGED_MODEL_URL);
+        if existing > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={existing}-"));
+        }
+        let resp = request
             .send()
             .await
             .map_err(|e| format!("model download request failed: {e}"))?
             .error_for_status()
             .map_err(|e| format!("model download failed: {e}"))?;
 
+        let resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        let start = resume_offset(existing, resumed);
         // Prefer the reported size over the pinned estimate when available.
-        let total = resp.content_length().unwrap_or(MANAGED_MODEL_BYTES);
-        let mut file = std::io::BufWriter::new(
-            std::fs::File::create(&part_path).map_err(|e| format!("temp file: {e}"))?,
-        );
+        let total = start
+            + resp
+                .content_length()
+                .unwrap_or(MANAGED_MODEL_BYTES.saturating_sub(start));
         let mut hasher = Sha256::new();
+        if start > 0 {
+            // The digest must cover the whole file — hash the resumed prefix.
+            let mut prefix = std::io::BufReader::new(
+                std::fs::File::open(&part_path).map_err(|e| format!("temp file: {e}"))?,
+            );
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                let read =
+                    std::io::Read::read(&mut prefix, &mut buffer).map_err(|e| format!("{e}"))?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+            }
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true);
+        if start > 0 {
+            options.append(true);
+        } else {
+            options.write(true).truncate(true);
+        }
+        let mut file =
+            std::io::BufWriter::new(options.open(&part_path).map_err(|e| format!("temp file: {e}"))?);
         let mut stream = resp.bytes_stream();
-        let mut done: u64 = 0;
+        let mut done: u64 = start;
         let mut last_emit = std::time::Instant::now();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| format!("download interrupted: {e}"))?;
@@ -326,13 +371,18 @@ async fn download_managed_model(app: &tauri::AppHandle) -> Result<String, String
 }
 
 /// Start the offline engine: bundled sidecar with the managed model, else
-/// system Ollama. Resolves when an endpoint answers /models.
+/// system Ollama. Resolves when an endpoint answers /models. `model` is the
+/// user's configured model — the one that must actually be installed.
 #[tauri::command]
-pub async fn local_ai_start(app: tauri::AppHandle) -> Result<String, String> {
+pub async fn local_ai_start(
+    app: tauri::AppHandle,
+    model: Option<String>,
+) -> Result<String, String> {
     let _ = &app; // kept for command signature symmetry with local_ai_setup
-    // Live server already? Just report it.
+    let model = normalize_model_name(model.as_deref());
+    // Live server already? Make sure the configured model is on it.
     if let Some(endpoint) = find_running().await {
-        ensure_model_pulled(endpoint).await;
+        ensure_model_pulled(endpoint, &model).await;
         return Ok(endpoint.to_string());
     }
 
@@ -357,12 +407,19 @@ pub async fn local_ai_start(app: tauri::AppHandle) -> Result<String, String> {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        cmd.spawn().map_err(|e| format!("failed to start Ollama: {e}"))?;
-        if wait_ready(LOCAL_ENDPOINTS[0], Duration::from_secs(30)).await {
-            ensure_model_pulled(LOCAL_ENDPOINTS[0]).await;
+        // A spawn failure is not fatal: `ollama serve` fails to bind when the
+        // desktop app is already starting. What matters is a ready runtime.
+        let spawn_error = cmd.spawn().err().map(|e| e.to_string());
+        if wait_ready(LOCAL_ENDPOINTS[0], Duration::from_secs(60)).await {
+            ensure_model_pulled(LOCAL_ENDPOINTS[0], &model).await;
             return Ok(LOCAL_ENDPOINTS[0].to_string());
         }
-        return Err("Ollama started but did not become ready — run `ollama serve` in a terminal to see why".into());
+        return Err(match spawn_error {
+            Some(e) => format!(
+                "could not start Ollama ({e}) and nothing answered on port 11434 — start Ollama from the Start menu (or run `ollama serve`) and try again"
+            ),
+            None => "Ollama started but did not become ready within 60s — run `ollama serve` in a terminal to see why".into(),
+        });
     }
 
     Err("No offline engine available — the bundled engine requires the packaged app; install Ollama as a fallback.".into())
@@ -372,11 +429,16 @@ pub async fn local_ai_start(app: tauri::AppHandle) -> Result<String, String> {
 async fn start_bundled_llama_server(engine_path: &std::path::Path) -> Result<String, String> {
     let model = managed_model_path()?;
     let mut cmd = std::process::Command::new(engine_path);
-    cmd.arg("-m").arg(&model)
-        .arg("--host").arg("127.0.0.1")
-        .arg("--port").arg("8080")
-        .arg("-c").arg("8192")
-        .arg("-ngl").arg("0")
+    cmd.arg("-m")
+        .arg(&model)
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg("8080")
+        .arg("-c")
+        .arg("8192")
+        .arg("-ngl")
+        .arg("0")
         .arg("--no-webui");
     #[cfg(windows)]
     {
@@ -384,7 +446,8 @@ async fn start_bundled_llama_server(engine_path: &std::path::Path) -> Result<Str
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.spawn().map_err(|e| format!("failed to start llama-server: {e}"))?;
+    cmd.spawn()
+        .map_err(|e| format!("failed to start llama-server: {e}"))?;
     if wait_ready("http://localhost:8080/v1", Duration::from_secs(180)).await {
         return Ok("http://localhost:8080/v1".into());
     }
@@ -409,26 +472,72 @@ fn emit_stage(app: &tauri::AppHandle, stage: &str, status: &str, detail: &str) {
 /// Every transition emits a `local-ai-setup` event so the UI can narrate the
 /// steps. Failures abort with a specific, actionable message.
 #[tauri::command]
-pub async fn local_ai_setup(app: tauri::AppHandle) -> Result<String, String> {
+pub async fn local_ai_setup(
+    app: tauri::AppHandle,
+    model: Option<String>,
+) -> Result<String, String> {
+    let model = normalize_model_name(model.as_deref());
     emit_stage(&app, "probe", "running", "Looking for an offline engine…");
 
-    // Already serving? Nothing to do.
+    // Already serving? The engine is fine — the thing that kept failing was
+    // the CONFIGURED model missing while setup only checked the engine.
     if let Some(endpoint) = find_running().await {
-        ensure_model_pulled(endpoint).await;
-        emit_stage(&app, "ready", "done", endpoint);
-        return Ok(endpoint.to_string());
+        let installed = crate::llm::installed_local_models(endpoint).await;
+        if is_model_installed(&model, &installed) {
+            let detail = format!("{endpoint} — {model} ready");
+            emit_stage(&app, "ready", "done", &detail);
+            return Ok(endpoint.to_string());
+        }
+        if endpoint.starts_with("http://localhost:11434") {
+            emit_stage(
+                &app,
+                "model",
+                "running",
+                &format!("{model} is not installed — pulling it through Ollama…"),
+            );
+            if let Err(e) = ollama_pull_streamed(&app, &model).await {
+                let msg = format!("model pull failed: {e}");
+                emit_stage(&app, "model", "error", &msg);
+                return Err(msg);
+            }
+            emit_stage(&app, "model", "done", &format!("{model} installed."));
+            emit_stage(&app, "ready", "done", endpoint);
+            return Ok(endpoint.to_string());
+        }
+        // llama.cpp / LM Studio cannot pull by themselves — accept the
+        // automatic substitute when there is one, else say exactly what to do.
+        if let Some(substitute) = crate::llm::substitute_local_model(&model, &installed) {
+            let detail = format!(
+                "{endpoint} — {model} not installed; the app will use {substitute} instead (change it in the Model dropdown if you prefer)"
+            );
+            emit_stage(&app, "ready", "done", &detail);
+            return Ok(endpoint.to_string());
+        }
+        let msg = model_missing_error(&model, &installed);
+        emit_stage(&app, "model", "error", &msg);
+        return Err(msg);
     }
 
     let engine_bundled = has_bundled_engine();
     let ollama = find_ollama_exe();
     if !engine_bundled && ollama.is_none() {
-        emit_stage(&app, "engine", "error", "No offline engine on this machine.");
+        emit_stage(
+            &app,
+            "engine",
+            "error",
+            "No offline engine on this machine.",
+        );
         return Err("No offline engine is bundled with this build and Ollama was not found — install Ollama (ollama.com/download) or repackage the app with the engine sidecar.".into());
     }
 
     // ---- Model acquisition -------------------------------------------------
     if engine_bundled && !model_ready_now() {
-        emit_stage(&app, "model", "running", "Downloading Qwen2.5-Coder 7B (~4.7 GB, one time)…");
+        emit_stage(
+            &app,
+            "model",
+            "running",
+            "Downloading Qwen2.5-Coder 7B (~4.7 GB, one time)…",
+        );
         if super::MODEL_DOWNLOAD_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return Err("a model download is already running".into());
         }
@@ -450,7 +559,12 @@ pub async fn local_ai_setup(app: tauri::AppHandle) -> Result<String, String> {
     emit_stage(&app, "engine", "running", "Starting the offline engine…");
     let endpoint = if engine_bundled && model_ready_now() {
         let engine_path = bundled_llama_server().expect("checked above");
-        emit_stage(&app, "engine", "running", "Starting bundled llama-server with the downloaded model (first start loads ~4.7 GB into memory, be patient)…");
+        emit_stage(
+            &app,
+            "engine",
+            "running",
+            "Starting bundled llama-server with the downloaded model (first start loads ~4.7 GB into memory, be patient)…",
+        );
         match start_bundled_llama_server(&engine_path).await {
             Ok(endpoint) => endpoint,
             Err(e) => {
@@ -469,27 +583,41 @@ pub async fn local_ai_setup(app: tauri::AppHandle) -> Result<String, String> {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        if let Err(e) = cmd.spawn() {
-            let msg = format!("failed to start Ollama: {e}");
+        // Spawn failure is not fatal — the desktop app may already be
+        // starting the server; only a dead endpoint is a real failure.
+        let spawn_error = cmd.spawn().err().map(|e| e.to_string());
+        if !wait_ready(LOCAL_ENDPOINTS[0], Duration::from_secs(60)).await {
+            let msg = match spawn_error {
+                Some(e) => format!(
+                    "could not start Ollama ({e}) and nothing answered on port 11434 — start Ollama from the Start menu and try again"
+                ),
+                None => "Ollama started but did not become ready within 60s — run `ollama serve` in a terminal to see why".to_string(),
+            };
             emit_stage(&app, "engine", "error", &msg);
             return Err(msg);
         }
-        if !wait_ready(LOCAL_ENDPOINTS[0], Duration::from_secs(30)).await {
-            let msg = "Ollama started but did not become ready — run `ollama serve` in a terminal to see why".to_string();
-            emit_stage(&app, "engine", "error", &msg);
-            return Err(msg);
-        }
-        // Stream the model pull (Ollama registry) with progress events.
-        if !model_ready_via_ollama().await {
-            emit_stage(&app, "model", "running", "Pulling qwen2.5-coder:7b through Ollama (~4.7 GB)…");
-            if let Err(e) = ollama_pull_streamed(&app).await {
+        // Stream the model pull (Ollama registry) with progress events —
+        // the CONFIGURED model, not just the managed default.
+        if !model_ready_via_ollama(&model).await {
+            emit_stage(
+                &app,
+                "model",
+                "running",
+                &format!("Pulling {model} through Ollama…"),
+            );
+            if let Err(e) = ollama_pull_streamed(&app, &model).await {
                 let msg = format!("Ollama model pull failed: {e}");
                 emit_stage(&app, "model", "error", &msg);
                 return Err(msg);
             }
-            emit_stage(&app, "model", "done", "qwen2.5-coder:7b pulled.");
+            emit_stage(&app, "model", "done", &format!("{model} pulled."));
         } else {
-            emit_stage(&app, "model", "done", "Model already present in Ollama.");
+            emit_stage(
+                &app,
+                "model",
+                "done",
+                &format!("{model} already present in Ollama."),
+            );
         }
         LOCAL_ENDPOINTS[0].to_string()
     } else {
@@ -503,7 +631,7 @@ pub async fn local_ai_setup(app: tauri::AppHandle) -> Result<String, String> {
 /// Ollama registry pull of the managed model. Streams the JSONL progress the
 /// Ollama API emits and optionally forwards each update through `on_progress`
 /// (None = passive, errors/progress only logged).
-async fn ollama_pull_impl<F>(on_progress: Option<F>) -> Result<(), String>
+async fn ollama_pull_impl<F>(model: &str, on_progress: Option<F>) -> Result<(), String>
 where
     F: Fn(&serde_json::Value),
 {
@@ -516,7 +644,7 @@ where
         .map_err(|e| format!("http client: {e}"))?;
     let resp = client
         .post("http://localhost:11434/api/pull")
-        .json(&serde_json::json!({ "name": "qwen2.5-coder:7b", "stream": true }))
+        .json(&serde_json::json!({ "name": model, "stream": true }))
         .send()
         .await
         .map_err(|e| format!("pull request failed: {e}"))?
@@ -531,12 +659,16 @@ where
         buffer.extend_from_slice(&chunk);
         while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buffer.drain(..=pos).collect();
-            let Ok(text) = std::str::from_utf8(&line) else { continue };
+            let Ok(text) = std::str::from_utf8(&line) else {
+                continue;
+            };
             let text = text.trim();
             if text.is_empty() {
                 continue;
             }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { continue };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+                continue;
+            };
             if let Some(err) = value.get("error").and_then(|v| v.as_str()) {
                 return Err(format!("Ollama pull error: {err}"));
             }
@@ -548,27 +680,34 @@ where
             }
         }
     }
-    tracing::info!("qwen2.5-coder:7b pulled through Ollama");
+    tracing::info!(model, "model pulled through Ollama");
     Ok(())
 }
 
 /// Guided-setup variant: forwards Ollama pull progress into
 /// `llama-model-download` events so the same progress bar shows either path.
-async fn ollama_pull_streamed(app: &tauri::AppHandle) -> Result<(), String> {
-    ollama_pull_impl(Some(move |value: &serde_json::Value| {
-        let total = value.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
-        let completed = value.get("completed").and_then(|v| v.as_u64()).unwrap_or(0);
-        let percent = if total == 0 { 0.0 } else { completed as f64 / total as f64 * 100.0 };
-        let status = value.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        let _ = app.emit(
-            "llama-model-download",
-            serde_json::json!({
-                "received": completed, "total": total, "percent": percent,
-                "done": false,
-                "status": status,
-            }),
-        );
-    }))
+async fn ollama_pull_streamed(app: &tauri::AppHandle, model: &str) -> Result<(), String> {
+    ollama_pull_impl(
+        model,
+        Some(move |value: &serde_json::Value| {
+            let total = value.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+            let completed = value.get("completed").and_then(|v| v.as_u64()).unwrap_or(0);
+            let percent = if total == 0 {
+                0.0
+            } else {
+                completed as f64 / total as f64 * 100.0
+            };
+            let status = value.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            let _ = app.emit(
+                "llama-model-download",
+                serde_json::json!({
+                    "received": completed, "total": total, "percent": percent,
+                    "done": false,
+                    "status": status,
+                }),
+            );
+        }),
+    )
     .await?;
     let _ = app.emit(
         "llama-model-download",
@@ -577,27 +716,52 @@ async fn ollama_pull_streamed(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// If the endpoint is Ollama, make sure the managed model tag exists, auto-
-/// pulling it when missing (one-time, uses Ollama's own model registry).
-async fn ensure_model_pulled(endpoint: &str) {
+/// If the endpoint is Ollama, make sure `model` exists, auto-pulling it when
+/// missing (one-time, uses Ollama's own model registry).
+async fn ensure_model_pulled(endpoint: &str, model: &str) {
     if !endpoint.starts_with("http://localhost:11434") {
         return;
     }
-    if model_ready_via_ollama().await {
+    if model_ready_via_ollama(model).await {
         return;
     }
     // Passive auto-pull (no UI events): one attempt, errors only logged.
-    if let Err(e) = ollama_pull_impl::<fn(&serde_json::Value)>(None).await {
+    if let Err(e) = ollama_pull_impl::<fn(&serde_json::Value)>(model, None).await {
         tracing::warn!(error = %e, "passive ollama pull failed");
     }
 }
 
-/// Is `qwen2.5-coder:7b` already present in the local Ollama?
-async fn model_ready_via_ollama() -> bool {
-    ollama_models()
-        .await
-        .iter()
-        .any(|m| m.starts_with("qwen2.5-coder:7b"))
+/// Model-installation help for runtimes that cannot pull by themselves.
+fn model_missing_error(model: &str, installed: &[String]) -> String {
+    crate::llm::model_not_found_hint(model, installed)
+}
+
+/// The model setup must install: the configured one when given, else the
+/// managed default. Setup used to ignore the configured model entirely —
+/// it "succeeded" while chat kept404ing on `qwen2.5-coder:14b`, which is
+/// exactly the "setup bar bar fail hota hai" loop.
+pub fn normalize_model_name(model: Option<&str>) -> String {
+    model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(MANAGED_MODEL_NAME)
+        .to_string()
+}
+
+/// Is the configured model usable on this runtime? Exact tag or a tag
+/// variant (`qwen2.5-coder:14b` ← `qwen2.5-coder:14b-instruct`); a different
+/// SIZE of the same family (`:7b` vs `:14b`) is NOT a match.
+pub fn is_model_installed(configured: &str, installed: &[String]) -> bool {
+    let configured = configured.trim().to_ascii_lowercase();
+    installed.iter().any(|m| {
+        let name = m.trim().to_ascii_lowercase();
+        name == configured || name.starts_with(&configured) || configured.starts_with(&name)
+    })
+}
+
+/// Is `model` already present in the local Ollama?
+async fn model_ready_via_ollama(model: &str) -> bool {
+    is_model_installed(model, &ollama_models().await)
 }
 
 async fn wait_ready(base_url: &str, timeout: Duration) -> bool {
@@ -609,4 +773,51 @@ async fn wait_ready(base_url: &str, timeout: Duration) -> bool {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     false
+}
+
+/// Bytes to skip on a resumed download — only when the server honored the
+/// Range request (206). A 200 answer means start over from zero.
+pub fn resume_offset(existing_bytes: u64, server_partial: bool) -> u64 {
+    if server_partial && existing_bytes > 0 {
+        existing_bytes
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_targets_the_configured_model_not_just_the_managed_default() {
+        assert_eq!(
+            normalize_model_name(Some("qwen2.5-coder:14b")),
+            "qwen2.5-coder:14b"
+        );
+        assert_eq!(normalize_model_name(Some("  ")), MANAGED_MODEL_NAME);
+        assert_eq!(normalize_model_name(None), MANAGED_MODEL_NAME);
+    }
+
+    #[test]
+    fn installed_check_matches_tag_variants_but_not_other_sizes() {
+        let installed = vec![
+            "qwen2.5-coder:14b-instruct".to_string(),
+            "phi3.5:3.8b".to_string(),
+        ];
+        // The screenshot's case: :14b configured, :14b-instruct installed.
+        assert!(is_model_installed("qwen2.5-coder:14b", &installed));
+        assert!(is_model_installed("qwen2.5-coder:14b-instruct", &installed));
+        // A different SIZE is missing — setup must pull it, not pretend.
+        assert!(!is_model_installed("qwen2.5-coder:7b", &installed));
+        assert!(!is_model_installed("mistral:7b", &installed));
+        assert!(!is_model_installed("qwen2.5-coder:14b", &[]));
+    }
+
+    #[test]
+    fn resume_skips_the_downloaded_prefix_only_on_a_partial_response() {
+        assert_eq!(resume_offset(1_000, true), 1_000);
+        assert_eq!(resume_offset(1_000, false), 0);
+        assert_eq!(resume_offset(0, true), 0);
+    }
 }

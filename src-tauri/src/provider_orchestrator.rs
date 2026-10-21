@@ -67,6 +67,7 @@ impl ProviderOrchestrator {
                 "automatic1111".to_string(),
                 "hunyuan3d".to_string(),
                 "blender".to_string(),
+                "comfyui".to_string(),
             ],
             provider_states: Arc::new(AsyncMutex::new(HashMap::new())),
             provider_errors: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -188,7 +189,11 @@ impl ProviderOrchestrator {
         *is_initialized = true;
         drop(is_initialized);
 
-        self.emit_log("info", "system", "Starting sequential provider initialization");
+        self.emit_log(
+            "info",
+            "system",
+            "Starting sequential provider initialization",
+        );
         self.emit_event(
             "orchestrator://started",
             serde_json::json!({
@@ -230,13 +235,23 @@ impl ProviderOrchestrator {
     async fn initialize_provider(&self, provider_id: &str) {
         let display_name = get_display_name(provider_id);
 
-        self.emit_log("info", provider_id, &format!("Initializing {}", display_name));
-        self.set_provider_state(provider_id, ProviderState::Queued).await;
+        self.emit_log(
+            "info",
+            provider_id,
+            &format!("Initializing {}", display_name),
+        );
+        self.set_provider_state(provider_id, ProviderState::Queued)
+            .await;
         self.emit_progress();
 
         // Check if already running
-        self.emit_log("info", provider_id, &format!("Checking if {} is already running", display_name));
-        self.set_provider_state(provider_id, ProviderState::HealthChecking).await;
+        self.emit_log(
+            "info",
+            provider_id,
+            &format!("Checking if {} is already running", display_name),
+        );
+        self.set_provider_state(provider_id, ProviderState::HealthChecking)
+            .await;
         self.emit_progress();
 
         let health = self
@@ -246,31 +261,47 @@ impl ProviderOrchestrator {
             .unwrap_or(RuntimeStatus::Failed);
 
         if health == RuntimeStatus::Ready {
-            self.emit_log("info", provider_id, &format!("{} is already running", display_name));
-            self.set_provider_state(provider_id, ProviderState::Ready).await;
+            self.emit_log(
+                "info",
+                provider_id,
+                &format!("{} is already running", display_name),
+            );
+            self.set_provider_state(provider_id, ProviderState::Ready)
+                .await;
             self.emit_progress();
             return;
         }
 
         // Start the provider
         self.emit_log("info", provider_id, &format!("Starting {}", display_name));
-        self.set_provider_state(provider_id, ProviderState::Starting).await;
+        self.set_provider_state(provider_id, ProviderState::Starting)
+            .await;
         self.emit_progress();
 
         let start_result = self.runtime_manager.start_runtime(provider_id).await;
 
-        if start_result.is_err() {
-            let error = start_result.unwrap_err().to_string();
-            self.emit_log("error", provider_id, &format!("Failed to start {}: {}", display_name, error));
+        if let Err(start_error) = start_result {
+            let error = start_error.to_string();
+            self.emit_log(
+                "error",
+                provider_id,
+                &format!("Failed to start {}: {}", display_name, error),
+            );
             self.set_provider_error(provider_id, error).await;
-            self.set_provider_state(provider_id, ProviderState::Failed).await;
+            self.set_provider_state(provider_id, ProviderState::Failed)
+                .await;
             self.emit_progress();
             return;
         }
 
         // Wait for ready with health checks
-        self.emit_log("info", provider_id, &format!("Waiting for {} to become ready", display_name));
-        self.set_provider_state(provider_id, ProviderState::Initializing).await;
+        self.emit_log(
+            "info",
+            provider_id,
+            &format!("Waiting for {} to become ready", display_name),
+        );
+        self.set_provider_state(provider_id, ProviderState::Initializing)
+            .await;
         self.emit_progress();
 
         let timeout = Duration::from_secs(180);
@@ -303,17 +334,22 @@ impl ProviderOrchestrator {
 
             if health == RuntimeStatus::Ready {
                 self.emit_log("info", provider_id, &format!("{} is ready", display_name));
-                self.set_provider_state(provider_id, ProviderState::Ready).await;
+                self.set_provider_state(provider_id, ProviderState::Ready)
+                    .await;
                 self.emit_progress();
                 return;
             }
         }
 
         // Timeout
-        let error = format!("Timeout waiting for {} to become ready (180s)", display_name);
+        let error = format!(
+            "Timeout waiting for {} to become ready (180s)",
+            display_name
+        );
         self.emit_log("error", provider_id, &error);
         self.set_provider_error(provider_id, error).await;
-        self.set_provider_state(provider_id, ProviderState::Failed).await;
+        self.set_provider_state(provider_id, ProviderState::Failed)
+            .await;
         self.emit_progress();
     }
 
@@ -398,10 +434,12 @@ impl ProviderOrchestrator {
         for provider_id in self.startup_order.iter().rev() {
             let display_name = get_display_name(provider_id);
             self.emit_log("info", provider_id, &format!("Stopping {}", display_name));
-            self.set_provider_state(provider_id, ProviderState::Stopping).await;
+            self.set_provider_state(provider_id, ProviderState::Stopping)
+                .await;
 
             let _ = self.runtime_manager.stop_runtime(provider_id).await;
-            self.set_provider_state(provider_id, ProviderState::Stopped).await;
+            self.set_provider_state(provider_id, ProviderState::Stopped)
+                .await;
         }
 
         self.emit_log("info", "system", "All providers stopped");
@@ -414,6 +452,7 @@ fn get_display_name(provider_id: &str) -> String {
         "automatic1111" => "Automatic1111".to_string(),
         "hunyuan3d" => "Hunyuan3D".to_string(),
         "blender" => "Blender".to_string(),
+        "comfyui" => "ComfyUI".to_string(),
         _ => provider_id.to_string(),
     }
 }

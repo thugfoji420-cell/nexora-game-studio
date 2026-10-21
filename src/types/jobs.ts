@@ -41,3 +41,8 @@ export interface JobEvent {
 export interface JobDetails extends JobInfo {
   events: JobEvent[];
 }
+
+export interface DeleteJobReport {
+  jobId: string;
+  deletedEvents: number;
+}

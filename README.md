@@ -33,6 +33,8 @@ Prompt → Image Generation (A1111/ComfyUI) → Hunyuan3D (local) → Blender Cl
 | **Automatic1111 Integration** | ✅ Complete | txt2img/img2img, loopback-only enforcement, strict validation |
 | **ComfyUI Integration** | ✅ Complete | Wan 2.1 video generation, history polling, managed asset promotion |
 | **Hunyuan3D Integration** | ✅ Complete | Local model execution via CLI, capability-based provider registry |
+| **Gemini Cloud Image Generation** | ✅ Complete | Nano Banana `cloud.gemini` txt2img, key-scoped model resolution, same-attempt 429 failover to offline A1111 |
+| **Gemini Chat Provider** | ✅ Complete | `cloud.gemini.chat` LLM provider for Studio Chat and the code agent's fallback chain, health monitoring |
 | **Blender Automated Processing** | ✅ Complete | Python mesh processor (cleanup, repair, optimize, LODs, GLB export) |
 | **GLB Validation** | ✅ Complete | Structural validation, accessor/layout checks, animation counts |
 | **Three.js Interactive 3D Viewer** | ✅ Complete | Orbit controls, wireframe toggle, LOD inspection, GLB drag-drop |
@@ -42,10 +44,13 @@ Prompt → Image Generation (A1111/ComfyUI) → Hunyuan3D (local) → Blender Cl
 | **Approved-Only Unity Delivery** | ✅ Complete | Atomic copy with manifest, checksum verification, idempotent |
 | **Job Queue & Recovery** | ✅ Complete | Persistent queue, claim semantics, cancellation, retry bounds |
 | **Provider Registry & Diagnostics** | ✅ Complete | Capability schema, compatibility matrix, health monitoring |
+| **Studio Chat** | ✅ Complete | Multi-provider LLM chat (Gemini, OpenRouter, OpenAI-compatible, local llama.cpp/Ollama) driving pipeline intents (image, video, 3D, code), persisted history, Retry now |
+| **Local Code Agent** | ✅ Complete | `read_files → write_files → finalize` tool loop (`ask_user` when blocked), one tool call per turn, project-root-only sandboxed writes, SQLite run audit trail, provider auto-fallback so a Gemini quota hit never breaks a run |
+| **REA Integration (Reverse Engineer Anything)** | ✅ Complete | The code agent can understand how any app works via the local [`rea`](https://github.com/morluto/rea) CLI (JavaScript/Electron, .NET, Android APKs, Unity IL2CPP, Godot PCK, websites, native binaries) and rebuild the feature — every REA command stays approval-gated; install status on the Providers page |
 
 ## Work In Progress / Planned
 
-- [ ] Unity Editor package for seamless asset import (currently file-system delivery only)
+- [ ] Unity Editor package for seamless asset import — **prototype in [`unity/com.nexora.asset-importer`](unity/com.nexora.asset-importer/)** (UPM package: auto-import of delivered assets + import verification + `.nexora/unity-import` status handoff; desktop-side write-back to `unity_deliveries` still pending)
 - [ ] Hunyuan3D multi-GPU / batch optimization
 - [ ] Advanced LOD generation presets per asset type
 - [ ] Cloud provider adapters (optional, opt-in)
@@ -120,6 +125,8 @@ npm run tauri build
 | `npm run test:rust` | `fix_test_manifest.py --run -- --lib`: compile + mt.exe patch + `cargo test --lib` |
 | `npm run test:rust:all` | Same wrapper, full `cargo test` (integration included) |
 | `cargo clippy` | Linting (pedantic/nursery) |
+| `npm run secrets:check` | Secret scan of every tracked file incl. `.env.example` — fails on real-looking keys |
+| `npm run server` | Node service entry (loopback :4300, `/healthz`); Respan tracing activates when `RESPAN_API_KEY` is set |
 
 ## Architecture Overview
 
@@ -127,24 +134,32 @@ npm run tauri build
 ┌─────────────────────────────────────────────────────────────────┐
 │                        Nexora Game Studio                       │
 ├─────────────────────────────────────────────────────────────────┤
-│  Frontend (React 19 + TS + Three.js)                           │
-│  ├── Pages: Projects, Assets, Generators, Jobs, Review, Settings│
-│  ├── Components: Model3dViewer, AssetVideoPreview, Sidebar     │
-│  └── Services: Typed IPC wrappers for all backend commands     │
+│  Frontend (React 19 + TS + Three.js)                            │
+│  ├── Pages: Projects, Assets, Generators, Jobs, Review,         │
+│  │         Settings, Studio Chat, LLM Settings, Diagnostics     │
+│  ├── Components: Model3dViewer, AssetVideoPreview, Sidebar      │
+│  └── Services: Typed IPC wrappers for all backend commands      │
 ├─────────────────────────────────────────────────────────────────┤
-│  Tauri 2 IPC Bridge (secure, capability-based)                 │
+│  Tauri 2 IPC Bridge (secure, capability-based)                  │
 ├─────────────────────────────────────────────────────────────────┤
 │  Backend (Rust 2024 Edition)                                    │
-│  ├── Project & Asset Management (SQLite + WAL)                 │
-│  ├── Job Queue (persistent, recoverable, cancellable)          │
-│  ├── Provider Registry (A1111, ComfyUI, Hunyuan3D, Blender)    │
-│  ├── Runtime Manager (discovery, health, capability matching)  │
-│  ├── Image Generation (A1111 loopback HTTP, strict validation) │
-│  ├── Video Generation (ComfyUI history polling)                │
-│  ├── 3D Generation (Hunyuan3D CLI orchestration)               │
-│  ├── 3D Import/Validation/Processing (GLB, Blender Python)     │
-│  ├── Asset Delivery (Unity targets, atomic copy, manifests)    │
-│  └── Settings & Hardware Detection (CIM/NVIDIA-SMI)            │
+│  ├── Project & Asset Management (SQLite + WAL)                  │
+│  ├── Job Queue (persistent, recoverable, cancellable)           │
+│  ├── Studio Chat (multi-provider LLM chat: Gemini, OpenAI,      │
+│  │   Anthropic, Custom, local; ordered history, quota fallback) │
+│  ├── Code Agent (plan → read_files → write_files → finalize;    │
+│  │   project-root-sandboxed writes, SQLite run audit trail)     │
+│  ├── Gemini Path (chat models + Nano Banana cloud images;       │
+│  │   model-list health & diagnostics; 429 failover → A1111)     │
+│  ├── Provider Registry (A1111, ComfyUI, Hunyuan3D, Blender,     │
+│  │   cloud.gemini, cloud.gemini.chat) + health diagnostics      │
+│  ├── Runtime Manager (discovery, health, capability matching)   │
+│  ├── Image Generation (A1111 loopback HTTP, strict validation)  │
+│  ├── Video Generation (ComfyUI history polling)                 │
+│  ├── 3D Generation (Hunyuan3D CLI orchestration)                │
+│  ├── 3D Import/Validation/Processing (GLB, Blender Python)      │
+│  ├── Asset Delivery (Unity targets, atomic copy, manifests)     │
+│  └── Settings & Hardware Detection (CIM/NVIDIA-SMI)             │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -167,6 +182,8 @@ npm run tauri build
 
 ## Project Status
 
+Maturity labels (Stable / Functional / Beta / Comprehensive) follow the rubric in [docs/maturity-rubric.md](docs/maturity-rubric.md).
+
 | Component | Version | Maturity |
 |-----------|---------|----------|
 | Tauri Shell | 2.8.x | Stable |
@@ -184,6 +201,8 @@ npm run tauri build
 
 ## Changelog
 
+Release history accumulates in [CHANGELOG.md](CHANGELOG.md).
+
 - **2026-10-14 — Rate-limit backoff fix (image jobs):** a provider 429 no longer burns retries back-to-back — attempts back off (`2s × attempt`) before re-queueing, and a `cloud.gemini` 429 now fails over to the offline `local.a1111` provider in the same attempt.
 
 ## Contributing
@@ -193,15 +212,16 @@ We welcome contributions! Please read our guidelines:
 1. **Fork & branch** from `main`
 2. **Run checks** before PR:
    ```powershell
-   npm run typecheck && npm test
-   cd src-tauri && cargo check
-   npm run test:rust:all   # bare `cargo test` crashes on Windows without the mt.exe patch
+   npm run ci             # every gate: secret scan, typecheck, tests, build,
+                          # cargo check + clippy + rustfmt
+   npm run test:rust:all   # optional deep pass: bare `cargo test` crashes on
+                           # Windows without the mt.exe patch
    ```
 3. **Follow conventions**:
    - Rust: `cargo fmt`, `cargo clippy -- -D warnings` (warnings allowed for WIP)
    - TypeScript: ESLint + Prettier (configured)
    - Commits: Conventional Commits (`feat:`, `fix:`, `refactor:`, `test:`, `docs:`)
-4. **No secrets** in code or config — use `.env.example` for templates
+4. **No secrets** in code or config — use `.env.example` for templates. `npm run secrets:check` (also the first stage of `npm run ci`) fails the build if a real-looking key lands in any tracked file
 5. **Test locally** with real AI runtimes for integration paths
 
 ### Areas Needing Help

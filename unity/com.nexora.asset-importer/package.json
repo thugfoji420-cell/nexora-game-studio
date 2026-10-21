@@ -1,0 +1,17 @@
+{
+  "name": "com.nexora.asset-importer",
+  "version": "0.1.0",
+  "displayName": "Nexora Asset Importer",
+  "description": "Automatically imports assets delivered by the Nexora desktop app into this Unity project — no focus switch or manual refresh — verifies the import, and reports results back through a file-based handoff folder for the unity_deliveries lifecycle.",
+  "unity": "2021.3",
+  "keywords": [
+    "nexora",
+    "pipeline",
+    "assets",
+    "import",
+    "delivery"
+  ],
+  "author": {
+    "name": "Nexora"
+  }
+}

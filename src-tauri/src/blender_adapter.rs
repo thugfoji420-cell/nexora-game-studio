@@ -1,6 +1,4 @@
-use crate::{
-    blender::BlenderInfo, model3d_processing, project::ProjectState,
-};
+use crate::{blender::BlenderInfo, model3d_processing, project::ProjectState};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -18,7 +16,9 @@ pub struct BlenderProcessingConfig {
     pub timeout_seconds: u64,
 }
 
-pub fn resolve_blender_executable(configured: Option<&Path>) -> Result<PathBuf, BlenderAdapterError> {
+pub fn resolve_blender_executable(
+    configured: Option<&Path>,
+) -> Result<PathBuf, BlenderAdapterError> {
     let info = crate::blender::find_and_validate_blender(configured);
     if let Some(path_str) = info.executable_path {
         let p = PathBuf::from(path_str);
@@ -26,16 +26,17 @@ pub fn resolve_blender_executable(configured: Option<&Path>) -> Result<PathBuf, 
             return Ok(p);
         }
     }
-    Err(BlenderAdapterError::NotFound(
-        info.error.unwrap_or_else(|| "Blender executable could not be found".into()),
-    ))
+    Err(BlenderAdapterError::NotFound(info.error.unwrap_or_else(
+        || "Blender executable could not be found".into(),
+    )))
 }
 
 pub fn resolve_script_path(configured: Option<&Path>) -> Result<PathBuf, BlenderAdapterError> {
-    if let Some(p) = configured {
-        if p.is_absolute() && p.exists() {
-            return Ok(p.to_path_buf());
-        }
+    if let Some(p) = configured
+        && p.is_absolute()
+        && p.exists()
+    {
+        return Ok(p.to_path_buf());
     }
     let candidates = [
         PathBuf::from("src-tauri/blender/nexora_mesh_processor.py"),
@@ -53,22 +54,25 @@ pub fn resolve_script_path(configured: Option<&Path>) -> Result<PathBuf, Blender
             }
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            for candidate in &candidates {
-                let full = parent.join(candidate);
-                if full.exists() {
-                    return Ok(full);
-                }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        for candidate in &candidates {
+            let full = parent.join(candidate);
+            if full.exists() {
+                return Ok(full);
             }
-            // Installed layout: the script is bundled as a Tauri resource at
-            // <exe_dir>/blender/nexora_mesh_processor.py. The relative
-            // candidates above already cover "blender/nexora_mesh_processor.py"
-            // under exe_dir, but try an explicit resources layout too.
-            let resource = parent.join("resources").join("blender").join("nexora_mesh_processor.py");
-            if resource.exists() {
-                return Ok(resource);
-            }
+        }
+        // Installed layout: the script is bundled as a Tauri resource at
+        // <exe_dir>/blender/nexora_mesh_processor.py. The relative
+        // candidates above already cover "blender/nexora_mesh_processor.py"
+        // under exe_dir, but try an explicit resources layout too.
+        let resource = parent
+            .join("resources")
+            .join("blender")
+            .join("nexora_mesh_processor.py");
+        if resource.exists() {
+            return Ok(resource);
         }
     }
     for candidate in &candidates {
@@ -86,9 +90,8 @@ impl Default for BlenderProcessingConfig {
         let blender_executable = resolve_blender_executable(None).unwrap_or_else(|_| {
             PathBuf::from(r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe")
         });
-        let script_path = resolve_script_path(None).unwrap_or_else(|_| {
-            PathBuf::from("src-tauri/blender/nexora_mesh_processor.py")
-        });
+        let script_path = resolve_script_path(None)
+            .unwrap_or_else(|_| PathBuf::from("src-tauri/blender/nexora_mesh_processor.py"));
         Self {
             blender_executable,
             script_path,
@@ -327,31 +330,34 @@ impl BlenderAdapter {
                     .get("validate")
                     .and_then(|v| v.get("validation"))
                     .and_then(|v| {
-                        serde_json::from_value::<model3d_processing::ProcessingReport>(v.clone()).ok()
+                        serde_json::from_value::<model3d_processing::ProcessingReport>(v.clone())
+                            .ok()
                     });
                 // Merge category analysis into post report
                 if let Some(cat_analysis) = report["stages"]
                     .get("category_analysis")
                     .and_then(|v| v.get("analysis"))
+                    && let Some(ref mut pr) = post_report
                 {
-                    if let Some(ref mut pr) = post_report {
-                        pr.category_detected = cat_analysis.get("profile")
-                            .or(cat_analysis.get("body_object"))
-                            .or(cat_analysis.get("main_object"))
-                            .or(cat_analysis.get("rig_status"))
-                            .map(|v| v.as_str().unwrap_or("").to_string())
-                            .unwrap_or_default();
-                        pr.category_confidence = cat_analysis.get("confidence")
-                            .or(cat_analysis.get("humanoid_confidence"))
-                            .or(cat_analysis.get("modular_score"))
-                            .and_then(|v| v.as_f64())
-                            .map(|v| v as f32)
-                            .unwrap_or(0.0);
-                        pr.category_needs_review = cat_analysis.get("needs_review")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        pr.category_details = cat_analysis.clone();
-                    }
+                    pr.category_detected = cat_analysis
+                        .get("profile")
+                        .or(cat_analysis.get("body_object"))
+                        .or(cat_analysis.get("main_object"))
+                        .or(cat_analysis.get("rig_status"))
+                        .map(|v| v.as_str().unwrap_or("").to_string())
+                        .unwrap_or_default();
+                    pr.category_confidence = cat_analysis
+                        .get("confidence")
+                        .or(cat_analysis.get("humanoid_confidence"))
+                        .or(cat_analysis.get("modular_score"))
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32)
+                        .unwrap_or(0.0);
+                    pr.category_needs_review = cat_analysis
+                        .get("needs_review")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    pr.category_details = cat_analysis.clone();
                 }
                 post_report
             },

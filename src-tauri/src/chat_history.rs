@@ -5,7 +5,7 @@
 //! (`agent` = Asset Agent mode, `chat` = Chat mode). The optional `card`
 //! column keeps the serialized result card shown under agent messages.
 
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -122,9 +122,9 @@ pub fn load(path: &Path, mode: &str) -> Result<Vec<ChatHistoryMessage>, String> 
         let (id, role, text, card_json, time) = row.map_err(|e| e.to_string())?;
         validate_role(&role)?;
         let card = match card_json {
-            Some(raw) => Some(
-                serde_json::from_str(&raw).map_err(|e| format!("corrupt card payload: {e}"))?,
-            ),
+            Some(raw) => {
+                Some(serde_json::from_str(&raw).map_err(|e| format!("corrupt card payload: {e}"))?)
+            }
             None => None,
         };
         messages.push(ChatHistoryMessage {
@@ -240,7 +240,10 @@ pub fn chat_history_update(
 }
 
 #[tauri::command]
-pub fn chat_history_clear(state: tauri::State<'_, crate::AppState>, mode: String) -> Result<(), String> {
+pub fn chat_history_clear(
+    state: tauri::State<'_, crate::AppState>,
+    mode: String,
+) -> Result<(), String> {
     clear(&state.chat_history_path, &mode)
 }
 
@@ -258,7 +261,16 @@ mod tests {
     fn append_load_roundtrip_keeps_order_and_ids() {
         let path = temp_db("roundtrip");
         append(&path, None, MODE_AGENT, "user", "make a car", None, 100).unwrap();
-        append(&path, Some("custom-id"), MODE_AGENT, "agent", "on it", None, 200).unwrap();
+        append(
+            &path,
+            Some("custom-id"),
+            MODE_AGENT,
+            "agent",
+            "on it",
+            None,
+            200,
+        )
+        .unwrap();
         append(&path, None, MODE_CHAT, "user", "hello", None, 50).unwrap();
 
         let agent = load(&path, MODE_AGENT).unwrap();
@@ -276,7 +288,16 @@ mod tests {
     fn card_survives_roundtrip_and_update_can_clear_it() {
         let path = temp_db("card");
         let card = serde_json::json!({ "kind": "image", "status": "ready" });
-        append(&path, Some("m1"), MODE_AGENT, "agent", "done", Some(&card), 10).unwrap();
+        append(
+            &path,
+            Some("m1"),
+            MODE_AGENT,
+            "agent",
+            "done",
+            Some(&card),
+            10,
+        )
+        .unwrap();
         let loaded = load(&path, MODE_AGENT).unwrap();
         assert_eq!(loaded[0].card.as_ref().unwrap()["kind"], "image");
 

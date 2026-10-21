@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ImageGenerationRequest, ImageProviderConfig, JobInfo, ProviderView } from "../types/core";
+import type { ImageGenerationRequest, ImageGenerationResult, ImageProviderConfig, JobInfo, ProviderView } from "../types/core";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
@@ -11,6 +11,7 @@ import {
   getImageGenerationResult,
   getImageProviderConfig,
   imageProviderWarnings,
+  initialVariant,
   isUsableImageProvider,
   listImageGenerationProviders,
   presentImageGenerationError,
@@ -71,8 +72,8 @@ describe("image generation service", () => {
     expect(canCancelImageGenerationJob(job())).toBe(true); expect(shouldPollImageGenerationJob(job())).toBe(true);
     expect(canCancelImageGenerationJob(job({ cancellationRequested: true }))).toBe(false);
     expect(canCancelImageGenerationJob(job({ status: "completed" }))).toBe(false); expect(shouldPollImageGenerationJob(job({ status: "failed" }))).toBe(false);
-    expect(completedAssetIds({ jobId: "job-1", status: "completed", assetIds: ["asset-1", ""] })).toEqual(["asset-1"]);
-    expect(completedAssetIds({ jobId: "job-1", status: "running", assetIds: ["asset-1"] })).toEqual([]);
+    expect(completedAssetIds({ jobId: "job-1", status: "completed", assetIds: ["asset-1", ""], selectedAssetId: "asset-1" })).toEqual(["asset-1"]);
+    expect(completedAssetIds({ jobId: "job-1", status: "running", assetIds: ["asset-1"], selectedAssetId: null })).toEqual([]);
   });
 
   it("validates frontend provider configuration", () => {
@@ -96,5 +97,33 @@ describe("image generation service", () => {
     expect(presentImageGenerationError(new Error("offline"))).toBe("offline");
     expect(presentImageGenerationError("not configured")).toBe("not configured");
     expect(presentImageGenerationError({})).toBe("The image generation operation could not be completed.");
+  });
+});
+
+describe("initialVariant (best-of-N surfacing)", () => {
+  const result = (
+    assetIds: string[],
+    selectedAssetId: string | null,
+  ): ImageGenerationResult => ({
+    jobId: "job-1",
+    status: "completed",
+    assetIds,
+    selectedAssetId,
+  });
+
+  it("surfaces the gate-passing variant even when it is not first", () => {
+    expect(initialVariant(result(["a", "b"], "b"), ["a", "b"])).toBe("b");
+  });
+
+  it("falls back to the first candidate when nothing passed the gate", () => {
+    expect(initialVariant(result(["a", "b"], null), ["a", "b"])).toBe("a");
+  });
+
+  it("ignores a stale selection that is not in the candidate list", () => {
+    expect(initialVariant(result(["a"], "gone"), ["a"])).toBe("a");
+  });
+
+  it("returns null when there are no candidates", () => {
+    expect(initialVariant(result([], null), [])).toBeNull();
   });
 });

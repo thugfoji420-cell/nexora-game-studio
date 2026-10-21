@@ -13,12 +13,19 @@ use uuid::Uuid;
 
 use crate::{
     project::ProjectState,
-    providers::LicenseMetadata,
+    providers::{
+        Classification, LicenseMetadata, ProviderFailure, ProviderFailureKind, ProviderManifest,
+        recovery_hint, render_trail, valid_version,
+    },
     video_validation::{self, VideoMetadata},
 };
 
 pub const PROVIDER_ID: &str = "local.comfyui";
-pub const PROVIDER_VERSION: &str = "1.0.0";
+/// The backup chain leg: the same stock Wan wire protocol against its own
+/// endpoint. "A manifest alone does not put a provider in the chain" — it
+/// also needs this id in `has_adapter` AND a configured endpoint
+/// (`VideoProviderConfig::for_provider`).
+pub const BACKUP_PROVIDER_ID: &str = "local.comfyui.backup";
 pub const VIDEO_JOB_TYPE: &str = "video.generate";
 pub const PROFILE_ID: &str = "stock.wan2.1.t2v.1.3b.lowvram.v1";
 pub const DIFFUSION_MODEL: &str = "wan2.1_t2v_1.3B_fp16.safetensors";
@@ -43,6 +50,17 @@ const OUTPUT_NODE_ID: &str = "11";
 const MAX_WORKLOAD: u64 = 832 * 480 * 25;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Endpoint of an additional failover-chain leg that speaks the same stock
+/// Wan wire protocol (`BACKUP_PROVIDER_ID`). Per-leg config plumbing: each
+/// leg runs against its own endpoint — the image chain's shared-config gap
+/// is closed here from the start.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VideoProviderEndpoint {
+    pub base_url: String,
+    pub timeout_seconds: u64,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VideoProviderConfig {
@@ -51,6 +69,10 @@ pub struct VideoProviderConfig {
     pub provider_id: String,
     pub base_url: String,
     pub timeout_seconds: u64,
+    /// The backup chain leg's endpoint. `None` keeps the chain
+    /// single-command — the backup never joins without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<VideoProviderEndpoint>,
 }
 
 impl Default for VideoProviderConfig {
@@ -61,37 +83,71 @@ impl Default for VideoProviderConfig {
             provider_id: PROVIDER_ID.into(),
             base_url: "http://127.0.0.1:8188".into(),
             timeout_seconds: 120,
+            backup: None,
         }
     }
 }
 
 impl VideoProviderConfig {
     pub fn validate(&self) -> Result<Url, VideoError> {
-        if self.schema_version != CONFIG_SCHEMA_VERSION || self.provider_id != PROVIDER_ID {
+        if self.schema_version != CONFIG_SCHEMA_VERSION
+            || !matches!(self.provider_id.as_str(), PROVIDER_ID | BACKUP_PROVIDER_ID)
+        {
             return Err(VideoError::InvalidConfig(
                 "unsupported schema or provider id".into(),
             ));
         }
-        if !(1..=300).contains(&self.timeout_seconds) {
-            return Err(VideoError::InvalidConfig(
-                "timeoutSeconds must be 1..300".into(),
-            ));
+        let primary = checked_endpoint(&self.base_url, self.timeout_seconds)?;
+        if let Some(backup) = &self.backup {
+            checked_endpoint(&backup.base_url, backup.timeout_seconds)?;
         }
-        let url = Url::parse(&self.base_url)
-            .map_err(|_| VideoError::InvalidConfig("baseUrl is invalid".into()))?;
-        if url.scheme() != "http"
-            || !matches!(url.host_str(), Some("127.0.0.1" | "::1" | "[::1]"))
-            || url.port().is_none()
-            || url.username() != ""
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !matches!(url.path(), "" | "/")
-        {
-            return Err(VideoError::InvalidConfig("baseUrl must be numeric loopback HTTP with an explicit port and no path, credentials, query, or fragment".into()));
-        }
-        Ok(url)
+        Ok(primary)
     }
+
+    /// The per-leg config for `provider_id`: the primary endpoint for the
+    /// main provider, the backup endpoint for the backup leg. `None` when
+    /// the leg has no configured endpoint — such a leg cannot run and never
+    /// joins the failover chain (the per-leg mirror of the adapter gate).
+    pub fn for_provider(&self, provider_id: &str) -> Option<VideoProviderConfig> {
+        match provider_id {
+            PROVIDER_ID => Some(Self {
+                backup: None,
+                ..self.clone()
+            }),
+            BACKUP_PROVIDER_ID => self.backup.as_ref().map(|backup| VideoProviderConfig {
+                schema_version: self.schema_version,
+                enabled: self.enabled,
+                provider_id: BACKUP_PROVIDER_ID.into(),
+                base_url: backup.base_url.clone(),
+                timeout_seconds: backup.timeout_seconds,
+                backup: None,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Loopback-HTTP endpoint rules shared by the primary and backup legs.
+fn checked_endpoint(base_url: &str, timeout_seconds: u64) -> Result<Url, VideoError> {
+    if !(1..=300).contains(&timeout_seconds) {
+        return Err(VideoError::InvalidConfig(
+            "timeoutSeconds must be 1..300".into(),
+        ));
+    }
+    let url =
+        Url::parse(base_url).map_err(|_| VideoError::InvalidConfig("baseUrl is invalid".into()))?;
+    if url.scheme() != "http"
+        || !matches!(url.host_str(), Some("127.0.0.1" | "::1" | "[::1]"))
+        || url.port().is_none()
+        || url.username() != ""
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return Err(VideoError::InvalidConfig("baseUrl must be numeric loopback HTTP with an explicit port and no path, credentials, query, or fragment".into()));
+    }
+    Ok(url)
 }
 
 pub fn load_config(path: &Path) -> Result<VideoProviderConfig, VideoError> {
@@ -197,6 +253,21 @@ pub struct VideoJobPayload {
     pub request: VideoGenerationRequest,
 }
 
+impl VideoJobPayload {
+    /// The same request as a command for `manifest`'s provider, run by the
+    /// failover chain when an earlier leg is abandoned. The manifest drives
+    /// the provenance metadata (id, version, license) and promotion records
+    /// whichever provider actually generated the output.
+    pub fn as_fallback_for(&self, manifest: &ProviderManifest) -> VideoJobPayload {
+        VideoJobPayload {
+            provider_id: manifest.provider_id.clone(),
+            provider_version: manifest.version.clone(),
+            provider_license: manifest.license.clone(),
+            request: self.request.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SourceAsset {
     /// Decoded source image bytes. Currently only asserted by tests (the
@@ -239,6 +310,18 @@ pub enum VideoError {
     Server(u16),
     #[error("local video provider rejected request with status {0}")]
     Rejected(u16),
+    /// Every command in the failover chain failed. `failures` records each
+    /// provider with its reason in order — structured, so per-provider
+    /// failure metrics never parse prose. The display message derives from
+    /// the records via `render_trail` + `recovery_hint`, e.g. "local.comfyui
+    /// (429 rate limited) → local.comfyui.backup (local video provider
+    /// unavailable: ...) Recovery: ...".
+    #[error(
+        "video provider failover exhausted: {}{}",
+        render_trail(.failures),
+        recovery_hint(.failures)
+    )]
+    FailoverExhausted { failures: Vec<ProviderFailure> },
     #[error("malformed local video provider output: {0}")]
     Malformed(String),
     #[error("io error: {0}")]
@@ -251,7 +334,16 @@ pub enum VideoError {
 
 impl VideoError {
     pub fn retryable(&self) -> bool {
-        matches!(self, Self::Unavailable(_) | Self::Timeout | Self::Server(_))
+        matches!(
+            self,
+            Self::Unavailable(_)
+                | Self::Timeout
+                | Self::Server(_)
+                // The chain is only entered through transient failures
+                // (rate limit or availability), so a later manual retry may
+                // find the primary restored or the backup running.
+                | Self::FailoverExhausted { .. }
+        )
     }
 }
 
@@ -667,11 +759,255 @@ pub fn validate_source(
     Ok(Some(SourceAsset { bytes }))
 }
 
-pub fn execute_http(
+/// A provider joins the video chain only when it has BOTH an execution
+/// adapter here (the stock Wan wire protocol drives ComfyUI) AND a
+/// configured endpoint (`VideoProviderConfig::for_provider`). Running a
+/// provider through the wrong wire protocol under its own label would
+/// falsify provenance.
+fn has_adapter(provider_id: &str) -> bool {
+    matches!(provider_id, PROVIDER_ID | BACKUP_PROVIDER_ID)
+}
+
+/// Fallback leg label in the failover trail; offline providers say so.
+fn fallback_label(manifest: &ProviderManifest) -> String {
+    let suffix = match manifest.classification {
+        Classification::Local => "offline fallback",
+        Classification::Remote => "fallback",
+    };
+    format!("{} ({suffix})", manifest.provider_id)
+}
+
+/// Video failover trigger — the fresh decision the image contract reserved
+/// ("widening the trigger deserves a fresh decision, not a silent change").
+/// Rate limits AND availability failures fail over inside the same attempt:
+/// local video runners fail by availability, not quota, and a down primary
+/// is exactly what the offline backup absorbs. Everything else is terminal:
+/// request-shaped rejections would fail on every leg, and other 5xx belong
+/// to the job-level retry path, mirroring the image contract.
+fn failover_eligible(error: &VideoError) -> bool {
+    matches!(
+        error,
+        VideoError::Server(429) | VideoError::Unavailable(_) | VideoError::Timeout
+    )
+}
+
+fn failure_kind(error: &VideoError) -> ProviderFailureKind {
+    match error {
+        VideoError::Server(429) => ProviderFailureKind::RateLimited,
+        _ => ProviderFailureKind::Availability,
+    }
+}
+
+fn failure_detail(error: &VideoError) -> String {
+    match error {
+        VideoError::Server(429) => "429 rate limited".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// One provider attempt in a failover chain: `label` names the provider in
+/// the failover trail, `payload` is the command the provider executes and
+/// `config` is that leg's own endpoint config (per-leg plumbing).
+#[derive(Clone, Debug)]
+pub struct FailoverCommand {
+    pub label: String,
+    pub payload: VideoJobPayload,
+    pub config: VideoProviderConfig,
+}
+
+impl FailoverCommand {
+    /// Structured record of this leg failing, for the chain trail.
+    fn failure(&self, kind: ProviderFailureKind, detail: &str) -> ProviderFailure {
+        ProviderFailure {
+            provider_id: self.payload.provider_id.clone(),
+            label: self.label.clone(),
+            kind,
+            detail: detail.to_string(),
+        }
+    }
+}
+
+/// Success of a failover chain: the raw provider bytes plus the command that
+/// actually produced them — promotion must record THAT provider (provenance),
+/// not the chain's primary.
+#[derive(Clone, Debug)]
+pub struct FailoverOutcome {
+    pub payload: VideoJobPayload,
+    pub bytes: Vec<u8>,
+    /// Structured records of the legs abandoned before the successful one,
+    /// in order (empty = no failover). The display trail derives from these.
+    pub failures: Vec<ProviderFailure>,
+}
+
+impl FailoverOutcome {
+    /// Display trail of the abandoned providers (`None` = no failover).
+    /// Derived from `failures` — never a separately stored string.
+    pub fn failed_over_from(&self) -> Option<String> {
+        (!self.failures.is_empty()).then(|| render_trail(&self.failures))
+    }
+}
+
+/// Executes video-generation commands in order and fails over to the next
+/// command when the current one is rate limited (429) or unavailable
+/// (unreachable, timed out) — see `failover_eligible`. This mirrors the
+/// image `FailoverCommandExecutor`: manifest-driven N-provider chain,
+/// structured per-provider failure records, provenance from the leg that
+/// produced the bytes. Each command carries its OWN endpoint config.
+///
+/// Any other error is terminal for the chain and is returned unchanged when
+/// no failover happened, so single-command chains keep their exact error
+/// classification.
+pub struct FailoverCommandExecutor {
+    commands: Vec<FailoverCommand>,
+    engine_healer: Option<std::sync::Arc<crate::providers::EngineHealer>>,
+}
+
+impl FailoverCommandExecutor {
+    pub fn new(command: FailoverCommand) -> Self {
+        Self {
+            commands: vec![command],
+            engine_healer: None,
+        }
+    }
+
+    pub fn then(mut self, command: FailoverCommand) -> Self {
+        self.commands.push(command);
+        self
+    }
+
+    /// Self-healing hook (mirrors the image executor): an unreachable local
+    /// engine is restarted through the runtime manager and its leg retried
+    /// once before the chain abandons it.
+    pub fn with_engine_healer(
+        mut self,
+        heal: std::sync::Arc<crate::providers::EngineHealer>,
+    ) -> Self {
+        self.engine_healer = Some(heal);
+        self
+    }
+
+    /// The manifest-driven video-job chain: the job's own provider first
+    /// (its payload and endpoint config verbatim), then every `candidates`
+    /// entry with an execution adapter AND a configured endpoint, in the
+    /// registry's chain order and de-duplicated against the primary.
+    /// Candidates come from
+    /// `ProviderRegistry::failover_candidates(Capability::TextToVideo)`;
+    /// each fallback leg carries its manifest's provenance metadata.
+    pub fn for_payload(
+        payload: &VideoJobPayload,
+        candidates: &[ProviderManifest],
+        config: &VideoProviderConfig,
+    ) -> Self {
+        let primary_config = config
+            .for_provider(&payload.provider_id)
+            .unwrap_or_else(|| config.clone());
+        let mut chain = Self::new(FailoverCommand {
+            label: payload.provider_id.clone(),
+            payload: payload.clone(),
+            config: primary_config,
+        });
+        for manifest in candidates {
+            if manifest.provider_id == payload.provider_id || !has_adapter(&manifest.provider_id) {
+                continue;
+            }
+            // Per-leg config: a leg without a configured endpoint cannot
+            // run (the per-leg mirror of the adapter gate).
+            let Some(leg_config) = config.for_provider(&manifest.provider_id) else {
+                continue;
+            };
+            chain = chain.then(FailoverCommand {
+                label: fallback_label(manifest),
+                payload: payload.as_fallback_for(manifest),
+                config: leg_config,
+            });
+        }
+        chain
+    }
+
+    /// Runs the chain with [`execute_http_with_progress`] on each leg's own
+    /// config, streaming live ComfyUI queue progress into `sink` while each
+    /// leg generates (`None` streams nothing). Failover semantics are
+    /// unchanged; the sink receives the job-band generation percent that
+    /// the jobs runner drains into the Jobs panel.
+    pub fn execute_with_progress(
+        self,
+        job_id: &str,
+        source: Option<&SourceAsset>,
+        sink: Option<crate::comfy_progress::ProgressSink>,
+    ) -> Result<FailoverOutcome, VideoError> {
+        self.execute_with(move |payload, config| {
+            execute_http_with_progress(job_id, payload, source, config, sink.clone())
+        })
+    }
+
+    fn execute_with(
+        self,
+        run: impl Fn(&VideoJobPayload, &VideoProviderConfig) -> Result<Vec<u8>, VideoError>,
+    ) -> Result<FailoverOutcome, VideoError> {
+        let healer = self.engine_healer.clone();
+        let total = self.commands.len();
+        let mut commands = self.commands.into_iter();
+        let mut current = commands
+            .next()
+            .ok_or_else(|| VideoError::InvalidConfig("failover chain is empty".into()))?;
+        let mut failures: Vec<ProviderFailure> = Vec::new();
+        let mut healed_leg = false;
+        loop {
+            let last = failures.len() + 1 >= total;
+            let error = match run(&current.payload, &current.config) {
+                Ok(bytes) => {
+                    return Ok(FailoverOutcome {
+                        payload: current.payload,
+                        bytes,
+                        failures,
+                    });
+                }
+                Err(error) => error,
+            };
+            // Self-healing: an unreachable local engine is restarted through
+            // the runtime manager and its leg retried once before the chain
+            // abandons it. A refused or failed heal falls through.
+            if !healed_leg
+                && matches!(
+                    error,
+                    VideoError::Unavailable(_) | VideoError::Timeout | VideoError::Http(_)
+                )
+                && let (Some(runtime_id), Some(heal)) = (
+                    crate::providers::engine_runtime_id(&current.payload.provider_id),
+                    healer.as_ref(),
+                )
+            {
+                healed_leg = true;
+                if heal(&runtime_id) {
+                    continue;
+                }
+            }
+            if !last && failover_eligible(&error) {
+                failures.push(current.failure(failure_kind(&error), &failure_detail(&error)));
+                current = commands.next().expect("chain length pre-checked");
+                healed_leg = false;
+                continue;
+            }
+            if failures.is_empty() {
+                return Err(error);
+            }
+            failures.push(current.failure(ProviderFailureKind::Terminal, &error.to_string()));
+            return Err(VideoError::FailoverExhausted { failures });
+        }
+    }
+}
+
+/// Runs the stock Wan wire protocol against one provider endpoint. While
+/// the submitted prompt is generating, ComfyUI's WebSocket events are
+/// folded into `sink` (see [`crate::comfy_progress`]); a provider without
+/// WebSocket support loses only the streaming — the render flow is
+/// unchanged.
+pub fn execute_http_with_progress(
     job_id: &str,
     payload: &VideoJobPayload,
     source: Option<&SourceAsset>,
     config: &VideoProviderConfig,
+    progress: Option<crate::comfy_progress::ProgressSink>,
 ) -> Result<Vec<u8>, VideoError> {
     validate_payload(payload)?;
     let client_id = Uuid::parse_str(job_id)
@@ -687,6 +1023,13 @@ pub fn execute_http(
     }
     let request = &payload.request;
     let prompt = stock_graph(job_id, request);
+    // Graph node count — the denominator of the streamed queue percent
+    // (cached nodes count as done, the running node contributes its
+    // value/max fraction).
+    let total_nodes = prompt
+        .as_object()
+        .map(|nodes| nodes.len() as u32)
+        .unwrap_or(0);
     let http = client(config)?;
     let history = response_json(
         http.get(endpoint(config, "/history")?)
@@ -715,8 +1058,40 @@ pub fn execute_http(
             ExistingPrompt::Pending(prompt_id)
         }
     };
-    let descriptor = resolve_prompt(&http, config, prompt)?;
+    // Live queue progress: while this prompt generates, a background reader
+    // folds ComfyUI's WebSocket events into the sink so the Jobs panel shows
+    // a real percent instead of sitting at the request-started milestone.
+    let progress_stream = match (&prompt, &progress) {
+        (ExistingPrompt::Pending(prompt_id), Some(sink)) => {
+            ws_target(config).map(|(host, port)| {
+                crate::comfy_progress::spawn_stream(
+                    &host,
+                    port,
+                    job_id,
+                    prompt_id,
+                    total_nodes,
+                    sink.clone(),
+                )
+            })
+        }
+        _ => None,
+    };
+    let descriptor = resolve_prompt(&http, config, prompt);
+    // History confirms the prompt is done (or failed): stop the progress
+    // reader before downloading so the helper thread cannot outlive the
+    // attempt.
+    drop(progress_stream);
+    let descriptor = descriptor?;
     download_video(&http, config, &descriptor)
+}
+
+/// Host/port of the provider's WebSocket on the same endpoint as the HTTP
+/// API. `checked_endpoint` pins config endpoints to loopback HTTP with an
+/// explicit port, so the progress reader speaks plain `ws://` — there is no
+/// TLS case to handle.
+fn ws_target(config: &VideoProviderConfig) -> Option<(String, u16)> {
+    let url = config.validate().ok()?;
+    Some((url.host_str()?.to_owned(), url.port()?))
 }
 
 enum ExistingPrompt {
@@ -948,8 +1323,13 @@ fn safe_subfolder(value: &str) -> bool {
 }
 
 pub fn validate_payload(payload: &VideoJobPayload) -> Result<(), VideoError> {
-    if payload.provider_id != PROVIDER_ID
-        || payload.provider_version != PROVIDER_VERSION
+    // Mirrors the image chain: job payloads are stamped from the manifest at
+    // creation and fallback legs carry their manifest's metadata, so the
+    // persisted-metadata check validates the version GRAMMAR rather than
+    // pinning one version constant. Provider ids stay restricted to
+    // providers with an execution adapter.
+    if !has_adapter(&payload.provider_id)
+        || !valid_version(&payload.provider_version)
         || payload.request.seed.is_none()
     {
         return Err(VideoError::InvalidRequest(
@@ -1166,9 +1546,14 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::{LicenseStatus, ProviderRegistry};
-    use std::io::Cursor;
+    use crate::providers::{
+        Capability, ExecutionMode, HardwareRequirements, HealthCheckType, LicenseStatus,
+        Permission, ProviderNature, ProviderRegistry, ProviderType, ResourceClass,
+    };
+    use std::io::{Cursor, Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use tempfile::tempdir;
+    use tungstenite::Message;
 
     fn png_bytes() -> Vec<u8> {
         let mut bytes = Cursor::new(Vec::new());
@@ -1197,7 +1582,7 @@ mod tests {
     fn payload(request: VideoGenerationRequest) -> VideoJobPayload {
         VideoJobPayload {
             provider_id: PROVIDER_ID.into(),
-            provider_version: PROVIDER_VERSION.into(),
+            provider_version: "1.0.0".into(),
             provider_license: LicenseMetadata {
                 status: LicenseStatus::Unknown,
                 name: None,
@@ -1207,6 +1592,361 @@ mod tests {
             },
             request,
         }
+    }
+
+    // ---- video failover chain (mirrors the image executor) -----------------
+    // Contract: a rate limit (429) or availability failure (unreachable,
+    // timed out) on a chain leg runs the next manifest-declared provider in
+    // the SAME attempt and returns ITS payload so promotion records the
+    // provider that actually generated the output; any other error stops
+    // the chain with the provider error unchanged. Chain membership and
+    // order come from the provider manifest registry; each leg runs against
+    // its own endpoint config.
+
+    /// Fixture manifest for chain-building tests. Distinctive version and
+    /// license prove that fallback provenance comes from the manifest data,
+    /// not from module constants.
+    fn chain_manifest(id: &str, classification: Classification) -> ProviderManifest {
+        ProviderManifest {
+            schema_version: crate::providers::PROVIDER_MANIFEST_SCHEMA_VERSION,
+            provider_id: id.into(),
+            display_name: id.into(),
+            version: "2.0.0".into(),
+            provider_type: ProviderType::VideoGeneration,
+            execution_mode: match classification {
+                Classification::Local => ExecutionMode::LocalHttp,
+                Classification::Remote => ExecutionMode::RemoteApi,
+            },
+            nature: ProviderNature::Real,
+            classification,
+            enabled: true,
+            capabilities: vec![Capability::TextToVideo],
+            health_check: HealthCheckType::Manual,
+            requirements: HardwareRequirements {
+                min_ram_mib: None,
+                recommended_ram_mib: None,
+                min_vram_mib: None,
+                recommended_vram_mib: None,
+                gpu_required: false,
+                supported_gpu_vendors: Vec::new(),
+                cpu_fallback: false,
+                min_disk_mib: None,
+                exclusive: false,
+                resource_class: ResourceClass::Minimal,
+            },
+            license: LicenseMetadata {
+                status: LicenseStatus::Unknown,
+                name: Some(format!("{id}-license")),
+                model_license: None,
+                commercial_use_allowed: None,
+                source_reference: None,
+            },
+            permissions: vec![Permission::Network],
+        }
+    }
+
+    /// Primary endpoint plus a configured backup leg on its own port.
+    fn chain_config() -> VideoProviderConfig {
+        VideoProviderConfig {
+            backup: Some(VideoProviderEndpoint {
+                base_url: "http://127.0.0.1:8189".into(),
+                timeout_seconds: 60,
+            }),
+            ..VideoProviderConfig::default()
+        }
+    }
+
+    fn chain_candidates() -> Vec<ProviderManifest> {
+        vec![
+            chain_manifest(PROVIDER_ID, Classification::Local),
+            chain_manifest(BACKUP_PROVIDER_ID, Classification::Local),
+            chain_manifest("cloud.other", Classification::Remote),
+        ]
+    }
+
+    #[test]
+    fn failover_chain_is_manifest_driven_with_per_leg_endpoint_configs() {
+        // The backup leg needs three things: a manifest, an execution
+        // adapter, and a configured endpoint. Per-leg config plumbing: every
+        // leg runs against its OWN endpoint — the image chain's
+        // shared-config gap is closed here from the start.
+        let chain = FailoverCommandExecutor::for_payload(
+            &payload(request(VideoMode::TextToVideo, None)),
+            &chain_candidates(),
+            &chain_config(),
+        );
+        assert_eq!(chain.commands.len(), 2);
+        assert_eq!(chain.commands[0].label, PROVIDER_ID);
+        assert_eq!(chain.commands[0].config.base_url, "http://127.0.0.1:8188");
+        assert_eq!(
+            chain.commands[1].label,
+            "local.comfyui.backup (offline fallback)"
+        );
+        // Fallback provenance metadata comes from the manifest data.
+        let fallback = &chain.commands[1].payload;
+        assert_eq!(fallback.provider_id, BACKUP_PROVIDER_ID);
+        assert_eq!(fallback.provider_version, "2.0.0");
+        assert_eq!(
+            fallback.provider_license.name.as_deref(),
+            Some("local.comfyui.backup-license")
+        );
+        // The backup leg runs against its own endpoint, not the primary's.
+        let leg = &chain.commands[1].config;
+        assert_eq!(leg.provider_id, BACKUP_PROVIDER_ID);
+        assert_eq!(leg.base_url, "http://127.0.0.1:8189");
+        assert_eq!(leg.timeout_seconds, 60);
+        // `cloud.other` has no execution adapter here — running it through
+        // the wrong wire protocol would falsify provenance.
+        // Without a configured backup endpoint the chain stays a single
+        // command even though the manifest exists.
+        let chain = FailoverCommandExecutor::for_payload(
+            &payload(request(VideoMode::TextToVideo, None)),
+            &chain_candidates(),
+            &VideoProviderConfig::default(),
+        );
+        assert_eq!(chain.commands.len(), 1);
+        assert_eq!(chain.commands[0].payload.provider_id, PROVIDER_ID);
+    }
+
+    #[test]
+    fn per_leg_endpoint_configs_resolve_and_validate() {
+        // Per-leg config resolution: each provider id maps to its own
+        // endpoint, unconfigured legs resolve to None (and never join the
+        // chain), and backup endpoints obey the same loopback rules as the
+        // primary.
+        let config = chain_config();
+        let primary = config.for_provider(PROVIDER_ID).unwrap();
+        assert_eq!(primary.base_url, "http://127.0.0.1:8188");
+        let backup = config.for_provider(BACKUP_PROVIDER_ID).unwrap();
+        assert_eq!(backup.provider_id, BACKUP_PROVIDER_ID);
+        assert_eq!(backup.base_url, "http://127.0.0.1:8189");
+        assert_eq!(backup.timeout_seconds, 60);
+        assert!(config.for_provider("cloud.other").is_none());
+        assert!(
+            VideoProviderConfig::default()
+                .for_provider(BACKUP_PROVIDER_ID)
+                .is_none()
+        );
+        let mut bad = chain_config();
+        bad.backup = Some(VideoProviderEndpoint {
+            base_url: "https://example.com".into(),
+            timeout_seconds: 60,
+        });
+        assert!(bad.validate().is_err());
+        let foreign = VideoProviderConfig {
+            provider_id: "cloud.other".into(),
+            ..VideoProviderConfig::default()
+        };
+        assert!(foreign.validate().is_err());
+    }
+
+    #[test]
+    fn self_healing_retries_the_local_leg_once_when_the_engine_recovers() {
+        // Mirror of the image guard: a downed local engine is restarted
+        // through the runtime manager and its leg retried once before the
+        // chain moves on to the backup.
+        let heal_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let outcomes = std::cell::RefCell::new(vec![
+            Err(VideoError::Unavailable("connection refused".into())),
+            Ok(b"video".to_vec()),
+        ]);
+        let recorder = heal_calls.clone();
+        let chain = FailoverCommandExecutor::for_payload(
+            &payload(request(VideoMode::TextToVideo, None)),
+            &chain_candidates(),
+            &chain_config(),
+        )
+        .with_engine_healer(std::sync::Arc::new(move |runtime_id: &str| {
+            recorder.lock().unwrap().push(runtime_id.to_string());
+            true
+        }));
+        let outcome = chain
+            .execute_with(|_leg, _config| outcomes.borrow_mut().remove(0))
+            .expect("the healed leg must succeed");
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+        // Exactly one heal, on the retried leg's mapped runtime id.
+        assert_eq!(
+            *heal_calls.lock().unwrap(),
+            vec![crate::providers::engine_runtime_id(&outcome.payload.provider_id).unwrap()]
+        );
+    }
+
+    #[test]
+    fn failover_trigger_covers_rate_limits_and_availability_but_not_rejections() {
+        // The fresh decision the image contract reserved: local video
+        // runners fail by availability, so the widened trigger is 429 +
+        // Unavailable + Timeout — a down primary is exactly what the offline
+        // backup absorbs. Request-shaped rejections and other 5xx stay
+        // terminal: they would fail on every leg / belong to the job-level
+        // retry path.
+        let run = |outcomes: std::cell::RefCell<Vec<Result<Vec<u8>, VideoError>>>,
+                   calls: &std::cell::RefCell<Vec<String>>| {
+            let chain = FailoverCommandExecutor::for_payload(
+                &payload(request(VideoMode::TextToVideo, None)),
+                &chain_candidates(),
+                &chain_config(),
+            );
+            chain.execute_with(|leg, _config| {
+                calls.borrow_mut().push(leg.provider_id.clone());
+                outcomes.borrow_mut().remove(0)
+            })
+        };
+        for error in [
+            VideoError::Server(429),
+            VideoError::Unavailable("connection refused".into()),
+            VideoError::Timeout,
+        ] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let outcomes = std::cell::RefCell::new(vec![Err(error), Ok(b"video".to_vec())]);
+            let outcome = run(outcomes, &calls).unwrap();
+            assert_eq!(
+                calls.into_inner(),
+                vec![PROVIDER_ID.to_string(), BACKUP_PROVIDER_ID.to_string()]
+            );
+            assert_eq!(outcome.payload.provider_id, BACKUP_PROVIDER_ID);
+        }
+        for error in [
+            VideoError::Rejected(403),
+            VideoError::Server(500),
+            VideoError::Malformed("bad output".into()),
+        ] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let outcomes = std::cell::RefCell::new(vec![Err(error), Ok(b"video".to_vec())]);
+            let returned = run(outcomes, &calls).unwrap_err();
+            assert_eq!(calls.into_inner(), vec![PROVIDER_ID.to_string()]);
+            assert!(!matches!(returned, VideoError::FailoverExhausted { .. }));
+        }
+    }
+
+    #[test]
+    fn failover_executor_runs_every_leg_with_its_own_endpoint_config() {
+        // Three legs with distinct endpoints: availability on the first,
+        // rate limit on the second, success on the third. Provenance records
+        // the leg that produced the bytes and every run call received ITS
+        // leg's endpoint config.
+        let calls = std::cell::RefCell::new(Vec::new());
+        let outcomes = std::cell::RefCell::new(vec![
+            Err(VideoError::Timeout),
+            Err(VideoError::Server(429)),
+            Ok(b"video".to_vec()),
+        ]);
+        let leg = |id: &str, port: u16| FailoverCommand {
+            label: id.into(),
+            payload: VideoJobPayload {
+                provider_id: id.into(),
+                ..payload(request(VideoMode::TextToVideo, None))
+            },
+            config: VideoProviderConfig {
+                base_url: format!("http://127.0.0.1:{port}"),
+                ..VideoProviderConfig::default()
+            },
+        };
+        let executor = FailoverCommandExecutor::new(leg("one", 8188))
+            .then(leg("two", 8189))
+            .then(leg("three", 8190));
+        let outcome = executor
+            .execute_with(|payload, config| {
+                calls
+                    .borrow_mut()
+                    .push(format!("{}@{}", payload.provider_id, config.base_url));
+                outcomes.borrow_mut().remove(0)
+            })
+            .unwrap();
+        assert_eq!(
+            calls.into_inner(),
+            vec![
+                "one@http://127.0.0.1:8188".to_string(),
+                "two@http://127.0.0.1:8189".to_string(),
+                "three@http://127.0.0.1:8190".to_string(),
+            ]
+        );
+        assert_eq!(outcome.bytes, b"video".to_vec());
+        assert_eq!(outcome.payload.provider_id, "three");
+        assert_eq!(
+            outcome.failed_over_from().as_deref(),
+            Some("one (local video provider timed out) → two (429 rate limited)")
+        );
+    }
+
+    #[test]
+    fn failover_executor_exhausts_the_chain_with_structured_records() {
+        // The trail is machine-readable on video too: one ProviderFailure
+        // record per abandoned provider (id, label, kind, detail), display
+        // derived from the records, and the exhausted chain stays retryable.
+        let outcomes = std::cell::RefCell::new(vec![
+            Err(VideoError::Server(429)),
+            Err(VideoError::Timeout),
+            Err(VideoError::Unavailable("service is disabled".into())),
+        ]);
+        let leg = |id: &str| FailoverCommand {
+            label: id.into(),
+            payload: VideoJobPayload {
+                provider_id: id.into(),
+                ..payload(request(VideoMode::TextToVideo, None))
+            },
+            config: VideoProviderConfig::default(),
+        };
+        let error = FailoverCommandExecutor::new(leg("one"))
+            .then(leg("two"))
+            .then(leg("three"))
+            .execute_with(|_payload, _config| outcomes.borrow_mut().remove(0))
+            .unwrap_err();
+        let VideoError::FailoverExhausted { failures } = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(
+            failures,
+            &vec![
+                ProviderFailure {
+                    provider_id: "one".into(),
+                    label: "one".into(),
+                    kind: ProviderFailureKind::RateLimited,
+                    detail: "429 rate limited".into(),
+                },
+                ProviderFailure {
+                    provider_id: "two".into(),
+                    label: "two".into(),
+                    kind: ProviderFailureKind::Availability,
+                    detail: "local video provider timed out".into(),
+                },
+                ProviderFailure {
+                    provider_id: "three".into(),
+                    label: "three".into(),
+                    kind: ProviderFailureKind::Terminal,
+                    detail: "local video provider unavailable: service is disabled".into(),
+                },
+            ]
+        );
+        // Display is derived from the records — the pinned trail format plus
+        // the derived recovery guidance (rate limit + unreachable offline
+        // engine + disabled provider, in record order).
+        assert_eq!(
+            error.to_string(),
+            "video provider failover exhausted: one (429 rate limited) → two (local video provider timed out) → three (local video provider unavailable: service is disabled) Recovery: a provider is rate limited — wait a few minutes for its quota to reset, then retry; the offline engine is not reachable — start it from the Providers page; a provider is disabled — enable it in AI Settings → Providers."
+        );
+        assert!(error.retryable(), "{error}");
+    }
+
+    #[test]
+    fn video_payload_validation_follows_the_manifest_version_grammar() {
+        // Mirrors the image chain: versions move with manifests, so the
+        // persisted-metadata check validates the version shape instead of
+        // pinning one constant. Provider ids stay restricted to providers
+        // with an execution adapter.
+        let mut accepted = payload(request(VideoMode::TextToVideo, None));
+        accepted.provider_version = "2.3.4".into();
+        assert!(validate_payload(&accepted).is_ok());
+        let mut backup = payload(request(VideoMode::TextToVideo, None));
+        backup.provider_id = BACKUP_PROVIDER_ID.into();
+        assert!(validate_payload(&backup).is_ok());
+        for version in ["banana", "1.0", "1.0.0.0", ""] {
+            let mut rejected = payload(request(VideoMode::TextToVideo, None));
+            rejected.provider_version = version.into();
+            assert!(validate_payload(&rejected).is_err(), "{version:?}");
+        }
+        let mut foreign = payload(request(VideoMode::TextToVideo, None));
+        foreign.provider_id = "cloud.other".into();
+        assert!(validate_payload(&foreign).is_err());
     }
     #[test]
     fn endpoint_and_request_are_strict() {
@@ -1407,11 +2147,12 @@ mod tests {
             timeout_seconds: 5,
             ..VideoProviderConfig::default()
         };
-        let result = execute_http(
+        let result = execute_http_with_progress(
             &job_id,
             &payload(request(VideoMode::TextToVideo, None)),
             None,
             &config,
+            None,
         )
         .unwrap();
         assert_eq!(result, video);
@@ -1465,14 +2206,325 @@ mod tests {
             timeout_seconds: 5,
             ..VideoProviderConfig::default()
         };
-        let result = execute_http(
+        let result = execute_http_with_progress(
             &job_id,
             &payload(request(VideoMode::TextToVideo, None)),
             None,
             &config,
+            None,
         )
         .unwrap();
         assert_eq!(result, video);
+        server.join();
+    }
+
+    // ---- live ComfyUI queue progress --------------------------------------
+    // Contract: while a submitted prompt generates, its queue progress
+    // streams into the progress sink (ComfyUI exposes no percent over REST —
+    // the WebSocket is the only source), the render flow is untouched, and a
+    // provider whose /ws is missing or broken degrades to milestone-only
+    // progress without failing the job.
+
+    struct CapturedRequest {
+        request_line: String,
+        body: Vec<u8>,
+    }
+
+    impl CapturedRequest {
+        fn request_line(&self) -> &str {
+            &self.request_line
+        }
+
+        fn body(&self) -> &[u8] {
+            &self.body
+        }
+    }
+
+    /// One scripted ComfyUI HTTP exchange: matched on the exact request
+    /// line, consumed once, answering with the raw body.
+    type ScriptEntry = Option<(
+        &'static str,
+        Box<dyn FnOnce(&CapturedRequest) -> Vec<u8> + Send>,
+    )>;
+
+    fn read_http_request(stream: &mut TcpStream) -> CapturedRequest {
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let count = stream.read(&mut buffer).expect("mock request read failed");
+            assert!(count > 0, "connection closed before a full request arrived");
+            request.extend_from_slice(&buffer[..count]);
+            if let Some(header_end) = request.windows(4).position(|value| value == b"\r\n\r\n") {
+                let content_length = String::from_utf8_lossy(&request[..header_end])
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>())
+                            .and_then(Result::ok)
+                    })
+                    .unwrap_or(0);
+                if request.len() >= header_end + 4 + content_length {
+                    let request_line = String::from_utf8_lossy(&request)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    return CapturedRequest {
+                        request_line,
+                        body: request[header_end + 4..].to_vec(),
+                    };
+                }
+            }
+        }
+    }
+
+    fn is_ws_upgrade(stream: &TcpStream) -> bool {
+        let mut probe = [0_u8; 16];
+        for _ in 0..50 {
+            match stream.peek(&mut probe) {
+                Ok(0) => return false,
+                Ok(count) if count >= 7 => return probe[..count].starts_with(b"GET /ws"),
+                Ok(_) => thread::sleep(Duration::from_millis(2)),
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// Dual-protocol ComfyUI mock on ONE port: the WebSocket upgrade (which
+    /// lands on the same base URL as the HTTP API) and the scripted HTTP
+    /// exchanges interleave in any order — peek-routing sends `/ws` to a
+    /// real tungstenite server that pushes `frames` and then holds the
+    /// connection, everything else is served from `entries`. Entries match
+    /// on the exact request line and are consumed once, so a script
+    /// mismatch surfaces as "mock endpoint never received ...".
+    fn serve_comfyui_with_stream(
+        entries: Vec<ScriptEntry>,
+        frames: Vec<String>,
+        gate: Option<std::sync::mpsc::Sender<()>>,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            let total = entries.len() + 1;
+            let entries = std::sync::Arc::new(std::sync::Mutex::new(entries));
+            let mut frames = Some(frames);
+            let mut gate = Some(gate);
+            // Every connection is served on its OWN thread. The gated history
+            // handler blocks until the WebSocket frames are sent, so serving
+            // connections sequentially deadlocked whenever the history
+            // request was accepted before the WS upgrade — the accept order
+            // is scheduler-dependent and the frames then never arrived (the
+            // flake). Per-connection threads make the interleave irrelevant.
+            let mut workers = Vec::new();
+            for _ in 0..total {
+                let (mut stream, _) = listener.accept().expect("mock endpoint accept failed");
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                if is_ws_upgrade(&stream) {
+                    let mut socket = tungstenite::accept(stream).unwrap();
+                    let frames = frames.take().expect("second websocket upgrade");
+                    let gate = gate.take().expect("second websocket upgrade");
+                    workers.push(thread::spawn(move || {
+                        for frame in frames {
+                            socket.send(Message::text(frame)).unwrap();
+                        }
+                        if let Some(gate) = gate {
+                            gate.send(()).unwrap();
+                        }
+                        while socket.read().is_ok() {}
+                    }));
+                    continue;
+                }
+                let entries = entries.clone();
+                workers.push(thread::spawn(move || {
+                    let captured = read_http_request(&mut stream);
+                    let (_, call) = entries
+                        .lock()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|slot| {
+                            slot.as_ref()
+                                .is_some_and(|(needle, _)| *needle == captured.request_line())
+                        })
+                        .and_then(Option::take)
+                        .unwrap_or_else(|| {
+                            panic!("unexpected request: {}", captured.request_line())
+                        });
+                    let response = test_support::ok_response(&call(&captured));
+                    stream.write_all(&response).unwrap();
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            if let Some((needle, _)) = entries.lock().unwrap().iter().flatten().next() {
+                panic!("script entry never served: {needle}");
+            }
+        });
+        (base_url, handle)
+    }
+
+    /// History's completed-entry shape for `prompt_id` (mirrors the HTTP-only
+    /// fixtures above).
+    fn completed_history(prompt_id: &str) -> String {
+        format!(
+            r#"{{"{prompt_id}":{{"status":{{"completed":true,"status_str":"success"}},"outputs":{{"11":{{"images":[{{"filename":"clip.mp4","subfolder":"nexora/jobs","type":"output"}}]}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn comfyui_queue_progress_streams_while_history_completes() {
+        // End-to-end wiring: the submitted prompt's ComfyUI WebSocket events
+        // land in the sink DURING the render (the first history lookup is
+        // gated until the frames arrive), and the normal download flow is
+        // untouched.
+        const PROMPT_ID: &str = "018f47d2-9b8c-7a11-8000-fedcba987654";
+        let video = crate::video_validation::structural_fixture();
+        let expected_video = video.clone();
+        let job_id = Uuid::now_v7().to_string();
+        let expected_job_id = job_id.clone();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let history_gate = gate_rx;
+        let prompt_body_id = expected_job_id.clone();
+        let entries: Vec<ScriptEntry> = vec![
+            Some((
+                "GET /system_stats HTTP/1.1",
+                Box::new(|_| br#"{"system":{},"devices":[]}"#.to_vec()),
+            )),
+            Some((
+                "GET /object_info HTTP/1.1",
+                Box::new(|_| serde_json::to_vec(&object_info_fixture()).unwrap()),
+            )),
+            Some(("GET /history HTTP/1.1", Box::new(|_| b"{}".to_vec()))),
+            Some((
+                "POST /prompt HTTP/1.1",
+                Box::new(move |request: &CapturedRequest| {
+                    let value: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
+                    assert_eq!(value["client_id"], prompt_body_id);
+                    assert_eq!(value["prompt"], expected_graph(&prompt_body_id));
+                    format!(r#"{{"prompt_id":"{PROMPT_ID}"}}"#).into_bytes()
+                }),
+            )),
+            Some((
+                // Gated: the history lookup that completes the render waits
+                // until the WebSocket frames have been delivered, so the
+                // streamed percent is provably live before the guard drops.
+                "GET /history/018f47d2-9b8c-7a11-8000-fedcba987654 HTTP/1.1",
+                Box::new(move |_: &CapturedRequest| {
+                    // Hang failsafe only — the claim under test is the
+                    // ORDERING (history completion waits for the WebSocket
+                    // frames), which the gate itself proves. The bound just
+                    // stops a broken run from hanging the suite, so it must
+                    // tolerate OS scheduling stalls under parallel load
+                    // (observed: a 5s bound expired while the frames were
+                    // still in flight and failed the test spuriously).
+                    history_gate
+                        .recv_timeout(Duration::from_secs(30))
+                        .expect("queue progress frames never arrived");
+                    completed_history(PROMPT_ID).into_bytes()
+                }),
+            )),
+            Some((
+                "GET /view?filename=clip.mp4&subfolder=nexora%2Fjobs&type=output HTTP/1.1",
+                Box::new(move |_: &CapturedRequest| expected_video.clone()),
+            )),
+        ];
+        // Same wire messages the ComfyUI docs define: `executing` marks the
+        // running node, `progress` carries its value/max fraction.
+        let frames = vec![
+            serde_json::json!({"type":"executing","data":{"prompt_id":PROMPT_ID,"node":"8"}})
+                .to_string(),
+            serde_json::json!({"type":"progress","data":{"prompt_id":PROMPT_ID,"node":"8","value":2,"max":4}})
+                .to_string(),
+        ];
+        let (base_url, server) = serve_comfyui_with_stream(entries, frames, Some(gate_tx));
+        // The gated history request deliberately outlives the WebSocket
+        // frames, so the per-request timeout must not race their delivery:
+        // under parallel test load the frames can arrive seconds late, and a
+        // 5s client timeout then failed the test with VideoError::Timeout
+        // (the observed flake). No claim here is about the timeout value —
+        // the timeout behaviour has its own tests — so give the scenario
+        // generous headroom and let the gate (30s) bound the run.
+        let config = VideoProviderConfig {
+            enabled: true,
+            base_url,
+            timeout_seconds: 60,
+            ..VideoProviderConfig::default()
+        };
+        let sink = crate::comfy_progress::ProgressSink::new();
+        let result = execute_http_with_progress(
+            &job_id,
+            &payload(request(VideoMode::TextToVideo, None)),
+            None,
+            &config,
+            Some(sink.clone()),
+        )
+        .unwrap();
+        assert_eq!(result, video);
+        // 0 finished + (2/4) of node 8 out of 11 nodes = 5% generation,
+        // mapped into the job band as 5 + 5*50/100 = 7.
+        assert_eq!(sink.get(), 7);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn comfyui_without_progress_socket_keeps_milestone_progress_only() {
+        // Degradation contract: a provider whose /ws answers with anything
+        // but a WebSocket handshake must not disturb the render — the job
+        // completes with its bytes and the sink never moves. (The mock's
+        // request-line matching is order-independent because the upgrade
+        // request races the script.)
+        const PROMPT_ID: &str = "6c6f528f-da84-4a47-a7d3-5c575b9dbc0a";
+        let video = crate::video_validation::structural_fixture();
+        let expected_video = video.clone();
+        let job_id = Uuid::now_v7().to_string();
+        let expected_job_id = job_id.clone();
+        let server = test_support::MockHttpServer::serve_with(7, move |_, request| {
+            let response = match request.request_line() {
+                "GET /system_stats HTTP/1.1" => br#"{"system":{},"devices":[]}"#.to_vec(),
+                "GET /object_info HTTP/1.1" => serde_json::to_vec(&object_info_fixture()).unwrap(),
+                "GET /history HTTP/1.1" => b"{}".to_vec(),
+                "POST /prompt HTTP/1.1" => {
+                    let value: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
+                    assert_eq!(value["client_id"], expected_job_id);
+                    format!(r#"{{"prompt_id":"{PROMPT_ID}"}}"#).into_bytes()
+                }
+                line if line.starts_with("GET /ws") => {
+                    // No WebSocket here: an HTTP error, like any provider
+                    // without queue-event support.
+                    return test_support::response("HTTP/1.1 400 Bad Request", &[], b"");
+                }
+                line if line.starts_with("GET /history/") => {
+                    completed_history(PROMPT_ID).into_bytes()
+                }
+                "GET /view?filename=clip.mp4&subfolder=nexora%2Fjobs&type=output HTTP/1.1" => {
+                    expected_video.clone()
+                }
+                line => panic!("unexpected request: {line}"),
+            };
+            test_support::ok_response(&response)
+        });
+        let config = VideoProviderConfig {
+            enabled: true,
+            base_url: server.base_url().to_string(),
+            timeout_seconds: 5,
+            ..VideoProviderConfig::default()
+        };
+        let sink = crate::comfy_progress::ProgressSink::new();
+        let result = execute_http_with_progress(
+            &job_id,
+            &payload(request(VideoMode::TextToVideo, None)),
+            None,
+            &config,
+            Some(sink.clone()),
+        )
+        .unwrap();
+        assert_eq!(result, video);
+        assert_eq!(sink.get(), 0, "no queue events — no streamed progress");
         server.join();
     }
 

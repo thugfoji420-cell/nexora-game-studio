@@ -1,4 +1,5 @@
 import { useEffect, useState, useCallback, useRef } from "react";
+import { ASSET_TABS, assetTabCounts, assetsForTab, type AssetTab } from "../services/assets";
 import { importAsset, listAssets, searchAssets, deleteAsset, deleteAssets, pickAssetFile, isDuplicateError, formatFileSize, formatTimestamp } from "../services/assets";
 import { classifyAssetPreview, getImagePreviewSource } from "../services/assetPreview";
 import { formatModel3dAssetFormat, formatModel3dBounds, formatModel3dCount, getSupportedModel3dMetadata } from "../services/assetModel3d";
@@ -10,6 +11,16 @@ export function AssetsPage() {
   const [assets, setAssets] = useState<AssetInfo[]>([]);
   const [filteredAssets, setFilteredAssets] = useState<AssetInfo[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
+  /** Library tab: images, videos and 3D assets are shown separately. */
+  const [activeTab, setActiveTab] = useState<AssetTab>("all");
+  const visibleAssets = assetsForTab(filteredAssets, activeTab);
+  const tabCounts = assetTabCounts(filteredAssets);
+  const activeTabLabel = ASSET_TABS.find((tab) => tab.id === activeTab)?.label ?? "assets";
+  const emptyStateText = searchQuery
+    ? "No assets match your search."
+    : activeTab === "all"
+      ? "No assets imported yet."
+      : `No ${activeTabLabel} in the library yet.`;
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -237,6 +248,22 @@ export function AssetsPage() {
         </div>
       </header>
 
+      <div className="tabs assets-tabs" role="tablist" aria-label="Asset types">
+        {ASSET_TABS.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
+            className={`tab assets-tab${activeTab === tab.id ? " tab--active" : ""}`}
+            onClick={() => setActiveTab(tab.id)}
+          >
+            {tab.label}
+            <span className="assets-tab__count">{tabCounts[tab.id]}</span>
+          </button>
+        ))}
+      </div>
+
       {error && <div className="error-banner" role="alert">{error}</div>}
       {notice && <div className="notice-banner" role="status">{notice}</div>}
 
@@ -246,7 +273,7 @@ export function AssetsPage() {
           <button className="btn btn--danger" type="button" disabled={bulkDeleting} onClick={() => void handleBulkDelete()}>
             {bulkDeleting ? "Deleting..." : `Delete ${checkedIds.size} selected`}
           </button>
-          <button className="btn btn--secondary" type="button" disabled={bulkDeleting} onClick={() => setCheckedIds(new Set(filteredAssets.map((a) => a.assetId)))}>
+          <button className="btn btn--secondary" type="button" disabled={bulkDeleting} onClick={() => setCheckedIds(new Set(visibleAssets.map((a) => a.assetId)))}>
             Select all shown
           </button>
           <button className="btn btn--secondary" type="button" disabled={bulkDeleting} onClick={() => setCheckedIds(new Set())}>
@@ -259,15 +286,15 @@ export function AssetsPage() {
         <aside className="assets-list" aria-label="Asset list">
           {loading ? (
             <div className="loading-placeholder">Loading assets...</div>
-          ) : filteredAssets.length === 0 ? (
+          ) : visibleAssets.length === 0 ? (
             <div className="empty-state empty-state--inline">
               <div className="empty-state__glyph">IMG</div>
-              <p>{searchQuery ? "No assets match your search." : "No assets imported yet."}</p>
+              <p>{emptyStateText}</p>
               {searchQuery && <button className="btn btn--secondary" onClick={() => setSearchQuery("")}>Clear search</button>}
             </div>
           ) : (
             <ul className="asset-list" role="listbox">
-              {filteredAssets.map((asset) => (
+              {visibleAssets.map((asset) => (
                 <li
                   key={asset.assetId}
                   className={`asset-list-item ${selectedAssetId === asset.assetId ? "asset-list-item--selected" : ""}`}

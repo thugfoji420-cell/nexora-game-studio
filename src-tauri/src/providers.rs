@@ -343,13 +343,17 @@ impl ProviderRegistry {
         let mut registry = Self::phase6(image_enabled)?;
         registry
             .register_core_local_http(local_comfyui(video_enabled), HealthState::Unavailable)?;
+        registry.register_core_local_http(local_comfyui_backup(), HealthState::Unavailable)?;
         Ok(registry)
-    }    pub fn phase8(image_enabled: bool, video_enabled: bool) -> Result<Self, ProviderError> {
+    }
+    pub fn phase8(image_enabled: bool, video_enabled: bool) -> Result<Self, ProviderError> {
         let mut registry = Self::phase7(image_enabled, video_enabled)?;
-        registry
-            .register_core_local_http(local_hunyuan(true), HealthState::Healthy)?;
+        registry.register_core_local_http(local_hunyuan(true), HealthState::Healthy)?;
         registry.register_core_local_cli(local_blender(), HealthState::Healthy)?;
         registry.register_remote_api(cloud_gemini_image(), HealthState::Unknown)?;
+        registry.register_remote_api(cloud_gemini_chat(), HealthState::Unknown)?;
+        registry.register_remote_api(cloud_openai_chat(), HealthState::Unknown)?;
+        registry.register_remote_api(cloud_anthropic_chat(), HealthState::Unknown)?;
         Ok(registry)
     }
 
@@ -386,7 +390,7 @@ impl ProviderRegistry {
     ) -> Result<(), ProviderError> {
         if !matches!(
             manifest.provider_id.as_str(),
-            "local.a1111" | "local.comfyui" | "local.hunyuan"
+            "local.a1111" | "local.comfyui" | "local.comfyui.backup" | "local.hunyuan"
         ) || manifest.execution_mode != ExecutionMode::LocalHttp
             || manifest.nature != ProviderNature::Real
         {
@@ -460,6 +464,39 @@ impl ProviderRegistry {
         provider.health.checked_at = Utc::now();
         provider.health.detail = detail;
         Ok(provider.health.clone())
+    }
+
+    /// Chat (LLM) health/enabled state for any cloud chat provider
+    /// (`cloud.gemini.chat`, `cloud.openai.chat`, `cloud.anthropic.chat`);
+    /// mirrors the Nano Banana setter so `refresh_provider_health` keeps one
+    /// code path per remote provider.
+    pub fn set_cloud_chat_state(
+        &mut self,
+        provider_id: &str,
+        enabled: bool,
+        state: HealthState,
+        detail: Option<String>,
+    ) -> Result<ProviderHealth, ProviderError> {
+        let provider = self
+            .providers
+            .get_mut(provider_id)
+            .ok_or_else(|| ProviderError::UnknownProvider(provider_id.into()))?;
+        provider.manifest.enabled = enabled;
+        provider.health.state = state;
+        provider.health.checked_at = Utc::now();
+        provider.health.detail = detail;
+        Ok(provider.health.clone())
+    }
+
+    /// Gemini chat (LLM) health/enabled state; thin alias for the shared
+    /// chat-provider setter.
+    pub fn set_cloud_gemini_chat_state(
+        &mut self,
+        enabled: bool,
+        state: HealthState,
+        detail: Option<String>,
+    ) -> Result<ProviderHealth, ProviderError> {
+        self.set_cloud_chat_state(crate::llm::GEMINI_CHAT_PROVIDER_ID, enabled, state, detail)
     }
 
     pub fn set_local_a1111_state(
@@ -600,6 +637,70 @@ impl ProviderRegistry {
             .collect()
     }
 
+    /// Health/enabled state for the backup ComfyUI video leg (`local.comfyui.backup`):
+    /// mirrors the primary setter so chain eligibility tracks configuration.
+    pub fn set_local_comfyui_backup_state(
+        &mut self,
+        enabled: bool,
+        reachable: bool,
+        compatible: bool,
+        detail: Option<String>,
+    ) -> Result<ProviderHealth, ProviderError> {
+        let provider = self
+            .providers
+            .get_mut("local.comfyui.backup")
+            .ok_or_else(|| ProviderError::UnknownProvider("local.comfyui.backup".into()))?;
+        provider.manifest.enabled = enabled;
+        provider.health.state = if !enabled || !reachable {
+            HealthState::Unavailable
+        } else if !compatible {
+            HealthState::Misconfigured
+        } else {
+            HealthState::Healthy
+        };
+        provider.health.checked_at = Utc::now();
+        provider.health.detail = detail;
+        Ok(provider.health.clone())
+    }
+
+    /// Failover candidates for `capability`, already in chain order: every
+    /// enabled, real provider that can serve the capability (local or
+    /// remote API), offline providers first, then by provider id.
+    ///
+    /// Offline-first is deliberate: a 429 is a quota phenomenon, so after a
+    /// rate limit prefer providers that cannot run out of quota before
+    /// other remote pools. The ordering is deterministic so the failover
+    /// trail is reproducible. The job's own provider is not special here —
+    /// the chain builder hoists the primary to the front and de-duplicates.
+    ///
+    /// Eligibility is manifest-driven and deliberately ignores health and
+    /// hardware fit: the in-attempt fallback must still be attempted when
+    /// health data is stale, and the primary provider was already validated
+    /// at job creation.
+    pub fn failover_candidates(&self, capability: Capability) -> Vec<ProviderManifest> {
+        let mut candidates: Vec<ProviderManifest> = self
+            .providers
+            .values()
+            .map(|provider| &provider.manifest)
+            .filter(|manifest| {
+                manifest.enabled
+                    && manifest.nature == ProviderNature::Real
+                    && manifest.capabilities.contains(&capability)
+                    && (manifest.classification == Classification::Local
+                        || (manifest.classification == Classification::Remote
+                            && manifest.execution_mode == ExecutionMode::RemoteApi))
+            })
+            .cloned()
+            .collect();
+        candidates.sort_by_key(|manifest| {
+            (
+                classification_rank(manifest.classification),
+                manifest.provider_id.clone(),
+            )
+        });
+        candidates
+    }
+
     pub fn refresh_health(
         &mut self,
         provider_id: Option<&str>,
@@ -691,9 +792,15 @@ impl ProviderRegistry {
             .get(provider_id)
             .ok_or_else(|| ProviderError::UnknownProvider(provider_id.to_string()))?;
         let view = provider_view(provider, snapshot);
+        // Diagnostics run on the bounded local mock providers and on the cloud
+        // chat providers, whose diagnostics perform the real per-model probe.
+        let is_local_mock = view.manifest.execution_mode == ExecutionMode::InternalMock
+            && view.manifest.classification == Classification::Local;
+        let is_chat = crate::llm::is_chat_provider(&view.manifest.provider_id)
+            && view.manifest.execution_mode == ExecutionMode::RemoteApi
+            && view.manifest.classification == Classification::Remote;
         if !view.manifest.enabled
-            || view.manifest.execution_mode != ExecutionMode::InternalMock
-            || view.manifest.classification != Classification::Local
+            || !(is_local_mock || is_chat)
             || !view.manifest.capabilities.contains(&capability)
             || !matches!(
                 view.health.state,
@@ -977,7 +1084,114 @@ fn valid_provider_id(value: &str) -> bool {
         })
 }
 
-fn valid_version(value: &str) -> bool {
+/// Why a chain leg was abandoned. `RateLimited` legs failed over after a
+/// 429; `Availability` legs failed over after an availability failure (the
+/// widened video trigger); `Terminal` legs ended the chain (only the final
+/// command can carry this).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderFailureKind {
+    RateLimited,
+    Availability,
+    Terminal,
+}
+
+/// Structured record of one provider's failure inside a failover chain —
+/// the machine-readable trail, shared by the image and video executors.
+/// This is the source of truth: the display string is derived from these
+/// records via `render_trail`, and per-provider failure metrics consume the
+/// records instead of parsing prose.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderFailure {
+    /// The provider that ran the leg (its manifest-declared id).
+    pub provider_id: String,
+    /// Display label of the leg, e.g. "local.a1111 (offline fallback)".
+    pub label: String,
+    pub kind: ProviderFailureKind,
+    /// Human-readable reason exactly as shown in the trail, e.g. "429 rate
+    /// limited" or the terminal error text.
+    pub detail: String,
+}
+
+/// Self-healing hook the failover chains call when a local engine is
+/// unreachable: bring it back (the caller owns the runtime manager) and
+/// report whether it is answering again. Receives the runtime-manager id
+/// from [`engine_runtime_id`].
+pub type EngineHealer = dyn Fn(&str) -> bool + Send + Sync;
+
+/// Map a local provider id to its runtime-manager id: "local.a1111" ->
+/// "automatic1111", "local.comfyui.backup" -> "comfyui". Remote providers
+/// have no engine to heal and yield None.
+pub fn engine_runtime_id(provider_id: &str) -> Option<String> {
+    let name = provider_id.strip_prefix("local.")?;
+    let base = name.split('.').next().unwrap_or(name);
+    Some(
+        match base {
+            "a1111" => "automatic1111",
+            other => other,
+        }
+        .to_string(),
+    )
+}
+
+/// The display trail derived from structured records: one `label (detail)`
+/// per failure, joined by `→`. Never store this string separately — it is a
+/// rendering of the records and must stay derivable from them.
+pub fn render_trail(failures: &[ProviderFailure]) -> String {
+    failures
+        .iter()
+        .map(|failure| format!("{} ({})", failure.label, failure.detail))
+        .collect::<Vec<_>>()
+        .join(" → ")
+}
+
+/// Actionable recovery guidance derived from the same structured records as
+/// the trail — the trail says WHAT failed, this says what to DO next. The
+/// caller appends it to the display message so every surface (chat, jobs,
+/// logs) shows the same next step: wait out a rate limit, start the offline
+/// engine when a local leg is down, or re-enable a disabled provider.
+/// Returned as a ready-to-append suffix (empty records → empty string).
+pub fn recovery_hint(failures: &[ProviderFailure]) -> String {
+    if failures.is_empty() {
+        return String::new();
+    }
+    let rate_limited = failures
+        .iter()
+        .any(|failure| failure.kind == ProviderFailureKind::RateLimited);
+    // A local/offline leg that ended in availability failure: its engine is
+    // not running (crashed, not installed, or port not listening).
+    let offline_down = failures.iter().any(|failure| {
+        matches!(
+            failure.kind,
+            ProviderFailureKind::Availability | ProviderFailureKind::Terminal
+        ) && (failure.provider_id.starts_with("local.")
+            || failure.label.contains("offline")
+            || failure.detail.contains("offline")
+            || failure.detail.contains("local "))
+    });
+    let disabled = failures
+        .iter()
+        .any(|failure| failure.detail.contains("disabled"));
+    let mut hints: Vec<&str> = Vec::new();
+    if rate_limited {
+        hints.push(
+            "a provider is rate limited — wait a few minutes for its quota to reset, then retry",
+        );
+    }
+    if offline_down {
+        hints.push("the offline engine is not reachable — start it from the Providers page");
+    }
+    if disabled {
+        hints.push("a provider is disabled — enable it in AI Settings → Providers");
+    }
+    if hints.is_empty() {
+        hints.push("check AI Settings → Providers, then retry");
+    }
+    format!(" Recovery: {}.", hints.join("; "))
+}
+
+pub(crate) fn valid_version(value: &str) -> bool {
     let parts: Vec<_> = value.split('.').collect();
     parts.len() == 3
         && parts
@@ -988,6 +1202,13 @@ fn valid_version(value: &str) -> bool {
 fn has_duplicates<T: Ord + Copy>(values: &[T]) -> bool {
     let set: BTreeSet<T> = values.iter().copied().collect();
     set.len() != values.len()
+}
+
+fn classification_rank(classification: Classification) -> u8 {
+    match classification {
+        Classification::Local => 0,
+        Classification::Remote => 1,
+    }
 }
 
 fn fit_rank(status: CompatibilityStatus) -> u8 {
@@ -1108,6 +1329,17 @@ fn local_comfyui(enabled: bool) -> ProviderManifest {
     }
 }
 
+/// The backup ComfyUI video leg: the same stock Wan wire protocol against
+/// its own endpoint (`local.comfyui.backup`). Registered disabled — chain
+/// eligibility follows the configured endpoint (see
+/// `set_local_comfyui_backup_state`), mirroring `local.comfyui`.
+fn local_comfyui_backup() -> ProviderManifest {
+    let mut manifest = local_comfyui(false);
+    manifest.provider_id = "local.comfyui.backup".into();
+    manifest.display_name = "Local ComfyUI Video (backup)".into();
+    manifest
+}
+
 fn local_hunyuan(enabled: bool) -> ProviderManifest {
     ProviderManifest {
         schema_version: PROVIDER_MANIFEST_SCHEMA_VERSION,
@@ -1181,6 +1413,72 @@ fn cloud_gemini_image() -> ProviderManifest {
             Permission::OutputStagingWrite,
             Permission::Network,
         ],
+    }
+}
+
+/// Gemini *chat* (LLM) provider. Mirrors the Nano Banana image entry:
+/// remote API, key-based, registered disabled and enabled at runtime from the
+/// Gemini LLM config. Health refresh probes the live model list so the curated
+/// chat models surface as health detail (see `llm::gemini_chat_model_report`).
+fn cloud_gemini_chat() -> ProviderManifest {
+    ProviderManifest {
+        schema_version: PROVIDER_MANIFEST_SCHEMA_VERSION,
+        provider_id: crate::llm::GEMINI_CHAT_PROVIDER_ID.into(),
+        display_name: "Gemini Chat (Cloud)".into(),
+        version: "1.0.0".into(),
+        provider_type: ProviderType::Utility,
+        execution_mode: ExecutionMode::RemoteApi,
+        nature: ProviderNature::Real,
+        classification: Classification::Remote,
+        enabled: false,
+        capabilities: vec![Capability::PromptGeneration],
+        health_check: HealthCheckType::Manual,
+        requirements: requirements(ResourceClass::Minimal),
+        license: unknown_license(),
+        permissions: vec![Permission::Network],
+    }
+}
+
+/// OpenAI *chat* (LLM) provider. Same treatment as the Gemini chat entry:
+/// remote API, key-based, registered disabled and enabled at runtime from the
+/// OpenAI LLM config. Health refresh probes the live model list so the curated
+/// chat models surface as health detail (see `llm::chat_model_report`).
+fn cloud_openai_chat() -> ProviderManifest {
+    ProviderManifest {
+        schema_version: PROVIDER_MANIFEST_SCHEMA_VERSION,
+        provider_id: crate::llm::OPENAI_CHAT_PROVIDER_ID.into(),
+        display_name: "OpenAI Chat (Cloud)".into(),
+        version: "1.0.0".into(),
+        provider_type: ProviderType::Utility,
+        execution_mode: ExecutionMode::RemoteApi,
+        nature: ProviderNature::Real,
+        classification: Classification::Remote,
+        enabled: false,
+        capabilities: vec![Capability::PromptGeneration],
+        health_check: HealthCheckType::Manual,
+        requirements: requirements(ResourceClass::Minimal),
+        license: unknown_license(),
+        permissions: vec![Permission::Network],
+    }
+}
+
+/// Anthropic *chat* (LLM) provider; identical shape to `cloud_openai_chat`.
+fn cloud_anthropic_chat() -> ProviderManifest {
+    ProviderManifest {
+        schema_version: PROVIDER_MANIFEST_SCHEMA_VERSION,
+        provider_id: crate::llm::ANTHROPIC_CHAT_PROVIDER_ID.into(),
+        display_name: "Anthropic Chat (Cloud)".into(),
+        version: "1.0.0".into(),
+        provider_type: ProviderType::Utility,
+        execution_mode: ExecutionMode::RemoteApi,
+        nature: ProviderNature::Real,
+        classification: Classification::Remote,
+        enabled: false,
+        capabilities: vec![Capability::PromptGeneration],
+        health_check: HealthCheckType::Manual,
+        requirements: requirements(ResourceClass::Minimal),
+        license: unknown_license(),
+        permissions: vec![Permission::Network],
     }
 }
 
@@ -1275,6 +1573,83 @@ pub(crate) mod tests {
         assert!(!valid_provider_id("UPPER.bad"));
         assert!(!valid_provider_id("onepart"));
         assert!(!valid_provider_id("bad..id"));
+    }
+
+    fn remote_image_manifest(id: &str, enabled: bool) -> ProviderManifest {
+        ProviderManifest {
+            schema_version: PROVIDER_MANIFEST_SCHEMA_VERSION,
+            provider_id: id.into(),
+            display_name: id.into(),
+            version: "1.0.0".into(),
+            provider_type: ProviderType::ImageGeneration,
+            execution_mode: ExecutionMode::RemoteApi,
+            nature: ProviderNature::Real,
+            classification: Classification::Remote,
+            enabled,
+            capabilities: vec![Capability::TextToImage],
+            health_check: HealthCheckType::Manual,
+            requirements: requirements(ResourceClass::Minimal),
+            license: unknown_license(),
+            permissions: vec![Permission::Network],
+        }
+    }
+
+    #[test]
+    fn failover_candidates_are_manifest_driven_offline_first_and_deterministic() {
+        // N-provider chains: the candidate list grows with the registry, not
+        // with code. Order is offline first (a 429 is a quota phenomenon),
+        // then remote providers by id — deterministic so trails reproduce.
+        let mut registry = ProviderRegistry::phase8(true, true).unwrap();
+        registry
+            .set_cloud_gemini_state(true, HealthState::Healthy, None)
+            .unwrap();
+        for (id, enabled) in [
+            ("cloud.omega", true),
+            ("cloud.alpha", true),
+            ("cloud.muted", false),
+        ] {
+            registry
+                .register_remote_api(remote_image_manifest(id, enabled), HealthState::Healthy)
+                .unwrap();
+        }
+        let ids: Vec<String> = registry
+            .failover_candidates(Capability::TextToImage)
+            .iter()
+            .map(|manifest| manifest.provider_id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "local.a1111".to_string(),
+                "cloud.alpha".to_string(),
+                "cloud.gemini".to_string(),
+                "cloud.omega".to_string(),
+            ]
+        );
+
+        // Capability filtering is manifest-driven too: the video provider
+        // chains only for video, mocks (nature=mock) never chain, and
+        // enabled=false removes a provider from the chain.
+        let video: Vec<String> = registry
+            .failover_candidates(Capability::TextToVideo)
+            .iter()
+            .map(|manifest| manifest.provider_id.clone())
+            .collect();
+        assert_eq!(video, vec!["local.comfyui".to_string()]);
+        assert!(
+            registry
+                .failover_candidates(Capability::PromptGeneration)
+                .is_empty()
+        );
+        registry
+            .set_local_a1111_state(false, HealthState::Unavailable, None)
+            .unwrap();
+        let without_local: Vec<String> = registry
+            .failover_candidates(Capability::TextToImage)
+            .iter()
+            .map(|manifest| manifest.provider_id.clone())
+            .collect();
+        assert!(!without_local.iter().any(|id| id == "local.a1111"));
     }
 
     #[test]
@@ -1552,10 +1927,60 @@ pub(crate) mod tests {
         // provider is configured".
         let registry = ProviderRegistry::phase8(true, true).unwrap();
         let selected = registry
-            .select(Capability::MeshProcessing, &snapshot(Some(16_000), Some(50_000), None))
+            .select(
+                Capability::MeshProcessing,
+                &snapshot(Some(16_000), Some(50_000), None),
+            )
             .expect("local.blender must be selectable for MeshProcessing");
         assert_eq!(selected.manifest.provider_id, "local.blender");
         assert_eq!(selected.fit.status, CompatibilityStatus::Compatible);
+    }
+
+    #[test]
+    fn phase8_registers_chat_providers_and_gates_their_diagnostics() {
+        let mut registry = ProviderRegistry::phase8(true, true).unwrap();
+        let hardware = snapshot(Some(64_000), Some(64_000), None);
+        for chat_id in [
+            crate::llm::GEMINI_CHAT_PROVIDER_ID,
+            crate::llm::OPENAI_CHAT_PROVIDER_ID,
+            crate::llm::ANTHROPIC_CHAT_PROVIDER_ID,
+        ] {
+            let view = registry
+                .list(Some(Capability::PromptGeneration), &hardware)
+                .into_iter()
+                .find(|view| view.manifest.provider_id == chat_id)
+                .unwrap_or_else(|| panic!("{chat_id} must be registered"));
+            assert_eq!(view.manifest.execution_mode, ExecutionMode::RemoteApi);
+            assert_eq!(view.manifest.classification, Classification::Remote);
+            assert_eq!(
+                view.manifest.capabilities,
+                vec![Capability::PromptGeneration]
+            );
+            // Disabled + unknown health: diagnostics are gated until configured.
+            assert!(matches!(
+                registry.validate_diagnostic_execution(
+                    chat_id,
+                    Capability::PromptGeneration,
+                    &hardware
+                ),
+                Err(ProviderError::NoSuitableProvider)
+            ));
+            registry
+                .set_cloud_chat_state(chat_id, true, HealthState::Healthy, None)
+                .unwrap();
+            let allowed = registry
+                .validate_diagnostic_execution(chat_id, Capability::PromptGeneration, &hardware)
+                .unwrap_or_else(|error| {
+                    panic!("enabled, healthy {chat_id} must accept diagnostics: {error}")
+                });
+            assert_eq!(allowed.manifest.provider_id, chat_id);
+            // The capability gate still applies: chat cannot run image diagnostics.
+            assert!(
+                registry
+                    .validate_diagnostic_execution(chat_id, Capability::TextToImage, &hardware)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

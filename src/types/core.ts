@@ -53,6 +53,19 @@ export interface UnityProjectValidation {
   errorMessage: string | null;
 }
 
+import type { AutopilotSettings } from "./autopilot";
+
+export type CommandExecutionMode = "off" | "ask" | "always";
+
+export interface CommandExecutionSettings {
+  /** "ask" (default) prompts per new command; "always" skips prompts;
+   *  "off" disables command execution entirely. */
+  mode: CommandExecutionMode;
+  /** Program names the user chose to "Always allow"
+   *  (Rust `command_exec::trust_key` granularity). */
+  trustedCommands: string[];
+}
+
 export interface AppSettings {
   schemaVersion: number;
   theme: ThemePreference;
@@ -64,13 +77,17 @@ export interface AppSettings {
   unityTargets: Record<string, UnityProjectTarget>;
   activeUnityTarget: string | null;
   skipRuntimeStartupOnLaunch: boolean;
+  commandExecution: CommandExecutionSettings;
+  /** Self-maintenance switches (Rust `AutopilotSettings`). */
+  autopilot: AutopilotSettings;
 }
 
 export type { AssetInfo, DuplicateAssetResult, AssetStatus, IntegrityResult, Model3dMetadata, PreviewInfo } from "./assets";
-export type { CreateDiagnosticJobInput, DiagnosticFailureMode, JobDetails, JobEvent, JobInfo, JobStatus, JobType } from "./jobs";
+export type { CreateDiagnosticJobInput, DeleteJobReport, DiagnosticFailureMode, JobDetails, JobEvent, JobInfo, JobStatus, JobType } from "./jobs";
 export type {
   CreateImageGenerationJobInput,
   CreateImageGenerationJobResult,
+  ImageCheckpointInfo,
   ImageGenerationRequest,
   ImageGenerationResult,
   ImageProviderConfig,
@@ -193,6 +210,9 @@ export interface ProjectManifest {
   createdAtMs: number;
   formatVersion: string;
   engineScope: EngineProjectScope | null;
+  /** Per-project self-edit opt-out: false = this repo never self-edits (no
+   *  automatic self-fix loop, no Fix card). Stored in the project manifest. */
+  autoSelfEdit: boolean;
 }
 
 export interface ProjectInfo {
@@ -210,6 +230,51 @@ export interface RecentProjectInfo {
 export interface CreateProjectResult {
   project: ProjectInfo;
   recent: RecentProjectInfo[];
+}
+
+// ---- project-open diagnosis & recovery (repair panel) ----
+
+/** User-approved repair applied just before an open attempt
+ *  (Rust `project::Recovery`). */
+export type ProjectRecoveryAction = "force_unlock" | "restore_manifest" | "reset_database";
+
+export interface ProjectLockDiagnosis {
+  pid: number | null;
+  host: string | null;
+  acquiredAtMs: number | null;
+  /** Lock content could not be parsed — holder cannot be verified. */
+  corrupt: boolean;
+  /** True when this lock would refuse an ordinary open (recoverable via
+   *  `force_unlock`). False for stale locks, which auto-recover. */
+  blocking: boolean;
+}
+
+/** Read-only diagnosis of why a project root cannot be opened. */
+export interface ProjectDiagnosis {
+  root: string;
+  rootExists: boolean;
+  manifestPresent: boolean;
+  manifestOk: boolean;
+  databasePresent: boolean;
+  databaseOk: boolean;
+  lock: ProjectLockDiagnosis | null;
+  /** Project id the database records — what a manifest restore would use, so
+   *  existing asset rows stay linked. */
+  recoverableProjectId: string | null;
+  /** Available repair actions, in UI-priority order. */
+  recoveries: ProjectRecoveryAction[];
+}
+
+/** One user-facing "how to fix & open this project" choice. */
+export interface ProjectRecoveryOption {
+  /** Primary action (stable key). */
+  action: ProjectRecoveryAction;
+  /** The full repair set sent to `open_project` (may add `force_unlock`). */
+  actions: ProjectRecoveryAction[];
+  label: string;
+  detail: string;
+  /** Destructive-ish repair (archives the old database aside). */
+  danger: boolean;
 }
 
 // ---- OpenRouter re-exports (AI Design page) — restored after merge ----

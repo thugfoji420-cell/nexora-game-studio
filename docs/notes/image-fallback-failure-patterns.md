@@ -68,7 +68,7 @@ payload, so the next attempt reproduced the *identical* framing forever.
 | Error | Retry? | Payload on requeue |
 |---|---|---|
 | `Server(429)` | yes, after `2s × attempt_count` backoff (sleeps outside the DB lock) | unchanged |
-| `CroppedComposition` | yes | **re-seeded + CFG escalated** (+2.5 per retry, capped at 13) |
+| `CroppedComposition` | yes | **re-seeded + CFG escalated** (+2.5 per retry, capped at 10) |
 | other `retryable()` (Timeout, other Server, Unavailable) | yes, instantly | unchanged |
 | non-retryable (Rejected, Malformed, CloudRejected, …) | no — `IMAGE_PERMANENT` | — |
 
@@ -80,12 +80,36 @@ the final attempt the gate does **not** fail the job: the output reaches the
 human checkpoint (Hunyuan generator → "Regenerate Concept") instead of being
 silently promoted or silently failed.
 
+**CFG cap is 10 (was 13).** Live output at CFG 13 was overcooked into
+melted artifacts (garbled badges, wheels inside body panels): escalating
+guidance beat the close-up prior by breaking the whole image. Two companion
+defenses now fight that prior at the source instead:
+
+- `composeImagePrompt`
+  ([src/pages/StudioChatPage.tsx](../../src/pages/StudioChatPage.tsx))
+  appends a full-frame quality tail to short raw requests ("an image of
+  soport car") so the subject stays whole and inside the frame; polished
+  long prompts pass through unchanged.
+- The failover executor
+  ([src-tauri/src/image_generation.rs](../../src-tauri/src/image_generation.rs))
+  probes the loaded A1111 checkpoint and shrinks SD1.x-family requests to
+  the model's native 512px grid before running them — 768×768 on SD1.5 is
+  what stitched the wheel into the body panel in the first place. The
+  adapted request travels with the outcome so validation and provenance
+  record the size actually generated.
+
 **Regression guards** (src-tauri/src/jobs.rs):
 - `rate_limit_429_backs_off_before_the_next_auto_retry` — pins the 429
   backoff and that non-429 transient errors stay instant.
 - `crop_rejection_reseeds_and_escalates_guidance_only_when_needed` — pins the
-  re-seed + CFG escalation + the 13 cap, and that non-crop errors keep the
+  re-seed + CFG escalation + the 10 cap, and that non-crop errors keep the
   stored payload untouched.
+- `sd1_checkpoints_generate_at_native_size` and
+  `sd1_legs_run_with_a_native_sized_request` (src-tauri/src/image_generation.rs)
+  pin the SD1.x size adaptation.
+- `job_payload_json_never_carries_the_gemini_key` (same file) pins that job
+  payloads persist without credentials (crop-retry reseeding rewrites the
+  stored payload JSON — the key must never round-trip to disk).
 
 ## Known gaps / open discrepancy
 

@@ -1,44 +1,55 @@
 mod agent;
 mod asset_delete;
 mod asset_delivery;
+mod autopilot;
 mod batch_queue;
-mod chat_history;
 mod blender;
+mod blender_adapter;
+mod chat_history;
 mod code_agent;
 mod code_agent_protocol;
+mod code_workspace;
+mod comfy_progress;
+mod command_exec;
+mod connectivity;
+mod diagnostics;
 mod gpu_guard;
-mod blender_adapter;
 pub mod hardware;
 pub mod hunyuan_generation;
 mod image_generation;
 pub mod jobs;
-mod logging;
 pub mod llama_local;
+mod logging;
 
 /// Concurrent-download gate for the managed GGUF model.
 pub static MODEL_DOWNLOAD_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+pub mod llm;
+mod maintenance;
 mod model3d_generation;
 mod model3d_import;
 mod model3d_processing;
 mod model3d_validation;
+mod model_strategy;
 mod project;
 pub mod provider_orchestrator;
 pub mod providers;
+mod rea_integration;
+mod research;
+pub mod respan;
 pub mod runtime_manager;
 mod settings;
-mod llm;
 mod source_normalization;
 mod unity_scripts;
-mod workspace_files;
 mod video_generation;
 mod video_validation;
+mod workspace_files;
 
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -52,13 +63,15 @@ use tauri::{Manager, RunEvent, State};
 
 use base64::Engine;
 use logging::JsonLogger;
-use project::{MANIFEST_FILENAME, ProjectInfo, ProjectManifest, ProjectState, resolve_new_project_root};
+use project::{
+    MANIFEST_FILENAME, OpenOptions, ProjectDiagnosis, ProjectInfo, ProjectManifest, ProjectState,
+    Recovery, resolve_new_project_root,
+};
 use providers::{Capability, ProviderHealth, ProviderRegistry, ProviderView};
 use runtime_manager::{
     RuntimeConfig, RuntimeKind, RuntimeManager, RuntimeState, RuntimeStatus, RuntimeType,
 };
 use settings::AppSettings;
-use tracing_subscriber;
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -114,11 +127,16 @@ fn git_command(root: &PathBuf, args: &[&str]) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let output = cmd.output()
+    let output = cmd
+        .output()
         .map_err(|error| format!("could not run git: {error}"))?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if detail.is_empty() { "git command failed".into() } else { detail });
+        return Err(if detail.is_empty() {
+            "git command failed".into()
+        } else {
+            detail
+        });
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
@@ -136,18 +154,18 @@ fn git_update_target(target: &EngineUpdateTarget, apply_update: bool) -> EngineU
             detail: "This engine is not installed as a Git repository.".into(),
         };
     }
-    if let Ok(changes) = git_command(&target.root, &["status", "--porcelain"]) {
-        if !changes.is_empty() {
-            return EngineUpdateStatus {
-                engine_id: target.engine_id.into(),
-                display_name: target.display_name.into(),
-                current_version,
-                available_version: None,
-                update_available: false,
-                status: "skipped".into(),
-                detail: "Local changes detected; automatic update was skipped.".into(),
-            };
-        }
+    if let Ok(changes) = git_command(&target.root, &["status", "--porcelain"])
+        && !changes.is_empty()
+    {
+        return EngineUpdateStatus {
+            engine_id: target.engine_id.into(),
+            display_name: target.display_name.into(),
+            current_version,
+            available_version: None,
+            update_available: false,
+            status: "skipped".into(),
+            detail: "Local changes detected; automatic update was skipped.".into(),
+        };
     }
     if let Err(error) = git_command(&target.root, &["remote", "get-url", "origin"]) {
         return EngineUpdateStatus {
@@ -241,11 +259,22 @@ fn detect_engine_targets(_state: State<'_, AppState>) -> Vec<EngineTargetInfo> {
     let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
     let unreal_editor = program_files.as_ref().and_then(|root| {
         let epic_root = root.join("Epic Games");
-        std::fs::read_dir(epic_root).ok()?.filter_map(Result::ok).map(|entry| {
-            entry.path().join("Engine").join("Binaries").join("Win64").join("UnrealEditor.exe")
-        }).find(|path| path.exists())
+        std::fs::read_dir(epic_root)
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|entry| {
+                entry
+                    .path()
+                    .join("Engine")
+                    .join("Binaries")
+                    .join("Win64")
+                    .join("UnrealEditor.exe")
+            })
+            .find(|path| path.exists())
     });
-    let godot = which::which("godot").ok().or_else(|| which::which("godot4").ok());
+    let godot = which::which("godot")
+        .ok()
+        .or_else(|| which::which("godot4").ok());
 
     vec![
         EngineTargetInfo {
@@ -293,29 +322,70 @@ impl JobWorker {
         current_project: Arc<Mutex<Option<Arc<ProjectState>>>>,
         image_config: Arc<Mutex<image_generation::ImageProviderConfig>>,
         video_config: Arc<Mutex<video_generation::VideoProviderConfig>>,
+        provider_registry: Arc<Mutex<ProviderRegistry>>,
+        engine_runtime: Arc<RuntimeManager>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let owner = uuid::Uuid::now_v7().to_string();
         let handle = thread::spawn(move || {
+            // Self-healing for the failover chains: an unreachable local
+            // engine (A1111/ComfyUI) is restarted through the same
+            // RuntimeManager the rest of the app owns, then the leg retries.
+            let engine_healer: Arc<crate::providers::EngineHealer> = {
+                let manager = engine_runtime.clone();
+                Arc::new(move |runtime_id: &str| {
+                    manager.heal_blocking(runtime_id, ENGINE_HEAL_MAX_WAIT)
+                })
+            };
+            let mut last_job_log_sweep: Option<std::time::Instant> = None;
             while !thread_stop.load(Ordering::Relaxed) {
                 let project = current_project.lock().ok().and_then(|guard| guard.clone());
                 if let Some(project) = project {
                     let config = image_config.lock().ok().map(|value| value.clone());
                     let video = video_config.lock().ok().map(|value| value.clone());
+                    // Manifest snapshots for the failover chains (image and
+                    // video): chain membership and order are driven by the
+                    // provider manifests (see
+                    // ProviderRegistry::failover_candidates).
+                    let image_failover = provider_registry
+                        .lock()
+                        .map(|registry| registry.failover_candidates(Capability::TextToImage))
+                        .ok();
+                    let video_failover = provider_registry
+                        .lock()
+                        .map(|registry| registry.failover_candidates(Capability::TextToVideo))
+                        .ok();
                     // A panic inside tick must not kill the worker thread —
                     // that silently halts every future job until restart.
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         jobs::tick_with_configs(
                             &project,
                             &owner,
-                            config.as_ref(),
-                            video.as_ref(),
-                            Some(&thread_stop),
+                            jobs::TickInputs {
+                                image_config: config.as_ref(),
+                                image_failover: image_failover.as_deref(),
+                                video_config: video.as_ref(),
+                                video_failover: video_failover.as_deref(),
+                                stop: Some(&thread_stop),
+                                engine_healer: Some(&engine_healer),
+                            },
                         )
                     }));
                     if result.is_err() {
                         eprintln!("[job-worker] tick panicked; continuing");
+                    }
+                    // Job-log retention sweep: finished job records (and
+                    // their event logs) older than 24h are deleted at most
+                    // once an hour, so the Jobs view keeps only the recent
+                    // history (logs auto-delete every day).
+                    if last_job_log_sweep
+                        .is_none_or(|last| last.elapsed() >= Duration::from_secs(3600))
+                    {
+                        last_job_log_sweep = Some(std::time::Instant::now());
+                        if let Err(error) = jobs::purge_expired_job_logs(&project) {
+                            eprintln!("[job-worker] job log sweep failed: {error}");
+                        }
                     }
                 }
                 thread::sleep(Duration::from_millis(25));
@@ -357,7 +427,7 @@ struct AppState {
     llm_config_path: std::path::PathBuf,
     video_provider_config_path: PathBuf,
     video_provider_config: Arc<Mutex<video_generation::VideoProviderConfig>>,
-    logger: JsonLogger,
+    logger: Arc<JsonLogger>,
     current_project: Arc<Mutex<Option<Arc<ProjectState>>>>,
     job_worker: JobWorker,
     recent_projects_path: PathBuf,
@@ -394,6 +464,10 @@ struct PublicAppSettings {
     unity_targets: HashMap<String, settings::UnityProjectTarget>,
     active_unity_target: Option<String>,
     skip_runtime_startup_on_launch: bool,
+    command_execution: command_exec::CommandExecutionSettings,
+    /// Self-maintenance switches (default keeps older clients working).
+    #[serde(default)]
+    autopilot: autopilot::AutopilotSettings,
 }
 
 impl From<settings::AppSettings> for PublicAppSettings {
@@ -409,19 +483,47 @@ impl From<settings::AppSettings> for PublicAppSettings {
             unity_targets: value.unity_targets,
             active_unity_target: value.active_unity_target,
             skip_runtime_startup_on_launch: value.skip_runtime_startup_on_launch,
+            command_execution: value.command_execution,
+            autopilot: value.autopilot,
         }
     }
 }
 
 /// The AI-Studio key from the active Gemini LLM provider, so image jobs can
 /// use the same credential as chat without a second settings field.
-fn active_gemini_key(state: &AppState) -> Option<String> {
+/// Configured, non-empty API key for an LLM config provider.
+fn active_llm_key(state: &AppState, provider: &llm::LlmProvider) -> Option<String> {
     let config = state.llm_config.lock().unwrap().clone();
     config
+        .providers
+        .get(provider)
+        .and_then(|entry| entry.api_key.clone())
+        .filter(|key| !key.trim().is_empty())
+}
+
+fn active_gemini_key(state: &AppState) -> Option<String> {
+    active_llm_key(state, &llm::LlmProvider::Gemini)
+}
+
+/// Mirror the chat's Gemini key into the image provider config, which is the
+/// cloud adapter's key source at EXECUTION time. Job payloads deliberately
+/// never persist credentials (`ImageJobPayload::gemini_api_key` is
+/// skip_serializing), so the worker executes a DB-recovered, keyless payload
+/// and falls back to `config.gemini_api_key`. Without this mirror every
+/// cloud image job dies with "geminiApiKey missing for cloud.gemini job" the
+/// moment it leaves the creating call.
+fn mirror_gemini_key(
+    image_config: &mut image_generation::ImageProviderConfig,
+    llm_config: &llm::LlmConfig,
+) {
+    if let Some(key) = llm_config
         .providers
         .get(&llm::LlmProvider::Gemini)
         .and_then(|entry| entry.api_key.clone())
         .filter(|key| !key.trim().is_empty())
+    {
+        image_config.gemini_api_key = Some(key);
+    }
 }
 
 fn command_error(state: &AppState, event: &str, error: impl std::fmt::Display) -> String {
@@ -453,11 +555,19 @@ fn ensure_project_for_jobs(state: &State<'_, AppState>) -> Result<Arc<ProjectSta
         return Ok(project);
     }
     let root = scratch_project_root();
-    std::fs::create_dir_all(&root).map_err(|error| {
-        command_error(state, "scratch_project_dir_failed", error)
-    })?;
+    std::fs::create_dir_all(&root)
+        .map_err(|error| command_error(state, "scratch_project_dir_failed", error))?;
     let project = if root.join(MANIFEST_FILENAME).exists() {
-        ProjectState::open_scoped(&root, None)
+        ProjectState::open_scoped_with(
+            &root,
+            None,
+            OpenOptions {
+                // The scratch project is disposable app state: heal its
+                // missing database instead of failing every job.
+                create_missing_database: true,
+                ..Default::default()
+            },
+        )
     } else {
         ProjectState::create_scoped(&root, "Nexora Scratch", None)
     }
@@ -482,6 +592,13 @@ fn get_app_info() -> AppInfo {
         local_first: true,
         telemetry_enabled: false,
     }
+}
+
+/// REA (npm `rea-agents`) integration status for the Providers page: whether
+/// the local `rea` CLI is installed, its version, and the install hint.
+#[tauri::command]
+fn get_rea_status() -> rea_integration::ReaStatus {
+    rea_integration::detect()
 }
 
 #[tauri::command]
@@ -509,6 +626,8 @@ fn save_settings(
         unity_targets: settings.unity_targets,
         active_unity_target: settings.active_unity_target,
         skip_runtime_startup_on_launch: settings.skip_runtime_startup_on_launch,
+        command_execution: settings.command_execution,
+        autopilot: settings.autopilot,
     };
     settings::save(&state.settings_path, &merged)
         .map_err(|error| command_error(&state, "settings_save_failed", error))?;
@@ -518,6 +637,40 @@ fn save_settings(
         .logger
         .info("settings_saved", "Application settings were updated");
     Ok(PublicAppSettings::from(merged))
+}
+
+/// Resolve a pending `run_command` approval from the chat approval dialog.
+/// `decision` is one of "once" / "always" / "deny". "always" additionally
+/// trusts the command's program name (see [`command_exec::trust_key`]) and
+/// persists that through the normal settings store.
+#[tauri::command]
+fn command_approval_resolve(
+    request_id: String,
+    decision: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let parsed = command_exec::UserDecision::parse(&decision)?;
+    let trust_key = command_exec::resolve_pending(&request_id, parsed)?;
+    if parsed == command_exec::UserDecision::AlwaysAllow {
+        let mut current = state.settings.lock().unwrap();
+        if !current
+            .command_execution
+            .trusted_commands
+            .iter()
+            .any(|key| key == &trust_key)
+        {
+            let mut merged = current.clone();
+            merged.command_execution.trusted_commands.push(trust_key);
+            settings::save(&state.settings_path, &merged)
+                .map_err(|error| format!("Could not persist the trusted command: {error}"))?;
+            *current = merged;
+            state.logger.info(
+                "command_trusted",
+                "A command program name was added to the trusted list",
+            );
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -539,6 +692,48 @@ fn validate_blender_executable(
 #[tauri::command]
 fn get_log_location(state: State<'_, AppState>) -> String {
     state.logger.path().display().to_string()
+}
+
+/// Diagnostic entries (`llm_chat_failed`, engine recovery) from the app's
+/// JSONL log, for the in-app Diagnostics page.
+#[tauri::command]
+fn get_diagnostics_log(
+    filter: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<diagnostics::DiagnosticsEntry>, String> {
+    let text = std::fs::read_to_string(state.logger.path())
+        .map_err(|error| format!("could not read the log file: {error}"))?;
+    Ok(diagnostics::filter_entries(
+        diagnostics::parse_entries(&text),
+        filter.as_deref().unwrap_or("all"),
+    ))
+}
+
+/// One-click export: write the filtered diagnostic entries plus
+/// self-describing metadata to the user-chosen destination.
+#[tauri::command]
+fn export_diagnostics_log(
+    filter: Option<String>,
+    destination: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if destination.trim().is_empty() {
+        return Err("export destination is empty".to_string());
+    }
+    let filter = filter.unwrap_or_else(|| "all".to_string());
+    let source = state.logger.path().display().to_string();
+    let text = std::fs::read_to_string(state.logger.path())
+        .map_err(|error| format!("could not read the log file: {error}"))?;
+    let entries = diagnostics::filter_entries(diagnostics::parse_entries(&text), &filter);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let bundle = diagnostics::render_export(&source, &filter, &entries, now_ms)
+        .map_err(|error| format!("could not build the export bundle: {error}"))?;
+    std::fs::write(&destination, bundle)
+        .map_err(|error| format!("could not write the export file: {error}"))?;
+    Ok(destination)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -599,10 +794,11 @@ fn create_project(
         state.logger.error("project_create_failed", &e.to_string());
         e.to_string()
     })?;
-    let project = ProjectState::create_scoped(&project_root, &name, engine_scope.as_deref()).map_err(|e| {
-        state.logger.error("project_create_failed", &e.to_string());
-        e.to_string()
-    })?;
+    let project = ProjectState::create_scoped(&project_root, &name, engine_scope.as_deref())
+        .map_err(|e| {
+            state.logger.error("project_create_failed", &e.to_string());
+            e.to_string()
+        })?;
 
     let info = project.info();
     let manifest = project.manifest.clone();
@@ -645,10 +841,13 @@ fn initialize_project(
         .and_then(|n| n.to_str())
         .unwrap_or("Nexora Project")
         .to_string();
-    let project = ProjectState::create_scoped(&project_root, &name, engine_scope.as_deref()).map_err(|e| {
-        state.logger.error("project_initialize_failed", &e.to_string());
-        e.to_string()
-    })?;
+    let project = ProjectState::create_scoped(&project_root, &name, engine_scope.as_deref())
+        .map_err(|e| {
+            state
+                .logger
+                .error("project_initialize_failed", &e.to_string());
+            e.to_string()
+        })?;
     let info = project.info();
     state.logger.info(
         "project_initialized",
@@ -657,10 +856,43 @@ fn initialize_project(
     Ok(info)
 }
 
+/// Read-only diagnosis of why a project root cannot be opened, plus the
+/// user-approved repair options the recovery panel may offer.
 #[tauri::command]
-fn open_project(root: String, engine_scope: Option<String>, state: State<'_, AppState>) -> Result<CreateProjectResult, String> {
+fn project_open_diagnose(root: String) -> ProjectDiagnosis {
+    project::diagnose(Path::new(&root))
+}
+
+#[tauri::command]
+fn open_project(
+    root: String,
+    engine_scope: Option<String>,
+    recoveries: Option<Vec<String>>,
+    state: State<'_, AppState>,
+) -> Result<CreateProjectResult, String> {
     let project_root = PathBuf::from(root);
-    let project = ProjectState::open_scoped(&project_root, engine_scope.as_deref()).map_err(|e| {
+    // User-approved repair actions (from the recovery panel) run before the
+    // open attempt. An ordinary open never sends any.
+    let mut options = OpenOptions::default();
+    for raw in recoveries.unwrap_or_default() {
+        let recovery = Recovery::parse(&raw)
+            .map_err(|error| command_error(&state, "project_recovery_invalid", error))?;
+        match recovery {
+            Recovery::ForceUnlock => options.force_unlock = true,
+            Recovery::RestoreManifest => {
+                project::restore_manifest(&project_root).map_err(|error| {
+                    command_error(&state, "project_restore_manifest_failed", error)
+                })?;
+            }
+            Recovery::ResetDatabase => {
+                project::reset_database(&project_root).map_err(|error| {
+                    command_error(&state, "project_reset_database_failed", error)
+                })?;
+            }
+        }
+    }
+    let project = ProjectState::open_scoped_with(&project_root, engine_scope.as_deref(), options)
+        .map_err(|e| {
         state.logger.error("project_open_failed", &e.to_string());
         e.to_string()
     })?;
@@ -725,7 +957,12 @@ fn create_provider_diagnostic_job(
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
-    jobs::create_provider_diagnostic(&project, &registry, &snapshot, input)
+    // Chat diagnostics (Gemini / OpenAI / Anthropic) probe the live model
+    // list; mirror the image-job key flow so the client never supplies the
+    // credential.
+    let api_key = llm::chat_provider_llm(&input.provider_id)
+        .and_then(|provider| active_llm_key(&state, &provider));
+    jobs::create_provider_diagnostic(&project, &registry, &snapshot, input, api_key)
         .map_err(|error| command_error(&state, "provider_diagnostic_job_create_failed", error))
 }
 
@@ -756,6 +993,13 @@ fn request_job_cancellation(
 fn retry_job(job_id: String, state: State<'_, AppState>) -> Result<jobs::JobInfo, String> {
     let project = ensure_project_for_jobs(&state)?;
     jobs::retry(&project, &job_id).map_err(|error| command_error(&state, "job_retry_failed", error))
+}
+
+#[tauri::command]
+fn delete_job(job_id: String, state: State<'_, AppState>) -> Result<jobs::DeleteJobReport, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    jobs::delete_job(&project, &job_id)
+        .map_err(|error| command_error(&state, "job_delete_failed", error))
 }
 
 #[derive(Serialize)]
@@ -893,10 +1137,10 @@ fn import_asset(path: String, state: State<'_, AppState>) -> Result<AssetInfo, S
     let preview_filename = format!("{}_preview.png", asset_id);
     let preview_path = preview_dir.join(&preview_filename);
 
-    if let Ok(img) = image::open(&master_path) {
-        if let Ok(mut preview_file) = fs::File::create(&preview_path) {
-            let _ = img.write_to(&mut preview_file, image::ImageFormat::Png);
-        }
+    if let Ok(img) = image::open(&master_path)
+        && let Ok(mut preview_file) = fs::File::create(&preview_path)
+    {
+        let _ = img.write_to(&mut preview_file, image::ImageFormat::Png);
     }
 
     let now = SystemTime::now()
@@ -945,7 +1189,7 @@ fn import_asset(path: String, state: State<'_, AppState>) -> Result<AssetInfo, S
         image_height: Some(height),
         image_format: Some(format.clone()),
         has_alpha,
-        imported_at_ms: now as u128,
+        imported_at_ms: now,
         status: "ready".to_string(),
         media_kind: "image".into(),
         media_container: None,
@@ -1425,6 +1669,23 @@ fn get_current_project(state: State<'_, AppState>) -> Option<ProjectInfo> {
     guard.as_ref().map(|p| p.info())
 }
 
+/// Per-project self-edit opt-out: when false this repo never self-edits —
+/// the maintenance self-fix loop refuses to run here and the chat Fix card
+/// stays hidden, even with "Auto-fix failing checks" on. Persisted in the
+/// project manifest so the choice follows the repo across restarts.
+#[tauri::command]
+fn set_project_auto_self_edit(enabled: bool, state: State<'_, AppState>) -> Result<bool, String> {
+    let project = state
+        .current_project
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "no project open".to_string())?;
+    project
+        .set_self_edit_allowed(enabled)
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn get_recent_projects(state: State<'_, AppState>) -> Vec<RecentProjectInfo> {
     let guard = state.recent_projects.lock().unwrap();
@@ -1438,10 +1699,10 @@ fn archive_project(root: String, state: State<'_, AppState>) -> Result<bool, Str
         dunce::canonicalize(&project_root).map_err(|e| format!("invalid path: {}", e))?;
 
     let current_guard = state.current_project.lock().unwrap();
-    if let Some(current) = current_guard.as_ref() {
-        if current.root == canonical {
-            return Err("cannot archive currently open project".into());
-        }
+    if let Some(current) = current_guard.as_ref()
+        && current.root == canonical
+    {
+        return Err("cannot archive currently open project".into());
     }
     drop(current_guard);
 
@@ -1480,10 +1741,10 @@ fn delete_project(root: String, state: State<'_, AppState>) -> Result<bool, Stri
     // remove_dir_all fails on Windows because the lock/DB files are open.)
     {
         let mut current_guard = state.current_project.lock().unwrap();
-        if let Some(current) = current_guard.as_ref() {
-            if current.root == canonical {
-                retire_current_project(&mut current_guard)?;
-            }
+        if let Some(current) = current_guard.as_ref()
+            && current.root == canonical
+        {
+            retire_current_project(&mut current_guard)?;
         }
     }
 
@@ -1507,14 +1768,11 @@ fn delete_folder_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        use winapi::um::shellapi::{SHFileOperationW, SHFILEOPSTRUCTW};
         use winapi::shared::minwindef::FALSE;
+        use winapi::um::shellapi::{SHFILEOPSTRUCTW, SHFileOperationW};
 
         // SHFileOperation needs a double-NUL-terminated path list.
-        let mut wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .collect();
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         wide.push(0);
         wide.push(0);
 
@@ -1540,7 +1798,7 @@ fn delete_folder_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
                 "could not move folder to Recycle Bin (code {result}) and hard delete failed: {error}"
             ));
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(windows))]
     {
@@ -1599,6 +1857,7 @@ fn refresh_provider_health(
     let refresh_video = provider_id
         .as_deref()
         .is_none_or(|id| id == video_generation::PROVIDER_ID);
+    let refresh_chat = provider_id.as_deref().is_none_or(llm::is_chat_provider);
     let mut registry = state.provider_registry.lock().unwrap();
     let mut health = registry
         .refresh_health(provider_id.as_deref())
@@ -1633,6 +1892,19 @@ fn refresh_provider_health(
             .map_err(|error| command_error(&state, "provider_health_refresh_failed", error))?;
         health.retain(|value| value.provider_id != video_generation::PROVIDER_ID);
         health.push(item);
+        if let Some(backup_config) = config.for_provider(video_generation::BACKUP_PROVIDER_ID) {
+            let result = video_generation::provider_state(&backup_config);
+            let item = registry
+                .set_local_comfyui_backup_state(
+                    config.enabled,
+                    result.reachable,
+                    result.compatible,
+                    result.detail,
+                )
+                .map_err(|error| command_error(&state, "provider_health_refresh_failed", error))?;
+            health.retain(|value| value.provider_id != video_generation::BACKUP_PROVIDER_ID);
+            health.push(item);
+        }
     }
     // Refresh local Hunyuan3D
     // Hunyuan3D's /health endpoint can hang while the model is loading, so try
@@ -1671,12 +1943,90 @@ fn refresh_provider_health(
     health.retain(|value| value.provider_id != "local.hunyuan");
     health.push(item);
 
+    if refresh_chat {
+        // Chat health: mirror the configured LLM provider, then verify the
+        // curated chat models against the live model list so stale model IDs
+        // surface as Degraded instead of failing at chat time. Same treatment
+        // for Gemini, OpenAI and Anthropic.
+        for chat_id in [
+            llm::GEMINI_CHAT_PROVIDER_ID,
+            llm::OPENAI_CHAT_PROVIDER_ID,
+            llm::ANTHROPIC_CHAT_PROVIDER_ID,
+        ] {
+            if !provider_id.as_deref().is_none_or(|id| id == chat_id) {
+                continue;
+            }
+            let Some(llm_provider) = llm::chat_provider_llm(chat_id) else {
+                continue;
+            };
+            let (enabled, key) = {
+                let config = state.llm_config.lock().unwrap().clone();
+                let entry = config.providers.get(&llm_provider);
+                (
+                    entry.is_some_and(|entry| entry.enabled),
+                    entry
+                        .and_then(|entry| entry.api_key.clone())
+                        .filter(|key| !key.trim().is_empty()),
+                )
+            };
+            let (chat_health, detail) = if !enabled {
+                (
+                    providers::HealthState::Unavailable,
+                    Some("provider is disabled".to_string()),
+                )
+            } else if key.is_none() {
+                (
+                    providers::HealthState::Misconfigured,
+                    Some("api key is not configured".to_string()),
+                )
+            } else {
+                match llm::chat_model_report(chat_id, key.as_deref().unwrap_or_default(), None) {
+                    Ok(statuses) => {
+                        let summary = llm::summarize_chat_model_report(&statuses);
+                        let state = if statuses.iter().all(|status| status.available) {
+                            providers::HealthState::Healthy
+                        } else {
+                            providers::HealthState::Degraded
+                        };
+                        (state, Some(summary))
+                    }
+                    Err(llm::ChatProbeError::InvalidApiKey) => (
+                        providers::HealthState::Misconfigured,
+                        Some("invalid api key".to_string()),
+                    ),
+                    Err(llm::ChatProbeError::RateLimited) => (
+                        providers::HealthState::Degraded,
+                        Some("rate limited".to_string()),
+                    ),
+                    Err(error) => (providers::HealthState::Unavailable, Some(error.to_string())),
+                }
+            };
+            let item = registry
+                .set_cloud_chat_state(chat_id, enabled, chat_health, detail)
+                .map_err(|error| command_error(&state, "provider_health_refresh_failed", error))?;
+            health.retain(|value| value.provider_id != chat_id);
+            health.push(item);
+        }
+    }
+
     Ok(health)
 }
 
 #[tauri::command]
 fn get_image_provider_config(state: State<'_, AppState>) -> image_generation::ImageProviderConfig {
     state.image_provider_config.lock().unwrap().clone()
+}
+
+/// The checkpoints the local A1111 can load — the quick-switch list for the
+/// Image Generator. Read-only metadata, allowed while the provider toggle is
+/// off so the UI can show what is installed.
+#[tauri::command]
+fn list_image_checkpoints(
+    state: State<'_, AppState>,
+) -> Result<Vec<image_generation::CheckpointInfo>, String> {
+    let config = state.image_provider_config.lock().unwrap().clone();
+    image_generation::list_checkpoints(&config)
+        .map_err(|error| command_error(&state, "image_checkpoint_list_failed", error))
 }
 
 #[tauri::command]
@@ -1724,12 +2074,28 @@ fn list_image_generation_providers(state: State<'_, AppState>) -> Vec<ProviderVi
 }
 
 #[tauri::command]
-fn create_image_generation_job(
+async fn create_image_generation_job(
     input: jobs::CreateImageGenerationJobInput,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateImageGenerationJobResult, String> {
     let config = state.image_provider_config.lock().unwrap().clone();
-    let health = image_generation::health(&config);
+    let mut health = image_generation::health(&config);
+    if health.is_err() && config.enabled {
+        // Cold or mid-restart engine: kick the runtime and wait for the health
+        // probe instead of failing the generation outright ("kabhi image nahi
+        // banti" was a cold Automatic1111 losing the race at request time).
+        let probe_config = config.clone();
+        let ready = wait_for_provider_ready(
+            &state,
+            "automatic1111",
+            &move || image_generation::health(&probe_config).is_ok(),
+            ENGINE_READY_MAX_WAIT,
+        )
+        .await;
+        if ready {
+            health = image_generation::health(&config);
+        }
+    }
     state
         .provider_registry
         .lock()
@@ -1748,6 +2114,10 @@ fn create_image_generation_job(
     if let Some(key) = cloud_key {
         // Cloud Gemini (Nano Banana): mirror the chat key; skip the loopback
         // a1111 health gate entirely — the cloud provider has its own key check.
+        // The key also lands in the provider config because the job payload
+        // never persists it — the worker's recovered payload reads it from
+        // there (mirror_gemini_key).
+        state.image_provider_config.lock().unwrap().gemini_api_key = Some(key.clone());
         state
             .provider_registry
             .lock()
@@ -1759,13 +2129,15 @@ fn create_image_generation_job(
         let project = ensure_project_for_jobs(&state)?;
         let mut cloud_input = input;
         cloud_input.provider_id = Some(image_generation::CLOUD_PROVIDER_ID.into());
-        return jobs::create_image_generation_with_key(
-            &project,
-            &registry,
-            &snapshot,
-            cloud_input,
-            key,
-        )
+        // The create pipeline validates against the provider over blocking
+        // HTTP — run it off the async runtime so its clients never drop here
+        // (drop-in-async panics used to kill this command and hang the job
+        // card at "creating").
+        return tauri::async_runtime::spawn_blocking(move || {
+            jobs::create_image_generation_with_key(&project, &registry, &snapshot, cloud_input, key)
+        })
+        .await
+        .map_err(|error| error.to_string())?
         .map_err(|error| command_error(&state, "image_generation_job_create_failed", error));
     }
     health
@@ -1773,8 +2145,14 @@ fn create_image_generation_job(
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
-    jobs::create_image_generation(&project, &registry, &snapshot, input)
-        .map_err(|error| command_error(&state, "image_generation_job_create_failed", error))
+    // Blocking validation/DB work stays off the async runtime (same reason as
+    // the cloud branch above).
+    tauri::async_runtime::spawn_blocking(move || {
+        jobs::create_image_generation(&project, &registry, &snapshot, input)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| command_error(&state, "image_generation_job_create_failed", error))
 }
 
 #[tauri::command]
@@ -1784,6 +2162,123 @@ fn get_image_generation_result(
 ) -> Result<image_generation::ImageGenerationResult, String> {
     let project = ensure_project_for_jobs(&state)?;
     image_generation::get_result(&project, &job_id).map_err(|error| error.to_string())
+}
+
+/// Startup activation for the local generation providers, mirroring the LLM
+/// enable loop: an installed engine IS a configured provider, so it is
+/// active at every app start (a prompt in any mode works without visiting
+/// Providers first). A missing engine leaves the saved flag untouched, so
+/// provider state stays honestly "unreachable" rather than "disabled".
+fn auto_enable_local_generation(
+    image: &mut image_generation::ImageProviderConfig,
+    video: &mut video_generation::VideoProviderConfig,
+    image_engine_installed: bool,
+    video_engine_installed: bool,
+) {
+    if image_engine_installed {
+        image.enabled = true;
+    }
+    if video_engine_installed {
+        video.enabled = true;
+    }
+}
+
+#[cfg(test)]
+mod startup_activation_tests {
+    use super::*;
+
+    #[test]
+    fn discovered_engines_activate_their_generation_provider_at_app_start() {
+        // The bug this pins: both provider configs default to
+        // `enabled: false`, so chat generation failed with "provider is
+        // disabled" even while the app had the engine running. Installed
+        // engines now activate at startup; missing engines never
+        // force-enable a provider that cannot run.
+        let mut image = image_generation::ImageProviderConfig::default();
+        let mut video = video_generation::VideoProviderConfig::default();
+        assert!(!image.enabled && !video.enabled);
+        auto_enable_local_generation(&mut image, &mut video, true, true);
+        assert!(
+            image.enabled,
+            "installed A1111 must activate the image provider"
+        );
+        assert!(
+            video.enabled,
+            "installed ComfyUI must activate the video provider"
+        );
+        // Mixed: only the discovered engine activates.
+        let mut image = image_generation::ImageProviderConfig::default();
+        let mut video = video_generation::VideoProviderConfig::default();
+        auto_enable_local_generation(&mut image, &mut video, false, true);
+        assert!(!image.enabled && video.enabled);
+        // No engine discovered -> the saved flag is untouched.
+        let mut image = image_generation::ImageProviderConfig::default();
+        let mut video = video_generation::VideoProviderConfig::default();
+        auto_enable_local_generation(&mut image, &mut video, false, false);
+        assert!(!image.enabled && !video.enabled);
+    }
+
+    #[test]
+    fn gemini_key_mirrors_into_the_image_provider_config_for_recovered_payloads() {
+        use llm::{LlmConfig, LlmProvider, LlmProviderConfig};
+        let entry = |api_key: Option<&str>| LlmProviderConfig {
+            provider: LlmProvider::Gemini,
+            api_key: api_key.map(str::to_string),
+            ..LlmProviderConfig::default()
+        };
+        let mut image = image_generation::ImageProviderConfig::default();
+        assert!(image.gemini_api_key.is_none());
+        // A configured chat key becomes the cloud adapter's execution key.
+        let mut llm = LlmConfig::default();
+        llm.providers
+            .insert(LlmProvider::Gemini, entry(Some("test-key")));
+        mirror_gemini_key(&mut image, &llm);
+        assert_eq!(image.gemini_api_key.as_deref(), Some("test-key"));
+        // A blank key leaves the config untouched.
+        let mut image = image_generation::ImageProviderConfig::default();
+        let mut llm = LlmConfig::default();
+        llm.providers
+            .insert(LlmProvider::Gemini, entry(Some("   ")));
+        mirror_gemini_key(&mut image, &llm);
+        assert!(image.gemini_api_key.is_none());
+        // No Gemini entry at all leaves the config untouched.
+        let mut image = image_generation::ImageProviderConfig::default();
+        mirror_gemini_key(&mut image, &LlmConfig::default());
+        assert!(image.gemini_api_key.is_none());
+    }
+
+    /// Live wiring probe (run with --ignored): on the real machine the real
+    /// discovery must activate the real provider state end to end — the
+    /// exact chain `create_video_generation_job` walks (discovery →
+    /// activation → provider_state). This pins the GLUE, not just the
+    /// activation helper: the "provider is disabled" chat failure lived in
+    /// the wiring between them.
+    #[test]
+    #[ignore = "live: needs the local ComfyUI install and service"]
+    fn live_discovered_comfyui_activates_and_reports_compatible() {
+        assert!(
+            RuntimeManager::discover_comfyui().is_some(),
+            "ComfyUI must be discoverable on this machine"
+        );
+        let mut image = image_generation::ImageProviderConfig::default();
+        let mut video = video_generation::VideoProviderConfig::default();
+        auto_enable_local_generation(
+            &mut image,
+            &mut video,
+            RuntimeManager::discover_a1111().is_some(),
+            RuntimeManager::discover_comfyui().is_some(),
+        );
+        assert!(
+            video.enabled,
+            "discovered ComfyUI must activate the video provider"
+        );
+        let state = video_generation::provider_state(&video);
+        assert!(
+            state.compatible,
+            "live ComfyUI must be reachable and compatible, got {:?}",
+            state.detail
+        );
+    }
 }
 
 #[tauri::command]
@@ -1799,6 +2294,20 @@ fn save_video_provider_config(
     video_generation::save_config(&state.video_provider_config_path, &config)
         .map_err(|error| command_error(&state, "video_provider_config_save_failed", error))?;
     *state.video_provider_config.lock().unwrap() = config.clone();
+    // Chain eligibility tracks the saved config: the backup leg joins the
+    // video failover chain only while its endpoint is configured. Health is
+    // marked unreachable until the next probe re-checks the new endpoint.
+    state
+        .provider_registry
+        .lock()
+        .unwrap()
+        .set_local_comfyui_backup_state(
+            config.enabled && config.backup.is_some(),
+            false,
+            false,
+            None,
+        )
+        .map_err(|error| command_error(&state, "video_provider_config_save_failed", error))?;
     state
         .provider_registry
         .lock()
@@ -1834,12 +2343,28 @@ fn list_video_generation_providers(state: State<'_, AppState>) -> Vec<ProviderVi
 }
 
 #[tauri::command]
-fn create_video_generation_job(
+async fn create_video_generation_job(
     input: jobs::CreateVideoGenerationJobInput,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateVideoGenerationJobResult, String> {
     let config = state.video_provider_config.lock().unwrap().clone();
-    let provider_state = video_generation::provider_state(&config);
+    let mut provider_state = video_generation::provider_state(&config);
+    if !provider_state.compatible && config.enabled && !provider_state.reachable {
+        // Cold ComfyUI: kick the runtime and wait for compatibility instead of
+        // failing the video outright. (A reachable-but-incompatible engine is
+        // a configuration problem — waiting cannot fix that, so it fails fast.)
+        let probe_config = config.clone();
+        let ready = wait_for_provider_ready(
+            &state,
+            "comfyui",
+            &move || video_generation::provider_state(&probe_config).compatible,
+            ENGINE_READY_MAX_WAIT,
+        )
+        .await;
+        if ready {
+            provider_state = video_generation::provider_state(&config);
+        }
+    }
     state
         .provider_registry
         .lock()
@@ -1902,6 +2427,29 @@ fn create_model3d_processing_job(
     input: jobs::CreateModel3dProcessingJobInput,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateModel3dProcessingJobResult, String> {
+    // Pipeline preflight: the processing worker resolves Blender only at job
+    // execution time — fail here with an actionable message instead of a job
+    // that dies mid-pipeline ("1-prompt pipeline kabhi theek nahi banta").
+    let manual_blender_path = state
+        .settings
+        .lock()
+        .unwrap()
+        .blender
+        .executable_path
+        .clone();
+    let blender = blender::find_and_validate_blender(
+        manual_blender_path.as_deref().map(std::path::Path::new),
+    );
+    if !blender.installed || !blender.valid {
+        let detail = blender.error.map(|e| format!(" ({e})")).unwrap_or_default();
+        return Err(command_error(
+            &state,
+            "model3d_processing_job_create_failed",
+            format!(
+                "Blender was not found or failed validation{detail} — install Blender or set its executable in Providers → Blender; the 3D pipeline needs it to clean and optimize meshes."
+            ),
+        ));
+    }
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
@@ -1999,6 +2547,8 @@ async fn agent_interpret_prompt(
     }
     let config = state.llm_config.lock().unwrap().clone();
     let history = history.unwrap_or_default();
+    // Online + research-shaped prompt → plan from fresh web findings.
+    let prompt = research::augmented_prompt(&prompt).await;
     Ok(agent::interpret(&config, &prompt, &history).await)
 }
 
@@ -2023,13 +2573,25 @@ fn get_active_batch_queue(
 ) -> Result<Option<batch_queue::BatchManifest>, String> {
     // Lazy recovery: the first poll after an app restart re-loads a batch
     // that was interrupted mid-run and offers it for resume.
-    if state.active_batch.lock().unwrap().is_none() {
-        let project = {
-            let guard = state.current_project.lock().unwrap();
-            guard.as_ref().cloned()
-        };
-        if let Some(project) = project {
-            batch_queue::recover_interrupted(&project);
+    {
+        let mut active = state.active_batch.lock().unwrap();
+        if active.is_none() {
+            let project = {
+                let guard = state.current_project.lock().unwrap();
+                guard.as_ref().cloned()
+            };
+            if let Some(project) = project {
+                let recovered = batch_queue::recover_interrupted(&project);
+                // Lazy resurface: a batch paused by the restart itself (was
+                // Running, now Paused with a resume note) is offered for
+                // resume on this poll. Gated on recovery so a user-cleared
+                // batch stays cleared.
+                if !recovered.is_empty()
+                    && let Some(manifest) = batch_queue::load_latest_paused(&project)
+                {
+                    *active = Some(Arc::new(Mutex::new(manifest)));
+                }
+            }
         }
     }
     Ok(state
@@ -2367,7 +2929,7 @@ fn verify_asset_approved_for_unity_delivery(
     let project = guard.as_ref().ok_or("no project open")?;
     // verify_asset_approved_for_unity_delivery returns (asset_id, checksum)
     // We need to get the full UnityDelivery for the asset
-    let delivery_result = jobs::verify_asset_approved_for_unity_delivery(&*project, &asset_id);
+    let delivery_result = jobs::verify_asset_approved_for_unity_delivery(project, &asset_id);
 
     match delivery_result {
         Ok((asset_id, _checksum)) => {
@@ -2391,7 +2953,7 @@ fn import_unity_asset(
     let guard = state.current_project.lock().unwrap();
     let project = guard.as_ref().ok_or("no project open")?;
     jobs::create_unity_delivery(
-        &*project,
+        project,
         &input.asset_id,
         &input.processing_job_id,
         &input.target_id,
@@ -2430,10 +2992,10 @@ fn install_unity_package(
     let mut manifest: serde_json::Value =
         serde_json::from_str(&content).map_err(|e| format!("Failed to parse manifest: {}", e))?;
 
-    if let Some(deps) = manifest.get_mut("dependencies") {
-        if let Some(obj) = deps.as_object_mut() {
-            obj.insert(package_name.clone(), serde_json::Value::String(version));
-        }
+    if let Some(deps) = manifest.get_mut("dependencies")
+        && let Some(obj) = deps.as_object_mut()
+    {
+        obj.insert(package_name.clone(), serde_json::Value::String(version));
     }
 
     let new_content = serde_json::to_string_pretty(&manifest)
@@ -2462,7 +3024,7 @@ fn create_unity_prefab(
 
     // First create delivery record
     let delivery_id = jobs::create_unity_delivery(
-        &*project,
+        project,
         &input.asset_id,
         &input.processing_job_id,
         &input.target_id,
@@ -2512,9 +3074,11 @@ async fn list_runtimes(state: State<'_, AppState>) -> Result<Vec<RuntimeState>, 
     Ok(runtime_manager_arc.list_runtimes().await)
 }
 
-#[tauri::command]
-async fn check_and_update_engines(
-    state: State<'_, AppState>,
+/// Engine update core (shared by the `check_and_update_engines` command and
+/// the opt-in autopilot engine-update task): git-pull the managed engines,
+/// defer engines running outside Nexora, then restart what was updated.
+async fn engine_update_apply(
+    runtime_manager: RuntimeManager,
 ) -> Result<Vec<EngineUpdateStatus>, String> {
     let git_targets = vec![
         EngineUpdateTarget {
@@ -2548,7 +3112,6 @@ async fn check_and_update_engines(
         "No local update source is configured for the video pipeline.",
     ));
 
-    let runtime_manager = (*state.runtime_manager.lock().unwrap()).clone();
     let mut restart_after_update = Vec::new();
     let mut update_ids = Vec::new();
     for status in &mut statuses {
@@ -2558,12 +3121,20 @@ async fn check_and_update_engines(
         update_ids.push(status.engine_id.clone());
         if let Ok(runtime) = runtime_manager.get_runtime(&status.engine_id).await {
             if runtime.started_by_nexora {
-                if runtime_manager.stop_runtime(&status.engine_id).await.is_ok() {
+                if runtime_manager
+                    .stop_runtime(&status.engine_id)
+                    .await
+                    .is_ok()
+                {
                     restart_after_update.push(status.engine_id.clone());
                 }
-            } else if matches!(runtime.status, RuntimeStatus::Ready | RuntimeStatus::Starting) {
+            } else if matches!(
+                runtime.status,
+                RuntimeStatus::Ready | RuntimeStatus::Starting
+            ) {
                 status.status = "deferred".into();
-                status.detail = "Engine is running outside Nexora; close it before updating.".into();
+                status.detail =
+                    "Engine is running outside Nexora; close it before updating.".into();
                 update_ids.retain(|engine_id| engine_id != &status.engine_id);
             }
         }
@@ -2571,7 +3142,11 @@ async fn check_and_update_engines(
 
     let apply_targets: Vec<EngineUpdateTarget> = git_targets
         .into_iter()
-        .filter(|target| update_ids.iter().any(|engine_id| engine_id == target.engine_id))
+        .filter(|target| {
+            update_ids
+                .iter()
+                .any(|engine_id| engine_id == target.engine_id)
+        })
         .collect();
     if !apply_targets.is_empty() {
         let applied = tauri::async_runtime::spawn_blocking(move || {
@@ -2583,7 +3158,10 @@ async fn check_and_update_engines(
         .await
         .map_err(|error| error.to_string())?;
         for updated in applied {
-            if let Some(status) = statuses.iter_mut().find(|status| status.engine_id == updated.engine_id) {
+            if let Some(status) = statuses
+                .iter_mut()
+                .find(|status| status.engine_id == updated.engine_id)
+            {
                 *status = updated;
             }
         }
@@ -2593,6 +3171,268 @@ async fn check_and_update_engines(
         let _ = runtime_manager.start_runtime(&engine_id).await;
     }
     Ok(statuses)
+}
+
+#[tauri::command]
+async fn check_and_update_engines(
+    state: State<'_, AppState>,
+) -> Result<Vec<EngineUpdateStatus>, String> {
+    let runtime_manager = (*state.runtime_manager.lock().unwrap()).clone();
+    engine_update_apply(runtime_manager).await
+}
+
+/// One autopilot line in the JSONL log (surfaced by the Diagnostics page).
+fn log_autopilot_outcome(state: &AppState, outcome: &autopilot::AutopilotOutcome) {
+    let message = format!(
+        "{} — {}: {}",
+        outcome.task_id, outcome.title, outcome.detail
+    );
+    match outcome.status {
+        autopilot::TaskStatus::Failed => state.logger.error("autopilot", &message),
+        _ => state.logger.info("autopilot", &message),
+    }
+}
+
+/// Engine-health task: probe every registered engine; a down auto-start
+/// long-running service is restarted and re-probed (one green/red chip each).
+async fn autopilot_heal_engines(state: &AppState) -> Vec<autopilot::AutopilotOutcome> {
+    let runtime_manager = (*state.runtime_manager.lock().unwrap()).clone();
+    let mut outcomes = Vec::new();
+    for runtime in runtime_manager.list_runtimes().await {
+        let name = runtime.config.display_name.clone();
+        let id = runtime.config.runtime_id.clone();
+        if matches!(
+            runtime.status,
+            RuntimeStatus::NotConfigured | RuntimeStatus::NotInstalled
+        ) {
+            continue;
+        }
+        if runtime.status == RuntimeStatus::Ready {
+            outcomes.push(autopilot::AutopilotOutcome {
+                task_id: "engines".into(),
+                title: name,
+                status: autopilot::TaskStatus::Healthy,
+                detail: "engine ready".into(),
+            });
+            continue;
+        }
+        if runtime.status == RuntimeStatus::Starting {
+            outcomes.push(autopilot::AutopilotOutcome {
+                task_id: "engines".into(),
+                title: name,
+                status: autopilot::TaskStatus::Skipped,
+                detail: "still starting — next scan will probe it".into(),
+            });
+            continue;
+        }
+        if runtime.config.kind != RuntimeKind::LongRunningService || !runtime.config.auto_start {
+            outcomes.push(autopilot::AutopilotOutcome {
+                task_id: "engines".into(),
+                title: name,
+                status: autopilot::TaskStatus::Skipped,
+                detail: format!(
+                    "{:?} — auto-start is off; start it from the Providers page",
+                    runtime.status
+                ),
+            });
+            continue;
+        }
+        // Heal: one clean restart (stop first so a wedged process is not
+        // left holding the port), then re-probe the health endpoint.
+        let _ = runtime_manager.stop_runtime(&id).await;
+        let chip = match runtime_manager.start_runtime(&id).await {
+            Ok(_) => match runtime_manager.check_health(&id).await {
+                Ok(RuntimeStatus::Ready) => autopilot::AutopilotOutcome {
+                    task_id: "engines".into(),
+                    title: name,
+                    status: autopilot::TaskStatus::Healed,
+                    detail: "engine was down — restarted and healthy".into(),
+                },
+                Ok(other) => autopilot::AutopilotOutcome {
+                    task_id: "engines".into(),
+                    title: name,
+                    status: autopilot::TaskStatus::Failed,
+                    detail: format!("restarted but still {:?}", other),
+                },
+                Err(error) => autopilot::AutopilotOutcome {
+                    task_id: "engines".into(),
+                    title: name,
+                    status: autopilot::TaskStatus::Failed,
+                    detail: format!("restarted but health check failed: {error}"),
+                },
+            },
+            Err(error) => autopilot::AutopilotOutcome {
+                task_id: "engines".into(),
+                title: name,
+                status: autopilot::TaskStatus::Failed,
+                detail: format!("restart failed: {error}"),
+            },
+        };
+        outcomes.push(chip);
+    }
+    if outcomes.is_empty() {
+        outcomes.push(autopilot::skipped_outcome(
+            "engines",
+            "Engine health",
+            "no engines configured",
+        ));
+    }
+    outcomes
+}
+
+/// Job-recovery task: retire stuck jobs, recover interrupted batches and
+/// half-done 3D imports for the open project (same recovery as startup).
+fn autopilot_recover_jobs(state: &AppState) -> autopilot::AutopilotOutcome {
+    let project = state.current_project.lock().unwrap().clone();
+    let Some(project) = project else {
+        return autopilot::skipped_outcome("jobs", "Job recovery", "no project open");
+    };
+    let retired = jobs::recover(&project).unwrap_or(0);
+    let batches = batch_queue::recover_interrupted(&project).len();
+    let imports = model3d_import::recover(&project).unwrap_or(0);
+    let total = retired + batches + imports;
+    autopilot::AutopilotOutcome {
+        task_id: "jobs".into(),
+        title: "Job recovery".into(),
+        status: if total > 0 {
+            autopilot::TaskStatus::Healed
+        } else {
+            autopilot::TaskStatus::Healthy
+        },
+        detail: format!(
+            "{retired} stuck job(s) retired, {batches} batch(es) recovered, {imports} 3D import(s) recovered"
+        ),
+    }
+}
+
+/// Self-fix-watch task: the last code-agent run's post-run auto-checks.
+/// The decision is pure ([`maintenance::self_fix_watch`]); the dashboard
+/// starts the fix run itself when the chip reports `Pending`.
+fn autopilot_self_fix_chip(state: &AppState, enabled: bool) -> autopilot::AutopilotOutcome {
+    let project = state.current_project.lock().unwrap().clone();
+    let Some(project) = project else {
+        return autopilot::skipped_outcome("self-fix", "Self-fix watch", "no project open");
+    };
+    let watch = project
+        .db
+        .lock()
+        .map_err(|error| error.to_string())
+        .and_then(|db| maintenance::latest_run_checks(&db))
+        // Per-project opt-out: this repo never self-edits — the watch reads
+        // as off here even when the global auto-fix switch is on.
+        .map(|last| {
+            maintenance::self_fix_watch(enabled && project.self_edit_allowed(), last.as_ref())
+        });
+    match watch {
+        Ok(watch) => autopilot::self_fix_outcome(&watch),
+        Err(error) => autopilot::AutopilotOutcome {
+            task_id: "self-fix".into(),
+            title: "Self-fix watch".into(),
+            status: autopilot::TaskStatus::Failed,
+            detail: error,
+        },
+    }
+}
+
+/// One self-maintenance scan. Each task family is gated by its own settings
+/// switch (`enabled` itself gates the scheduled runs in the UI); disabled or
+/// targetless tasks show as ⏭ chips instead of silently vanishing.
+#[tauri::command]
+async fn autopilot_run(state: State<'_, AppState>) -> Result<autopilot::AutopilotReport, String> {
+    let settings = state.settings.lock().unwrap().clone();
+    let started = settings::now_ms();
+    let mut outcomes: Vec<autopilot::AutopilotOutcome> = Vec::new();
+
+    // 1. Model catalogs — discover live model lists and merge them in.
+    if settings.autopilot.auto_model_refresh {
+        let gemini_key = active_gemini_key(&state);
+        let chip = autopilot::refresh_model_catalog(gemini_key)
+            .await
+            .into_outcome();
+        log_autopilot_outcome(&state, &chip);
+        outcomes.push(chip);
+    } else {
+        outcomes.push(autopilot::skipped_outcome(
+            "models",
+            "Model catalog",
+            "refresh turned off in settings",
+        ));
+    }
+
+    // 2. Engine health — restart anything that went down.
+    if settings.autopilot.auto_engine_heal {
+        for chip in autopilot_heal_engines(&state).await {
+            log_autopilot_outcome(&state, &chip);
+            outcomes.push(chip);
+        }
+    } else {
+        outcomes.push(autopilot::skipped_outcome(
+            "engines",
+            "Engine health",
+            "healing turned off in settings",
+        ));
+    }
+
+    // 3. Job recovery — stuck jobs / batches / imports.
+    if settings.autopilot.auto_job_recovery {
+        let chip = autopilot_recover_jobs(&state);
+        log_autopilot_outcome(&state, &chip);
+        outcomes.push(chip);
+    } else {
+        outcomes.push(autopilot::skipped_outcome(
+            "jobs",
+            "Job recovery",
+            "recovery turned off in settings",
+        ));
+    }
+
+    // 4. Engine updates — opt-in (git pulls), default off.
+    if settings.autopilot.auto_engine_update {
+        let runtime_manager = (*state.runtime_manager.lock().unwrap()).clone();
+        let chip = match engine_update_apply(runtime_manager).await {
+            Ok(statuses) => autopilot::engine_update_outcome(&statuses),
+            Err(error) => autopilot::AutopilotOutcome {
+                task_id: "engine-updates".into(),
+                title: "Engine updates".into(),
+                status: autopilot::TaskStatus::Failed,
+                detail: error,
+            },
+        };
+        log_autopilot_outcome(&state, &chip);
+        outcomes.push(chip);
+    } else {
+        outcomes.push(autopilot::skipped_outcome(
+            "engine-updates",
+            "Engine updates",
+            "opt-in — enable engine auto-update in the Diagnostics page",
+        ));
+    }
+
+    // 5. Self-fix watch — the last code-agent run's failed auto-checks. The
+    // dashboard starts the actual fix run when this chip says Pending.
+    let chip = autopilot_self_fix_chip(&state, settings.autopilot.auto_self_fix);
+    log_autopilot_outcome(&state, &chip);
+    outcomes.push(chip);
+
+    Ok(autopilot::build_report(
+        outcomes,
+        started,
+        settings::now_ms(),
+    ))
+}
+
+/// The self-fix chip's fresh verdict, recomputed from the recorded checks of
+/// the last code run. The self-fix loop calls this right after posting its
+/// round, so the chat badge turns green the moment the automatic fix lands —
+/// without waiting for the next scheduled scan.
+#[tauri::command]
+async fn autopilot_self_fix_outcome(
+    state: State<'_, AppState>,
+) -> Result<autopilot::AutopilotOutcome, String> {
+    let settings = state.settings.lock().unwrap().clone();
+    let chip = autopilot_self_fix_chip(&state, settings.autopilot.auto_self_fix);
+    log_autopilot_outcome(&state, &chip);
+    Ok(chip)
 }
 
 #[tauri::command]
@@ -2617,6 +3457,44 @@ async fn check_runtime_health(
         .check_health(&runtime_id)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Maximum wait for a cold or restarting generation engine to answer its
+/// health probe at job-creation time (model load can take a while).
+const ENGINE_READY_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Self-healing budget for a downed engine inside a failover chain — the
+/// same model-load reality as [`ENGINE_READY_MAX_WAIT`].
+const ENGINE_HEAL_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Job-time engine readiness: when a generation provider's health probe
+/// fails, kick its runtime and wait for the probe to pass instead of failing
+/// the job on a cold or mid-restart engine. `start_runtime` is idempotent and
+/// the watchdog may already be mid-restart — waiting beats erroring. Returns
+/// true when `probe` passed within `max_wait`.
+async fn wait_for_provider_ready(
+    state: &State<'_, AppState>,
+    runtime_id: &str,
+    probe: &(dyn Fn() -> bool + Send + Sync),
+    max_wait: std::time::Duration,
+) -> bool {
+    if probe() {
+        return true;
+    }
+    let runtime_manager = (*state.runtime_manager.lock().unwrap()).clone();
+    if let Err(error) = runtime_manager.start_runtime(runtime_id).await {
+        tracing::warn!(?error, runtime_id, "engine kick failed at job creation");
+    }
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if probe() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+    }
 }
 
 #[tauri::command]
@@ -2654,9 +3532,7 @@ async fn get_orchestrator_status(
 }
 
 #[tauri::command]
-async fn start_orchestrator(
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+async fn start_orchestrator(state: State<'_, AppState>) -> Result<(), String> {
     let orchestrator = (*state.provider_orchestrator.lock().unwrap()).clone();
     orchestrator.initialize_sequential().await
 }
@@ -2697,7 +3573,11 @@ fn save_hunyuan_config(
 
 #[tauri::command]
 fn get_skip_runtime_startup(state: State<'_, AppState>) -> bool {
-    state.settings.lock().unwrap().skip_runtime_startup_on_launch
+    state
+        .settings
+        .lock()
+        .unwrap()
+        .skip_runtime_startup_on_launch
 }
 
 #[tauri::command]
@@ -2726,6 +3606,9 @@ fn discover_runtimes(state: State<'_, AppState>) -> Vec<RuntimeConfig> {
         runtimes.push(config);
     }
     if let Some(config) = RuntimeManager::discover_blender() {
+        runtimes.push(config);
+    }
+    if let Some(config) = RuntimeManager::discover_comfyui() {
         runtimes.push(config);
     }
     runtimes
@@ -2784,14 +3667,9 @@ fn deploy_model3d_to_unity(
         }
     };
 
-    let deployment = asset_delivery::deploy_model3d_to_unity(
-        project,
-        &asset_id,
-        "",
-        &target_id,
-        cat,
-    )
-    .map_err(|e| command_error(&state, "unity_deploy_failed", e))?;
+    let deployment =
+        asset_delivery::deploy_model3d_to_unity(project, &asset_id, "", &target_id, cat)
+            .map_err(|e| command_error(&state, "unity_deploy_failed", e))?;
 
     state.logger.info(
         "unity_deploy_succeeded",
@@ -2831,6 +3709,7 @@ mod recent_project_tests {
             created_at_ms: 1,
             format_version: "0.1.0".to_string(),
             engine_scope: None,
+            auto_self_edit: true,
         }
     }
 
@@ -3299,7 +4178,7 @@ mod asset_tests {
             )
         };
         assert!(
-            is_duplicate.is_err() || is_duplicate.unwrap_or(false) == false,
+            is_duplicate.is_err() || !is_duplicate.unwrap_or(false),
             "Different content should not be detected as duplicate"
         );
 
@@ -3933,8 +4812,20 @@ pub fn run() {
             let log_dir = data_dir.join("logs");
             std::fs::create_dir_all(&settings_dir)?;
             std::fs::create_dir_all(&log_dir)?;
-            let logger = JsonLogger::new(log_dir.join("nexora-game-studio.jsonl"))?;
+            let logger = Arc::new(JsonLogger::new(log_dir.join("nexora-game-studio.jsonl"))?);
             logger.info("application_startup", "Nexora Game Studio is starting");
+            // LLM tracing mirrors server/tracing.ts: ON only when
+            // RESPAN_API_KEY is set. Spans export on a detached thread and
+            // can never affect the model calls themselves.
+            let respan_on = respan::install(respan::RespanConfig::from_env());
+            logger.info(
+                "respan_tracing",
+                if respan_on {
+                    "Respan LLM tracing is ON (RESPAN_API_KEY set)"
+                } else {
+                    "Respan LLM tracing is off (RESPAN_API_KEY not set)"
+                },
+            );
             tracing::info!("Nexora Game Studio starting up");
 
             let current_project = Arc::new(Mutex::new(None));
@@ -3943,33 +4834,107 @@ pub fn run() {
             let _ = chat_history::load(&chat_history_path, chat_history::MODE_AGENT);
             let _ = chat_history::load(&chat_history_path, chat_history::MODE_CHAT);
             let llm_config_path = config_dir().join("llm_config.json");
-    let llm_config: llm::LlmConfig = if llm_config_path.exists() {
+    let mut llm_config: llm::LlmConfig = if llm_config_path.exists() {
         llm::load_config(&llm_config_path)
     } else {
-        llm::LlmConfig::default()
+        // First launch (no saved config): prefer a reachable local runtime so
+        // offline self-coding works out of the box. Never overrides a saved
+        // user choice — that's the branch above.
+        code_agent::first_reachable_local_runtime()
+            .map(code_agent::local_first_llm_config)
+            .unwrap_or_default()
     };
-    let image_provider_config_path = settings_dir.join("image-provider.v1.json");
-            let image_provider_config = image_generation::load_config(&image_provider_config_path)?;
+    // Every model the user has configured is active at app start: a prompt in
+    // any mode works without visiting AI Settings first. Applies to entries
+    // with credentials (API key / custom endpoint) and the offline local
+    // runtime; keyless cloud entries stay dormant so auto-switch never fires
+    // at a provider that cannot answer.
+    for entry in llm_config.providers.values_mut() {
+        let has_key = entry
+            .api_key
+            .as_deref()
+            .map(|key| !key.trim().is_empty())
+            .unwrap_or(false);
+        let has_endpoint = entry
+            .base_url
+            .as_deref()
+            .map(|url| !url.trim().is_empty())
+            .unwrap_or(false);
+        if has_key || has_endpoint || matches!(entry.provider, llm::LlmProvider::Local) {
+            entry.enabled = true;
+        }
+    }            let image_provider_config_path = settings_dir.join("image-provider.v1.json");
+            let mut image_provider_config =
+                image_generation::load_config(&image_provider_config_path)?;
             let video_provider_config_path = settings_dir.join("video-provider.v1.json");
-            let video_provider_config = video_generation::load_config(&video_provider_config_path)?;
+            let mut video_provider_config =
+                video_generation::load_config(&video_provider_config_path)?;
+            // The image/video twin of the LLM rule above: a chat prompt in
+            // any mode generates without visiting Providers first. Engine
+            // discovery is the "configured" signal — no install, no
+            // auto-enable, so provider state keeps reporting the truthful
+            // "unreachable" instead of a blanket "provider is disabled".
+            let image_was_enabled = image_provider_config.enabled;
+            let video_was_enabled = video_provider_config.enabled;
+            let a1111_discovered = RuntimeManager::discover_a1111().is_some();
+            let comfyui_discovered = RuntimeManager::discover_comfyui().is_some();
+            auto_enable_local_generation(
+                &mut image_provider_config,
+                &mut video_provider_config,
+                a1111_discovered,
+                comfyui_discovered,
+            );
+            // Activation is persisted so every reader of the config file
+            // agrees with the running app (Providers page, job worker, and
+            // any future disk reader must see the same enabled state).
+            if image_provider_config.enabled != image_was_enabled {
+                let _ = image_generation::save_config(
+                    &image_provider_config_path,
+                    &image_provider_config,
+                );
+            }
+            if video_provider_config.enabled != video_was_enabled {
+                let _ =
+                    video_generation::save_config(&video_provider_config_path, &video_provider_config);
+            }
+            logger.info(
+                "generation_providers_activated",
+                &format!(
+                    "image_enabled={} video_enabled={} a1111_discovered={} comfyui_discovered={}",
+                    image_provider_config.enabled,
+                    video_provider_config.enabled,
+                    a1111_discovered,
+                    comfyui_discovered
+                ),
+            );
+            // The cloud image adapter's execution-time key source (see
+            // mirror_gemini_key): recovered payloads arrive keyless and find
+            // the key here.
+            mirror_gemini_key(&mut image_provider_config, &llm_config);
             let app_settings =
                 settings::load(&settings_dir.join("settings.json")).unwrap_or_default();
-            let provider_registry = ProviderRegistry::phase8(
+            let mut provider_registry = ProviderRegistry::phase8(
                 image_provider_config.enabled,
                 video_provider_config.enabled,
             )
             .map_err(|error| std::io::Error::other(error.to_string()))?;
+            // The backup video leg joins the failover chain only while its
+            // endpoint is configured (mirrors set_local_comfyui_state).
+            provider_registry
+                .set_local_comfyui_backup_state(
+                    video_provider_config.enabled && video_provider_config.backup.is_some(),
+                    false,
+                    false,
+                    None,
+                )
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let provider_registry = Arc::new(Mutex::new(provider_registry));
             let image_provider_config = Arc::new(Mutex::new(image_provider_config));
             let video_provider_config = Arc::new(Mutex::new(video_provider_config));
-            let job_worker = JobWorker::start(
-                current_project.clone(),
-                image_provider_config.clone(),
-                video_provider_config.clone(),
-            );
-
             // Initialize RuntimeManager and register discovered runtimes
             let mut runtime_manager = RuntimeManager::new();
             runtime_manager.set_app_handle(app.handle().clone());
+            runtime_manager.set_logger(logger.clone());
 
             // Use discovered configurations for auto-starting runtimes.
             // Settings overrides are merged on top of discovery so user
@@ -4007,6 +4972,11 @@ pub fn run() {
             if let Err(error) = tauri::async_runtime::block_on(runtime_manager.register_runtime(blender_config.clone())) {
                 tracing::warn!(?error, runtime_id = %blender_config.runtime_id, "blender runtime registration failed");
             }
+            if let Some(comfyui_config) = RuntimeManager::discover_comfyui()
+                && let Err(error) = tauri::async_runtime::block_on(runtime_manager.register_runtime(comfyui_config.clone()))
+            {
+                tracing::warn!(?error, runtime_id = %comfyui_config.runtime_id, "comfyui runtime registration failed");
+            }
             let runtime_manager = Arc::new(Mutex::new(runtime_manager));
 
             // Initialize ProviderOrchestrator
@@ -4014,6 +4984,17 @@ pub fn run() {
                 let guard = runtime_manager.lock().unwrap();
                 Arc::new((*guard).clone())
             };
+
+            // The job worker starts only after the runtimes are registered:
+            // its self-healing failover chains restart a downed engine
+            // (A1111/ComfyUI) through this same RuntimeManager.
+            let job_worker = JobWorker::start(
+                current_project.clone(),
+                image_provider_config.clone(),
+                video_provider_config.clone(),
+                provider_registry.clone(),
+                runtime_manager_arc.clone(),
+            );
             let mut provider_orchestrator = provider_orchestrator::ProviderOrchestrator::new(runtime_manager_arc.clone());
             provider_orchestrator.set_app_handle(app.handle().clone());
             let provider_orchestrator = Arc::new(Mutex::new(provider_orchestrator));
@@ -4058,7 +5039,7 @@ pub fn run() {
                 recent_projects_path,
                 recent_projects: Mutex::new(load_recent_projects(&settings_dir.join("recent-projects.v1.json"))),
                 hardware_snapshot: Mutex::new(hardware_snapshot),
-                provider_registry: Arc::new(Mutex::new(provider_registry)),
+                provider_registry,
                 media_integrity_cache: asset_delivery::IntegrityCache::default(),
                 runtime_manager,
                 provider_orchestrator,
@@ -4068,12 +5049,29 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
+            get_rea_status,
             load_settings,
             save_settings,
             get_log_location,
+            get_diagnostics_log,
+            export_diagnostics_log,
+            autopilot_run,
+            autopilot_self_fix_outcome,
+            code_workspace::project_detect_type,
+            code_workspace::run_project_command,
+            maintenance::maintenance_checkpoint,
+            maintenance::maintenance_list_checkpoints,
+            maintenance::maintenance_rollback,
+            maintenance::record_code_agent_checks,
+            maintenance::self_fix_pending,
+            set_project_auto_self_edit,
+            connectivity::get_connectivity,
+            research::web_research,
+            model_strategy::resolve_auto_plan,
             create_project,
             initialize_project,
             open_project,
+            project_open_diagnose,
             close_project,
             get_current_project,
             get_recent_projects,
@@ -4091,6 +5089,7 @@ pub fn run() {
             get_job_details,
             request_job_cancellation,
             retry_job,
+            delete_job,
             get_hardware_snapshot,
             refresh_hardware_snapshot,
             list_providers,
@@ -4098,6 +5097,7 @@ pub fn run() {
             select_provider,
             get_image_provider_config,
             save_image_provider_config,
+            list_image_checkpoints,
             list_image_generation_providers,
             create_image_generation_job,
             get_image_generation_result,
@@ -4131,12 +5131,17 @@ pub fn run() {
             code_agent::code_agent_cancel,
             code_agent::code_agent_list_runs,
             code_agent::detect_local_runtimes_cmd,
+            command_approval_resolve,
             unity_scripts::unity_list_scripts,
             unity_scripts::project_list_files,
             unity_scripts::project_read_file,
             unity_scripts::project_write_file,
             unity_scripts::unity_read_script,
             unity_scripts::unity_write_script,
+            unity_scripts::unity_console_errors,
+            unity_scripts::unity_verify,
+            unity_scripts::unity_open_project,
+            unity_scripts::unity_enable_urp,
             create_batch_queue,
             get_active_batch_queue,
             pause_batch_queue,
@@ -4189,22 +5194,19 @@ pub fn run() {
 
     app.run(|handle, event| {
         tracing::info!(?event, "Tauri event received");
-        match event {
-            RunEvent::Exit => {
-                if let Some(state) = handle.try_state::<AppState>() {
-                    state.job_worker.stop();
-                    if let Ok(mut guard) = state.current_project.lock() {
-                        let _ = retire_current_project(&mut guard);
-                    }
-                    // Shutdown Nexora-owned runtime processes
-                    let runtime_manager_arc = (*state.runtime_manager.lock().unwrap()).clone();
-                    let _ = tauri::async_runtime::block_on(runtime_manager_arc.shutdown_all());
-                    state
-                        .logger
-                        .info("application_shutdown", "Nexora Game Studio closed cleanly");
-                }
+        if let RunEvent::Exit = event
+            && let Some(state) = handle.try_state::<AppState>()
+        {
+            state.job_worker.stop();
+            if let Ok(mut guard) = state.current_project.lock() {
+                let _ = retire_current_project(&mut guard);
             }
-            _ => {}
+            // Shutdown Nexora-owned runtime processes
+            let runtime_manager_arc = (*state.runtime_manager.lock().unwrap()).clone();
+            let _ = tauri::async_runtime::block_on(runtime_manager_arc.shutdown_all());
+            state
+                .logger
+                .info("application_shutdown", "Nexora Game Studio closed cleanly");
         }
     });
 }

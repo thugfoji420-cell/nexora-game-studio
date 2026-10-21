@@ -256,10 +256,7 @@ pub fn subject_touches_border(bytes: &[u8]) -> bool {
     //    than 82% of the width or 88% of the height leaves no working margin —
     //    Hunyuan3D produces distorted geometry at frame edges. Real product
     //    shots keep the subject around two-thirds of the frame.
-    let touches = min_x <= edge
-        || min_y <= edge
-        || max_x + edge >= width
-        || max_y + edge >= height;
+    let touches = min_x <= edge || min_y <= edge || max_x + edge >= width || max_y + edge >= height;
     let span_x = (max_x - min_x + 1) as f32 / width as f32;
     let span_y = (max_y - min_y + 1) as f32 / height as f32;
     touches || span_x > 0.82 || span_y > 0.88
@@ -296,10 +293,7 @@ pub fn normalize_source_image(bytes: &[u8]) -> Vec<u8> {
     // Also require the subject to actually be there in ink: an outline-only
     // result (subject erased from within) has very few opaque pixels inside
     // its bounding box. Count opaque pixels, not just the bbox area.
-    let opaque_pixels = cut
-        .enumerate_pixels()
-        .filter(|(_, _, p)| p[3] > 16)
-        .count() as f32;
+    let opaque_pixels = cut.enumerate_pixels().filter(|(_, _, p)| p[3] > 16).count() as f32;
     if opaque_pixels < 0.10 * (cut_w as f32 * cut_h as f32) {
         return bytes.to_vec();
     }
@@ -341,7 +335,10 @@ mod tests {
         // The red square should survive, centered; corners must be white.
         assert_eq!(img.get_pixel(4, 4)[0], 255);
         let center = img.get_pixel(512, 512);
-        assert!(center[0] > 120, "subject red channel expected, got {center:?}");
+        assert!(
+            center[0] > 120,
+            "subject red channel expected, got {center:?}"
+        );
     }
 
     #[test]
@@ -409,7 +406,10 @@ mod tests {
         let png = png_bytes(img);
         assert!(subject_touches_border(&png));
         let repaired = reframe_with_margin(&png).expect("repair expected");
-        assert!(!subject_touches_border(&repaired), "repaired must pass gate");
+        assert!(
+            !subject_touches_border(&repaired),
+            "repaired must pass gate"
+        );
     }
 
     #[test]

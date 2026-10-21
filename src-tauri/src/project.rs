@@ -41,8 +41,86 @@ pub enum ProjectError {
     SchemaVersion(u32),
     #[error("stale lock detected: {0}")]
     StaleLock(String),
+    #[error("project database is missing: {0}")]
+    MissingDatabase(PathBuf),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
+}
+
+/// User-approved recovery action applied just before an open attempt. Parsed
+/// from the frontend's `open_project(root, scope, recovery)` argument.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Recovery {
+    /// Take over a lock that would otherwise block the open.
+    ForceUnlock,
+    /// Rebuild `nexora.project.json` from the database (keeps the project id).
+    RestoreManifest,
+    /// Archive a broken/missing database aside and start a fresh one.
+    ResetDatabase,
+}
+
+impl Recovery {
+    pub fn parse(raw: &str) -> Result<Self, ProjectError> {
+        match raw {
+            "force_unlock" => Ok(Self::ForceUnlock),
+            "restore_manifest" => Ok(Self::RestoreManifest),
+            "reset_database" => Ok(Self::ResetDatabase),
+            other => Err(ProjectError::Manifest(format!(
+                "unknown recovery action: {other}"
+            ))),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ForceUnlock => "force_unlock",
+            Self::RestoreManifest => "restore_manifest",
+            Self::ResetDatabase => "reset_database",
+        }
+    }
+}
+
+/// Per-open behavior switches used by the recovery flow (and the scratch
+/// project, which self-heals its disposable database).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OpenOptions {
+    /// Take over a held/corrupt lock instead of refusing to open.
+    pub force_unlock: bool,
+    /// Create a fresh database when the file is missing instead of refusing.
+    pub create_missing_database: bool,
+}
+
+/// Read-only lock state for the open diagnosis shown by the UI.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockDiagnosis {
+    pub pid: Option<u32>,
+    pub host: Option<String>,
+    pub acquired_at_ms: Option<u128>,
+    /// Lock content could not be parsed — holder cannot be verified.
+    pub corrupt: bool,
+    /// True when this lock would refuse an ordinary open (recoverable via
+    /// `force_unlock`). False for stale locks, which auto-recover.
+    pub blocking: bool,
+}
+
+/// Read-only open diagnosis: which project files are present/usable and which
+/// recovery actions the UI may offer. `diagnose` never mutates the project.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDiagnosis {
+    pub root: String,
+    pub root_exists: bool,
+    pub manifest_present: bool,
+    pub manifest_ok: bool,
+    pub database_present: bool,
+    pub database_ok: bool,
+    pub lock: Option<LockDiagnosis>,
+    /// Project id recovered from the database — what `restore_manifest` would
+    /// rebuild the manifest with, so existing asset rows stay linked.
+    pub recoverable_project_id: Option<String>,
+    /// Available recovery actions (see [`Recovery`]), in UI-priority order.
+    pub recoveries: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -55,6 +133,16 @@ pub struct ProjectManifest {
     pub format_version: String,
     #[serde(default)]
     pub engine_scope: Option<String>,
+    /// Per-project opt-out: when false, this repo never self-edits — the
+    /// automatic maintenance self-fix loop refuses to run here and the
+    /// manual Fix button stays hidden. Existing manifests predate the flag
+    /// and stay opted in (`serde(default)` = true).
+    #[serde(default = "default_auto_self_edit")]
+    pub auto_self_edit: bool,
+}
+
+fn default_auto_self_edit() -> bool {
+    true
 }
 
 impl ProjectManifest {
@@ -70,6 +158,7 @@ impl ProjectManifest {
             created_at_ms: now,
             format_version: env!("CARGO_PKG_VERSION").to_string(),
             engine_scope,
+            auto_self_edit: true,
         }
     }
 
@@ -97,7 +186,7 @@ pub struct ProjectInfo {
     pub is_open: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct LockData {
     pid: u32,
     acquired_at_ms: u128,
@@ -112,6 +201,9 @@ pub struct ProjectState {
     lock_path: PathBuf,
     _lock_file: Mutex<Option<fs::File>>,
     execution_enabled: AtomicBool,
+    /// Live mirror of the manifest's self-edit opt-out: the toggle updates
+    /// this at once; [`Self::info`] reports it over the persisted snapshot.
+    auto_self_edit: AtomicBool,
 }
 
 impl ProjectState {
@@ -120,13 +212,31 @@ impl ProjectState {
     }
 
     pub fn open_scoped(root: &Path, expected_scope: Option<&str>) -> Result<Self, ProjectError> {
+        Self::open_scoped_with(root, expected_scope, OpenOptions::default())
+    }
+
+    pub fn open_scoped_with(
+        root: &Path,
+        expected_scope: Option<&str>,
+        options: OpenOptions,
+    ) -> Result<Self, ProjectError> {
         let canonical_root = canonicalize_path(root)?;
         let manifest_path = canonical_root.join(MANIFEST_FILENAME);
         let database_path = canonical_root.join(DATABASE_FILENAME);
         let lock_path = canonical_root.join(LOCK_FILENAME);
 
+        // Validate the project file first so an unsupported manifest version
+        // is rejected on its own terms — even when the database is gone too.
         let mut manifest = load_manifest(&manifest_path)?;
         manifest.validate()?;
+
+        // A missing database is never silently recreated on a user-facing
+        // open: an empty replacement would hide the data loss. The UI's
+        // recovery panel offers `reset_database` (which archives the old file
+        // and creates a fresh one) instead.
+        if !database_path.exists() && !options.create_missing_database {
+            return Err(ProjectError::MissingDatabase(database_path));
+        }
         if let Some(expected_scope) = expected_scope {
             match manifest.engine_scope.as_deref() {
                 Some(actual_scope) if actual_scope != expected_scope => {
@@ -147,6 +257,7 @@ impl ProjectState {
 
         let state = Self {
             root: canonical_root,
+            auto_self_edit: AtomicBool::new(manifest.auto_self_edit),
             manifest,
             db: Mutex::new(db),
             lock_path,
@@ -154,7 +265,7 @@ impl ProjectState {
             execution_enabled: AtomicBool::new(true),
         };
 
-        state.acquire_lock()?;
+        state.acquire_lock(options.force_unlock)?;
         crate::model3d_import::recover(&state)
             .map_err(|error| ProjectError::Manifest(format!("model import recovery: {error}")))?;
         crate::jobs::recover(&state).map_err(|error| ProjectError::Manifest(error.to_string()))?;
@@ -165,7 +276,11 @@ impl ProjectState {
         Self::create_scoped(root, name, None)
     }
 
-    pub fn create_scoped(root: &Path, name: &str, engine_scope: Option<&str>) -> Result<Self, ProjectError> {
+    pub fn create_scoped(
+        root: &Path,
+        name: &str,
+        engine_scope: Option<&str>,
+    ) -> Result<Self, ProjectError> {
         let canonical_root = canonicalize_path(root)?;
 
         let manifest_path = canonical_root.join(MANIFEST_FILENAME);
@@ -180,7 +295,14 @@ impl ProjectState {
 
         fs::create_dir_all(&canonical_root)?;
 
-        let manifest = ProjectManifest::new_scoped(name.to_string(), engine_scope.map(str::to_string));
+        let mut manifest =
+            ProjectManifest::new_scoped(name.to_string(), engine_scope.map(str::to_string));
+        // Initializing a folder that already carries a database must adopt the
+        // project id its rows use instead of minting a second identity that
+        // would orphan every existing asset.
+        if let Some(recovered) = recover_project_id(&database_path) {
+            manifest.project_id = recovered;
+        }
         save_manifest(&manifest_path, &manifest)?;
 
         let db = rusqlite::Connection::open(&database_path)?;
@@ -188,6 +310,7 @@ impl ProjectState {
 
         let state = Self {
             root: canonical_root,
+            auto_self_edit: AtomicBool::new(manifest.auto_self_edit),
             manifest,
             db: Mutex::new(db),
             lock_path,
@@ -195,7 +318,7 @@ impl ProjectState {
             execution_enabled: AtomicBool::new(true),
         };
 
-        state.acquire_lock()?;
+        state.acquire_lock(false)?;
         crate::model3d_import::recover(&state)
             .map_err(|error| ProjectError::Manifest(format!("model import recovery: {error}")))?;
         crate::jobs::recover(&state).map_err(|error| ProjectError::Manifest(error.to_string()))?;
@@ -255,10 +378,7 @@ impl ProjectState {
         let foreign_key_error = db
             .prepare("PRAGMA foreign_key_check")?
             .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                ))
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?
             .next()
             .transpose()?;
@@ -328,7 +448,8 @@ impl ProjectState {
             row.get(0)
         })?;
         if version < 13 {
-            let migration = db.execute_batch(include_str!("../migrations/013_material_status_widen.sql"));
+            let migration =
+                db.execute_batch(include_str!("../migrations/013_material_status_widen.sql"));
             db.pragma_update(None, "foreign_keys", true)?;
             migration?;
         }
@@ -343,13 +464,59 @@ impl ProjectState {
             migration?;
         }
 
+        // Migration 15: job-log retention. Drop the job foreign keys from
+        // asset_provenance/asset_approvals so job records and their logs can
+        // be deleted while asset history rows survive.
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 15 {
+            let migration =
+                db.execute_batch(include_str!("../migrations/015_job_log_retention.sql"));
+            db.pragma_update(None, "foreign_keys", true)?;
+            migration?;
+        }
+
+        // Migration 16: allow the run_command step intent (user-approved
+        // command execution shipped in code but the migration-14 CHECK
+        // constraint rejects the new intent).
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 16 {
+            let migration =
+                db.execute_batch(include_str!("../migrations/016_run_command_intent.sql"));
+            db.pragma_update(None, "foreign_keys", true)?;
+            migration?;
+        }
+
+        // Migration 17: post-run auto-check results per code-agent run (the
+        // Autopilot self-fix watch data).
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 17 {
+            let migration =
+                db.execute_batch(include_str!("../migrations/017_code_agent_checks.sql"));
+            db.pragma_update(None, "foreign_keys", true)?;
+            migration?;
+        }
+
         Ok(())
     }
 
-    fn acquire_lock(&self) -> Result<(), ProjectError> {
+    /// Take the project lock, honoring an already-held lock unless it is
+    /// recoverable. `force` (the UI's "Force open" recovery) takes the lock
+    /// over even from a live holder — used when the user has confirmed the
+    /// other session is gone (e.g. PID reuse makes a dead holder look alive).
+    fn acquire_lock(&self, force: bool) -> Result<(), ProjectError> {
+        // Deliberately not truncating: the lock protocol detects a held lock
+        // by the pre-existing content of this file (len() > 0 below), so
+        // truncating here would destroy the lock before it can be honored.
         let mut lock_file = fs::OpenOptions::new()
             .create(true)
             .write(true)
+            .truncate(false)
             .open(&self.lock_path)?;
         let lock_data = LockData {
             pid: std::process::id(),
@@ -362,27 +529,49 @@ impl ProjectState {
 
         let metadata = fs::metadata(&self.lock_path)?;
         if metadata.len() > 0 {
-            let existing: LockData = serde_json::from_slice(&fs::read(&self.lock_path)?)
-                .map_err(|_| ProjectError::Lock("corrupt lock file".into()))?;
-            // A lock left behind by a process that is no longer running is a
-            // stale lock (e.g. after a crash or force-kill). Verify the PID is
-            // still alive on this host before honoring the lock; otherwise
-            // take it over by truncating the file and continuing below.
-            if existing.host == whoami::username() && Self::process_is_alive(existing.pid) {
-                return Err(ProjectError::StaleLock(format!(
-                    "project locked by pid {} on {} since {}",
-                    existing.pid, existing.host, existing.acquired_at_ms
-                )));
+            let raw = fs::read(&self.lock_path)?;
+            let existing: Option<LockData> = serde_json::from_slice(&raw).ok();
+            match existing {
+                // A lock left behind by a process that is no longer running is
+                // a stale lock (crash / force-kill). Verify the PID is still
+                // alive on this host before honoring the lock; otherwise take
+                // it over below.
+                // With `force` the arm stops matching and control falls
+                // through to the stale takeover below — same behavior as the
+                // old empty body.
+                Some(existing)
+                    if existing.host == whoami::username()
+                        && Self::process_is_alive(existing.pid)
+                        && !force =>
+                {
+                    return Err(ProjectError::StaleLock(format!(
+                        "project locked by pid {} on {} since {}",
+                        existing.pid, existing.host, existing.acquired_at_ms
+                    )));
+                }
+                // Unparseable lock content cannot prove a live holder — after
+                // a crash mid-write this is exactly the stale artifact left
+                // behind, so recover it like any other stale lock instead of
+                // failing the open forever.
+                _ => {}
             }
-            let mut lock_file = fs::OpenOptions::new()
-                .write(true)
-                .open(&self.lock_path)?;
+            let mut lock_file = fs::OpenOptions::new().write(true).open(&self.lock_path)?;
             lock_file.set_len(0)?;
             lock_file.flush()?;
         }
 
         serde_json::to_writer(&mut lock_file, &lock_data)?;
         lock_file.flush()?;
+
+        // Verify-after-write: a second opener racing this one must not both
+        // believe they hold the lock. Re-read what landed on disk; if it is
+        // not ours we lost the race.
+        let written: Option<LockData> = serde_json::from_slice(&fs::read(&self.lock_path)?).ok();
+        if written.as_ref() != Some(&lock_data) {
+            return Err(ProjectError::Lock(
+                "another session acquired the project lock at the same time".into(),
+            ));
+        }
 
         *self._lock_file.lock().unwrap() = Some(lock_file);
         Ok(())
@@ -427,15 +616,36 @@ impl ProjectState {
         self.execution_enabled.load(Ordering::Acquire)
     }
 
+    /// Per-project self-edit opt-out (live value — the toggle updates it at
+    /// once). False means this repo never self-edits: the maintenance fix
+    /// loop refuses to run here.
+    pub fn self_edit_allowed(&self) -> bool {
+        self.auto_self_edit.load(Ordering::Acquire)
+    }
+
+    /// Flip the self-edit opt-out and persist it in the manifest, so the
+    /// choice survives restarts and follows the repo. Returns the new value.
+    pub fn set_self_edit_allowed(&self, enabled: bool) -> Result<bool, ProjectError> {
+        self.auto_self_edit.store(enabled, Ordering::Release);
+        let mut manifest = self.manifest.clone();
+        manifest.auto_self_edit = enabled;
+        save_manifest(&self.root.join(MANIFEST_FILENAME), &manifest)?;
+        Ok(enabled)
+    }
+
     pub fn disable_execution(&self) {
         let _db = self.db.lock().unwrap();
         self.execution_enabled.store(false, Ordering::Release);
     }
 
     pub fn info(&self) -> ProjectInfo {
+        // The live opt-out wins over the stored snapshot: the toggle updates
+        // the manifest file, but this struct's copy is immutable by design.
+        let mut manifest = self.manifest.clone();
+        manifest.auto_self_edit = self.self_edit_allowed();
         ProjectInfo {
             root: self.root.clone(),
-            manifest: self.manifest.clone(),
+            manifest,
             database_path: self.root.join(DATABASE_FILENAME),
             is_open: true,
         }
@@ -513,6 +723,267 @@ pub fn save_manifest(path: &Path, manifest: &ProjectManifest) -> Result<(), Proj
     Ok(())
 }
 
+// ---------------- project-open recovery (user-approved repair) ----------------
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+/// Rename a file aside with a `.broken-<timestamp>` suffix. Repairs archive
+/// damaged files instead of deleting them so nothing is ever destroyed.
+fn archive_aside(path: &Path) -> Result<(), ProjectError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".broken-{}", now_ms()));
+    fs::rename(path, path.with_file_name(name))?;
+    Ok(())
+}
+
+/// Best-effort read of the project id recorded in a project database. Asset
+/// rows carry the id the manifest must use to keep them linked; the most used
+/// id wins if an earlier botched restore left rows with several ids behind.
+fn recover_project_id_from(db: &rusqlite::Connection) -> Option<String> {
+    db.query_row(
+        "SELECT project_id FROM assets WHERE project_id IS NOT NULL AND project_id != '' GROUP BY project_id ORDER BY COUNT(*) DESC LIMIT 1",
+        [],
+        |row| row.get(0),
+    )
+    .ok()
+}
+
+fn recover_project_id(database_path: &Path) -> Option<String> {
+    let db = rusqlite::Connection::open_with_flags(
+        database_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+    recover_project_id_from(&db)
+}
+
+/// Read-only database probe: is this a usable Nexora database, and which
+/// project id does it record? Never creates or migrates anything.
+fn probe_database(database_path: &Path) -> (bool, Option<String>) {
+    let Ok(db) = rusqlite::Connection::open_with_flags(
+        database_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return (false, None);
+    };
+    let healthy = db
+        .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get::<_, Option<u32>>(0)
+        })
+        .is_ok();
+    if !healthy {
+        return (false, None);
+    }
+    (true, recover_project_id_from(&db))
+}
+
+/// Fields that still parse out of a broken manifest. Salvaging them keeps the
+/// project name, scope and creation time across a repair instead of resetting
+/// everything to defaults.
+struct SalvagedManifest {
+    project_id: Option<String>,
+    name: Option<String>,
+    engine_scope: Option<String>,
+    created_at_ms: Option<u128>,
+}
+
+fn salvage_manifest(path: &Path) -> Option<SalvagedManifest> {
+    let raw = fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+    };
+    Some(SalvagedManifest {
+        project_id: text("projectId"),
+        name: text("name"),
+        engine_scope: text("engineScope"),
+        created_at_ms: value
+            .get("createdAtMs")
+            .and_then(|v| v.as_u64())
+            .map(u128::from),
+    })
+}
+
+/// Write a repaired manifest for `root`. The project id preference order is:
+/// the id recovered from the database (so existing rows stay linked), then
+/// whatever the broken manifest still says, then a fresh id.
+fn write_restored_manifest(
+    canonical_root: &Path,
+    preferred_id: Option<String>,
+) -> Result<ProjectManifest, ProjectError> {
+    let manifest_path = canonical_root.join(MANIFEST_FILENAME);
+    let salvaged = salvage_manifest(&manifest_path);
+
+    let project_id = preferred_id
+        .or_else(|| salvaged.as_ref().and_then(|s| s.project_id.clone()))
+        .unwrap_or_else(|| Uuid::now_v7().to_string());
+    let name = salvaged
+        .as_ref()
+        .and_then(|s| s.name.clone())
+        .unwrap_or_else(|| {
+            canonical_root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Nexora Project".to_string())
+        });
+    let manifest = ProjectManifest {
+        schema_version: PROJECT_SCHEMA_VERSION,
+        project_id,
+        name,
+        created_at_ms: salvaged
+            .as_ref()
+            .and_then(|s| s.created_at_ms)
+            .unwrap_or_else(now_ms),
+        format_version: env!("CARGO_PKG_VERSION").to_string(),
+        engine_scope: salvaged.as_ref().and_then(|s| s.engine_scope.clone()),
+        // The flag lives only in the manifest this rebuild replaces — a
+        // restored project starts back at the default (self-editing allowed).
+        auto_self_edit: true,
+    };
+    manifest.validate()?;
+
+    // A manifest that exists but does not validate is kept aside, never
+    // destroyed — the repair must stay reversible by hand.
+    if manifest_path.exists()
+        && load_manifest(&manifest_path)
+            .and_then(|manifest| manifest.validate())
+            .is_err()
+    {
+        archive_aside(&manifest_path)?;
+    }
+    save_manifest(&manifest_path, &manifest)?;
+    Ok(manifest)
+}
+
+/// User-approved repair for a missing or damaged project file: rebuild
+/// `nexora.project.json` from the database so every existing asset row keeps
+/// its project id (and therefore stays visible) instead of being orphaned by a
+/// freshly minted identity. A manifest that is already valid is returned
+/// untouched — this action repairs, it never re-links a healthy project.
+pub fn restore_manifest(root: &Path) -> Result<ProjectManifest, ProjectError> {
+    let canonical_root = canonicalize_path(root)?;
+    if let Ok(manifest) = load_manifest(&canonical_root.join(MANIFEST_FILENAME))
+        && manifest.validate().is_ok()
+    {
+        return Ok(manifest);
+    }
+    let recovered = recover_project_id(&canonical_root.join(DATABASE_FILENAME));
+    write_restored_manifest(&canonical_root, recovered)
+}
+
+/// User-approved repair for a missing or unusable database: the old file is
+/// archived aside (never deleted) and a fresh database takes its place. When
+/// the project file is missing or damaged too it is rebuilt in the same pass —
+/// keeping the old project id when the archived database still records one —
+/// so a single repair makes the project openable again.
+pub fn reset_database(root: &Path) -> Result<ProjectManifest, ProjectError> {
+    let canonical_root = canonicalize_path(root)?;
+    let manifest_path = canonical_root.join(MANIFEST_FILENAME);
+    let database_path = canonical_root.join(DATABASE_FILENAME);
+
+    // Read the old identity before the old database moves aside.
+    let old_id = recover_project_id(&database_path);
+
+    for suffix in ["", "-wal", "-shm"] {
+        let mut sidecar = database_path.clone().into_os_string();
+        sidecar.push(suffix);
+        archive_aside(&PathBuf::from(sidecar))?;
+    }
+
+    let db = rusqlite::Connection::open(&database_path)?;
+    ProjectState::run_migrations(&db)?;
+    drop(db);
+
+    if load_manifest(&manifest_path)
+        .and_then(|manifest| manifest.validate())
+        .is_ok()
+    {
+        return load_manifest(&manifest_path);
+    }
+    write_restored_manifest(&canonical_root, old_id)
+}
+
+/// Read-only diagnosis of why a project root cannot be opened, plus the
+/// user-approved repair options that would fix it. Never changes any file.
+pub fn diagnose(root: &Path) -> ProjectDiagnosis {
+    let manifest_path = root.join(MANIFEST_FILENAME);
+    let database_path = root.join(DATABASE_FILENAME);
+    let lock_path = root.join(LOCK_FILENAME);
+
+    let root_exists = root.is_dir();
+    let manifest_present = manifest_path.exists();
+    let manifest_ok = manifest_present
+        && load_manifest(&manifest_path)
+            .and_then(|manifest| manifest.validate())
+            .is_ok();
+    let database_present = database_path.exists();
+    let (database_ok, recoverable_project_id) = probe_database(&database_path);
+
+    let lock = match fs::read(&lock_path) {
+        // Released locks are truncated to zero bytes — there is no holder.
+        Ok(raw) if raw.is_empty() => None,
+        Ok(raw) => match serde_json::from_slice::<LockData>(&raw) {
+            Ok(existing) => {
+                let blocking = existing.host == whoami::username()
+                    && ProjectState::process_is_alive(existing.pid);
+                Some(LockDiagnosis {
+                    pid: Some(existing.pid),
+                    host: Some(existing.host),
+                    acquired_at_ms: Some(existing.acquired_at_ms),
+                    corrupt: false,
+                    blocking,
+                })
+            }
+            Err(_) => Some(LockDiagnosis {
+                pid: None,
+                host: None,
+                acquired_at_ms: None,
+                corrupt: true,
+                // Corrupt locks are taken over automatically (see
+                // `acquire_lock`), so they never refuse an open.
+                blocking: false,
+            }),
+        },
+        Err(_) => None,
+    };
+
+    let mut recoveries = Vec::new();
+    // Data-preserving repairs first, destructive ones last.
+    if !manifest_ok && database_ok {
+        recoveries.push(Recovery::RestoreManifest.as_str().to_string());
+    }
+    if lock.as_ref().is_some_and(|lock| lock.blocking) && (manifest_present || database_present) {
+        recoveries.push(Recovery::ForceUnlock.as_str().to_string());
+    }
+    if !database_ok && (manifest_present || database_present) {
+        recoveries.push(Recovery::ResetDatabase.as_str().to_string());
+    }
+
+    ProjectDiagnosis {
+        root: root.to_string_lossy().into_owned(),
+        root_exists,
+        manifest_present,
+        manifest_ok,
+        database_present,
+        database_ok,
+        lock,
+        recoverable_project_id,
+        recoveries,
+    }
+}
+
 /// Characters Windows forbids in a file or directory name.
 const INVALID_WINDOWS_NAME_CHARS: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 
@@ -574,15 +1045,15 @@ fn check_no_overlap(root: &Path) -> Result<(), ProjectError> {
     let mut current = Some(canonical_root.as_path());
     while let Some(path) = current {
         let manifest_path = path.join(MANIFEST_FILENAME);
-        if manifest_path.exists() {
-            if let Ok(other) = load_manifest(&manifest_path) {
-                return Err(ProjectError::Overlap(format!(
-                    "project '{}' at {} overlaps with requested root {}",
-                    other.name,
-                    path.display(),
-                    canonical_root.display()
-                )));
-            }
+        if manifest_path.exists()
+            && let Ok(other) = load_manifest(&manifest_path)
+        {
+            return Err(ProjectError::Overlap(format!(
+                "project '{}' at {} overlaps with requested root {}",
+                other.name,
+                path.display(),
+                canonical_root.display()
+            )));
         }
         current = path.parent();
     }
@@ -592,15 +1063,15 @@ fn check_no_overlap(root: &Path) -> Result<(), ProjectError> {
             let entry = entry?;
             if entry.path().is_dir() {
                 let manifest_path = entry.path().join(MANIFEST_FILENAME);
-                if manifest_path.exists() {
-                    if let Ok(other) = load_manifest(&manifest_path) {
-                        return Err(ProjectError::Overlap(format!(
-                            "project '{}' at {} overlaps with requested root {}",
-                            other.name,
-                            entry.path().display(),
-                            canonical_root.display()
-                        )));
-                    }
+                if manifest_path.exists()
+                    && let Ok(other) = load_manifest(&manifest_path)
+                {
+                    return Err(ProjectError::Overlap(format!(
+                        "project '{}' at {} overlaps with requested root {}",
+                        other.name,
+                        entry.path().display(),
+                        canonical_root.display()
+                    )));
                 }
             }
         }
@@ -649,9 +1120,25 @@ mod tests {
 
     #[test]
     fn sanitize_rejects_unsafe_dir_names() {
-        for bad in ["", "   ", ".", "..", "a/b", "a\\b", "bad:name", "pipe|name", "star*name", "CON", "nul.txt", "trailing."] {
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "bad:name",
+            "pipe|name",
+            "star*name",
+            "CON",
+            "nul.txt",
+            "trailing.",
+        ] {
             assert!(
-                matches!(sanitize_project_dir_name(bad), Err(ProjectError::InvalidRoot(_))),
+                matches!(
+                    sanitize_project_dir_name(bad),
+                    Err(ProjectError::InvalidRoot(_))
+                ),
                 "expected '{bad}' to be rejected"
             );
         }
@@ -659,13 +1146,20 @@ mod tests {
 
     #[test]
     fn sanitize_trims_and_accepts_safe_names() {
-        assert_eq!(sanitize_project_dir_name("  Neon Racing  ").unwrap(), "Neon Racing");
-        assert_eq!(sanitize_project_dir_name("Project-B_1").unwrap(), "Project-B_1");
+        assert_eq!(
+            sanitize_project_dir_name("  Neon Racing  ").unwrap(),
+            "Neon Racing"
+        );
+        assert_eq!(
+            sanitize_project_dir_name("Project-B_1").unwrap(),
+            "Project-B_1"
+        );
     }
 
     #[test]
     fn resolve_new_project_root_joins_parent_and_name() {
-        let root = resolve_new_project_root(Path::new("D:\\NexoraProjects"), "Neon Racing").unwrap();
+        let root =
+            resolve_new_project_root(Path::new("D:\\NexoraProjects"), "Neon Racing").unwrap();
         assert_eq!(root.file_name().unwrap(), "Neon Racing");
         assert_eq!(root.parent().unwrap(), Path::new("D:\\NexoraProjects"));
     }
@@ -784,6 +1278,7 @@ mod tests {
             created_at_ms: 0,
             format_version: "0.0.0".into(),
             engine_scope: None,
+            auto_self_edit: true,
         };
         save_manifest(&root.join(MANIFEST_FILENAME), &manifest).unwrap();
         let err = ProjectState::open(&root).unwrap_err();
@@ -832,7 +1327,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (assets, jobs, events, version, source.as_str()),
-            (1, 0, 0, 14, "imported")
+            (1, 0, 0, 17, "imported")
         );
     }
 
@@ -865,7 +1360,7 @@ mod tests {
             db.query_row("SELECT COUNT(*) FROM job_events WHERE job_id='job-1'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved, (1, 1, 1, 14));
+        assert_eq!(preserved, (1, 1, 1, 17));
         project.with_db(|db| {
             db.execute("INSERT INTO jobs (job_id, job_type, status, payload_json, created_at_ms, updated_at_ms, max_attempts) VALUES ('job-2', 'provider.diagnostic', 'queued', '{}', 3, 3, 1)", [])?;
             Ok(())
@@ -904,7 +1399,7 @@ mod tests {
             db.query_row("SELECT media_width FROM assets WHERE asset_id='image-asset'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 14));
+        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 17));
     }
 
     #[test]
@@ -938,5 +1433,293 @@ mod tests {
             db.execute("INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts) VALUES ('model-job','model3d.generate','queued','{}',1,3,3,1)", [])?;
             Ok(())
         }).unwrap();
+    }
+
+    // ---- open-failure recovery: stale/corrupt locks and missing files ----
+
+    fn insert_asset_row(root: &Path, project_id: &str, asset_id: &str) {
+        let db = rusqlite::Connection::open(root.join(DATABASE_FILENAME)).unwrap();
+        db.execute(
+            "INSERT INTO assets (asset_id,project_id,original_filename,managed_master_path,file_size,checksum,image_width,image_height,image_format,imported_at_ms,status,source_type) VALUES (?1,?2,'shot.png','assets/masters/shot.png',4,'abcd',64,64,'PNG',2,'ready','generated')",
+            [asset_id, project_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn corrupt_lock_is_taken_over_on_open() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("CorruptLockProject");
+        let project = ProjectState::create(&root, "Corrupt Lock").unwrap();
+        let project_id = project.manifest.project_id.clone();
+        project.close().unwrap();
+
+        // A crash mid-write leaves unreadable lock content behind. It cannot
+        // prove a live holder, so the open must recover instead of bricking.
+        fs::write(root.join(LOCK_FILENAME), b"{definitely not json").unwrap();
+
+        let reopened = ProjectState::open(&root).unwrap();
+        assert_eq!(reopened.manifest.project_id, project_id);
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn live_lock_blocks_open_until_forced() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("LiveLockProject");
+        let project = ProjectState::create(&root, "Live Lock").unwrap();
+        project.close().unwrap();
+
+        // A lock held by a live process (here: this test process itself).
+        fs::write(
+            root.join(LOCK_FILENAME),
+            serde_json::to_vec(&LockData {
+                pid: std::process::id(),
+                acquired_at_ms: now_ms(),
+                host: whoami::username(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Ordinary open must refuse — the holder is alive.
+        let refused = ProjectState::open(&root).unwrap_err();
+        assert!(
+            matches!(refused, ProjectError::StaleLock(_)),
+            "expected a locked refusal, got: {refused:?}"
+        );
+
+        // The user-approved takeover path opens it.
+        let forced = ProjectState::open_scoped_with(
+            &root,
+            None,
+            OpenOptions {
+                force_unlock: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        forced.close().unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn stale_lock_from_dead_process_is_recovered() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("StaleLockProject");
+        let project = ProjectState::create(&root, "Stale Lock").unwrap();
+        let project_id = project.manifest.project_id.clone();
+        project.close().unwrap();
+
+        // A PID far outside the valid range cannot be a live holder: the
+        // lock left behind by a force-killed instance must not brick the open.
+        fs::write(
+            root.join(LOCK_FILENAME),
+            serde_json::to_vec(&LockData {
+                pid: 4_294_967_294,
+                acquired_at_ms: now_ms(),
+                host: whoami::username(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let reopened = ProjectState::open(&root).unwrap();
+        assert_eq!(reopened.manifest.project_id, project_id);
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn manifests_without_the_self_edit_flag_stay_opted_in() {
+        // Manifests written before the flag existed must deserialize with
+        // self-editing allowed (the flag is an opt-OUT), and false round-trips.
+        let json = r#"{"schemaVersion":1,"projectId":"p1","name":"N","createdAtMs":1,"formatVersion":"1","engineScope":null}"#;
+        let manifest: ProjectManifest = serde_json::from_str(json).unwrap();
+        assert!(
+            manifest.auto_self_edit,
+            "legacy manifest must stay opted in"
+        );
+        let mut opted_out = manifest;
+        opted_out.auto_self_edit = false;
+        let round: ProjectManifest =
+            serde_json::from_str(&serde_json::to_string(&opted_out).unwrap()).unwrap();
+        assert!(!round.auto_self_edit);
+    }
+
+    #[test]
+    fn missing_database_refuses_open_and_reset_database_recovers() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("MissingDbProject");
+        let project = ProjectState::create(&root, "Missing DB").unwrap();
+        let project_id = project.manifest.project_id.clone();
+        project.close().unwrap();
+        fs::remove_file(root.join(DATABASE_FILENAME)).unwrap();
+
+        // A missing database is never silently replaced on open.
+        let refused = ProjectState::open(&root).unwrap_err();
+        assert!(
+            matches!(refused, ProjectError::MissingDatabase(_)),
+            "expected MissingDatabase, got: {refused:?}"
+        );
+
+        let diagnosis = diagnose(&root);
+        assert!(diagnosis.manifest_ok);
+        assert!(!diagnosis.database_present);
+        assert!(diagnosis.recoveries.contains(&"reset_database".to_string()));
+
+        reset_database(&root).unwrap();
+        let reopened = ProjectState::open(&root).unwrap();
+        assert_eq!(reopened.manifest.project_id, project_id);
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn restore_manifest_keeps_project_id_and_asset_rows_linked() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("LostManifestProject");
+        let project = ProjectState::create(&root, "Lost Manifest").unwrap();
+        let project_id = project.manifest.project_id.clone();
+        project.close().unwrap();
+        insert_asset_row(&root, &project_id, "asset-1");
+
+        // Manifest lost (e.g. crashed mid-write). The database still records
+        // the project id the asset rows use.
+        fs::remove_file(root.join(MANIFEST_FILENAME)).unwrap();
+
+        let diagnosis = diagnose(&root);
+        assert!(!diagnosis.manifest_present);
+        assert!(diagnosis.database_ok);
+        assert_eq!(
+            diagnosis.recoverable_project_id.as_deref(),
+            Some(project_id.as_str())
+        );
+        assert!(
+            diagnosis
+                .recoveries
+                .contains(&"restore_manifest".to_string())
+        );
+
+        let restored = restore_manifest(&root).unwrap();
+        assert_eq!(restored.project_id, project_id);
+
+        let reopened = ProjectState::open(&root).unwrap();
+        let linked: i64 = reopened
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM assets WHERE project_id=?1",
+                    [&project_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(linked, 1, "restored manifest must keep asset rows linked");
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn restore_manifest_salvages_name_from_broken_manifest() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("SalvageProject");
+        let project = ProjectState::create(&root, "Original Name").unwrap();
+        let project_id = project.manifest.project_id.clone();
+        project.close().unwrap();
+        insert_asset_row(&root, &project_id, "asset-1");
+
+        // Broken but partially readable manifest: the name must survive.
+        fs::write(root.join(MANIFEST_FILENAME), br#"{"name":"Salvaged Name"}"#).unwrap();
+        let restored = restore_manifest(&root).unwrap();
+        assert_eq!(restored.name, "Salvaged Name");
+        assert_eq!(restored.project_id, project_id, "id comes from the db");
+    }
+
+    #[test]
+    fn reset_database_archives_broken_database_aside() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("BrokenDbProject");
+        let project = ProjectState::create(&root, "Broken DB").unwrap();
+        project.close().unwrap();
+
+        // Database corrupted on disk.
+        fs::write(
+            root.join(DATABASE_FILENAME),
+            b"this is not a sqlite database",
+        )
+        .unwrap();
+
+        let diagnosis = diagnose(&root);
+        assert!(diagnosis.manifest_ok);
+        assert!(!diagnosis.database_ok);
+        assert!(diagnosis.recoveries.contains(&"reset_database".to_string()));
+
+        reset_database(&root).unwrap();
+
+        // The damaged file was archived, not destroyed.
+        let archived = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.file_name().to_string_lossy().contains(".broken-"));
+        assert!(archived, "broken database must be archived aside");
+
+        // And the project opens again on a fresh database.
+        let reopened = ProjectState::open(&root).unwrap();
+        let version: u32 = reopened
+            .with_db(|db| {
+                db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap();
+        assert!(version >= 16);
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn diagnose_reports_lock_state_and_plain_folders_offer_no_recovery() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("DiagnoseProject");
+        let project = ProjectState::create(&root, "Diagnose").unwrap();
+        project.close().unwrap();
+
+        // Healthy project: nothing to repair.
+        let healthy = diagnose(&root);
+        assert!(healthy.manifest_ok && healthy.database_ok);
+        assert!(healthy.lock.is_none(), "released locks are not holders");
+        assert!(healthy.recoveries.is_empty());
+
+        // Corrupt lock is flagged but auto-recovers — never a hard blocker.
+        fs::write(root.join(LOCK_FILENAME), b"garbage").unwrap();
+        let corrupt = diagnose(&root);
+        let lock = corrupt
+            .lock
+            .as_ref()
+            .expect("corrupt lock must be reported");
+        assert!(lock.corrupt);
+        assert!(!lock.blocking);
+
+        // A lock held by a live process (this one) blocks an ordinary open.
+        fs::write(
+            root.join(LOCK_FILENAME),
+            serde_json::to_vec(&LockData {
+                pid: std::process::id(),
+                acquired_at_ms: now_ms(),
+                host: whoami::username(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let locked = diagnose(&root);
+        let lock = locked.lock.as_ref().expect("held lock must be reported");
+        assert!(lock.blocking);
+        assert_eq!(lock.pid, Some(std::process::id()));
+        assert!(locked.recoveries.contains(&"force_unlock".to_string()));
+
+        // A plain folder is not a broken project: no repair is offered (the
+        // UI falls back to "initialize in place" instead).
+        let plain = dir.path().join("PlainFolder");
+        fs::create_dir_all(&plain).unwrap();
+        let plain_diagnosis = diagnose(&plain);
+        assert!(!plain_diagnosis.manifest_present);
+        assert!(!plain_diagnosis.database_present);
+        assert!(plain_diagnosis.recoveries.is_empty());
     }
 }

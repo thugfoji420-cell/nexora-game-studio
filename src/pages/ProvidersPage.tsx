@@ -1,5 +1,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { getReaStatus } from "../services/reaIntegration";
+import type { ReaStatus } from "../services/reaIntegration";
 import {
   capabilities,
   formatCapability,
@@ -95,6 +97,21 @@ export function ProvidersPage() {
   const [hunyuanConfig, setHunyuanConfig] = useState<HunyuanConfig | null>(null);
   const [savingConfig, setSavingConfig] = useState<string | null>(null);
   const [configMessage, setConfigMessage] = useState("");
+  const [rea, setRea] = useState<ReaStatus | null>(null);
+
+  useEffect(() => {
+    // REA is an optional agent tool — a missing CLI is a normal state shown
+    // with its install hint, never an error banner.
+    let mounted = true;
+    getReaStatus()
+      .then((status) => {
+        if (mounted) setRea(status);
+      })
+      .catch(() => undefined);
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const loadRuntimes = useCallback(async () => {
     try {
@@ -472,13 +489,19 @@ export function ProvidersPage() {
               <span className="hardware-stat__value">{formatMemory(hardware.ramTotalMib)}</span>
               <span className="hardware-stat__detail">System RAM</span>
             </div>
-            {hardware.gpus.length > 0 && (
-              <div className="hardware-stat">
+            {hardware.gpus.map((gpu, index) => (
+              <div
+                className="hardware-stat"
+                key={`${gpu.source}-${gpu.name}-${index}`}
+              >
                 <span className="hardware-stat__label">GPU</span>
-                <span className="hardware-stat__value">{formatUnknownHardwareValue(hardware.gpus[0].name)}</span>
-                <span className="hardware-stat__detail">VRAM {formatMemory(hardware.gpus[0].vramTotalMib)}</span>
+                <span className="hardware-stat__value">{formatUnknownHardwareValue(gpu.name)}</span>
+                <span className="hardware-stat__detail">
+                  VRAM {formatMemory(gpu.vramTotalMib)}
+                  {index > 0 ? " · secondary" : ""}
+                </span>
               </div>
-            )}
+            ))}
             {hardware.activeProjectDiskFreeMib !== null && (
               <div className="hardware-stat">
                 <span className="hardware-stat__label">Disk</span>
@@ -650,6 +673,45 @@ export function ProvidersPage() {
           </div>
         )}
         {configMessage && <div className="success-banner" role="status">{configMessage}</div>}
+      </div>
+
+      {/* Agent tools — REA (Reverse Engineer Anything, npm `rea-agents`) */}
+      <div className="providers-section">
+        <div className="providers-section__header">
+          <div className="panel-label">AGENT TOOLS</div>
+          <h3>REA — Reverse Engineer Anything</h3>
+        </div>
+        <div className="engine-card">
+          <div className="engine-card__header">
+            <strong>rea CLI</strong>
+            <span className={`badge ${rea?.available ? "badge--info" : "badge--neutral"}`}>
+              {rea
+                ? rea.available
+                  ? `Installed${rea.version ? ` · v${rea.version}` : ""}`
+                  : "Not installed"
+                : "Checking…"}
+            </span>
+          </div>
+          <p>
+            Lets the code agent understand how any app works — JavaScript/Electron, .NET, Android
+            APKs, Unity IL2CPP, Godot PCK, websites and native binaries — and rebuild the feature
+            in your project. Analysis runs locally and every REA command still asks for your
+            approval first.
+          </p>
+          {!rea?.available && rea?.installHint && (
+            <p>
+              Install: <code>{rea.installHint}</code>
+            </p>
+          )}
+          <button
+            className="btn btn--sm"
+            onClick={() => {
+              void getReaStatus().then(setRea).catch(() => setRea(null));
+            }}
+          >
+            Refresh status
+          </button>
+        </div>
       </div>
     </section>
   );

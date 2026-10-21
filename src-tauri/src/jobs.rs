@@ -7,11 +7,12 @@ use crate::{
     image_generation::{self, ImageGenerationRequest, ImageJobPayload},
     model3d_generation::{self, Model3dGenerationRequest, Model3dJobPayload},
     project::ProjectState,
-    providers::{Capability, ProviderError, ProviderRegistry},
+    providers::{Capability, ProviderError, ProviderManifest, ProviderRegistry},
     video_generation::{self, VideoGenerationRequest, VideoJobPayload},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -24,7 +25,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub const JOB_TYPE: &str = "diagnostic.delay";
@@ -48,6 +48,8 @@ pub enum JobError {
     IllegalTransition { from: String, to: String },
     #[error("job is not eligible for retry")]
     RetryNotAllowed,
+    #[error("job is still active: {0}")]
+    ActiveJob(String),
     #[error("unsafe job work path")]
     UnsafePath,
     #[error("database error: {0}")]
@@ -96,6 +98,13 @@ struct ProviderDiagnosticPayload {
     provider_version: String,
     capability: Capability,
     duration_ms: u64,
+    /// Chat diagnostics (Gemini / OpenAI / Anthropic) probe the live model
+    /// list; the credential travels in the persisted payload (same pattern as
+    /// image jobs) so the worker thread never needs the LLM config.
+    api_key: Option<String>,
+    /// Optional probe endpoint override; `None` uses the provider default.
+    /// Only tests set this (loopback mock servers) — validated accordingly.
+    base_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -401,6 +410,7 @@ pub fn create_provider_diagnostic(
     registry: &ProviderRegistry,
     snapshot: &HardwareSnapshot,
     input: CreateProviderDiagnosticJobInput,
+    api_key: Option<String>,
 ) -> Result<JobInfo, JobError> {
     if !(MIN_DURATION_MS..=MAX_DURATION_MS).contains(&input.duration_ms) {
         return Err(JobError::InvalidInput(format!(
@@ -415,11 +425,21 @@ pub fn create_provider_diagnostic(
             }
             _ => JobError::ProviderUnavailable("provider is unavailable or incompatible".into()),
         })?;
+    let is_chat = crate::llm::is_chat_provider(&provider.manifest.provider_id);
+    if is_chat && api_key.as_deref().is_none_or(|key| key.trim().is_empty()) {
+        // The chat diagnostic performs a real model-list probe; without the
+        // configured API key there is nothing truthful to run.
+        return Err(JobError::ProviderUnavailable(
+            "configured chat API key is required".into(),
+        ));
+    }
     let payload = ProviderDiagnosticPayload {
         provider_id: provider.manifest.provider_id,
         provider_version: provider.manifest.version,
         capability: input.capability,
         duration_ms: input.duration_ms,
+        api_key,
+        base_url: None,
     };
     validate_provider_payload(&payload)?;
     insert_job(
@@ -511,10 +531,7 @@ pub fn create_image_generation_with_key(
         serde_json::to_string(&payload)?,
         5,
     )?;
-    Ok(CreateImageGenerationJobResult {
-        job,
-        compatibility,
-    })
+    Ok(CreateImageGenerationJobResult { job, compatibility })
 }
 
 pub fn create_video_generation(
@@ -653,8 +670,7 @@ pub fn create_hunyuan_generation(
         .request
         .normalize()
         .map_err(|error| JobError::InvalidInput(error.to_string()))?;
-    hunyuan_vram_preflight(&request, snapshot)
-        .map_err(JobError::InvalidInput)?;
+    hunyuan_vram_preflight(&request, snapshot).map_err(JobError::InvalidInput)?;
     let capability = match request.mode {
         HunyuanMode::TextTo3d => Capability::HunyuanTextTo3d,
         HunyuanMode::ImageTo3d => Capability::HunyuanImageTo3d,
@@ -804,24 +820,27 @@ fn persist_model3d_processing_result(
     // 2. Register the processed master GLB as a managed asset with provenance.
     if let (Some(master_path), Some(bytes)) = (
         result.output_master_path.as_deref(),
-        result.output_master_path.as_deref().and_then(|p| std::fs::read(p).ok()),
-    ) {
-        if !bytes.is_empty() {
-            let masters_dir = db
-                .query_row(
-                    "SELECT managed_master_path FROM assets WHERE asset_id=?1",
-                    rusqlite::params![source_asset_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .ok()
-                .and_then(|p| std::path::Path::new(&p).parent().map(|d| d.to_path_buf()));
-            if let Some(masters_dir) = masters_dir {
-                let asset_id = Uuid::now_v7().to_string();
-                let dest = masters_dir.join(format!("{}.glb", asset_id));
-                if fs::copy(master_path, &dest).is_ok() {
-                    let size = bytes.len() as u64;
-                    let checksum = format!("{:x}", Sha256::digest(&bytes));
-                    let inserted = db.execute(
+        result
+            .output_master_path
+            .as_deref()
+            .and_then(|p| std::fs::read(p).ok()),
+    ) && !bytes.is_empty()
+    {
+        let masters_dir = db
+            .query_row(
+                "SELECT managed_master_path FROM assets WHERE asset_id=?1",
+                rusqlite::params![source_asset_id],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|p| std::path::Path::new(&p).parent().map(|d| d.to_path_buf()));
+        if let Some(masters_dir) = masters_dir {
+            let asset_id = Uuid::now_v7().to_string();
+            let dest = masters_dir.join(format!("{}.glb", asset_id));
+            if fs::copy(master_path, &dest).is_ok() {
+                let size = bytes.len() as u64;
+                let checksum = format!("{:x}", Sha256::digest(&bytes));
+                let inserted = db.execute(
                         "INSERT INTO assets (asset_id, project_id, original_filename, managed_master_path, file_size, checksum, imported_at_ms, status, source_type, media_kind, media_container, media_format, validation_level, model_metadata_schema_version, model_metadata_json, processing_status) VALUES (?1, (SELECT project_id FROM assets WHERE asset_id=?2), 'processed-model.glb', ?3, ?4, ?5, ?6, 'ready', 'generated', 'model3d', 'GLB', 'glTF 2.0', 'structural', 1, '{}', 'ready_for_review')",
                         rusqlite::params![
                             asset_id,
@@ -832,8 +851,8 @@ fn persist_model3d_processing_result(
                             now,
                         ],
                     );
-                    if inserted.is_ok() {
-                        let _ = db.execute(
+                if inserted.is_ok() {
+                    let _ = db.execute(
                             "INSERT INTO asset_provenance (asset_id, parent_asset_id, source_type, provider_id, provider_version, model_identifier, commercial_use_allowed, prompt, actual_seed, generation_settings_version, generation_settings_json, generating_job_id, generated_at_ms) VALUES (?1, ?2, 'generated', ?3, ?4, 'foundation.processing.v1', 1, 'Blender optimization', 0, 1, ?5, ?6, ?7)",
                             rusqlite::params![
                                 asset_id,
@@ -852,7 +871,6 @@ fn persist_model3d_processing_result(
                                 now,
                             ],
                         );
-                    }
                 }
             }
         }
@@ -1183,9 +1201,99 @@ fn claim(
     }))
 }
 
+/// Row counts for a manual job-log deletion.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteJobReport {
+    pub job_id: String,
+    pub deleted_events: u64,
+}
+
+/// Row counts for the automatic job-log retention sweep.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurgeJobLogsReport {
+    pub deleted_jobs: u64,
+    pub deleted_events: u64,
+}
+
+/// Finished job records older than this are swept away automatically (the
+/// job worker sweeps at most once an hour, so entries live 24-25h).
+pub const JOB_LOG_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Permanently deletes one job record together with its event log. Refused
+/// while the job is queued or running so the worker never loses a row
+/// mid-flight. Asset history is kept: provenance rows still name the deleted
+/// job (migration 015 dropped the restricting foreign key on purpose).
+pub fn delete_job(project: &ProjectState, job_id: &str) -> Result<DeleteJobReport, JobError> {
+    validate_job_id(job_id)?;
+    let mut db = project.db.lock().unwrap();
+    let tx = db.transaction()?;
+    let status: String = tx
+        .query_row("SELECT status FROM jobs WHERE job_id=?1", [job_id], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .ok_or_else(|| JobError::NotFound(job_id.into()))?;
+    if matches!(status.as_str(), "queued" | "running") {
+        return Err(JobError::ActiveJob(job_id.into()));
+    }
+    let deleted_events = tx.execute("DELETE FROM job_events WHERE job_id=?1", [job_id])? as u64;
+    tx.execute("DELETE FROM jobs WHERE job_id=?1", [job_id])?;
+    tx.commit()?;
+    Ok(DeleteJobReport {
+        job_id: job_id.into(),
+        deleted_events,
+    })
+}
+
+/// Deletes finished job records (and their event logs) whose last update is
+/// older than `cutoff_ms`. Active jobs are never touched.
+pub fn purge_job_logs(
+    project: &ProjectState,
+    cutoff_ms: i64,
+) -> Result<PurgeJobLogsReport, JobError> {
+    let job_ids: Vec<String> = {
+        let db = project.db.lock().unwrap();
+        let mut statement = db.prepare(
+            "SELECT job_id FROM jobs WHERE status IN ('completed', 'failed', 'cancelled') AND updated_at_ms < ?1",
+        )?;
+        let rows = statement.query_map([cutoff_ms], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut report = PurgeJobLogsReport::default();
+    for job_id in job_ids {
+        let deleted = delete_job(project, &job_id)?;
+        report.deleted_jobs += 1;
+        report.deleted_events += deleted.deleted_events;
+    }
+    Ok(report)
+}
+
+/// Daily job-log retention: removes finished job records older than
+/// [`JOB_LOG_RETENTION_MS`].
+pub fn purge_expired_job_logs(project: &ProjectState) -> Result<PurgeJobLogsReport, JobError> {
+    purge_job_logs(project, now_ms() - JOB_LOG_RETENTION_MS)
+}
+
+/// Everything a tick runs with, beyond the project and owner: provider
+/// configs and failover manifests snapshotted by the caller, the worker's
+/// stop flag, and the optional self-healing hook (an unreachable local
+/// engine — A1111/ComfyUI — is restarted through the runtime manager and
+/// its leg retried once; supplied by the app's job worker, absent in tests).
+#[derive(Default)]
+pub struct TickInputs<'a> {
+    pub image_config: Option<&'a image_generation::ImageProviderConfig>,
+    pub image_failover: Option<&'a [ProviderManifest]>,
+    pub video_config: Option<&'a video_generation::VideoProviderConfig>,
+    pub video_failover: Option<&'a [ProviderManifest]>,
+    pub stop: Option<&'a AtomicBool>,
+    pub engine_healer: Option<&'a std::sync::Arc<crate::providers::EngineHealer>>,
+}
+
 #[cfg(test)]
 pub fn tick(project: &ProjectState, owner: &str) -> Result<bool, JobError> {
-    tick_with_configs(project, owner, None, None, None)
+    tick_with_configs(project, owner, TickInputs::default())
 }
 
 #[cfg(test)]
@@ -1195,16 +1303,30 @@ pub fn tick_with_config(
     image_config: Option<&image_generation::ImageProviderConfig>,
     stop: Option<&AtomicBool>,
 ) -> Result<bool, JobError> {
-    tick_with_configs(project, owner, image_config, None, stop)
+    tick_with_configs(
+        project,
+        owner,
+        TickInputs {
+            image_config,
+            stop,
+            ..Default::default()
+        },
+    )
 }
 
 pub fn tick_with_configs(
     project: &ProjectState,
     owner: &str,
-    image_config: Option<&image_generation::ImageProviderConfig>,
-    video_config: Option<&video_generation::VideoProviderConfig>,
-    stop: Option<&AtomicBool>,
+    inputs: TickInputs<'_>,
 ) -> Result<bool, JobError> {
+    let TickInputs {
+        image_config,
+        image_failover,
+        video_config,
+        video_failover,
+        stop,
+        engine_healer,
+    } = inputs;
     if !project.execution_enabled() {
         return Ok(false);
     }
@@ -1281,16 +1403,25 @@ pub fn tick_with_configs(
             return Ok(true);
         };
         let thread_payload = payload.clone();
+        let fallbacks = image_failover.unwrap_or(&[]).to_vec();
+        let healer = engine_healer.cloned();
         let (sender, receiver) = mpsc::sync_channel(1);
         thread::spawn(move || {
-            // Auto provider fallback: a cloud.gemini 429 (quota) runs the
-            // offline local.a1111 command inside the same attempt instead of
-            // spending it on the cloud quota window. Non-429 errors fall
-            // through unchanged (see FailoverCommandExecutor).
-            let _ = sender.send(
-                image_generation::FailoverCommandExecutor::for_payload(&thread_payload)
-                    .execute(&config),
-            );
+            // Auto provider fallback: a 429 (rate limit) on one chain leg
+            // runs the next manifest-declared provider inside the same
+            // attempt instead of spending it on the quota window. Chain
+            // membership and order come from the provider manifest registry
+            // (see FailoverCommandExecutor). Non-429 errors fall through
+            // unchanged. With the engine healer, an unreachable local
+            // engine (A1111) is restarted and its leg retried once before
+            // the chain abandons it.
+            let chain =
+                image_generation::FailoverCommandExecutor::for_payload(&thread_payload, &fallbacks);
+            let chain = match healer {
+                Some(heal) => chain.with_engine_healer(heal),
+                None => chain,
+            };
+            let _ = sender.send(chain.execute(&config));
         });
         let mut last_heartbeat = Instant::now();
         let response = loop {
@@ -1326,15 +1457,21 @@ pub fn tick_with_configs(
             return Ok(true);
         }
         let result = response.and_then(|outcome| {
-            let image_generation::FailoverOutcome {
-                payload: ran_with,
-                bytes,
-                failed_over_from,
-            } = outcome;
-            let received = match &failed_over_from {
+            // Display trail derived from the structured records.
+            let received = match outcome.failed_over_from() {
                 Some(trail) => format!("provider response received — failed over: {trail}"),
                 None => "provider response received".to_string(),
             };
+            let image_generation::FailoverOutcome {
+                payload: ran_with,
+                bytes,
+                failures,
+            } = outcome;
+            // Structured trail: abandoned providers are persisted before any
+            // further fallible work so their records survive even if the
+            // attempt dies later.
+            record_provider_failures_for_project(project, &job, &failures)
+                .map_err(|error| image_generation::ImageError::Http(error.to_string()))?;
             update_image_progress_for_project(project, &job, owner, 60, &received)
                 .map_err(|error| image_generation::ImageError::Http(error.to_string()))?;
             if image_cancelled(project, &job.job_id, owner).unwrap_or(true) {
@@ -1343,7 +1480,7 @@ pub fn tick_with_configs(
                 ));
             }
             let mut result =
-                image_generation::parse_response(project, &job.job_id, &payload.request, &bytes)?;
+                image_generation::parse_response(project, &job.job_id, &ran_with.request, &bytes)?;
             update_image_progress_for_project(
                 project,
                 &job,
@@ -1367,38 +1504,59 @@ pub fn tick_with_configs(
             // attempts left it requeues reseeded with escalated CFG, on the
             // final attempt it fails loudly rather than promoting garbage.
             let mut repaired = false;
+            let mut verdicts = Vec::with_capacity(result.outputs.len());
             for output in &mut result.outputs {
+                // Verdict on the candidate as generated: clean means it
+                // passed the composition gate untouched.
+                let clean = !crate::source_normalization::subject_touches_border(&output.bytes);
                 // Repair first: an isolatable subject — even one reaching the
                 // edge — is cropped out and recomposed with real margins. This
                 // rescues tight framings AND many edge-touching shots, so the
                 // user's pipeline keeps moving instead of burning retries.
-                if let Some(fixed) =
-                    crate::source_normalization::reframe_with_margin(&output.bytes)
+                if let Some(fixed) = crate::source_normalization::reframe_with_margin(&output.bytes)
+                    && !crate::source_normalization::subject_touches_border(&fixed)
                 {
-                    if !crate::source_normalization::subject_touches_border(&fixed) {
-                        output.bytes = fixed;
-                        output.width = 1024;
-                        output.height = 1024;
-                        output.checksum = format!("{:x}", Sha256::digest(&output.bytes));
-                        output.staging_path = {
-                            let path = output.staging_path.with_extension("png");
-                            fs::write(&path, &output.bytes)?;
-                            dunce::canonicalize(&path)?
-                        };
-                        output.format = image::ImageFormat::Png;
-                        repaired = true;
-                        continue;
-                    }
+                    output.bytes = fixed;
+                    output.width = 1024;
+                    output.height = 1024;
+                    output.checksum = format!("{:x}", Sha256::digest(&output.bytes));
+                    output.staging_path = {
+                        let path = output.staging_path.with_extension("png");
+                        fs::write(&path, &output.bytes)?;
+                        dunce::canonicalize(&path)?
+                    };
+                    output.format = image::ImageFormat::Png;
+                    repaired = true;
+                    verdicts.push(if clean {
+                        image_generation::VariantGate::Clean
+                    } else {
+                        image_generation::VariantGate::Repaired
+                    });
+                    continue;
                 }
-                // Unrepairable (scene background, or subject too close to the
-                // backdrop color for a safe fill): try a fresh seed while
-                // attempts remain for a better composition — but NEVER fail
-                // the job. The human checkpoint A exists precisely to judge
-                // the concept; a complete-but-tight image still reconstructs,
-                // and the user can hit Regenerate Concept if they dislike it.
-                if job.attempt_count < job.max_attempts {
-                    return Err(image_generation::ImageError::CroppedComposition);
-                }
+                verdicts.push(if clean {
+                    image_generation::VariantGate::Clean
+                } else {
+                    image_generation::VariantGate::Failed
+                });
+            }
+            // Best-of-N: surface the strongest candidate first so the variant
+            // selector pre-selects it. A reseeded retry fires only when EVERY
+            // candidate failed the gate — one bad variant must never sink a
+            // batch that contains a passing one.
+            if let Some(winner) = image_generation::select_winning_variant(&verdicts) {
+                result.outputs.swap(0, winner);
+            } else if image_generation::variants_need_requeue(&verdicts)
+                && job.attempt_count < job.max_attempts
+            {
+                // Unrepairable batch (scene background, or subject too close
+                // to the backdrop color for a safe fill): try fresh seeds
+                // while attempts remain — but NEVER fail the job. The human
+                // checkpoint A exists precisely to judge the concept; a
+                // complete-but-tight image still reconstructs, and the user
+                // can hit Regenerate Concept if they dislike it. On the final
+                // attempt the batch is kept as-is for that human judgment.
+                return Err(image_generation::ImageError::CroppedComposition);
             }
             if repaired {
                 update_image_progress_for_project(
@@ -1474,15 +1632,56 @@ pub fn tick_with_configs(
         }
         let thread_payload = payload.clone();
         let thread_job_id = job.job_id.clone();
+        let fallbacks = video_failover.unwrap_or(&[]).to_vec();
         let (sender, receiver) = mpsc::sync_channel(1);
+        // Live ComfyUI queue progress: the worker publishes the generation
+        // percent into this sink (via its own WebSocket reader), and the
+        // runner loop drains it below straight into `jobs.progress` — the
+        // column the Jobs panel polls. Streaming is silent (no `progress`
+        // event rows): the event trail keeps the milestone messages at
+        // 60/80/90, which sit above the stream band and therefore always
+        // advance afterwards.
+        let progress_sink = crate::comfy_progress::ProgressSink::new();
+        let (progress_sender, progress_receiver) = mpsc::sync_channel::<u32>(8);
+        let progress_ticker_sink = progress_sink.clone();
+        let _ = thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(250));
+                // Every tick probes the channel so the ticker dies with the
+                // runner (the receiver drops when this job's tick returns).
+                if let Err(mpsc::TrySendError::Disconnected(_)) =
+                    progress_sender.try_send(progress_ticker_sink.get())
+                {
+                    break;
+                }
+            }
+        });
+        let healer = engine_healer.cloned();
         thread::spawn(move || {
-            let _ = sender.send(video_generation::execute_http(
-                &thread_job_id,
+            // Video failover chain, mirroring the image executor: a rate
+            // limit or availability failure on one leg runs the next
+            // manifest-declared provider inside the same attempt. Chain
+            // membership and order come from the provider manifest registry
+            // (see FailoverCommandExecutor); each leg runs against its own
+            // endpoint config. With the engine healer, an unreachable local
+            // engine (ComfyUI) is restarted and its leg retried once before
+            // the chain moves on.
+            let chain = video_generation::FailoverCommandExecutor::for_payload(
                 &thread_payload,
-                source.as_ref(),
+                &fallbacks,
                 &config,
+            );
+            let chain = match healer {
+                Some(heal) => chain.with_engine_healer(heal),
+                None => chain,
+            };
+            let _ = sender.send(chain.execute_with_progress(
+                &thread_job_id,
+                source.as_ref(),
+                Some(progress_sink),
             ));
         });
+        let mut last_streamed = 0;
         let response = loop {
             match receiver.recv_timeout(Duration::from_millis(50)) {
                 Ok(result) => break Some(result),
@@ -1497,6 +1696,13 @@ pub fn tick_with_configs(
                     {
                         break None;
                     }
+                    stream_video_progress(
+                        project,
+                        &job.job_id,
+                        owner,
+                        &mut last_streamed,
+                        &progress_receiver,
+                    )?;
                     if image_cancelled(project, &job.job_id, owner)? {
                         video_generation::purge_staging(project, &job.job_id);
                         finish_image_cancelled(project, &job, "cancelled during provider request")?;
@@ -1505,18 +1711,28 @@ pub fn tick_with_configs(
                 }
             }
         };
+        drop(progress_receiver);
         let Some(response) = response else {
             return Ok(true);
         };
-        match response.and_then(|bytes| {
-            update_image_progress_for_project(
-                project,
-                &job,
-                owner,
-                60,
-                "provider response received",
-            )
-            .map_err(|e| video_generation::VideoError::Http(e.to_string()))?;
+        match response.and_then(|outcome| {
+            // Display trail derived from the structured records.
+            let received = match outcome.failed_over_from() {
+                Some(trail) => format!("provider response received — failed over: {trail}"),
+                None => "provider response received".to_string(),
+            };
+            let video_generation::FailoverOutcome {
+                payload: ran_with,
+                bytes,
+                failures,
+            } = outcome;
+            // Structured trail: abandoned providers are persisted before any
+            // further fallible work so their records survive even if the
+            // attempt dies later.
+            record_provider_failures_for_project(project, &job, &failures)
+                .map_err(|e| video_generation::VideoError::Http(e.to_string()))?;
+            update_image_progress_for_project(project, &job, owner, 60, &received)
+                .map_err(|e| video_generation::VideoError::Http(e.to_string()))?;
             if image_cancelled(project, &job.job_id, owner).unwrap_or(true) {
                 return Err(video_generation::VideoError::Unavailable(
                     "execution session retired".into(),
@@ -1530,9 +1746,9 @@ pub fn tick_with_configs(
             )?;
             update_image_progress_for_project(project, &job, owner, 80, "MP4 structure validated")
                 .map_err(|e| video_generation::VideoError::Http(e.to_string()))?;
-            Ok(output)
+            Ok((ran_with, output))
         }) {
-            Ok(output) => {
+            Ok((ran_with, output)) => {
                 if image_cancelled(project, &job.job_id, owner)? {
                     video_generation::purge_staging(project, &job.job_id);
                     finish_image_cancelled(project, &job, "output discarded after cancellation")?;
@@ -1545,8 +1761,11 @@ pub fn tick_with_configs(
                     90,
                     "promoting validated output",
                 )?;
+                // Provenance records the provider that actually generated
+                // the output — the backup leg's payload after a failover,
+                // not the chain's primary.
                 let promoted =
-                    video_generation::promote(project, &job.job_id, owner, &payload, &output);
+                    video_generation::promote(project, &job.job_id, owner, &ran_with, &output);
                 video_generation::purge_staging(project, &job.job_id);
                 if let Err(error) = promoted {
                     finish_video_registration_error(project, &job, &error)?;
@@ -1573,8 +1792,12 @@ pub fn tick_with_configs(
             let hunyuan_request = crate::hunyuan_generation::HunyuanGenerationRequest {
                 schema_version: 1,
                 mode: match payload.request.mode {
-                    crate::model3d_generation::Model3dMode::TextTo3d => crate::hunyuan_generation::HunyuanMode::TextTo3d,
-                    crate::model3d_generation::Model3dMode::ImageTo3d => crate::hunyuan_generation::HunyuanMode::ImageTo3d,
+                    crate::model3d_generation::Model3dMode::TextTo3d => {
+                        crate::hunyuan_generation::HunyuanMode::TextTo3d
+                    }
+                    crate::model3d_generation::Model3dMode::ImageTo3d => {
+                        crate::hunyuan_generation::HunyuanMode::ImageTo3d
+                    }
                 },
                 prompt: payload.request.prompt.clone(),
                 negative_prompt: payload.request.negative_prompt.clone(),
@@ -1590,25 +1813,57 @@ pub fn tick_with_configs(
                 provider_version: "1.0.0".to_string(),
                 request: hunyuan_request,
             };
-            let result = crate::hunyuan_generation::run_hunyuan_generation(project, &job.job_id, owner, &hunyuan_payload);
+            let result = crate::hunyuan_generation::run_hunyuan_generation(
+                project,
+                &job.job_id,
+                owner,
+                &hunyuan_payload,
+            );
             let mut db = project.db.lock().unwrap();
             match result {
                 Ok(r) if r.status == "completed" || r.status == "READY_FOR_REVIEW" => {
                     let tx = db.transaction()?;
-                    transition(&tx, &job.job_id, "running", "completed", "completed", None, None, Some(100))?;
+                    transition(
+                        &tx,
+                        &job.job_id,
+                        "running",
+                        "completed",
+                        "completed",
+                        None,
+                        None,
+                        Some(100),
+                    )?;
                     tx.commit()?;
                 }
                 Ok(r) => {
                     let tx = db.transaction()?;
                     let code = "MODEL3D_FAILED";
                     let message = r.status.clone();
-                    transition(&tx, &job.job_id, "running", "failed", "failed", Some(&message), Some((code, &message, false)), None)?;
+                    transition(
+                        &tx,
+                        &job.job_id,
+                        "running",
+                        "failed",
+                        "failed",
+                        Some(&message),
+                        Some((code, &message, false)),
+                        None,
+                    )?;
                     tx.commit()?;
                 }
                 Err(error) => {
                     let tx = db.transaction()?;
                     let message = error.to_string();
-                    transition(&tx, &job.job_id, "running", "failed", "failed", Some(&message), Some(("MODEL3D_ERROR", &message, false)), None)?;
+                    transition(
+                        &tx,
+                        &job.job_id,
+                        "running",
+                        "failed",
+                        "failed",
+                        Some(&message),
+                        Some(("MODEL3D_ERROR", &message, false)),
+                        None,
+                    )?;
                     tx.commit()?;
                 }
             }
@@ -1663,11 +1918,11 @@ pub fn tick_with_configs(
     // (e.g. hunyuan.generate); skip the elapsed-based progress math for them
     // and fall through to their dispatch arm below.
     let duration_ms = payload.duration_ms();
-    let progress = if duration_ms > 0 {
-        ((elapsed.saturating_mul(100) / duration_ms).min(99)) as u32
-    } else {
-        0
-    };
+    let progress = elapsed
+        .saturating_mul(100)
+        .checked_div(duration_ms)
+        .unwrap_or(0)
+        .min(99) as u32;
     if duration_ms > 0 && elapsed < duration_ms {
         if progress >= current_progress.saturating_add(5) {
             let timestamp = now_ms();
@@ -1868,10 +2123,7 @@ pub fn tick_with_configs(
 
             let result =
                 hunyuan_generation::run_hunyuan_generation(project, &job.job_id, owner, &payload);
-            let result = match result {
-                Ok(r) => Ok(r),
-                Err(e) => Err(e),
-            };
+            let result = result;
 
             // Re-acquire the database lock for post-processing
             let mut db = project.db.lock().unwrap();
@@ -1954,6 +2206,39 @@ fn image_cancelled(project: &ProjectState, job_id: &str, owner: &str) -> Result<
         .unwrap_or(true))
 }
 
+/// Drain the video worker's streamed ComfyUI queue progress into
+/// `jobs.progress`. Silent and monotonic: only a strictly greater value is
+/// written (mirroring `update_image_progress`'s `progress<?1` guard) and no
+/// `progress` event row is created — the durable event trail keeps the
+/// milestone messages. The stream band stops at 55, below the 60
+/// "provider response received" milestone, so the milestone writes always
+/// advance after streaming.
+fn stream_video_progress(
+    project: &ProjectState,
+    job_id: &str,
+    owner: &str,
+    last: &mut u32,
+    receiver: &mpsc::Receiver<u32>,
+) -> Result<(), JobError> {
+    // Coalesce: several ticks' values collapse into the latest one.
+    let mut latest = None;
+    while let Ok(value) = receiver.try_recv() {
+        latest = Some(latest.map_or(value, |previous: u32| previous.max(value)));
+    }
+    let Some(value) = latest else {
+        return Ok(());
+    };
+    if value <= *last {
+        return Ok(());
+    }
+    *last = value;
+    project.db.lock().unwrap().execute(
+        "UPDATE jobs SET progress=?1, updated_at_ms=?2 WHERE job_id=?3 AND status='running' AND owner_token=?4 AND progress<?1",
+        params![value, now_ms(), job_id, owner],
+    )?;
+    Ok(())
+}
+
 fn update_image_progress_for_project(
     project: &ProjectState,
     job: &ClaimedJob,
@@ -1990,6 +2275,50 @@ fn update_image_progress(
             timestamp,
         )?;
     }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Persist structured per-provider failure records from a failover chain
+/// (image or video — one shared record shape): one `provider_failed` event
+/// per leg, its message carrying the JSON of the `ProviderFailure` record.
+/// Job events are the durable trail, so per-provider failure metrics
+/// aggregate these rows instead of parsing display strings (see
+/// docs/notes/failover-executor-contract.md).
+fn record_provider_failures(
+    tx: &Transaction<'_>,
+    job_id: &str,
+    attempt_count: u32,
+    failures: &[crate::providers::ProviderFailure],
+) -> Result<(), JobError> {
+    let timestamp = now_ms();
+    for failure in failures {
+        let record = serde_json::to_string(failure)?;
+        event(
+            tx,
+            job_id,
+            "provider_failed",
+            Some("running"),
+            Some("running"),
+            Some(&record),
+            attempt_count,
+            timestamp,
+        )?;
+    }
+    Ok(())
+}
+
+fn record_provider_failures_for_project(
+    project: &ProjectState,
+    job: &ClaimedJob,
+    failures: &[crate::providers::ProviderFailure],
+) -> Result<(), JobError> {
+    if failures.is_empty() {
+        return Ok(());
+    }
+    let mut db = project.db.lock().unwrap();
+    let tx = db.transaction()?;
+    record_provider_failures(&tx, &job.job_id, job.attempt_count, failures)?;
     tx.commit()?;
     Ok(())
 }
@@ -2062,6 +2391,12 @@ fn finish_image_error(
         [&job.job_id],
         |row| row.get(0),
     )?;
+    // Structured trail: an exhausted chain persists every abandoned
+    // provider as a provider_failed event before the terminal transition,
+    // so per-provider failure metrics see the full chain.
+    if let image_generation::ImageError::FailoverExhausted { failures } = error {
+        record_provider_failures(&tx, &job.job_id, job.attempt_count, failures)?;
+    }
     if cancelled {
         transition(
             &tx,
@@ -2077,23 +2412,25 @@ fn finish_image_error(
         // A cropped generation must not repeat: the seed is baked into the
         // stored payload, so re-queueing unchanged would reproduce the exact
         // same framing. Crop rejections get a fresh seed AND an escalated CFG
-        // (+2.5 per retry, capped at 13) — stronger guidance breaks the
-        // model's close-up prior that no prompt alone could beat. Transient
-        // provider errors keep their payload because the request was fine.
-        if error.needs_reseed() {
-            if let Ok(mut payload) =
+        // (+2.5 per retry, capped at 10) — stronger guidance breaks the
+        // model's close-up prior that no prompt alone could beat, but CFG
+        // above ~10 overcooks SD1.x outputs into melted artifacts (observed
+        // live at the old 13 cap: garbled badges, wheels inside body
+        // panels). Transient provider errors keep their payload because the
+        // request was fine.
+        if error.needs_reseed()
+            && let Ok(mut payload) =
                 serde_json::from_str::<image_generation::ImageJobPayload>(&job.payload_json)
-            {
-                let bytes = Uuid::now_v7().into_bytes();
-                payload.request.seed =
-                    Some(i64::from_be_bytes(bytes[..8].try_into().unwrap()) & i64::MAX);
-                payload.request.guidance = (payload.request.guidance + 2.5).min(13.0);
-                if let Ok(json) = serde_json::to_string(&payload) {
-                    tx.execute(
-                        "UPDATE jobs SET payload_json=?1 WHERE job_id=?2",
-                        rusqlite::params![json, &job.job_id],
-                    )?;
-                }
+        {
+            let bytes = Uuid::now_v7().into_bytes();
+            payload.request.seed =
+                Some(i64::from_be_bytes(bytes[..8].try_into().unwrap()) & i64::MAX);
+            payload.request.guidance = (payload.request.guidance + 2.5).min(10.0);
+            if let Ok(json) = serde_json::to_string(&payload) {
+                tx.execute(
+                    "UPDATE jobs SET payload_json=?1 WHERE job_id=?2",
+                    rusqlite::params![json, &job.job_id],
+                )?;
             }
         }
         transition(
@@ -2160,6 +2497,12 @@ fn finish_video_error(
         [&job.job_id],
         |row| row.get(0),
     )?;
+    // Structured trail: an exhausted chain persists every abandoned
+    // provider as a provider_failed event before the terminal transition,
+    // so per-provider failure metrics see the full chain.
+    if let video_generation::VideoError::FailoverExhausted { failures } = error {
+        record_provider_failures(&tx, &job.job_id, job.attempt_count, failures)?;
+    }
     if cancelled {
         transition(
             &tx,
@@ -2181,6 +2524,9 @@ fn finish_video_error(
             video_generation::VideoError::Timeout => "VIDEO_PROVIDER_TIMEOUT",
             video_generation::VideoError::Server(_) | video_generation::VideoError::Rejected(_) => {
                 "VIDEO_PROVIDER_HTTP_REJECTED"
+            }
+            video_generation::VideoError::FailoverExhausted { .. } => {
+                "VIDEO_PROVIDER_FAILOVER_EXHAUSTED"
             }
             video_generation::VideoError::Malformed(_) => "VIDEO_OUTPUT_MALFORMED",
             video_generation::VideoError::InvalidConfig(_) => "VIDEO_PROVIDER_CONFIG_INVALID",
@@ -2456,8 +2802,9 @@ pub fn approve_image_asset(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let (asset_id, media_kind, _source_type) =
-        asset.ok_or(JobError::InvalidInput("image asset not found or not ready".into()))?;
+    let (asset_id, media_kind, _source_type) = asset.ok_or(JobError::InvalidInput(
+        "image asset not found or not ready".into(),
+    ))?;
     if media_kind != "image" {
         return Err(JobError::InvalidInput(
             "only image assets can be approved at the image gate".into(),
@@ -2713,6 +3060,20 @@ fn parse_payload(
     }
 }
 
+/// Probe endpoints must be HTTPS, or plain HTTP on loopback (tests). Mirrors
+/// the custom-provider URL rule in llm.rs: no credentials, query or fragment.
+fn valid_probe_base_url(value: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
 fn validate_provider_payload(payload: &ProviderDiagnosticPayload) -> Result<(), JobError> {
     if !(MIN_DURATION_MS..=MAX_DURATION_MS).contains(&payload.duration_ms) {
         return Err(JobError::InvalidInput(
@@ -2720,6 +3081,15 @@ fn validate_provider_payload(payload: &ProviderDiagnosticPayload) -> Result<(), 
         ));
     }
     let valid = match payload.provider_id.as_str() {
+        id if crate::llm::is_chat_provider(id) => {
+            payload.provider_version == "1.0.0"
+                && payload.capability == Capability::PromptGeneration
+                && payload
+                    .api_key
+                    .as_deref()
+                    .is_some_and(|key| !key.trim().is_empty())
+                && payload.base_url.as_deref().is_none_or(valid_probe_base_url)
+        }
         "mock.image.basic" => {
             payload.provider_version == "1.0.0" && payload.capability == Capability::TextToImage
         }
@@ -2738,6 +3108,16 @@ fn validate_provider_payload(payload: &ProviderDiagnosticPayload) -> Result<(), 
         ));
     }
     Ok(())
+}
+
+/// Vendor label for chat-diagnostic result strings.
+fn chat_diagnostic_label(provider_id: &str) -> &'static str {
+    match provider_id {
+        crate::llm::GEMINI_CHAT_PROVIDER_ID => "gemini",
+        crate::llm::OPENAI_CHAT_PROVIDER_ID => "openai",
+        crate::llm::ANTHROPIC_CHAT_PROVIDER_ID => "anthropic",
+        _ => "chat",
+    }
 }
 
 fn validate_job_id(job_id: &str) -> Result<Uuid, JobError> {
@@ -2799,14 +3179,33 @@ fn write_provider_result(
     let work = work_dir(root, job_id)?;
     let temp = work.join("result.json.tmp");
     let committed = work.join("result.json");
-    let result = serde_json::to_vec(&serde_json::json!({
+    let mut result = serde_json::json!({
         "jobId": job_id,
         "providerId": payload.provider_id,
         "providerVersion": payload.provider_version,
         "capability": payload.capability,
         "protocolVersion": PROVIDER_PROTOCOL_VERSION,
         "result": "provider diagnostic completed"
-    }))?;
+    });
+    if crate::llm::is_chat_provider(&payload.provider_id) {
+        // Real per-model diagnostic: probe the live model list and report
+        // which curated chat models the configured key can use. A failed
+        // probe is not a successful diagnostic — it fails the single-attempt
+        // job with the probe's own classification instead of writing a
+        // misleading "completed" report.
+        let label = chat_diagnostic_label(&payload.provider_id);
+        let key = payload.api_key.as_deref().unwrap_or_default();
+        let statuses =
+            crate::llm::chat_model_report(&payload.provider_id, key, payload.base_url.as_deref())
+                .map_err(|error| {
+                JobError::ProviderUnavailable(format!(
+                    "{label} chat model diagnostic failed: {error}"
+                ))
+            })?;
+        result["result"] = serde_json::json!(format!("{label} chat model diagnostic completed"));
+        result["models"] = serde_json::json!(statuses);
+    }
+    let result = serde_json::to_vec(&result)?;
     debug_assert!(result.len() < 4096);
     fs::write(&temp, result)?;
     fs::rename(temp, committed)?;
@@ -3124,6 +3523,111 @@ mod tests {
         );
     }
 
+    #[test]
+    fn delete_job_removes_record_and_events() {
+        let (_dir, project) = project();
+        let job = create(&project, input(10, FailureMode::None, 1)).unwrap();
+        run_terminal(&project, "owner", &job.job_id);
+
+        let before = details(&project, &job.job_id).unwrap();
+        assert!(!before.events.is_empty());
+        let report = delete_job(&project, &job.job_id).unwrap();
+        assert_eq!(report.job_id, job.job_id);
+        assert_eq!(report.deleted_events, before.events.len() as u64);
+        assert!(matches!(
+            get(&project, &job.job_id),
+            Err(JobError::NotFound(_))
+        ));
+        assert!(list(&project).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_job_refuses_active_jobs() {
+        let (_dir, project) = project();
+        let job = create(&project, input(1_000, FailureMode::None, 1)).unwrap();
+        let error = delete_job(&project, &job.job_id).unwrap_err();
+        assert!(matches!(error, JobError::ActiveJob(_)));
+        assert!(get(&project, &job.job_id).is_ok());
+    }
+
+    #[test]
+    fn purge_job_logs_keeps_recent_and_active_jobs() {
+        let (_dir, project) = project();
+        let old = create(&project, input(10, FailureMode::None, 1)).unwrap();
+        run_terminal(&project, "owner", &old.job_id);
+        let fresh = create(&project, input(10, FailureMode::None, 1)).unwrap();
+        run_terminal(&project, "owner", &fresh.job_id);
+        let active = create(&project, input(1_000, FailureMode::None, 1)).unwrap();
+
+        // Backdate only the first job past the retention window.
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET updated_at_ms = 1 WHERE job_id = ?1",
+                    rusqlite::params![old.job_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let report = purge_expired_job_logs(&project).unwrap();
+        assert_eq!(report.deleted_jobs, 1);
+        assert!(report.deleted_events > 0);
+        assert!(matches!(
+            get(&project, &old.job_id),
+            Err(JobError::NotFound(_))
+        ));
+        assert!(get(&project, &fresh.job_id).is_ok());
+        assert!(get(&project, &active.job_id).is_ok());
+    }
+
+    #[test]
+    fn delete_job_keeps_asset_provenance_history() {
+        let (_dir, project) = project();
+        let job = create(&project, input(10, FailureMode::None, 1)).unwrap();
+        run_terminal(&project, "owner", &job.job_id);
+
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO assets (asset_id,project_id,original_filename,managed_master_path,file_size,checksum,imported_at_ms,status,media_kind) \
+                     VALUES ('asset-1',?1,'a.png','assets/masters/a.png',1,'abc',1,'ready','image')",
+                    rusqlite::params![project.manifest.project_id],
+                )?;
+                db.execute(
+                    "INSERT INTO asset_provenance (asset_id, source_type, provider_id, provider_version, prompt, actual_seed, generation_settings_version, generation_settings_json, generating_job_id, generated_at_ms) \
+                     VALUES ('asset-1','generated','local.a1111','1.0','prompt',7,1,'{}',?1,1)",
+                    rusqlite::params![job.job_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        delete_job(&project, &job.job_id).unwrap();
+
+        // Asset history survives the job deletion and names the same job.
+        let provenance_job = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT generating_job_id FROM asset_provenance WHERE asset_id='asset-1'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(provenance_job, job.job_id);
+
+        // The deletion must not leave foreign-key violations behind.
+        let violations = project
+            .with_db(|db| {
+                let mut statement = db.prepare("PRAGMA foreign_key_check")?;
+                let rows = statement.query_map([], |_| Ok(()))?;
+                Ok(rows.count())
+            })
+            .unwrap();
+        assert_eq!(violations, 0);
+    }
+
     fn run_terminal(project: &ProjectState, owner: &str, id: &str) -> JobInfo {
         for _ in 0..100 {
             tick(project, owner).unwrap();
@@ -3157,7 +3661,204 @@ mod tests {
             &ProviderRegistry::phase5().unwrap(),
             &HardwareSnapshot::unknown(),
             input,
+            None,
         )
+    }
+
+    fn chat_registry() -> ProviderRegistry {
+        let mut registry = ProviderRegistry::phase8(true, true).unwrap();
+        for chat_id in [
+            crate::llm::GEMINI_CHAT_PROVIDER_ID,
+            crate::llm::OPENAI_CHAT_PROVIDER_ID,
+            crate::llm::ANTHROPIC_CHAT_PROVIDER_ID,
+        ] {
+            registry
+                .set_cloud_chat_state(chat_id, true, crate::providers::HealthState::Healthy, None)
+                .unwrap();
+        }
+        registry
+    }
+
+    const CHAT_PROVIDER_IDS: [&str; 3] = [
+        crate::llm::GEMINI_CHAT_PROVIDER_ID,
+        crate::llm::OPENAI_CHAT_PROVIDER_ID,
+        crate::llm::ANTHROPIC_CHAT_PROVIDER_ID,
+    ];
+
+    #[test]
+    fn chat_diagnostic_requires_the_configured_key() {
+        let (_dir, project) = project();
+        let registry = chat_registry();
+        for chat_id in CHAT_PROVIDER_IDS {
+            let input = provider_input(chat_id, Capability::PromptGeneration, 10);
+            // Enabled + healthy but no key: refuse up front.
+            assert!(matches!(
+                create_provider_diagnostic(
+                    &project,
+                    &registry,
+                    &HardwareSnapshot::unknown(),
+                    input.clone(),
+                    None
+                ),
+                Err(JobError::ProviderUnavailable(_))
+            ));
+            let job = create_provider_diagnostic(
+                &project,
+                &registry,
+                &HardwareSnapshot::unknown(),
+                input,
+                Some("test-key".into()),
+            )
+            .expect("chat diagnostic with key must be created");
+            assert_eq!(job.job_type, PROVIDER_DIAGNOSTIC_JOB_TYPE);
+        }
+    }
+
+    #[test]
+    fn chat_payload_gates_key_capability_and_probe_endpoint() {
+        for chat_id in CHAT_PROVIDER_IDS {
+            let mut payload = ProviderDiagnosticPayload {
+                provider_id: chat_id.into(),
+                provider_version: "1.0.0".into(),
+                capability: Capability::PromptGeneration,
+                duration_ms: 10,
+                api_key: Some("test-key".into()),
+                base_url: None,
+            };
+            assert!(validate_provider_payload(&payload).is_ok());
+            payload.api_key = None;
+            assert!(validate_provider_payload(&payload).is_err());
+            payload.api_key = Some("test-key".into());
+            payload.capability = Capability::TextToImage;
+            assert!(validate_provider_payload(&payload).is_err());
+            payload.capability = Capability::PromptGeneration;
+            payload.base_url = Some("https://generativelanguage.googleapis.com/v1beta".into());
+            assert!(validate_provider_payload(&payload).is_ok());
+            payload.base_url = Some("http://example.invalid/v1beta".into());
+            assert!(validate_provider_payload(&payload).is_err());
+            payload.base_url = Some("http://127.0.0.1:53211".into());
+            assert!(validate_provider_payload(&payload).is_ok());
+        }
+    }
+
+    #[test]
+    fn openai_and_anthropic_diagnostics_report_per_model_availability() {
+        for (chat_id, llm_provider, listed, label) in [
+            (
+                crate::llm::OPENAI_CHAT_PROVIDER_ID,
+                crate::llm::LlmProvider::OpenAI,
+                "gpt-5.6-sol",
+                "openai chat model diagnostic completed",
+            ),
+            (
+                crate::llm::ANTHROPIC_CHAT_PROVIDER_ID,
+                crate::llm::LlmProvider::Anthropic,
+                "claude-opus-5-5",
+                "anthropic chat model diagnostic completed",
+            ),
+        ] {
+            let body = serde_json::json!({ "data": [{ "id": listed }] }).to_string();
+            let server = test_support::MockHttpServer::serve_with(1, move |_, _| {
+                test_support::json_response(200, "OK", &body)
+            });
+            let (_dir, project) = project();
+            let payload = ProviderDiagnosticPayload {
+                provider_id: chat_id.into(),
+                provider_version: "1.0.0".into(),
+                capability: Capability::PromptGeneration,
+                duration_ms: 10,
+                api_key: Some("test-key".into()),
+                base_url: Some(server.base_url().to_string()),
+            };
+            let job_id = Uuid::now_v7().to_string();
+            write_provider_result(&project.root, &job_id, &payload).unwrap();
+            assert_eq!(server.requests().len(), 1);
+            let result_path = work_dir(&project.root, &job_id)
+                .unwrap()
+                .join("result.json");
+            let result: serde_json::Value =
+                serde_json::from_slice(&fs::read(result_path).unwrap()).unwrap();
+            assert_eq!(result["result"], label);
+            let models = result["models"].as_array().unwrap();
+            assert_eq!(
+                models.len(),
+                crate::llm::provider_models(&llm_provider).len()
+            );
+            assert!(
+                models
+                    .iter()
+                    .any(|model| model["model"] == listed && model["available"] == true)
+            );
+        }
+    }
+
+    #[test]
+    fn chat_diagnostic_result_reports_per_model_availability() {
+        let server = test_support::MockHttpServer::serve_with(1, |_, _| {
+            test_support::json_response(
+                200,
+                "OK",
+                &serde_json::json!({
+                    "models": [
+                        { "name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"] }
+                    ]
+                })
+                .to_string(),
+            )
+        });
+        let (_dir, project) = project();
+        let payload = ProviderDiagnosticPayload {
+            provider_id: crate::llm::GEMINI_CHAT_PROVIDER_ID.into(),
+            provider_version: "1.0.0".into(),
+            capability: Capability::PromptGeneration,
+            duration_ms: 10,
+            api_key: Some("test-key".into()),
+            base_url: Some(server.base_url().to_string()),
+        };
+        let job_id = Uuid::now_v7().to_string();
+        write_provider_result(&project.root, &job_id, &payload).unwrap();
+        assert_eq!(server.requests().len(), 1);
+        let result_path = work_dir(&project.root, &job_id)
+            .unwrap()
+            .join("result.json");
+        let result: serde_json::Value =
+            serde_json::from_slice(&fs::read(result_path).unwrap()).unwrap();
+        assert_eq!(result["result"], "gemini chat model diagnostic completed");
+        let models = result["models"].as_array().unwrap();
+        assert_eq!(
+            models.len(),
+            crate::llm::provider_models(&crate::llm::LlmProvider::Gemini).len()
+        );
+        assert!(
+            models
+                .iter()
+                .any(|model| model["model"] == "gemini-3.8-flash" && model["available"] == true)
+        );
+        assert!(models.iter().any(|model| {
+            model["model"] == "gemini-3.1-pro-preview" && model["available"] == false
+        }));
+    }
+
+    #[test]
+    fn chat_diagnostic_probe_failure_fails_with_the_probe_error() {
+        let server = test_support::MockHttpServer::serve(vec![test_support::json_response(
+            401,
+            "Unauthorized",
+            "{}",
+        )]);
+        let (_dir, project) = project();
+        let payload = ProviderDiagnosticPayload {
+            provider_id: crate::llm::GEMINI_CHAT_PROVIDER_ID.into(),
+            provider_version: "1.0.0".into(),
+            capability: Capability::PromptGeneration,
+            duration_ms: 10,
+            api_key: Some("bad-key".into()),
+            base_url: Some(server.base_url().to_string()),
+        };
+        let job_id = Uuid::now_v7().to_string();
+        let error = write_provider_result(&project.root, &job_id, &payload).unwrap_err();
+        assert!(error.to_string().contains("invalid api key"));
+        server.join();
     }
 
     fn image_job(project: &ProjectState) -> JobInfo {
@@ -3443,14 +4144,14 @@ mod tests {
             .job;
             (project, created)
         };
-
         assert!(
             tick_with_configs(
                 &project,
                 "real-comfyui-validation",
-                None,
-                Some(&config),
-                None
+                TickInputs {
+                    video_config: Some(&config),
+                    ..Default::default()
+                },
             )
             .expect("worker execution failed")
         );
@@ -3508,8 +4209,9 @@ mod tests {
         assert_eq!(
             video_generation::get_result(&reopened, &created.job_id)
                 .unwrap()
-                .asset_ids,
-            [asset_id.clone()]
+                .asset_ids
+                .as_slice(),
+            std::slice::from_ref(&asset_id)
         );
         let (provider, model, prompt, negative, seed, settings):
             (String, String, String, String, i64, String) = reopened.db.lock().unwrap().query_row(
@@ -3537,6 +4239,142 @@ mod tests {
             seed,
             checksum,
             master.display()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires stock ComfyUI 0.33.0 Wan 2.1 models and creates one real video from a chat prompt"]
+    fn real_chat_agent_video_prompt_lands_in_project_assets() {
+        // End-to-end FROM THE CHAT AGENT: the user's message is routed by
+        // the agent's real deterministic plan (`agent::heuristic_plan` —
+        // the same routing `interpret` uses), the plan is mapped to the
+        // video job with the exact fields the chat page's video branch
+        // sends (prompt = plan.subject, negative = plan.negative_prompt,
+        // 320x192 @ 9 frames / 8 fps, stock low-VRAM Wan profile), the
+        // durable worker renders against live ComfyUI, and the output must
+        // land in project assets as a managed video with provenance.
+        const CHAT_PROMPT: &str = "make a short video of a paper plane gliding over a sunny meadow";
+
+        let project_root = std::env::var("NEXORA_REAL_CHAT_PROJECT")
+            .expect("set NEXORA_REAL_CHAT_PROJECT to a fresh evidence project path");
+        let project_root = std::path::PathBuf::from(project_root);
+        assert!(
+            !project_root.exists(),
+            "evidence project path must be fresh: {}",
+            project_root.display()
+        );
+
+        // 1. The chat agent routes the message to the video intent.
+        let plan = crate::agent::heuristic_plan(CHAT_PROMPT);
+        assert_eq!(plan.intent, "video", "chat agent must route this prompt");
+        assert!(!plan.subject.is_empty());
+
+        let config = video_generation::VideoProviderConfig {
+            enabled: true,
+            base_url: "http://127.0.0.1:8188".into(),
+            timeout_seconds: 300,
+            ..video_generation::VideoProviderConfig::default()
+        };
+        video_generation::health(&config).expect("ComfyUI health validation failed");
+        video_generation::compatibility(&config)
+            .expect("stock Wan profile compatibility validation failed");
+
+        let project = ProjectState::create(&project_root, "Chat Agent Video Evidence")
+            .expect("evidence project creation failed");
+        let mut registry = ProviderRegistry::phase7(false, true).unwrap();
+        registry
+            .set_local_comfyui_state(true, true, true, None)
+            .unwrap();
+
+        // 2. The chat page's video branch maps plan -> job input verbatim.
+        let created = create_video_generation(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            CreateVideoGenerationJobInput {
+                request: VideoGenerationRequest {
+                    schema_version: 1,
+                    mode: video_generation::VideoMode::TextToVideo,
+                    prompt: plan.subject.clone(),
+                    negative_prompt: plan.negative_prompt.clone(),
+                    width: 320,
+                    height: 192,
+                    frame_count: 9,
+                    fps: 8,
+                    seed: None,
+                    profile: video_generation::PROFILE_ID.into(),
+                    source_asset_id: None,
+                },
+                provider_id: Some(video_generation::PROVIDER_ID.into()),
+            },
+        )
+        .expect("chat-driven video job creation failed")
+        .job;
+
+        // 3. The durable worker executes against live ComfyUI — the same
+        // runner the app's background loop calls.
+        assert!(
+            tick_with_configs(
+                &project,
+                "chat-agent-e2e",
+                TickInputs {
+                    video_config: Some(&config),
+                    ..Default::default()
+                },
+            )
+            .expect("worker execution failed")
+        );
+        let completed = get(&project, &created.job_id).unwrap();
+        assert_eq!(completed.status, "completed", "{completed:?}");
+        assert_eq!(completed.progress, 100);
+
+        // 4. The output lands in project assets: one managed, ready video
+        // asset whose master exists on disk under the project with a
+        // matching checksum.
+        let result = video_generation::get_result(&project, &created.job_id).unwrap();
+        assert_eq!(result.asset_ids.len(), 1);
+        let asset_id = result.asset_ids[0].clone();
+        let (project_id, master, checksum, width, height, format):
+            (String, String, String, u32, u32, String) = project.db.lock().unwrap().query_row(
+            "SELECT project_id,managed_master_path,checksum,media_width,media_height,media_format FROM assets WHERE asset_id=?1 AND media_kind='video' AND source_type='generated' AND status='ready'",
+            [&asset_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        ).unwrap();
+        assert_eq!(project_id, project.manifest.project_id);
+        let master = std::path::PathBuf::from(master);
+        assert!(master.starts_with(&project.root) && master.exists());
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&master).unwrap())),
+            checksum
+        );
+        assert_eq!((width, height, format.as_str()), (320, 192, "MP4"));
+        // The Assets library query (behind the Assets page) lists it.
+        let listed = project
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM assets WHERE project_id=?1 AND asset_id=?2",
+                rusqlite::params![project.manifest.project_id, asset_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(listed, 1);
+        // Provenance links the asset back to the chat-driven job and prompt.
+        let (provider, prompt): (String, String) = project.db.lock().unwrap().query_row(
+            "SELECT provider_id,prompt FROM asset_provenance WHERE asset_id=?1 AND generating_job_id=?2",
+            rusqlite::params![asset_id, created.job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(provider, video_generation::PROVIDER_ID);
+        assert_eq!(prompt, plan.subject);
+        println!(
+            "REAL_CHAT_AGENT_EVIDENCE project={} job={} asset={} master={} prompt={:?}",
+            project_root.display(),
+            created.job_id,
+            asset_id,
+            master.display(),
+            CHAT_PROMPT
         );
     }
 
@@ -3796,16 +4634,230 @@ mod tests {
             ..claimed
         };
         let started = Instant::now();
-        finish_image_error(
-            &project,
-            &claimed,
-            &image_generation::ImageError::Timeout,
-        )
-        .unwrap();
+        finish_image_error(&project, &claimed, &image_generation::ImageError::Timeout).unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "non-429 retriable error must not sleep: {:?}",
             started.elapsed()
+        );
+    }
+
+    fn claimed_image_job(project: &ProjectState, job: &JobInfo) -> ClaimedJob {
+        // Simulate a claimed attempt: the row must look 'running' so the
+        // failed-transition (running -> queued) is legal.
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET status='running', owner_token='worker', attempt_count=1 WHERE job_id=?1",
+                    [&job.job_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        ClaimedJob {
+            job_id: job.job_id.clone(),
+            job_type: IMAGE_GENERATION_JOB_TYPE.into(),
+            payload_json: "{}".into(),
+            started_at_ms: now_ms(),
+            attempt_count: 1,
+            max_attempts: 5,
+            payload_version: 1,
+        }
+    }
+
+    fn provider_failed_events(details: &JobDetails) -> Vec<&JobEvent> {
+        details
+            .events
+            .iter()
+            .filter(|event| event.event_type == "provider_failed")
+            .collect()
+    }
+
+    fn claimed_video_job(project: &ProjectState, job: &JobInfo) -> ClaimedJob {
+        let mut claimed = claimed_image_job(project, job);
+        claimed.job_type = video_generation::VIDEO_JOB_TYPE.into();
+        claimed
+    }
+
+    #[test]
+    fn streamed_video_progress_is_monotonic_coalesced_and_silent() {
+        // The ComfyUI queue stream writes `jobs.progress` directly: queued
+        // ticks coalesce to the latest value, regressions never move the
+        // bar, the `progress<?1` SQL guard keeps persisted milestones
+        // un-clobberable, and no `progress` event rows appear — the durable
+        // event trail keeps the milestone messages only.
+        let (_dir, project) = project();
+        let job = video_job(&project);
+        let claimed = claimed_video_job(&project, &job);
+        let (sender, receiver) = mpsc::sync_channel::<u32>(8);
+        let mut last = 0;
+        sender.send(7).unwrap();
+        sender.send(12).unwrap();
+        stream_video_progress(&project, &claimed.job_id, "worker", &mut last, &receiver).unwrap();
+        assert_eq!(get(&project, &claimed.job_id).unwrap().progress, 12);
+        // A stale value never moves the bar backwards.
+        sender.send(5).unwrap();
+        stream_video_progress(&project, &claimed.job_id, "worker", &mut last, &receiver).unwrap();
+        assert_eq!(get(&project, &claimed.job_id).unwrap().progress, 12);
+        // The SQL guard protects milestone writes too: a stream value below
+        // the persisted milestone is a no-op even when it advances `last`.
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET progress=60 WHERE job_id=?1",
+                    [&claimed.job_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        sender.send(30).unwrap();
+        stream_video_progress(&project, &claimed.job_id, "worker", &mut last, &receiver).unwrap();
+        assert_eq!(get(&project, &claimed.job_id).unwrap().progress, 60);
+        // Silent: the event trail has no streamed progress rows at all.
+        let details = details(&project, &claimed.job_id).unwrap();
+        assert!(
+            details
+                .events
+                .iter()
+                .all(|event| event.event_type != "progress"),
+            "streamed queue progress must not write progress events"
+        );
+    }
+
+    #[test]
+    fn video_exhausted_chain_persists_provider_failure_records() {
+        // Video mirror of the image guard: the video chain's durable trail is
+        // machine-readable too — finish_video_error persists every abandoned
+        // provider as a structured provider_failed event before the terminal
+        // transition, and the human-facing message stays the derived
+        // display trail.
+        let (_dir, project) = project();
+        let job = video_job(&project);
+        let claimed = claimed_video_job(&project, &job);
+        let failures = vec![
+            crate::providers::ProviderFailure {
+                provider_id: "local.comfyui".into(),
+                label: "local.comfyui".into(),
+                kind: crate::providers::ProviderFailureKind::RateLimited,
+                detail: "429 rate limited".into(),
+            },
+            crate::providers::ProviderFailure {
+                provider_id: video_generation::BACKUP_PROVIDER_ID.into(),
+                label: "local.comfyui.backup (offline fallback)".into(),
+                kind: crate::providers::ProviderFailureKind::Availability,
+                detail: "local video provider timed out".into(),
+            },
+        ];
+        finish_video_error(
+            &project,
+            &claimed,
+            &video_generation::VideoError::FailoverExhausted {
+                failures: failures.clone(),
+            },
+        )
+        .unwrap();
+        let details = details(&project, &job.job_id).unwrap();
+        let events = provider_failed_events(&details);
+        assert_eq!(events.len(), 2, "{:?}", details.events);
+        let records = events
+            .iter()
+            .map(|event| {
+                serde_json::from_str::<crate::providers::ProviderFailure>(
+                    event.message.as_deref().unwrap(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(records, failures);
+        assert_eq!(
+            details.job.error_code.as_deref(),
+            Some("VIDEO_PROVIDER_FAILOVER_EXHAUSTED")
+        );
+        assert_eq!(
+            details.job.error_message.as_deref(),
+            Some(
+                "video provider failover exhausted: local.comfyui (429 rate limited) → local.comfyui.backup (offline fallback) (local video provider timed out) Recovery: a provider is rate limited — wait a few minutes for its quota to reset, then retry; the offline engine is not reachable — start it from the Providers page."
+            )
+        );
+    }
+
+    #[test]
+    fn success_after_failover_persists_the_abandoned_provider_record() {
+        // Worker path: a chain that succeeded after a 429 still persists the
+        // abandoned provider as a structured provider_failed event — the
+        // durable trail is machine-readable, not display-only. An empty
+        // record list is a no-op.
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        let claimed = claimed_image_job(&project, &job);
+        record_provider_failures_for_project(&project, &claimed, &[]).unwrap();
+        let failure = image_generation::ProviderFailure {
+            provider_id: "cloud.gemini".into(),
+            label: "cloud.gemini".into(),
+            kind: image_generation::ProviderFailureKind::RateLimited,
+            detail: "429 rate limited".into(),
+        };
+        record_provider_failures_for_project(&project, &claimed, std::slice::from_ref(&failure))
+            .unwrap();
+        let details = details(&project, &job.job_id).unwrap();
+        let events = provider_failed_events(&details);
+        assert_eq!(events.len(), 1, "{:?}", details.events);
+        // The event message is the JSON of the structured record.
+        let record: image_generation::ProviderFailure =
+            serde_json::from_str(events[0].message.as_deref().unwrap()).unwrap();
+        assert_eq!(record, failure);
+        assert_eq!(events[0].attempt_count, 1);
+    }
+
+    #[test]
+    fn exhausted_chain_persists_every_provider_failure_record() {
+        // Exhausted-chain path: finish_image_error persists the full chain
+        // as provider_failed events before the terminal transition, and the
+        // human-facing message stays the display trail derived from those
+        // records.
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        let claimed = claimed_image_job(&project, &job);
+        let failures = vec![
+            image_generation::ProviderFailure {
+                provider_id: "cloud.gemini".into(),
+                label: "cloud.gemini".into(),
+                kind: image_generation::ProviderFailureKind::RateLimited,
+                detail: "429 rate limited".into(),
+            },
+            image_generation::ProviderFailure {
+                provider_id: "local.a1111".into(),
+                label: "local.a1111 (offline fallback)".into(),
+                kind: image_generation::ProviderFailureKind::Terminal,
+                detail: "image provider unavailable: provider is disabled".into(),
+            },
+        ];
+        finish_image_error(
+            &project,
+            &claimed,
+            &image_generation::ImageError::FailoverExhausted {
+                failures: failures.clone(),
+            },
+        )
+        .unwrap();
+        let details = details(&project, &job.job_id).unwrap();
+        let events = provider_failed_events(&details);
+        assert_eq!(events.len(), 2, "{:?}", details.events);
+        let records = events
+            .iter()
+            .map(|event| {
+                serde_json::from_str::<image_generation::ProviderFailure>(
+                    event.message.as_deref().unwrap(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(records, failures);
+        assert_eq!(
+            details.job.error_message.as_deref(),
+            Some(
+                "image provider failover exhausted: cloud.gemini (429 rate limited) → local.a1111 (offline fallback) (image provider unavailable: provider is disabled) Recovery: a provider is rate limited — wait a few minutes for its quota to reset, then retry; the offline engine is not reachable — start it from the Providers page; a provider is disabled — enable it in AI Settings → Providers."
+            )
         );
     }
 
@@ -3814,7 +4866,7 @@ mod tests {
         // Regression guard (docs/notes/image-fallback-failure-patterns.md,
         // pattern 3): a crop rejection must never requeue identical framing —
         // the seed is baked into the stored payload, so finish_image_error
-        // re-seeds and escalates CFG (+2.5 per retry, capped at 13) only for
+        // re-seeds and escalates CFG (+2.5 per retry, capped at 10) only for
         // needs_reseed() errors. Any other transient error keeps the payload
         // untouched because the request itself was fine. Unit-level for the
         // same reason as the 429 backoff test: drive finish_image_error
@@ -3850,7 +4902,7 @@ mod tests {
         assert_eq!(previous_seed, Some(7), "fixture seed");
         let mut expected_guidance = 7.0_f32;
         // Three crop rejections: a fresh seed every time and guidance
-        // 7 -> 9.5 -> 12 -> 13 (capped).
+        // 7 -> 9.5 -> 10 (capped — CFG above ~10 overcooks SD1.x outputs).
         for round in 1..=3 {
             project
                 .with_db(|db| {
@@ -3898,7 +4950,7 @@ mod tests {
                 "round {round} must not repeat the baked-in seed"
             );
             previous_seed = payload.request.seed;
-            expected_guidance = (expected_guidance + 2.5).min(13.0);
+            expected_guidance = (expected_guidance + 2.5).min(10.0);
             assert!(
                 (payload.request.guidance - expected_guidance).abs() < 1e-6,
                 "round {round} guidance must escalate to {expected_guidance}, got {}",
@@ -3906,8 +4958,8 @@ mod tests {
             );
         }
         assert_eq!(
-            expected_guidance, 13.0,
-            "guidance escalation must cap at 13"
+            expected_guidance, 10.0,
+            "guidance escalation must cap at 10"
         );
 
         // A plain transient error must not touch the payload: the request was
@@ -3960,14 +5012,32 @@ mod tests {
         );
     }
 
+    /// Stall handler body for the two detach tests: report the stall to the
+    /// test (`holding`), then hold the response until the test releases it
+    /// (`released`). The 30s failsafe turns a regression into a failed
+    /// assertion instead of a hung test run.
+    fn stalled_until_released(released: &Arc<AtomicBool>, holding: &Arc<AtomicBool>) -> Vec<u8> {
+        holding.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        while !released.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(30) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        holding.store(false, Ordering::SeqCst);
+        Vec::new()
+    }
+
     #[test]
     fn worker_stop_detaches_blocked_http_within_poll_interval() {
-        // Shared mock endpoint (see the test-support crate) that accepts one
-        // request and holds the connection open for 2s before closing it
-        // without a response.
-        let server = test_support::MockHttpServer::serve_with(1, |_, _| {
-            thread::sleep(Duration::from_secs(2));
-            Vec::new()
+        // Shared mock endpoint (see the test-support crate) that stalls the
+        // request until this test releases it. The stall is OBSERVED by the
+        // test before it acts, so the detached-while-blocked scenario is
+        // guaranteed rather than raced — a fixed sleep can expire before the
+        // request is even in flight on a loaded machine.
+        let released = Arc::new(AtomicBool::new(false));
+        let holding = Arc::new(AtomicBool::new(false));
+        let (released_for_server, holding_for_server) = (released.clone(), holding.clone());
+        let server = test_support::MockHttpServer::serve_with(1, move |_, _| {
+            stalled_until_released(&released_for_server, &holding_for_server)
         });
         let (_dir, project) = project();
         let project = Arc::new(project);
@@ -3981,26 +5051,60 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_project = project.clone();
         let worker_stop = stop.clone();
-        let started = Instant::now();
         let handle = thread::spawn(move || {
             tick_with_config(&worker_project, "worker", Some(&config), Some(&worker_stop)).unwrap()
         });
-        thread::sleep(Duration::from_millis(100));
+        for _ in 0..500 {
+            if holding.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            holding.load(Ordering::SeqCst),
+            "provider request never reached the stalled endpoint"
+        );
+        let started = Instant::now();
         stop.store(true, Ordering::Relaxed);
         assert!(handle.join().unwrap());
-        assert!(started.elapsed() < Duration::from_secs(1));
+        let elapsed = started.elapsed();
+        // Deterministic claim: the request is STILL held when the worker
+        // finished — the stop flag detached the blocked request instead of
+        // waiting it out. (Same claim as the old 2s-sleep mock, minus the
+        // wall-clock race against the OS scheduler.)
+        assert!(
+            holding.load(Ordering::SeqCst),
+            "stop must detach the stalled request, not wait it out"
+        );
+        // Promptness: the 50ms cancellation poll must dominate. The 1s bound
+        // tolerates OS scheduling/IO stalls on a loaded machine (the old 500ms
+        // class of bound conflated those with product latency); a poll-cadence
+        // regression still lands far above it. `elapsed` is reported so any
+        // future failure states its own magnitude.
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stop must detach the blocked request within 1s, took {elapsed:?}"
+        );
+        released.store(true, Ordering::SeqCst);
+        server.join();
         project.disable_execution();
         assert_eq!(recover(&project).unwrap(), 1);
     }
 
     #[test]
     fn cancellation_interrupts_polling_of_stalled_http() {
-        // Shared mock endpoint (see the test-support crate) that accepts one
-        // request and holds the connection open for 2s before closing it
-        // without a response.
-        let server = test_support::MockHttpServer::serve_with(1, |_, _| {
-            thread::sleep(Duration::from_secs(2));
-            Vec::new()
+        // Shared mock endpoint (see the test-support crate) that stalls the
+        // request until this test releases it. The stall is OBSERVED before
+        // cancelling, so the interrupted-stall scenario is guaranteed instead
+        // of raced against a fixed 200ms setup window (the flake: on a loaded
+        // machine the window could expire before the request was in flight,
+        // and the 500ms wall-clock bound then measured OS scheduling noise
+        // rather than cancellation latency).
+        let released = Arc::new(AtomicBool::new(false));
+        let holding = Arc::new(AtomicBool::new(false));
+        let (released_for_server, holding_for_server) = (released.clone(), holding.clone());
+        let server = test_support::MockHttpServer::serve_with(1, move |_, _| {
+            stalled_until_released(&released_for_server, &holding_for_server)
         });
         let (_dir, project) = project();
         let project = Arc::new(project);
@@ -4015,16 +5119,44 @@ mod tests {
         let handle = thread::spawn(move || {
             tick_with_config(&worker_project, "worker", Some(&config), None).unwrap()
         });
-        for _ in 0..20 {
-            if get(&project, &created.job_id).unwrap().status == "running" {
+        for _ in 0..500 {
+            let running = get(&project, &created.job_id).unwrap().status == "running";
+            if running && holding.load(Ordering::SeqCst) {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
+        assert!(
+            holding.load(Ordering::SeqCst),
+            "provider request never reached the stalled endpoint"
+        );
         let started = Instant::now();
         request_cancellation(&project, &created.job_id).unwrap();
         assert!(handle.join().unwrap());
-        assert!(started.elapsed() < Duration::from_millis(500));
+        let elapsed = started.elapsed();
+        // Deterministic claim: the request is STILL held when the worker
+        // finished — cancellation interrupted the polling instead of waiting
+        // the stalled request out. A regression that waits cannot pass: the
+        // response only arrives after this assertion's release below.
+        assert!(
+            holding.load(Ordering::SeqCst),
+            "cancellation must interrupt the stalled request, not wait it out"
+        );
+        // Promptness: the 50ms cancellation poll must dominate. This window
+        // also contains two SQLite transactions and the staging purge, so on
+        // a machine running the suite in parallel its tail is OS
+        // scheduling/IO noise, not product latency (measured tails: the old
+        // 500ms bound failed at ~1.09s while the deterministic assertion
+        // above passed — the interrupt itself was prompt). The 2s bound
+        // keeps 40x the poll cadence so a cadence regression still fails it,
+        // and `elapsed` is reported so any future failure states its own
+        // magnitude.
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancellation must interrupt the stalled request within 2s, took {elapsed:?}"
+        );
+        released.store(true, Ordering::SeqCst);
+        server.join();
         assert_eq!(get(&project, &created.job_id).unwrap().status, "cancelled");
     }
 
@@ -4350,8 +5482,7 @@ mod tests {
             quality: "master".into(),
             provider_id: None,
         };
-        let created =
-            create_model3d_processing(&project, &registry, &snapshot, input).unwrap();
+        let created = create_model3d_processing(&project, &registry, &snapshot, input).unwrap();
 
         // The result row must exist from the moment the job is created.
         let seeded = project
@@ -4384,7 +5515,12 @@ mod tests {
             progress: 100,
             output_master_path: Some(processed_master.to_string_lossy().to_string()),
             lod0_path: None,
-            lod1_path: Some(out_dir.join("vehicle_lod1.glb").to_string_lossy().to_string()),
+            lod1_path: Some(
+                out_dir
+                    .join("vehicle_lod1.glb")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
             lod2_path: None,
             vehicle_analysis_path: None,
             material_status: Some("standard_pbr".into()),
@@ -4410,13 +5546,14 @@ mod tests {
         }
 
         // Simulate the worker's post-persist job transition, then get_result must resolve it.
-        project.with_db(|db| {
-            db.execute(
-                "UPDATE jobs SET status='completed', progress=100 WHERE job_id=?1",
-                rusqlite::params![created.job.job_id],
-            )
-        })
-        .unwrap();
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET status='completed', progress=100 WHERE job_id=?1",
+                    rusqlite::params![created.job.job_id],
+                )
+            })
+            .unwrap();
         let view = crate::model3d_processing::get_result(&project, &created.job.job_id).unwrap();
         assert_eq!(view.status, "completed");
         assert_eq!(view.progress, 100);
@@ -4611,25 +5748,26 @@ pub fn get_unity_delivery(
         .lock()
         .map_err(|_| JobError::Database(rusqlite::Error::ExecuteReturnedResults))?;
 
-    let row: Option<(
-        String,     // delivery_id
-        String,     // asset_id
-        String,     // approval_id
-        String,     // processing_job_id
-        String,     // target_id
-        String,     // approved_artifact_checksum
-        String,     // unity_project_root
-        String,     // unity_destination_folder
-        u32,        // delivery_revision
-        String,     // status
-        Option<String>,  // error_message
-        Option<String>,  // imported_asset_path
-        Option<String>,  // prefab_path
-        Option<String>,  // validation_report
-        i64,        // created_at_ms
-        i64,        // updated_at_ms
+    type UnityDeliveryRow = (
+        String,         // delivery_id
+        String,         // asset_id
+        String,         // approval_id
+        String,         // processing_job_id
+        String,         // target_id
+        String,         // approved_artifact_checksum
+        String,         // unity_project_root
+        String,         // unity_destination_folder
+        u32,            // delivery_revision
+        String,         // status
+        Option<String>, // error_message
+        Option<String>, // imported_asset_path
+        Option<String>, // prefab_path
+        Option<String>, // validation_report
+        i64,            // created_at_ms
+        i64,            // updated_at_ms
         Option<i64>,    // completed_at_ms
-    )> = db
+    );
+    let row: Option<UnityDeliveryRow> = db
         .query_row(
             "SELECT delivery_id, asset_id, approval_id, processing_job_id, target_id, approved_artifact_checksum, unity_project_root, unity_destination_folder, delivery_revision, status, error_message, imported_asset_path, prefab_path, validation_report, created_at_ms, updated_at_ms, completed_at_ms FROM unity_deliveries WHERE delivery_id=?1",
             [delivery_id],

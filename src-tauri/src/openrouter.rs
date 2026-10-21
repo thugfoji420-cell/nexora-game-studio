@@ -353,7 +353,45 @@ pub fn list_models(config: &OpenRouterConfig) -> Result<Vec<OpenRouterModel>, Op
     Ok(parsed.data)
 }
 
+/// One OpenRouter completion: wraps the raw-HTTP call below in a Respan
+/// span (inert when tracing is off — see `respan`) and returns the result
+/// unchanged.
 pub fn chat_completion(
+    config: &OpenRouterConfig,
+    model_id: &str,
+    system_prompt: Option<&str>,
+    user_prompt: &str,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+) -> Result<OpenRouterChatResponse, OpenRouterError> {
+    let mut span = crate::respan::LlmSpan::start("openrouter.chat_completion");
+    span.attr("llm.provider", "openrouter");
+    span.attr("llm.model_name", model_id);
+    span.attr(
+        "input.value",
+        &serde_json::json!({ "system": system_prompt.unwrap_or_default(), "user": user_prompt })
+            .to_string(),
+    );
+    let result =
+        chat_completion_inner(config, model_id, system_prompt, user_prompt, temperature, max_tokens);
+    match &result {
+        Ok(response) => {
+            let content = response
+                .choices
+                .first()
+                .map(|choice| choice.message.content.clone())
+                .unwrap_or_default();
+            span.end_ok(
+                &content,
+                response.usage.as_ref().and_then(|u| u.total_tokens),
+            );
+        }
+        Err(error) => span.end_err(&error.to_string()),
+    }
+    result
+}
+
+fn chat_completion_inner(
     config: &OpenRouterConfig,
     model_id: &str,
     system_prompt: Option<&str>,

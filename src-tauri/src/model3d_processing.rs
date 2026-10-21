@@ -93,7 +93,7 @@ pub fn get_result(
         .db
         .lock()
         .map_err(|_| Model3dProcessingError::Internal("mutex poisoned".into()))?;
-    let row: Option<(
+    type ProcessingStatusRow = (
         String,
         Option<String>,
         Option<u32>,
@@ -106,7 +106,8 @@ pub fn get_result(
         Option<String>,
         Option<String>,
         Option<String>,
-    )> = {
+    );
+    let row: Option<ProcessingStatusRow> = {
         db.query_row(
             "SELECT j.status, p.processing_stage, p.progress, p.output_master_path, p.lod0_path, p.lod1_path, p.lod2_path, p.vehicle_analysis_path, p.material_status, p.error_code, p.error_message, p.blender_log_path FROM model3d_processing_jobs p JOIN jobs j ON j.job_id = p.job_id WHERE p.job_id=?1",
             rusqlite::params![job_id],
@@ -200,7 +201,7 @@ pub fn get_result(
         material_status,
         pre_analysis_report: pre_report,
         post_analysis_report: post_report,
-        pbr_stats: pbr_stats,
+        pbr_stats,
         error_code,
         error_message,
     })
@@ -228,7 +229,7 @@ fn read_report_and_extract_pbr(db: &rusqlite::Connection, job_id: &str) -> serde
     fs::read(&path)
         .ok()
         .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
-        .and_then(|report| {
+        .map(|report| {
             let mut stats = report
                 .get("stages")
                 .and_then(|s| s.get("pbr_materials"))
@@ -244,7 +245,7 @@ fn read_report_and_extract_pbr(db: &rusqlite::Connection, job_id: &str) -> serde
                     map.insert("quality_rating".to_string(), rating);
                 }
             }
-            Some(stats)
+            stats
         })
         .unwrap_or(serde_json::Value::Null)
 }

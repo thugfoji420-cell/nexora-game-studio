@@ -7,10 +7,135 @@ use std::{
 
 pub const MAX_FILE_BYTES: usize = 512 * 1024;
 pub const CODE_EXTENSIONS: &[&str] = &[
-    "cs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "dart", "kt", "java", "swift", "rs", "go",
-    "c", "cpp", "h", "hpp", "html", "css", "scss", "json", "xml", "yml", "yaml", "toml", "md",
-    "txt", "sql", "lua", "sh",
+    "cs",
+    "ts",
+    "tsx",
+    "js",
+    "jsx",
+    "mjs",
+    "cjs",
+    "py",
+    "dart",
+    "kt",
+    "java",
+    "swift",
+    "rs",
+    "go",
+    "c",
+    "cpp",
+    "h",
+    "hpp",
+    "html",
+    "css",
+    "scss",
+    "json",
+    "xml",
+    "yml",
+    "yaml",
+    "toml",
+    "md",
+    "txt",
+    "sql",
+    "lua",
+    "sh",
+    // Web framework sources and mobile build files (Gradle/Android, Flutter,
+    // iOS, native) so any project type is editable from the Code Studio.
+    "vue",
+    "svelte",
+    "astro",
+    "gradle",
+    "properties",
+    "pro",
+    "bat",
+    "ps1",
+    "plist",
+    "cmake",
+    // Every further mainstream language and project format — the code
+    // surface covers any kind of application: web backends, systems,
+    // functional languages, game scripts, embedded/HDL, build and IaC files.
+    "php",
+    "rb",
+    "bash",
+    "zsh",
+    "cmd",
+    "scala",
+    "hs",
+    "zig",
+    "ex",
+    "exs",
+    "clj",
+    "cljs",
+    "erl",
+    "fs",
+    "vb",
+    "kts",
+    "csx",
+    "m",
+    "mm",
+    "r",
+    "jl",
+    "groovy",
+    "pl",
+    "pm",
+    "asm",
+    "s",
+    "v",
+    "sv",
+    "vhd",
+    "vhdl",
+    "gd",
+    "csproj",
+    "fsproj",
+    "vbproj",
+    "sln",
+    "props",
+    "targets",
+    "ini",
+    "cfg",
+    "conf",
+    "proto",
+    "graphql",
+    "gql",
+    "prisma",
+    "tf",
+    "hcl",
+    "nix",
+    "csv",
 ];
+
+/// Well-known extension-less build/project files (text, never binaries):
+/// the agent must be able to write a Makefile or Dockerfile to ship any
+/// kind of project. Matched case-insensitively on the file name only.
+pub const CODE_FILENAMES: &[&str] = &[
+    "makefile",
+    "gnumakefile",
+    "dockerfile",
+    "justfile",
+    "rakefile",
+    "gemfile",
+    "procfile",
+    "jenkinsfile",
+    "vagrantfile",
+    "brewfile",
+    "license",
+    "notice",
+];
+
+/// True when the path names an editable code/text file: a whitelisted
+/// source extension or a well-known extension-less build file. Binaries
+/// (images, models, archives, executables) are never code files.
+pub fn is_code_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    CODE_EXTENSIONS.contains(&ext.as_str())
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| CODE_FILENAMES.contains(&n.to_ascii_lowercase().as_str()))
+}
 
 pub fn validate_relative(rel: &str) -> Result<PathBuf, String> {
     let normalized = rel.replace('\\', "/");
@@ -46,12 +171,7 @@ pub fn validate_relative(rel: &str) -> Result<PathBuf, String> {
         }
     }
     let path = PathBuf::from(normalized);
-    let ext = path
-        .extension()
-        .and_then(|x| x.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !CODE_EXTENSIONS.contains(&ext.as_str()) {
+    if !is_code_file(&path) {
         return Err("file type is not allowed for code access".into());
     }
     Ok(path)
@@ -231,5 +351,16 @@ mod tests {
         assert!(read(root.path(), "escape/file.ts", 100).is_err());
         assert!(write(root.path(), "escape/new.ts", "bad").is_err());
         fs::remove_dir(link).unwrap();
+    }
+
+    #[test]
+    fn allows_extension_less_build_files_but_still_blocks_binaries() {
+        // Any kind of project can be shipped — Makefile/Dockerfile are text
+        // source like any other — while binaries stay rejected.
+        assert!(validate_relative("Makefile").is_ok());
+        assert!(validate_relative("build/Dockerfile").is_ok());
+        assert!(validate_relative("Justfile").is_ok());
+        assert!(validate_relative("app.exe").is_err());
+        assert!(validate_relative("logo.png").is_err());
     }
 }

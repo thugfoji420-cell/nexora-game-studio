@@ -15,7 +15,9 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum LlmProvider {
+    #[default]
     OpenAI,
     Anthropic,
     Gemini,
@@ -73,12 +75,6 @@ impl LlmProvider {
             LlmProvider::Custom,
             LlmProvider::Local,
         ]
-    }
-}
-
-impl Default for LlmProvider {
-    fn default() -> Self {
-        LlmProvider::OpenAI
     }
 }
 
@@ -251,6 +247,101 @@ async fn bounded_response_error(response: reqwest::Response) -> String {
     }
 }
 
+/// "Please retry in 13h31m24.547s." → "13h31m" (coarse, human).
+pub fn extract_retry_delay(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let at = lower.find("retry in ")? + "retry in ".len();
+    let token: String = lower[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, 'h' | 'm' | 's' | '.'))
+        .collect();
+    let token = token.trim_end_matches('.');
+    if token.is_empty() {
+        return None;
+    }
+    // Coarse-grained: hours+minutes read better than second-precision noise.
+    if let Some(h) = token.find('h') {
+        let minutes: String = token[h + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !minutes.is_empty() {
+            return Some(format!("{}h{}m", &token[..h], minutes));
+        }
+    }
+    Some(token.to_string())
+}
+
+/// Human, actionable text for a failed API call. The raw bodies are JSON
+/// walls (Gemini's quota dump is ~2 KB) that made every "Test connection"
+/// look like the KEY failed when the key was perfectly fine.
+pub fn friendly_api_error(provider: &str, model: &str, status: u16, body: &str) -> String {
+    let parsed = serde_json::from_str::<serde_json::Value>(body.trim()).ok();
+    let inner = parsed.as_ref().and_then(|value| value.get("error"));
+    let inner_message = inner
+        .and_then(|error| error.get("message").and_then(|m| m.as_str()))
+        .unwrap_or("");
+    let inner_status = inner
+        .and_then(|error| error.get("status").and_then(|s| s.as_str()))
+        .unwrap_or("");
+    let detail = if inner_message.is_empty() {
+        body.trim()
+    } else {
+        inner_message
+    };
+    let lower = format!(
+        "{} {}",
+        detail.to_ascii_lowercase(),
+        inner_status.to_ascii_lowercase()
+    );
+
+    // Quota / rate limit — the key itself is fine.
+    if status == 429
+        || lower.contains("quota")
+        || lower.contains("resource_exhausted")
+        || lower.contains("rate limit")
+    {
+        let retry = extract_retry_delay(detail)
+            .map(|delay| format!(", retry in {delay}"))
+            .unwrap_or_default();
+        // The status stays in the text on purpose: transient-error
+        // classification matches on it (see code_agent's rate-limit test).
+        // This is the fallback TEXT: the app acts first — quota auto-pick
+        // retries the provider's best free-quota model before this message
+        // ever reaches the user.
+        return format!(
+            "API key accepted, but the free quota for {model} is exhausted ({status}{retry}). The app auto-retries on {provider}'s best free-quota model when one is available; otherwise pick another model in AI Settings or use the local setup."
+        );
+    }
+    // Rejected credentials — this is what a bad key actually looks like.
+    if status == 401
+        || status == 403
+        || (lower.contains("api key") && lower.contains("invalid"))
+        || lower.contains("unauthorized")
+    {
+        return format!("API key rejected ({status}) — check the key for {provider}.");
+    }
+    // 404: either the route is wrong (bad Base URL) or the model is missing.
+    if status == 404 {
+        if lower.contains("model") && lower.contains("not found") {
+            // Wording keeps "model … not found" so the installed-model
+            // fallback detector still recognizes it.
+            return format!(
+                "model '{model}' was not found on this endpoint ({status}) — pick a model this endpoint serves."
+            );
+        }
+        return "endpoint returned 404 — the Base URL path does not exist. For OpenRouter use https://openrouter.ai/api/v1 (no extra path); for local runtimes use the preset buttons.".to_string();
+    }
+    // Anything else: a short summary, never a JSON wall.
+    let summary: String = detail.chars().take(200).collect();
+    let summary = summary.trim();
+    if summary.is_empty() {
+        format!("API error ({status}).")
+    } else {
+        format!("API error ({status}): {summary}")
+    }
+}
+
 fn is_loopback_endpoint(url: &str) -> bool {
     reqwest::Url::parse(url).ok().is_some_and(|u| {
         u.scheme() == "http"
@@ -263,7 +354,37 @@ fn is_loopback_endpoint(url: &str) -> bool {
     })
 }
 
+/// One LLM invocation: wraps the raw-HTTP call below in a Respan span
+/// (inert when tracing is off — see `respan`) and returns the result
+/// unchanged. Every caller — agent, code agent, UI chat — is traced
+/// through here.
 pub async fn chat(config: &LlmConfig, request: ChatRequest) -> Result<ChatResponse, ChatError> {
+    let mut span = crate::respan::LlmSpan::start("llm.chat");
+    if let Some(provider) = config.get_active() {
+        span.attr("llm.provider", &provider.provider.to_string());
+        span.attr("llm.model_name", &provider.model);
+    }
+    if let Ok(input) = serde_json::to_string(&request.messages) {
+        span.attr("input.value", &input);
+    }
+    let result = chat_quota_autopick(config, request).await;
+    match &result {
+        Ok(response) => {
+            span.attr("llm.model_name", &response.model);
+            span.attr("llm.provider", &response.provider);
+            if response.is_fallback {
+                span.attr("llm.is_fallback", "true");
+            }
+            span.end_ok(&response.content, response.tokens_used);
+        }
+        Err(error) => {
+            span.end_err(&format!("{}: {}", error.error_type, error.message));
+        }
+    }
+    result
+}
+
+async fn chat_inner(config: &LlmConfig, request: ChatRequest) -> Result<ChatResponse, ChatError> {
     let provider_config = config.get_active().ok_or_else(|| ChatError {
         message: "No active LLM provider configured".into(),
         provider: "none".into(),
@@ -305,7 +426,19 @@ pub async fn chat(config: &LlmConfig, request: ChatRequest) -> Result<ChatRespon
         LlmProvider::Anthropic => call_anthropic(api_key, &model, &request).await,
         LlmProvider::Gemini => call_gemini(api_key, &model, &request).await,
         LlmProvider::Custom => {
-            call_custom(config.get_active_base_url(), api_key, &model, &request).await
+            let base = config.get_active_base_url();
+            if is_loopback_endpoint(&base) {
+                // Loopback (Ollama / LM Studio / llama.cpp): a missing model
+                // is recoverable — retry with an installed one.
+                call_with_installed_model_fallback(&base, &model, |chosen| {
+                    let base = base.clone();
+                    let request = request.clone();
+                    async move { call_custom(base, api_key, &chosen, &request).await }
+                })
+                .await
+            } else {
+                call_custom(base, api_key, &model, &request).await
+            }
         }
         // Local runtime never needs a key: the empty string is by design.
         LlmProvider::Local => {
@@ -321,8 +454,241 @@ pub async fn chat(config: &LlmConfig, request: ChatRequest) -> Result<ChatRespon
                     provider: "Local".into(),
                     error_type: "network".into(),
                 })?;
-            call_local(endpoint, &model, &request).await
+            call_with_installed_model_fallback(&endpoint, &model, |chosen| {
+                let endpoint = endpoint.clone();
+                let request = request.clone();
+                async move { call_local(endpoint, &chosen, &request).await }
+            })
+            .await
         }
+    }
+}
+
+// -----------------------------------------------------------------------
+// Installed-model recovery for local runtimes
+// -----------------------------------------------------------------------
+
+/// Does this error mean "the model is not installed on the runtime"?
+/// (Ollama answers 404 `not_found_error`; llama.cpp / LM Studio say
+/// "model ... not found" / "no such model".)
+pub fn is_model_not_found(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("not_found_error")
+        || lower.contains("no such model")
+        || (lower.contains("model") && lower.contains("not found"))
+        || (lower.contains("model") && lower.contains("not installed"))
+}
+
+/// OpenAI-style `/models` payload → model ids, sorted.
+pub fn parse_openai_model_list(json: &str) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Models {
+        data: Vec<Model>,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        id: String,
+    }
+    let Ok(parsed) = serde_json::from_str::<Models>(json) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = parsed.data.into_iter().map(|m| m.id).collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Model-list URLs to try on a local runtime, most specific first. Works for
+/// endpoints with or without a trailing `/v1`.
+pub fn model_list_urls(base: &str) -> Vec<String> {
+    let base = base.trim_end_matches('/');
+    if let Some(root) = base.strip_suffix("/v1") {
+        vec![
+            format!("{base}/models"),
+            format!("{root}/api/tags"),
+            format!("{root}/v1/models"),
+        ]
+    } else {
+        vec![
+            format!("{base}/api/tags"),
+            format!("{base}/v1/models"),
+            format!("{base}/models"),
+        ]
+    }
+}
+
+/// Installed models on a local runtime (Ollama `/api/tags` or any
+/// OpenAI-compatible `/models`). Empty when unreachable.
+pub(crate) async fn installed_local_models(endpoint: &str) -> Vec<String> {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    else {
+        return Vec::new();
+    };
+    for url in model_list_urls(endpoint) {
+        let Ok(resp) = client.get(&url).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(text) = resp.text().await else {
+            continue;
+        };
+        let models = if url.ends_with("/api/tags") {
+            crate::autopilot::parse_ollama_tags(&text)
+        } else {
+            parse_openai_model_list(&text)
+        };
+        if !models.is_empty() {
+            return models;
+        }
+    }
+    Vec::new()
+}
+
+/// Pick the replacement for a missing model: same family first (the user's
+/// `qwen2.5-coder:14b` → installed `qwen2.5-coder:7b`), then the best coding
+/// model installed.
+pub fn substitute_local_model(configured: &str, installed: &[String]) -> Option<String> {
+    if installed.is_empty() {
+        return None;
+    }
+    let family = configured
+        .split(':')
+        .next()
+        .unwrap_or(configured)
+        .trim()
+        .to_ascii_lowercase();
+    installed
+        .iter()
+        .find(|m| m.to_ascii_lowercase().starts_with(&family))
+        .cloned()
+        .or_else(|| crate::model_strategy::best_coding_model(installed))
+}
+
+/// Honest error for a missing local model: what is installed and how to get
+/// the requested one — never a cloud hint for a local problem.
+pub fn model_not_found_hint(model: &str, installed: &[String]) -> String {
+    if installed.is_empty() {
+        format!(
+            "model '{model}' is not installed on the local runtime (and no installed models could be listed) — run `ollama pull {model}` in a terminal, or open AI Settings → Offline local model."
+        )
+    } else {
+        format!(
+            "model '{model}' is not installed on the local runtime. Installed: {}. Pick one in the Model dropdown / AI Settings, or run `ollama pull {model}`.",
+            installed.join(", ")
+        )
+    }
+}
+
+/// One call to a local runtime with model-level recovery: when the saved
+/// model is not installed (404), retry once with the best installed model
+/// instead of failing the whole task.
+async fn call_with_installed_model_fallback<F, Fut>(
+    endpoint: &str,
+    model: &str,
+    call: F,
+) -> Result<ChatResponse, ChatError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<ChatResponse, ChatError>>,
+{
+    match call(model.to_string()).await {
+        Err(error) if is_model_not_found(&error.message) => {
+            let installed = installed_local_models(endpoint).await;
+            let Some(substitute) = substitute_local_model(model, &installed) else {
+                return Err(ChatError {
+                    message: model_not_found_hint(model, &installed),
+                    provider: error.provider,
+                    error_type: error.error_type,
+                });
+            };
+            let mut response = call(substitute.clone())
+                .await
+                .map_err(|retry_error| ChatError {
+                    message: format!(
+                        "{} (also tried installed model '{}': {})",
+                        error.message, substitute, retry_error.message
+                    ),
+                    provider: retry_error.provider,
+                    error_type: retry_error.error_type,
+                })?;
+            response.model = substitute;
+            // The run happened on a different model than configured — flag it
+            // the same way provider failover does.
+            response.is_fallback = true;
+            Ok(response)
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod installed_model_tests {
+    use super::*;
+
+    #[test]
+    fn detects_the_model_not_found_shapes() {
+        assert!(is_model_not_found(
+            "Local runtime error (404 Not Found): {\"error\":{\"message\":\"model 'qwen2.5-coder:14b' not found\",\"type\":\"not_found_error\"}}"
+        ));
+        assert!(is_model_not_found("no such model: foo"));
+        assert!(is_model_not_found("The model is not installed"));
+        assert!(!is_model_not_found("Local runtime error (500): boom"));
+        assert!(!is_model_not_found("connection refused"));
+    }
+
+    #[test]
+    fn substitutes_the_same_model_family_first_then_the_best_coder() {
+        let installed = vec![
+            "phi3.5:3.8b".to_string(),
+            "qwen2.5-coder:7b".to_string(),
+            "qwen2.5-coder:14b-instruct".to_string(),
+        ];
+        assert_eq!(
+            substitute_local_model("qwen2.5-coder:14b", &installed).as_deref(),
+            Some("qwen2.5-coder:7b")
+        );
+        // No family match → the best coding model installed.
+        assert_eq!(
+            substitute_local_model("mistral:7b", &installed).as_deref(),
+            Some("qwen2.5-coder:7b")
+        );
+        assert_eq!(substitute_local_model("x", &[]), None);
+    }
+
+    #[test]
+    fn model_listing_parses_both_payload_shapes() {
+        let openai = parse_openai_model_list(
+            r#"{"object":"list","data":[{"id":"b-model"},{"id":"a-model"}]}"#,
+        );
+        assert_eq!(openai, vec!["a-model", "b-model"]);
+        assert!(parse_openai_model_list("not json").is_empty());
+        assert_eq!(
+            model_list_urls("http://localhost:11434/v1"),
+            vec![
+                "http://localhost:11434/v1/models",
+                "http://localhost:11434/api/tags",
+                "http://localhost:11434/v1/models"
+            ]
+        );
+        assert_eq!(
+            model_list_urls("http://127.0.0.1:8080/")[0],
+            "http://127.0.0.1:8080/api/tags"
+        );
+    }
+
+    #[test]
+    fn missing_model_error_is_local_and_actionable_never_a_cloud_hint() {
+        let hint = model_not_found_hint("qwen2.5-coder:14b", &["qwen2.5-coder:7b".into()]);
+        assert!(hint.contains("ollama pull qwen2.5-coder:14b"), "{hint}");
+        assert!(hint.contains("qwen2.5-coder:7b"), "{hint}");
+        assert!(!hint.contains("Gemini"), "{hint}");
+        let empty = model_not_found_hint("m", &[]);
+        assert!(empty.contains("ollama pull m"), "{empty}");
     }
 }
 
@@ -540,7 +906,7 @@ async fn call_openai(
     if !status.is_success() {
         let text = bounded_response_error(resp).await;
         return Err(ChatError {
-            message: format!("API error ({}): {}", status, text),
+            message: friendly_api_error("OpenAI", model, status.as_u16(), &text),
             provider: "OpenAI".into(),
             error_type: "api".into(),
         });
@@ -627,13 +993,11 @@ async fn call_custom(
     if is_loopback_endpoint(&base_url) {
         builder = builder.no_proxy();
     }
-    let client = builder
-        .build()
-        .map_err(|e| ChatError {
-            message: format!("failed to build HTTP client: {}", e),
-            provider: "network".into(),
-            error_type: "network".into(),
-        })?;
+    let client = builder.build().map_err(|e| ChatError {
+        message: format!("failed to build HTTP client: {}", e),
+        provider: "network".into(),
+        error_type: "network".into(),
+    })?;
     let mut req = client.post(&url).header("Content-Type", "application/json");
     if !api_key.is_empty() {
         req = req.header("Authorization", format!("Bearer {}", api_key));
@@ -648,7 +1012,7 @@ async fn call_custom(
     if !status.is_success() {
         let text = bounded_response_error(resp).await;
         return Err(ChatError {
-            message: format!("API error ({}): {}", status, text),
+            message: friendly_api_error("the custom endpoint", model, status.as_u16(), &text),
             provider: "Custom".into(),
             error_type: "api".into(),
         });
@@ -886,7 +1250,7 @@ async fn call_anthropic(
     if !status.is_success() {
         let text = bounded_response_error(resp).await;
         return Err(ChatError {
-            message: format!("API error ({}): {}", status, text),
+            message: friendly_api_error("Anthropic", model, status.as_u16(), &text),
             provider: "Anthropic".into(),
             error_type: "api".into(),
         });
@@ -1060,7 +1424,7 @@ async fn call_gemini(
         if status.as_u16() == 429 || status.as_u16() == 503 {
             let text = bounded_response_error(resp).await;
             last_error = Some(ChatError {
-                message: format!("API error ({}): {}", status, text),
+                message: friendly_api_error("Gemini", model, status.as_u16(), &text),
                 provider: "Gemini".into(),
                 error_type: "rate_limit".into(),
             });
@@ -1069,7 +1433,7 @@ async fn call_gemini(
         if !status.is_success() {
             let text = bounded_response_error(resp).await;
             return Err(ChatError {
-                message: format!("API error ({}): {}", status, text),
+                message: friendly_api_error("Gemini", model, status.as_u16(), &text),
                 provider: "Gemini".into(),
                 error_type: "api".into(),
             });
@@ -1126,7 +1490,7 @@ async fn call_gemini(
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn get_llm_config(state: tauri::State<'_, crate::AppState>) -> LlmConfig {
+pub(crate) fn get_llm_config(state: tauri::State<'_, crate::AppState>) -> LlmConfig {
     state.llm_config.lock().unwrap().clone()
 }
 
@@ -1140,7 +1504,7 @@ fn write_config_file(path: &std::path::Path, config: &LlmConfig) -> Result<(), S
 }
 
 #[tauri::command]
-pub fn save_llm_config(
+pub(crate) fn save_llm_config(
     state: tauri::State<'_, crate::AppState>,
     config: serde_json::Value,
 ) -> Result<LlmConfig, String> {
@@ -1178,8 +1542,10 @@ pub async fn chat_with_fallback(
                 m.insert(provider_cfg.provider.clone(), provider_cfg.clone());
                 m
             },
-            // Irrelevant here — the trial already picked its provider.
-            auto_switch_on_quota_hit: false,
+            // Carried through so the quota auto-pick inside chat() honors
+            // the user's auto-switch switch per leg. The trial already picked
+            // its provider — nothing walks a chain here.
+            auto_switch_on_quota_hit: config.auto_switch_on_quota_hit,
         };
         match chat(&trial_config, request.clone()).await {
             Ok(mut resp) => {
@@ -1206,10 +1572,11 @@ pub async fn chat_with_fallback(
 }
 
 #[tauri::command]
-pub async fn llm_chat_command(
+pub(crate) async fn llm_chat_command(
     messages: Vec<ChatMessage>,
     max_tokens: Option<u32>,
     temperature: Option<f32>,
+    state: tauri::State<'_, crate::AppState>,
 ) -> Result<ChatResponse, ChatError> {
     // Load config from the default path, migrating legacy openrouter entries.
     let config_path = crate::config_dir().join("llm_config.json");
@@ -1218,12 +1585,50 @@ pub async fn llm_chat_command(
     } else {
         LlmConfig::default()
     };
+    // "Search → good research → reply": when online and the message is a
+    // question or anything time-sensitive, read the web first and hand the
+    // model the findings (with sources to cite). Offline or a plain task →
+    // no research, no delay.
+    let mut messages = messages;
+    let research_query = messages
+        .iter()
+        .rev()
+        .find(|m| matches!(m.role, MessageRole::User))
+        .map(|m| m.content.clone())
+        .filter(|text| crate::research::is_research_query(text));
+    if let Some(query) = research_query
+        && crate::connectivity::is_online().await
+    {
+        let note = crate::research::render_for_prompt(
+            &crate::research::research(&query, crate::research::MAX_SOURCES).await,
+        );
+        if !note.is_empty()
+            && let Some(last_user) = messages
+                .iter_mut()
+                .rev()
+                .find(|m| matches!(m.role, MessageRole::User))
+        {
+            last_user.content = format!("{}\n\n---\n{}", last_user.content, note);
+        }
+    }
     let request = ChatRequest {
         messages,
         max_tokens,
         temperature,
     };
-    chat_with_fallback(&config, request).await
+    let result = chat_with_fallback(&config, request).await;
+    // Observability: chat failures used to vanish without a trace, which made
+    // "sometimes it answers badly" impossible to diagnose after the fact.
+    if let Err(error) = &result {
+        state.logger.error(
+            "llm_chat_failed",
+            &format!(
+                "{:?} (active provider: {:?})",
+                error, config.active_provider
+            ),
+        );
+    }
+    result
 }
 
 /// Central, single source of truth for LLM provider model lists.
@@ -1425,11 +1830,28 @@ pub fn provider_models(provider: &LlmProvider) -> Vec<String> {
     }
 }
 
+/// Catalog key per provider — the same ids the UI dropdowns use. Discovered
+/// models land under these keys in `autopilot::ModelCatalog`.
+fn catalog_key_for(provider: &LlmProvider) -> &'static str {
+    match provider {
+        LlmProvider::OpenAI => "openai",
+        LlmProvider::Anthropic => "anthropic",
+        LlmProvider::Gemini => "gemini",
+        LlmProvider::Custom => "custom",
+        LlmProvider::Local => "local",
+    }
+}
+
 #[tauri::command]
 pub fn llm_list_providers() -> Vec<LlmProviderInfo> {
     LlmProvider::all()
         .iter()
-        .map(|p| LlmProviderInfo::from_provider(p, provider_models(p)))
+        .map(|p| {
+            // Curated slate first, then anything the autopilot catalog has
+            // discovered live (local engine installs, new cloud models).
+            let models = crate::autopilot::merged_models(catalog_key_for(p), &provider_models(p));
+            LlmProviderInfo::from_provider(p, models)
+        })
         .collect()
 }
 
@@ -1446,10 +1868,28 @@ pub fn llm_list_providers() -> Vec<LlmProviderInfo> {
 ///
 /// Returns an empty vec when auto-switching is disabled
 /// (`auto_switch_on_quota_hit = false`) — callers then behave single-provider.
+/// A failover leg that works without the internet: the offline provider
+/// itself, or a Custom entry pointing at a loopback server (Ollama, LM
+/// Studio, llama.cpp). Cloud endpoints do not count.
+fn is_local_leg(entry: &LlmProviderConfig) -> bool {
+    matches!(entry.provider, LlmProvider::Local)
+        || (matches!(entry.provider, LlmProvider::Custom)
+            && is_loopback_endpoint(
+                entry
+                    .base_url
+                    .as_deref()
+                    .unwrap_or_else(|| entry.provider.default_base_url()),
+            ))
+}
+
 pub fn ranked_fallback_configs(config: &LlmConfig) -> Vec<LlmProviderConfig> {
     if !config.auto_switch_on_quota_hit {
         return Vec::new();
     }
+    // Known-offline: never chain to remote providers — failover goes straight
+    // to the local leg ("internet na ho to local setup"). Unknown or online
+    // keeps every candidate.
+    let offline = crate::connectivity::cached_online() == Some(false);
     let local_only = matches!(config.active_provider, LlmProvider::Local)
         || (matches!(config.active_provider, LlmProvider::Custom)
             && is_loopback_endpoint(&config.get_active_base_url()));
@@ -1459,6 +1899,7 @@ pub fn ranked_fallback_configs(config: &LlmConfig) -> Vec<LlmProviderConfig> {
         .filter(|c| {
             (!local_only || c.provider == config.active_provider)
                 && c.enabled
+                && (!offline || is_local_leg(c))
                 && (c.api_key.as_ref().is_some_and(|k| !k.is_empty())
                     || c.base_url.as_ref().is_some_and(|u| !u.trim().is_empty())
                     // Local needs neither a key nor a URL — being enabled is
@@ -1488,7 +1929,7 @@ pub fn ranked_fallback_configs(config: &LlmConfig) -> Vec<LlmProviderConfig> {
         .collect();
 
     // Highest rank first; stable so equal ranks keep insertion order.
-    candidates.sort_by(|a, b| b.1.cmp(&a.1));
+    candidates.sort_by_key(|b| std::cmp::Reverse(b.1));
 
     let mut ordered: Vec<LlmProviderConfig> = candidates
         .into_iter()
@@ -1515,16 +1956,145 @@ pub fn ranked_fallback_configs(config: &LlmConfig) -> Vec<LlmProviderConfig> {
     ordered
 }
 
-/// Refresh the curated model lists for every provider (and the active one).
-///
-/// Right now this re-reads the same curated lists kept in `provider_models`,
-/// but the shape is set up so a future manifest/remote fetch can slot in here
-/// without changing the rest of the app. Call this after adding a new provider
-/// key, or on demand from the AI Settings page, to make sure the UI shows the
-/// latest known model slate.
+/// True when a chat failure is quota exhaustion (429 / RESOURCE_EXHAUSTED /
+/// quota text) rather than an auth or config problem. The quota auto-pick
+/// keys off this; friendly texts keep the status in them for the same reason.
+pub fn is_quota_exhausted(error: &ChatError) -> bool {
+    if error.error_type == "rate_limit" {
+        return true;
+    }
+    let message = error.message.to_ascii_lowercase();
+    message.contains("quota")
+        || message.contains("resource_exhausted")
+        || message.contains("rate limit")
+        || message.contains("rate limited")
+        || message.contains("(429")
+}
+
+/// True when the curated model catalog is authoritative for this entry's
+/// endpoint. The cloud providers always call their own fixed endpoints, so
+/// their catalog is the catalog. Custom is authoritative only on the default
+/// NVIDIA NIM endpoint — an arbitrary or loopback server serves its own model
+/// names, where a curated id would be nonsense (the same explicit-selection
+/// rule `ranked_fallback_configs` follows).
+fn catalog_is_authoritative(entry: &LlmProviderConfig) -> bool {
+    match entry.provider {
+        LlmProvider::Local => false,
+        LlmProvider::Custom => entry
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(|url| {
+                url.trim_end_matches('/') == entry.provider.default_base_url().trim_end_matches('/')
+            })
+            .unwrap_or(true),
+        _ => true,
+    }
+}
+
+/// The provider's best free-quota model other than the one that ran out
+/// (highest capability tier among free-tier models), or `None` when there is
+/// no alternative to try: nothing free left, or a catalog that does not apply
+/// to this endpoint.
+pub fn best_free_quota_model(failed: &LlmProviderConfig) -> Option<String> {
+    if !catalog_is_authoritative(failed) {
+        return None;
+    }
+    provider_models(&failed.provider)
+        .iter()
+        .map(|m| model_info_for(&failed.provider, m))
+        .filter(|info| info.free_tier_available && info.name != failed.model)
+        .max_by_key(|info| info.capability_tier)
+        .map(|info| info.name)
+}
+
+/// Quota auto-pick: when the active model runs out of free quota, the
+/// provider's best free-quota model is picked automatically and tried once
+/// before the failure is reported — the app switches models itself instead of
+/// only suggesting the switch in the error text. One pick, one retry, never
+/// recursive; when the retry also fails, the original quota error is reported
+/// (the actionable one) with the auto-pick outcome appended. Gated by
+/// `auto_switch_on_quota_hit`, the user's switch for automatic quota handling.
+async fn chat_quota_autopick(
+    config: &LlmConfig,
+    request: ChatRequest,
+) -> Result<ChatResponse, ChatError> {
+    chat_quota_autopick_with(config, request, |config, request| async move {
+        chat_inner(&config, request).await
+    })
+    .await
+}
+
+/// The auto-pick machinery with the request path injected, so tests can
+/// script quota failures and observe the retry without a live provider.
+async fn chat_quota_autopick_with<F, Fut>(
+    config: &LlmConfig,
+    request: ChatRequest,
+    run: F,
+) -> Result<ChatResponse, ChatError>
+where
+    F: Fn(LlmConfig, ChatRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<ChatResponse, ChatError>>,
+{
+    let error = match run(config.clone(), request.clone()).await {
+        Ok(response) => return Ok(response),
+        Err(error) => error,
+    };
+    if !config.auto_switch_on_quota_hit || !is_quota_exhausted(&error) {
+        return Err(error);
+    }
+    let Some(failed) = config.get_active() else {
+        return Err(error);
+    };
+    let Some(picked) = best_free_quota_model(failed) else {
+        return Err(error);
+    };
+    let mut retry_config = config.clone();
+    if let Some(entry) = retry_config.providers.get_mut(&failed.provider) {
+        entry.model = picked.clone();
+    }
+    tracing::info!(
+        "quota auto-pick: provider={} {} -> {}",
+        failed.provider,
+        failed.model,
+        picked
+    );
+    match run(retry_config, request).await {
+        Ok(mut response) => {
+            // The model moved on its own — badge the reply so it names the
+            // model whose limit was hit (the UI renders fallback_from as-is).
+            response.is_fallback = true;
+            response.fallback_from = Some(failed.model.clone());
+            Ok(response)
+        }
+        Err(retry_error) => {
+            let mut error = error;
+            error.message = format!(
+                "{} Auto-pick {picked} also failed: {}",
+                error.message, retry_error.message
+            );
+            Err(error)
+        }
+    }
+}
+
+/// Refresh the model catalogs from the live sources (local Ollama engine,
+/// OpenRouter free catalog, Gemini API), persist what was discovered, and
+/// return the merged provider slate. Curated lists stay the base — discovered
+/// models are appended, so a source being offline never shrinks a dropdown.
 #[tauri::command]
-pub fn llm_refresh_model_lists() -> Vec<LlmProviderInfo> {
-    llm_list_providers()
+pub(crate) async fn llm_refresh_model_lists(
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<Vec<LlmProviderInfo>, String> {
+    let gemini_key = crate::active_gemini_key(&state);
+    let outcome = crate::autopilot::refresh_model_catalog(gemini_key).await;
+    let chip = outcome.into_outcome();
+    state.logger.info(
+        "autopilot",
+        &format!("model catalog refresh: {}", chip.detail),
+    );
+    Ok(llm_list_providers())
 }
 
 #[tauri::command]
@@ -1532,6 +2102,7 @@ pub async fn llm_test_connection(
     provider: LlmProvider,
     api_key: String,
     model: Option<String>,
+    base_url: Option<String>,
 ) -> Result<ChatResponse, ChatError> {
     let config = LlmConfig {
         active_provider: provider.clone(),
@@ -1544,7 +2115,10 @@ pub async fn llm_test_connection(
                     api_key: Some(api_key),
                     model: model.unwrap_or_else(|| provider.default_model().to_string()),
                     enabled: true,
-                    base_url: None,
+                    // The user's Base URL, not the provider default — without
+                    // this the custom-endpoint test always hit NVIDIA NIM and
+                    // OpenRouter/LM Studio/Ollama keys could never pass.
+                    base_url: base_url.filter(|url| !url.trim().is_empty()),
                 },
             );
             m
@@ -1565,6 +2139,918 @@ pub async fn llm_test_connection(
     };
 
     chat(&config, request).await
+}
+
+// ---------------------------------------------------------------------------
+// Chat model diagnostics (Gemini, OpenAI, Anthropic).
+//
+// The curated `provider_models` list can drift as vendors retire or rename
+// models. The provider-registry health check and the provider diagnostic job
+// both call `chat_model_report`, so every surface reading provider health can
+// show which curated chat models the configured key can actually use.
+// Transport mirrors the image provider: bounded read, no proxy, and the key
+// travels in a header (never a URL query).
+// ---------------------------------------------------------------------------
+
+/// Registry id of the Gemini chat provider (providers.rs manifest, jobs).
+pub const GEMINI_CHAT_PROVIDER_ID: &str = "cloud.gemini.chat";
+/// Registry id of the OpenAI chat provider (providers.rs manifest, jobs).
+pub const OPENAI_CHAT_PROVIDER_ID: &str = "cloud.openai.chat";
+/// Registry id of the Anthropic chat provider (providers.rs manifest, jobs).
+pub const ANTHROPIC_CHAT_PROVIDER_ID: &str = "cloud.anthropic.chat";
+
+/// Registry chat providers carrying the per-model health/diagnostic
+/// treatment (a real model-list probe against the curated chat models).
+pub fn is_chat_provider(provider_id: &str) -> bool {
+    matches!(
+        provider_id,
+        GEMINI_CHAT_PROVIDER_ID | OPENAI_CHAT_PROVIDER_ID | ANTHROPIC_CHAT_PROVIDER_ID
+    )
+}
+
+/// The LLM config entry (`LlmProvider`) behind a chat registry provider id.
+pub fn chat_provider_llm(provider_id: &str) -> Option<LlmProvider> {
+    match provider_id {
+        GEMINI_CHAT_PROVIDER_ID => Some(LlmProvider::Gemini),
+        OPENAI_CHAT_PROVIDER_ID => Some(LlmProvider::OpenAI),
+        ANTHROPIC_CHAT_PROVIDER_ID => Some(LlmProvider::Anthropic),
+        _ => None,
+    }
+}
+
+const MODELS_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatModelStatus {
+    pub model: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatProbeError {
+    InvalidApiKey,
+    RateLimited,
+    Unavailable(String),
+    Malformed,
+}
+
+impl std::fmt::Display for ChatProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidApiKey => write!(f, "invalid api key"),
+            Self::RateLimited => write!(f, "rate limited"),
+            Self::Unavailable(detail) => write!(f, "chat model list unavailable: {detail}"),
+            Self::Malformed => write!(f, "invalid chat model-list JSON"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiChatModelsResponse {
+    #[serde(default)]
+    models: Vec<GeminiChatModelEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiChatModelEntry {
+    name: String,
+    #[serde(default)]
+    supported_generation_methods: Vec<String>,
+}
+
+/// OpenAI- and Anthropic-style model lists: `{ "data": [{ "id": … }] }`.
+#[derive(Deserialize)]
+struct ChatModelsListResponse {
+    #[serde(default)]
+    data: Vec<ChatModelIdEntry>,
+}
+
+#[derive(Deserialize)]
+struct ChatModelIdEntry {
+    id: String,
+}
+
+/// Per-model report keyed by the chat registry provider id — the entry point
+/// for the health refresh and the provider diagnostic job.
+pub fn chat_model_report(
+    provider_id: &str,
+    api_key: &str,
+    base_url: Option<&str>,
+) -> Result<Vec<ChatModelStatus>, ChatProbeError> {
+    match provider_id {
+        GEMINI_CHAT_PROVIDER_ID => gemini_chat_model_report(api_key, base_url),
+        OPENAI_CHAT_PROVIDER_ID => openai_chat_model_report(api_key, base_url),
+        ANTHROPIC_CHAT_PROVIDER_ID => anthropic_chat_model_report(api_key, base_url),
+        _ => Err(ChatProbeError::Unavailable(
+            "no model-list probe for this provider".into(),
+        )),
+    }
+}
+
+/// Fetch the live Gemini model list and mark each curated chat model
+/// available or missing. `base_url` is injectable so tests can point at a
+/// local mock server; `None` uses the provider's default base URL.
+pub fn gemini_chat_model_report(
+    api_key: &str,
+    base_url: Option<&str>,
+) -> Result<Vec<ChatModelStatus>, ChatProbeError> {
+    let entries = fetch_gemini_models(api_key, base_url)?;
+    Ok(chat_model_availability(&entries))
+}
+
+/// Same treatment for OpenAI: probe `GET /models` (Bearer key) and mark
+/// each curated chat model available or missing.
+pub fn openai_chat_model_report(
+    api_key: &str,
+    base_url: Option<&str>,
+) -> Result<Vec<ChatModelStatus>, ChatProbeError> {
+    let entries = fetch_openai_models(api_key, base_url)?;
+    Ok(id_model_availability(&LlmProvider::OpenAI, &entries))
+}
+
+/// Same treatment for Anthropic: probe `GET /models` (`x-api-key` +
+/// `anthropic-version`) and mark each curated chat model available or missing.
+pub fn anthropic_chat_model_report(
+    api_key: &str,
+    base_url: Option<&str>,
+) -> Result<Vec<ChatModelStatus>, ChatProbeError> {
+    let entries = fetch_anthropic_models(api_key, base_url)?;
+    Ok(id_model_availability(&LlmProvider::Anthropic, &entries))
+}
+
+/// Human-readable summary of a chat-model report for health detail strings.
+pub fn summarize_chat_model_report(statuses: &[ChatModelStatus]) -> String {
+    let missing: Vec<&str> = statuses
+        .iter()
+        .filter(|status| !status.available)
+        .map(|status| status.model.as_str())
+        .collect();
+    if missing.is_empty() {
+        format!(
+            "{}/{} curated chat models available",
+            statuses.len(),
+            statuses.len()
+        )
+    } else {
+        format!(
+            "{}/{} curated chat models available; missing: {}",
+            statuses.len() - missing.len(),
+            statuses.len(),
+            missing.join(", ")
+        )
+    }
+}
+
+/// Availability of every curated Gemini chat model against a live model list.
+/// A model counts as available when the API lists it (with or without the
+/// `models/` prefix) and it supports `generateContent`.
+fn chat_model_availability(entries: &[GeminiChatModelEntry]) -> Vec<ChatModelStatus> {
+    provider_models(&LlmProvider::Gemini)
+        .iter()
+        .map(|model| ChatModelStatus {
+            model: model.clone(),
+            available: entries.iter().any(|entry| {
+                entry
+                    .name
+                    .strip_prefix("models/")
+                    .unwrap_or(entry.name.as_str())
+                    == model.as_str()
+                    && entry
+                        .supported_generation_methods
+                        .iter()
+                        .any(|method| method == "generateContent")
+            }),
+        })
+        .collect()
+}
+
+/// Availability for providers whose model list carries bare model ids
+/// (OpenAI, Anthropic): a curated model counts as available when the API
+/// lists it.
+fn id_model_availability(
+    provider: &LlmProvider,
+    entries: &[ChatModelIdEntry],
+) -> Vec<ChatModelStatus> {
+    provider_models(provider)
+        .iter()
+        .map(|model| ChatModelStatus {
+            model: model.clone(),
+            available: entries.iter().any(|entry| entry.id == *model),
+        })
+        .collect()
+}
+
+/// Shared model-list transport for all chat providers: bounded read, no
+/// proxy, no redirects, and the credential travels in a header (never a URL
+/// query).
+fn fetch_model_list_body(
+    provider: &LlmProvider,
+    api_key: &str,
+    base_url: Option<&str>,
+) -> Result<Vec<u8>, ChatProbeError> {
+    use std::io::Read;
+    let base = base_url.unwrap_or_else(|| provider.default_base_url());
+    let url = format!("{}/models", base.trim_end_matches('/'));
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|error| ChatProbeError::Unavailable(error.to_string()))?;
+    let request = client.get(&url);
+    let request = match provider {
+        LlmProvider::Gemini => request.header("x-goog-api-key", api_key),
+        LlmProvider::OpenAI => request.header("Authorization", format!("Bearer {api_key}")),
+        LlmProvider::Anthropic => request
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01"),
+        _ => {
+            return Err(ChatProbeError::Unavailable(
+                "unsupported chat provider".into(),
+            ));
+        }
+    };
+    let mut response = request
+        .send()
+        .map_err(|error| ChatProbeError::Unavailable(error.to_string()))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(ChatProbeError::InvalidApiKey);
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(ChatProbeError::RateLimited);
+    }
+    if !status.is_success() {
+        return Err(ChatProbeError::Unavailable(format!("HTTP {status}")));
+    }
+    let mut bytes = Vec::new();
+    response
+        .by_ref()
+        .take(MODELS_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ChatProbeError::Unavailable(error.to_string()))?;
+    if bytes.len() as u64 > MODELS_MAX_BYTES {
+        return Err(ChatProbeError::Malformed);
+    }
+    Ok(bytes)
+}
+
+fn fetch_gemini_models(
+    api_key: &str,
+    base_url: Option<&str>,
+) -> Result<Vec<GeminiChatModelEntry>, ChatProbeError> {
+    let bytes = fetch_model_list_body(&LlmProvider::Gemini, api_key, base_url)?;
+    let parsed: GeminiChatModelsResponse =
+        serde_json::from_slice(&bytes).map_err(|_| ChatProbeError::Malformed)?;
+    Ok(parsed.models)
+}
+
+fn fetch_openai_models(
+    api_key: &str,
+    base_url: Option<&str>,
+) -> Result<Vec<ChatModelIdEntry>, ChatProbeError> {
+    let bytes = fetch_model_list_body(&LlmProvider::OpenAI, api_key, base_url)?;
+    let parsed: ChatModelsListResponse =
+        serde_json::from_slice(&bytes).map_err(|_| ChatProbeError::Malformed)?;
+    Ok(parsed.data)
+}
+
+fn fetch_anthropic_models(
+    api_key: &str,
+    base_url: Option<&str>,
+) -> Result<Vec<ChatModelIdEntry>, ChatProbeError> {
+    let bytes = fetch_model_list_body(&LlmProvider::Anthropic, api_key, base_url)?;
+    let parsed: ChatModelsListResponse =
+        serde_json::from_slice(&bytes).map_err(|_| ChatProbeError::Malformed)?;
+    Ok(parsed.data)
+}
+
+#[cfg(test)]
+mod quota_autopick_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn quota_error(model: &str) -> ChatError {
+        ChatError {
+            message: format!(
+                "API key accepted, but the free quota for {model} is exhausted (429)."
+            ),
+            provider: "Gemini".into(),
+            error_type: "api".into(),
+        }
+    }
+
+    fn gemini_entry(model: &str) -> LlmProviderConfig {
+        LlmProviderConfig {
+            provider: LlmProvider::Gemini,
+            api_key: Some("k".into()),
+            model: model.into(),
+            enabled: true,
+            base_url: None,
+        }
+    }
+
+    fn config_for(entry: LlmProviderConfig) -> LlmConfig {
+        let provider = entry.provider.clone();
+        LlmConfig {
+            active_provider: provider.clone(),
+            providers: [(provider, entry)].into_iter().collect(),
+            auto_switch_on_quota_hit: true,
+        }
+    }
+
+    fn request() -> ChatRequest {
+        ChatRequest {
+            messages: vec![],
+            max_tokens: None,
+            temperature: None,
+        }
+    }
+
+    fn ok_response(model: &str) -> ChatResponse {
+        ChatResponse {
+            content: "hi".into(),
+            model: model.into(),
+            provider: "Gemini".into(),
+            tokens_used: None,
+            finish_reason: None,
+            is_fallback: false,
+            fallback_from: None,
+        }
+    }
+
+    #[test]
+    fn quota_classifier_covers_status_and_quota_text_but_not_auth() {
+        assert!(is_quota_exhausted(&quota_error("gemini-3.1-pro")));
+        assert!(is_quota_exhausted(&ChatError {
+            message: "server says RESOURCE_EXHAUSTED".into(),
+            provider: "Gemini".into(),
+            error_type: "api".into(),
+        }));
+        assert!(is_quota_exhausted(&ChatError {
+            message: "rate limited by upstream".into(),
+            provider: "Custom".into(),
+            error_type: "api".into(),
+        }));
+        assert!(is_quota_exhausted(&ChatError {
+            message: "slow down".into(),
+            provider: "Gemini".into(),
+            error_type: "rate_limit".into(),
+        }));
+        assert!(!is_quota_exhausted(&ChatError {
+            message: "API key rejected (401)".into(),
+            provider: "Gemini".into(),
+            error_type: "api".into(),
+        }));
+    }
+
+    #[test]
+    fn quota_pick_prefers_the_best_free_model_and_skips_the_exhausted_one() {
+        // Gemini's catalog has two tier-9 free models; the pick is the other
+        // one (max_by_key keeps the last of equal maxima — deterministic).
+        assert_eq!(
+            best_free_quota_model(&gemini_entry("gemini-3.8-flash")).as_deref(),
+            Some("gemini-3.1-pro-preview")
+        );
+        assert_eq!(
+            best_free_quota_model(&gemini_entry("gemini-3.1-pro-preview")).as_deref(),
+            Some("gemini-3.8-flash")
+        );
+        // A model outside the curated list: the best free still wins.
+        assert_eq!(
+            best_free_quota_model(&gemini_entry("gemini-3.1-pro")).as_deref(),
+            Some("gemini-3.1-pro-preview")
+        );
+    }
+
+    #[test]
+    fn no_pick_for_local_runtimes_foreign_endpoints_or_paid_only_catalogs() {
+        // Offline local: the user runs their own loaded models.
+        let local = LlmProviderConfig {
+            provider: LlmProvider::Local,
+            api_key: None,
+            model: "qwen2.5-coder:7b".into(),
+            enabled: true,
+            base_url: None,
+        };
+        assert_eq!(best_free_quota_model(&local), None);
+
+        // A loopback Custom server serves its own model names.
+        let lmstudio = LlmProviderConfig {
+            provider: LlmProvider::Custom,
+            api_key: None,
+            model: "my-loaded-coder".into(),
+            enabled: true,
+            base_url: Some("http://127.0.0.1:1234/v1".into()),
+        };
+        assert_eq!(best_free_quota_model(&lmstudio), None);
+
+        // The default NVIDIA NIM endpoint IS the curated catalog.
+        let nim = LlmProviderConfig {
+            provider: LlmProvider::Custom,
+            api_key: Some("k".into()),
+            model: "openai/gpt-oss-20b".into(),
+            enabled: true,
+            base_url: None,
+        };
+        assert_eq!(
+            best_free_quota_model(&nim).as_deref(),
+            Some("moonshotai/kimi-2.5")
+        );
+
+        // OpenAI and Anthropic have no free-quota models at all.
+        let openai = LlmProviderConfig {
+            provider: LlmProvider::OpenAI,
+            api_key: Some("k".into()),
+            model: "gpt-5.6-terra".into(),
+            enabled: true,
+            base_url: None,
+        };
+        assert_eq!(best_free_quota_model(&openai), None);
+    }
+
+    #[test]
+    fn quota_hit_auto_picks_the_free_model_and_retries() {
+        let config = config_for(gemini_entry("gemini-3.1-pro"));
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let result = tauri::async_runtime::block_on(chat_quota_autopick_with(
+            &config,
+            request(),
+            move |cfg, _request| {
+                let seen = seen.clone();
+                async move {
+                    let model = cfg.get_active().unwrap().model.clone();
+                    seen.lock().unwrap().push(model.clone());
+                    if model == "gemini-3.1-pro" {
+                        Err(quota_error(&model))
+                    } else {
+                        Ok(ok_response(&model))
+                    }
+                }
+            },
+        ))
+        .expect("the auto-picked model answers");
+        assert_eq!(
+            calls.lock().unwrap().join(","),
+            "gemini-3.1-pro,gemini-3.1-pro-preview"
+        );
+        assert_eq!(result.model, "gemini-3.1-pro-preview");
+        assert!(result.is_fallback);
+        assert_eq!(result.fallback_from.as_deref(), Some("gemini-3.1-pro"));
+    }
+
+    #[test]
+    fn failed_auto_pick_reports_the_original_quota_error() {
+        let config = config_for(gemini_entry("gemini-3.1-pro"));
+        let calls = Arc::new(Mutex::new(0u32));
+        let seen = calls.clone();
+        let error = tauri::async_runtime::block_on(chat_quota_autopick_with(
+            &config,
+            request(),
+            move |_cfg, _request| {
+                let seen = seen.clone();
+                async move {
+                    *seen.lock().unwrap() += 1;
+                    Err(quota_error("gemini-3.1-pro"))
+                }
+            },
+        ))
+        .expect_err("both legs fail");
+        assert_eq!(*calls.lock().unwrap(), 2);
+        assert!(
+            error.message.contains("the free quota for gemini-3.1-pro"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error
+                .message
+                .contains("Auto-pick gemini-3.1-pro-preview also failed"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn auto_pick_stays_off_without_the_switch_a_quota_wall_or_a_pick() {
+        // The user's manual control wins: auto-switch off = single try.
+        let mut config = config_for(gemini_entry("gemini-3.1-pro"));
+        config.auto_switch_on_quota_hit = false;
+        let calls = Arc::new(Mutex::new(0u32));
+        let seen = calls.clone();
+        let error = tauri::async_runtime::block_on(chat_quota_autopick_with(
+            &config,
+            request(),
+            move |_cfg, _request| {
+                let seen = seen.clone();
+                async move {
+                    *seen.lock().unwrap() += 1;
+                    Err(quota_error("gemini-3.1-pro"))
+                }
+            },
+        ))
+        .expect_err("no retry when auto-switch is off");
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(!error.message.contains("Auto-pick"), "{}", error.message);
+
+        // No quota wall (auth failure) = no pick.
+        *calls.lock().unwrap() = 0;
+        let config = config_for(gemini_entry("gemini-3.1-pro"));
+        let seen = calls.clone();
+        let error = tauri::async_runtime::block_on(chat_quota_autopick_with(
+            &config,
+            request(),
+            move |_cfg, _request| {
+                let seen = seen.clone();
+                async move {
+                    *seen.lock().unwrap() += 1;
+                    Err(ChatError {
+                        message: "API key rejected (401)".into(),
+                        provider: "Gemini".into(),
+                        error_type: "api".into(),
+                    })
+                }
+            },
+        ))
+        .expect_err("auth errors are terminal");
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(!error.message.contains("Auto-pick"), "{}", error.message);
+
+        // A quota wall where no free alternative exists (OpenAI): nothing to
+        // pick, the original error stands untouched.
+        *calls.lock().unwrap() = 0;
+        let config = config_for(LlmProviderConfig {
+            provider: LlmProvider::OpenAI,
+            api_key: Some("k".into()),
+            model: "gpt-5.6-terra".into(),
+            enabled: true,
+            base_url: None,
+        });
+        let seen = calls.clone();
+        let error = tauri::async_runtime::block_on(chat_quota_autopick_with(
+            &config,
+            request(),
+            move |_cfg, _request| {
+                let seen = seen.clone();
+                async move {
+                    *seen.lock().unwrap() += 1;
+                    Err(quota_error("gpt-5.6-terra"))
+                }
+            },
+        ))
+        .expect_err("no free model to pick");
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(!error.message.contains("Auto-pick"), "{}", error.message);
+    }
+}
+
+#[cfg(test)]
+mod api_error_tests {
+    use super::*;
+
+    #[test]
+    fn gemini_quota_says_the_key_is_fine_never_a_json_wall() {
+        // The exact shape from the AI Settings screenshot: valid key,
+        // zero free-tier quota on gemini-3.1-pro.
+        let body = r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details. \n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-3.1-pro\nPlease retry in 13h31m24.547939346s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generativelanguage.googleapis.com/generate_content_free_tier_requests"}]}]}}"#;
+        let message = friendly_api_error("Gemini", "gemini-3.1-pro", 429, body);
+        assert!(message.contains("API key accepted"), "{message}");
+        assert!(message.contains("gemini-3.1-pro"), "{message}");
+        assert!(message.contains("retry in 13h31m"), "{message}");
+        assert!(
+            message.contains("429"),
+            "status must stay in the text: {message}"
+        );
+        assert!(!message.contains("quotaMetric"), "no JSON wall: {message}");
+        assert!(message.len() < 300, "{}", message.len());
+    }
+
+    #[test]
+    fn route_404_blames_the_base_url_not_the_key() {
+        // The custom-endpoint screenshot: OpenRouter key tested against the
+        // wrong route answers "404 page not found".
+        let message = friendly_api_error(
+            "the custom endpoint",
+            "nvidia/nemotron-3-super-120b-a12b:free",
+            404,
+            "404 page not found",
+        );
+        assert!(message.contains("Base URL"), "{message}");
+        assert!(
+            !message.contains("key"),
+            "a 404 must not blame the key: {message}"
+        );
+    }
+
+    #[test]
+    fn model_404_names_the_model_and_stays_detectable_by_the_fallback() {
+        let body = r#"{"error":{"message":"model 'qwen2.5-coder:14b' not found","type":"not_found_error"}}"#;
+        let message = friendly_api_error("the custom endpoint", "qwen2.5-coder:14b", 404, body);
+        assert!(message.contains("qwen2.5-coder:14b"), "{message}");
+        assert!(
+            is_model_not_found(&message),
+            "the wording must keep the installed-model fallback working: {message}"
+        );
+    }
+
+    #[test]
+    fn a_rejected_key_is_called_out_as_the_key_problem() {
+        let message = friendly_api_error(
+            "OpenAI",
+            "gpt-x",
+            401,
+            r#"{"error":{"message":"Invalid API key provided","type":"invalid_request_error"}}"#,
+        );
+        assert!(message.contains("key rejected"), "{message}");
+        assert!(message.contains("OpenAI"), "{message}");
+    }
+
+    #[test]
+    fn retry_delay_is_trimmed_to_hours_and_minutes() {
+        assert_eq!(
+            extract_retry_delay("Please retry in 13h31m24.547939346s."),
+            Some("13h31m".to_string())
+        );
+        assert_eq!(extract_retry_delay("retry in 45s"), Some("45s".to_string()));
+        assert_eq!(extract_retry_delay("no delay here"), None);
+    }
+}
+
+#[cfg(test)]
+mod gemini_chat_model_tests {
+    use super::*;
+    use test_support::{MockHttpServer, json_response};
+
+    fn models_body(models: serde_json::Value) -> String {
+        serde_json::json!({ "models": models }).to_string()
+    }
+
+    #[test]
+    fn availability_requires_generate_content_with_or_without_prefix() {
+        let entries: Vec<GeminiChatModelEntry> = serde_json::from_value(serde_json::json!([
+            { "name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"] },
+            { "name": "gemini-3.6-flash", "supportedGenerationMethods": ["generateContent", "countTokens"] },
+            { "name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["embedContent"] },
+            { "name": "models/unknown-image-model", "supportedGenerationMethods": ["generateContent"] }
+        ]))
+        .unwrap();
+        let statuses = chat_model_availability(&entries);
+        assert_eq!(statuses.len(), provider_models(&LlmProvider::Gemini).len());
+        let available = |model: &str| {
+            statuses
+                .iter()
+                .find(|status| status.model == model)
+                .unwrap()
+                .available
+        };
+        // Listed with the models/ prefix and generative.
+        assert!(available("gemini-3.8-flash"));
+        // Listed bare and generative.
+        assert!(available("gemini-3.6-flash"));
+        // Listed but not generative.
+        assert!(!available("gemini-3.5-flash"));
+        // Not listed at all (retired / renamed).
+        assert!(!available("gemini-3.1-pro-preview"));
+    }
+
+    #[test]
+    fn report_probes_models_endpoint_with_header_key() {
+        let server = MockHttpServer::serve_with(1, |_, request| {
+            assert_eq!(request.request_line(), "GET /models HTTP/1.1");
+            assert_eq!(request.header("x-goog-api-key"), Some("test-key"));
+            json_response(
+                200,
+                "OK",
+                &models_body(serde_json::json!([
+                    { "name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"] }
+                ])),
+            )
+        });
+        let report = gemini_chat_model_report("test-key", Some(server.base_url())).unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            report
+                .iter()
+                .find(|status| status.model == "gemini-3.8-flash")
+                .unwrap()
+                .available
+        );
+        assert_eq!(report.len(), provider_models(&LlmProvider::Gemini).len());
+    }
+
+    #[test]
+    fn report_classifies_auth_rate_limit_and_malformed_responses() {
+        let server = MockHttpServer::serve(vec![
+            json_response(401, "Unauthorized", "{}"),
+            json_response(429, "Too Many Requests", "{}"),
+            json_response(200, "OK", "not json"),
+        ]);
+        assert_eq!(
+            gemini_chat_model_report("k", Some(server.base_url())),
+            Err(ChatProbeError::InvalidApiKey)
+        );
+        assert_eq!(
+            gemini_chat_model_report("k", Some(server.base_url())),
+            Err(ChatProbeError::RateLimited)
+        );
+        assert_eq!(
+            gemini_chat_model_report("k", Some(server.base_url())),
+            Err(ChatProbeError::Malformed)
+        );
+        server.join();
+    }
+
+    #[test]
+    fn summary_lists_missing_models() {
+        let statuses = vec![
+            ChatModelStatus {
+                model: "gemini-3.8-flash".into(),
+                available: true,
+            },
+            ChatModelStatus {
+                model: "gemini-3.5-flash".into(),
+                available: false,
+            },
+        ];
+        assert_eq!(
+            summarize_chat_model_report(&statuses),
+            "1/2 curated chat models available; missing: gemini-3.5-flash"
+        );
+        let all: Vec<ChatModelStatus> = statuses
+            .into_iter()
+            .map(|mut status| {
+                status.available = true;
+                status
+            })
+            .collect();
+        assert_eq!(
+            summarize_chat_model_report(&all),
+            "2/2 curated chat models available"
+        );
+    }
+}
+
+#[cfg(test)]
+mod openai_anthropic_chat_model_tests {
+    use super::*;
+    use test_support::{MockHttpServer, json_response};
+
+    type ChatModelProbe = fn(&str, Option<&str>) -> Result<Vec<ChatModelStatus>, ChatProbeError>;
+
+    #[test]
+    fn chat_provider_ids_cover_the_three_vendors_and_map_to_llm_config() {
+        assert!(is_chat_provider(GEMINI_CHAT_PROVIDER_ID));
+        assert!(is_chat_provider(OPENAI_CHAT_PROVIDER_ID));
+        assert!(is_chat_provider(ANTHROPIC_CHAT_PROVIDER_ID));
+        // The Nano Banana image entry stays outside the chat treatment.
+        assert!(!is_chat_provider("cloud.gemini"));
+        assert!(chat_provider_llm(OPENAI_CHAT_PROVIDER_ID) == Some(LlmProvider::OpenAI));
+        assert!(chat_provider_llm(ANTHROPIC_CHAT_PROVIDER_ID) == Some(LlmProvider::Anthropic));
+        assert!(chat_provider_llm(GEMINI_CHAT_PROVIDER_ID) == Some(LlmProvider::Gemini));
+        assert!(chat_provider_llm("cloud.gemini").is_none());
+    }
+
+    #[test]
+    fn id_list_availability_matches_bare_model_ids() {
+        let entries: Vec<ChatModelIdEntry> = serde_json::from_value(serde_json::json!([
+            { "id": "gpt-5.6-sol" },
+            { "id": "text-embedding-3-small" }
+        ]))
+        .unwrap();
+        let statuses = id_model_availability(&LlmProvider::OpenAI, &entries);
+        assert_eq!(statuses.len(), provider_models(&LlmProvider::OpenAI).len());
+        let available = |model: &str| {
+            statuses
+                .iter()
+                .find(|status| status.model == model)
+                .unwrap()
+                .available
+        };
+        // Listed in the live model list.
+        assert!(available("gpt-5.6-sol"));
+        // Curated but not listed (retired / renamed / not granted).
+        assert!(!available("gpt-6-astra"));
+    }
+
+    #[test]
+    fn openai_report_probes_models_endpoint_with_bearer_key() {
+        let server = MockHttpServer::serve_with(1, |_, request| {
+            assert_eq!(request.request_line(), "GET /models HTTP/1.1");
+            assert_eq!(request.header("authorization"), Some("Bearer test-key"));
+            json_response(
+                200,
+                "OK",
+                &serde_json::json!({
+                    "data": [
+                        { "id": "gpt-5.6-sol", "object": "model" },
+                        { "id": "text-embedding-3-small", "object": "model" }
+                    ]
+                })
+                .to_string(),
+            )
+        });
+        let report = openai_chat_model_report("test-key", Some(server.base_url())).unwrap();
+        assert_eq!(server.requests().len(), 1);
+        assert_eq!(report.len(), provider_models(&LlmProvider::OpenAI).len());
+        let available = |model: &str| {
+            report
+                .iter()
+                .find(|status| status.model == model)
+                .unwrap()
+                .available
+        };
+        assert!(available("gpt-5.6-sol"));
+        assert!(!available("gpt-4o-mini"));
+    }
+
+    #[test]
+    fn anthropic_report_probes_models_endpoint_with_api_key_and_version() {
+        let server = MockHttpServer::serve_with(1, |_, request| {
+            assert_eq!(request.request_line(), "GET /models HTTP/1.1");
+            assert_eq!(request.header("x-api-key"), Some("test-key"));
+            assert_eq!(request.header("anthropic-version"), Some("2023-06-01"));
+            json_response(
+                200,
+                "OK",
+                &serde_json::json!({
+                    "data": [
+                        { "id": "claude-opus-5-5", "type": "model" },
+                        { "id": "claude-sonnet-4-6", "type": "model" }
+                    ]
+                })
+                .to_string(),
+            )
+        });
+        let report = anthropic_chat_model_report("test-key", Some(server.base_url())).unwrap();
+        assert_eq!(server.requests().len(), 1);
+        assert_eq!(report.len(), provider_models(&LlmProvider::Anthropic).len());
+        let available = |model: &str| {
+            report
+                .iter()
+                .find(|status| status.model == model)
+                .unwrap()
+                .available
+        };
+        assert!(available("claude-opus-5-5"));
+        assert!(available("claude-sonnet-4-6"));
+        assert!(!available("claude-fable-5-1"));
+    }
+
+    #[test]
+    fn openai_and_anthropic_reports_classify_auth_rate_limit_and_malformed() {
+        let server = MockHttpServer::serve(vec![
+            json_response(401, "Unauthorized", "{}"),
+            json_response(429, "Too Many Requests", "{}"),
+            json_response(200, "OK", "not json"),
+            json_response(403, "Forbidden", "{}"),
+            json_response(429, "Too Many Requests", "{}"),
+            json_response(200, "OK", "not json"),
+        ]);
+        let probes: [ChatModelProbe; 2] = [openai_chat_model_report, anthropic_chat_model_report];
+        for probe in probes {
+            assert_eq!(
+                probe("k", Some(server.base_url())),
+                Err(ChatProbeError::InvalidApiKey)
+            );
+            assert_eq!(
+                probe("k", Some(server.base_url())),
+                Err(ChatProbeError::RateLimited)
+            );
+            assert_eq!(
+                probe("k", Some(server.base_url())),
+                Err(ChatProbeError::Malformed)
+            );
+        }
+        server.join();
+    }
+
+    #[test]
+    fn chat_model_report_dispatches_by_registry_id() {
+        let server = MockHttpServer::serve(vec![json_response(
+            200,
+            "OK",
+            &serde_json::json!({ "data": [{ "id": "gpt-5.6-sol" }] }).to_string(),
+        )]);
+        let report = chat_model_report(OPENAI_CHAT_PROVIDER_ID, "k", Some(server.base_url()))
+            .expect("openai dispatch must probe");
+        assert!(
+            report
+                .iter()
+                .find(|status| status.model == "gpt-5.6-sol")
+                .unwrap()
+                .available
+        );
+        assert!(matches!(
+            chat_model_report("cloud.other.chat", "k", None),
+            Err(ChatProbeError::Unavailable(_))
+        ));
+        server.join();
+    }
 }
 
 #[cfg(test)]
@@ -1831,7 +3317,7 @@ mod canonical_config_tests {
         let config = canonical_config_value(payload).expect("corrupt payload must parse");
         let gemini = config.providers.get(&LlmProvider::Gemini).expect("gemini");
         assert!(matches!(gemini.provider, LlmProvider::Gemini));
-        assert_eq!(gemini_model_for_test(&gemini), "gemini-3.5-flash");
+        assert_eq!(gemini_model_for_test(gemini), "gemini-3.5-flash");
         assert!(gemini.enabled);
     }
 
@@ -1912,8 +3398,10 @@ mod local_provider_tests {
 
     #[test]
     fn loopback_custom_retains_selected_model_and_never_falls_back_to_cloud() {
-        let mut config = LlmConfig::default();
-        config.active_provider = LlmProvider::Custom;
+        let mut config = LlmConfig {
+            active_provider: LlmProvider::Custom,
+            ..Default::default()
+        };
         config.providers.insert(
             LlmProvider::Custom,
             LlmProviderConfig {

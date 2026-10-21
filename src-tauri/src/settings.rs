@@ -1,3 +1,4 @@
+use crate::command_exec::CommandExecutionSettings;
 use crate::runtime_manager::{RuntimeConfig, RuntimeKind, RuntimeType};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, io, path::Path, thread, time::Duration};
@@ -165,20 +166,11 @@ impl HunyuanConfig {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub struct BlenderConfig {
     pub executable_path: Option<String>,
     pub version: Option<String>,
     pub validated_at_ms: Option<u128>,
-}
-
-impl Default for BlenderConfig {
-    fn default() -> Self {
-        Self {
-            executable_path: None,
-            version: None,
-            validated_at_ms: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -270,6 +262,15 @@ pub struct AppSettings {
     pub active_unity_target: Option<String>,
     #[serde(default)]
     pub skip_runtime_startup_on_launch: bool,
+    /// Command-execution policy for the code agent (off / ask / always +
+    /// trusted program names). Defaults to "ask" — the user is prompted
+    /// before every new command.
+    #[serde(default)]
+    pub command_execution: CommandExecutionSettings,
+    /// Self-maintenance switches (Autopilot): model catalog refresh, engine
+    /// heal, job recovery and the opt-in engine git updates.
+    #[serde(default)]
+    pub autopilot: crate::autopilot::AutopilotSettings,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -292,6 +293,8 @@ impl Default for AppSettings {
             unity_targets: HashMap::new(),
             active_unity_target: None,
             skip_runtime_startup_on_launch: false,
+            command_execution: CommandExecutionSettings::default(),
+            autopilot: crate::autopilot::AutopilotSettings::default(),
         }
     }
 }
@@ -393,6 +396,14 @@ fn validate(settings: &AppSettings) -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             "telemetry cannot be enabled in Phase 1",
         ));
+    }
+    for key in &settings.command_execution.trusted_commands {
+        if key.trim().is_empty() || key.contains(char::is_whitespace) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "trusted command keys must be single non-empty program names",
+            ));
+        }
     }
     // Validate Unity targets
     for (target_id, target) in &settings.unity_targets {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   createImageGenerationJob,
@@ -8,6 +8,16 @@ import {
   createVideoGenerationJob,
   getVideoGenerationResult,
 } from "../services/videoGeneration";
+import { listen } from "@tauri-apps/api/event";
+import {
+  alwaysAllowLabel,
+  COMMAND_APPROVAL_EVENT,
+  commandExecutionHint,
+  resolveCommandApproval,
+  type CommandApprovalDecision,
+  type CommandApprovalRequest,
+} from "../services/commandExecution";
+import type { AppSettings } from "../types/core";
 import {
   createHunyuanGenerationJob,
   getHunyuanGenerationResult,
@@ -22,6 +32,25 @@ import {
 } from "../services/model3dProcessing";
 import { getAssetPreview } from "../services/assets";import { parseInline, parseMarkdown } from "../services/markdown";
 import { runCodeAgent, cancelCodeAgent, formatBytes } from "../services/codeAgent";
+import {
+  detectProjectType,
+  enableUnityUrp,
+  presentCodeWorkspaceError,
+  runProjectCommand,
+  UNITY_CHECK_COMMAND,
+  verifyUnityCompile,
+} from "../services/codeWorkspace";
+import {
+  createMaintenanceCheckpoint,
+  recordCodeAgentChecks,
+  rollbackToCheckpoint,
+  selfFixPending,
+  type CheckRecord,
+  type MaintenanceCheckpoint,
+  type PendingSelfFix,
+} from "../services/maintenance";
+import type { CommandRunResult, UnityVerifyReport } from "../services/codeWorkspace";
+import { CodeStudioPage } from "./CodeStudioPage";
 import type { MdSpan } from "../services/markdown";
 import { getLlmConfig,
   saveLlmConfig,
@@ -31,6 +60,7 @@ import { getLlmConfig,
   providerDisplayName,
   providerIcon,
   PROVIDER_MODELS,
+  localAiStatus,
 } from "../services/llm";
 import {
   loadChatHistory,
@@ -38,7 +68,14 @@ import {
   updateChatHistory,
   clearChatHistory,
 } from "../services/chatHistory";
-import { getJobDetails, presentJobFailure, retryJob } from "../services/jobs";
+import { formatJobProgress, getJobDetails, presentJobFailure, retryJob } from "../services/jobs";
+import {
+  autopilotChatNotice,
+  autopilotChipLine,
+  runAutopilot,
+  selfFixOutcome,
+} from "../services/autopilot";
+import { localAiStart } from "../services/llm";
 import type { ChatMessage, LlmConfig, LlmProviderConfig, LlmProviderId, ChatResponse } from "../types/llm";
 import {
   HUNYUAN_GENERATION_PROFILE_ID,
@@ -53,8 +90,125 @@ import {
 } from "../types/videoGeneration";
 import type { Model3dProcessingProfile } from "../types/model3dProcessing";
 
+/**
+ * Final text handed to the image model. Short raw requests ("an image of
+ * soport car") get a quality + full-frame tail: SD1.x has a strong close-up
+ * prior that cuts subjects at the frame edge without one (and edge contact
+ * then trips the composition gate). Longer prompts — LLM-polished art
+ * prompts, Midjourney-mode lines — pass through unchanged.
+ */
+/** Max height (px) for the auto-sizing chat composer before it scrolls. */
+export const COMPOSER_MAX_HEIGHT_PX = 200;
+
+/** Auto-size policy for the chat composer: grow with the content up to the
+ * cap, then keep the cap and scroll instead. */
+export function composerBoxFor(
+  desiredHeightPx: number,
+  maxHeightPx: number = COMPOSER_MAX_HEIGHT_PX,
+): { heightPx: number; overflowY: "hidden" | "auto" } {
+  const heightPx = Math.min(Math.max(desiredHeightPx, 0), maxHeightPx);
+  return { heightPx, overflowY: desiredHeightPx > maxHeightPx ? "auto" : "hidden" };
+}
+
+/** Where ArrowUp/ArrowDown should take the composer's sent-message history:
+ * `recall` = show history entry `index`, `draft` = restore the in-progress
+ * text the user had before navigating, `none` = keep the caret put. */
+export type ComposerHistoryStep =
+  | { kind: "recall"; index: number }
+  | { kind: "draft" }
+  | { kind: "none" };
+
+export function composerHistoryStep(
+  historyLength: number,
+  currentPos: number | null,
+  direction: -1 | 1,
+): ComposerHistoryStep {
+  if (historyLength === 0) return { kind: "none" };
+  if (currentPos === null) {
+    return direction === -1 ? { kind: "recall", index: historyLength - 1 } : { kind: "none" };
+  }
+  const next = currentPos + direction;
+  if (next >= historyLength) return { kind: "draft" };
+  if (next < 0) return { kind: "none" };
+  return { kind: "recall", index: next };
+}
+
+/** True when the caret sits on the first/last logical line — only then may
+ * ArrowUp/ArrowDown leave the textarea for history navigation. */
+export function caretOnFirstLine(value: string, caret: number): boolean {
+  return !value.slice(0, caret).includes("\n");
+}
+
+export function caretOnLastLine(value: string, caret: number): boolean {
+  return !value.slice(caret).includes("\n");
+}
+
+/** One keyboard step in the chat log (px) for ArrowUp/ArrowDown. */
+export const CHAT_LOG_LINE_STEP_PX = 48;
+
+/**
+ * Where a key press should take the chat log's scroll position. Returns
+ * `null` for keys the log must not claim (typing, shortcuts, Tab...) so the
+ * caller can leave the event alone. Pure so the scrolling rules are
+ * unit-testable without a DOM.
+ */
+export function chatLogScrollTop(
+  key: string,
+  metrics: { scrollTop: number; scrollHeight: number; clientHeight: number },
+): number | null {
+  const maxTop = Math.max(0, metrics.scrollHeight - metrics.clientHeight);
+  const clamp = (value: number) => Math.min(Math.max(value, 0), maxTop);
+  switch (key) {
+    case "ArrowUp": return clamp(metrics.scrollTop - CHAT_LOG_LINE_STEP_PX);
+    case "ArrowDown": return clamp(metrics.scrollTop + CHAT_LOG_LINE_STEP_PX);
+    case "PageUp": return clamp(metrics.scrollTop - metrics.clientHeight * 0.9);
+    case "PageDown": return clamp(metrics.scrollTop + metrics.clientHeight * 0.9);
+    case "Home": return 0;
+    case "End": return maxTop;
+    default: return null;
+  }
+}
+
+/**
+ * Thumb geometry for the chat log's scroll-position indicator (pure, like
+ * `chatLogScrollTop`). `topPct`/`heightPct` place a thumb inside the
+ * indicator track: height mirrors the visible fraction of the log, top
+ * maps scrollTop linearly onto the remaining travel. Content that fits on
+ * one screen yields a full-height thumb — nothing to indicate.
+ */
+export function chatScrollThumb(metrics: {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+}): { topPct: number; heightPct: number } {
+  const { scrollTop, scrollHeight, clientHeight } = metrics;
+  if (scrollHeight <= clientHeight || clientHeight <= 0) {
+    return { topPct: 0, heightPct: 100 };
+  }
+  const heightPct = Math.min(100, (clientHeight / scrollHeight) * 100);
+  const maxTop = scrollHeight - clientHeight;
+  // Clamp overscroll (rubber-banding / mid-animation frames) to 0…1.
+  const progress = Math.min(1, Math.max(0, scrollTop / maxTop));
+  return { topPct: progress * (100 - heightPct), heightPct };
+}
+
+/** True when a key event is aimed at a text field (or contenteditable) and
+ * must keep its normal caret behavior instead of scrolling the log. */
+export function isTypingTarget(target: EventTarget | null): boolean {
+  const el = target as { tagName?: string; isContentEditable?: boolean } | null;
+  if (!el) return false;
+  const tag = el.tagName?.toLowerCase();
+  return tag === "input" || tag === "textarea" || tag === "select" || el.isContentEditable === true;
+}
+
+export const composeImagePrompt = (subject: string, quality: "draft" | "standard" | "high"): string => {
+  const clean = subject.trim().replace(/\s+/g, " ");
+  if (quality === "draft" || clean.split(" ").length > 12) return clean;
+  return `${clean}, full view, entire subject in frame, sharp focus, highly detailed`;
+};
+
 interface AgentPlan {
-  intent: "image" | "video" | "model3d" | "full_pipeline" | "asset_pack" | "code" | "chat";
+  intent: "image" | "video" | "model3d" | "full_pipeline" | "asset_pack" | "full_game" | "code" | "chat";
   summary: string;
   subject: string;
   negativePrompt: string | null;
@@ -84,7 +238,7 @@ interface ImageRetryContext {
 }
 
 interface ResultCard {
-  kind: "image" | "video" | "model3d" | "code";
+  kind: "image" | "video" | "model3d" | "code" | "maintenance" | "game_preview" | "unity_launcher";
   status: "working" | "ready" | "approved" | "deployed" | "error";
   label: string;
   assetId?: string;
@@ -95,13 +249,23 @@ interface ResultCard {
   /** code cards: generated C# payload */
   fileName?: string;
   content?: string;
+  /** game_preview cards: the extracted scene look for the 2D mockup panel. */
+  look?: SceneLook;
   error?: string;
   busy?: boolean;
   /** error cards: re-run the failed image job (Retry now button). */
   retry?: ImageRetryContext;
+  /** maintenance cards: failing self-checks the code agent can fix.
+   *  `pass` is the automatic pass a Fix click runs next (default 1): 2 is the
+   *  one backoff retry a failed first pass earns. `escalated` marks the card
+   *  whose fix budget ran out — it carries the latest failure evidence and
+   *  suggested next steps. */
+  selfFix?: { checks: SelfFixCheck[]; pass?: number; escalated?: boolean };
+  /** maintenance cards: one-click rollback to the pre-fix git checkpoint. */
+  rollback?: { sha: string; label: string };
 }
 
-type WorkStepStatus = "running" | "done" | "error";
+export type WorkStepStatus = "running" | "done" | "error" | "queued";
 type WorkStepIcon = "think" | "read" | "search" | "write" | "run" | "check";
 interface WorkStep {
   id: string;
@@ -111,7 +275,41 @@ interface WorkStep {
   command?: string;
   /** Short outcome — shown after the step finishes (e.g. "3 files", "image ready"). */
   result?: string;
+  /** Live percent (0-100) driving the subtle bar behind the step row. */
+  progress?: number;
   status: WorkStepStatus;
+}
+
+/** Progress-bar fill for a work step: done steps are complete, running/error
+ *  steps track their live percent (0 before the first one arrives). */
+export function stepBarPercent(status: WorkStepStatus, progress?: number | null): number {
+  if (status === "done") return 100;
+  // A queued pass has not started — no fill regardless of any stale percent.
+  if (status === "queued") return 0;
+  const value = typeof progress === "number" && Number.isFinite(progress) ? progress : 0;
+  return Math.min(100, Math.max(0, value));
+}
+
+/** Early-stage shimmer gate: a running step below 10% has a fill so thin it
+ *  reads as dead — the bar shimmers until real progress arrives (the CSS
+ *  min-width floor keeps the sweep visible even at 0). */
+export function stepBarShimmer(status: WorkStepStatus, progress?: number | null): boolean {
+  return status === "running" && stepBarPercent(status, progress) < 10;
+}
+
+/** Overall plan progress for the work-timeline header: the mean of every
+ *  step's live percent (done steps count as 100, an errored step keeps the
+ *  percent it reached). An empty plan reads as 0. */
+export function overallStepProgress(steps: Pick<WorkStep, "status" | "progress">[]): number {
+  if (steps.length === 0) return 0;
+  const total = steps.reduce((sum, step) => sum + stepBarPercent(step.status, step.progress), 0);
+  return total / steps.length;
+}
+
+/** Steps that count toward the To-dos counter: finished work only — a step
+ *  still running (or still waiting in the queue) is not done yet. */
+export function workDoneCount(steps: Pick<WorkStep, "status">[]): number {
+  return steps.filter((step) => step.status === "done" || step.status === "error").length;
 }
 interface ChatMsg {
   id: string;
@@ -149,6 +347,36 @@ function formatClock(time: number): string {
 }
 
 /**
+ * Live inline status line for a running work step on the plan card:\n * the Job Monitor's exact percent (`formatJobProgress`) once the job reports
+ * progress, "running" before that. Shared by the video.generate,
+ * image.generate, model3d.generate and model3d.processing (Blender) steps —
+ * all watch the same `jobs.progress` column the Job Monitor reads (the
+ * Blender step falls back to the processing job's own stage progress).
+ */
+function jobRunCommand(label: string, jobId: string, progress: number | null | undefined): string {
+  const head = `${label} ${jobId.slice(0, 8)}…`;
+  return typeof progress === "number" && Number.isFinite(progress) && progress > 0
+    ? `${head} — ${formatJobProgress(progress)}`
+    : `${head} — running`;
+}
+
+export function videoJobCommand(jobId: string, progress: number | null | undefined): string {
+  return jobRunCommand("video job", jobId, progress);
+}
+
+export function imageJobCommand(jobId: string, progress: number | null | undefined): string {
+  return jobRunCommand("image job", jobId, progress);
+}
+
+export function model3dJobCommand(jobId: string, progress: number | null | undefined): string {
+  return jobRunCommand("3D job", jobId, progress);
+}
+
+export function blenderJobCommand(jobId: string, progress: number | null | undefined): string {
+  return jobRunCommand("blender job", jobId, progress);
+}
+
+/**
  * Real backend error message for a non-successful image job: the job's own
  * error_code/error_message (e.g. the provider's rejection reason) instead of a
  * generic "image job failed" line.
@@ -161,6 +389,313 @@ export function presentImageJobFailure(status: string, job: JobInfo | null): str
   if (status === "completed") return "image job completed without any output asset";
   return `image job ${status}`;
 }
+
+/** One post-run self-check (build/test/lint) result. */
+export interface AutoCheckResult {
+  label: string;
+  ok: boolean;
+  detail?: string;
+  /** Exact command this check ran — the self-fix loop re-runs it. */
+  command?: string;
+  /** Captured failure output — the evidence the fix prompt shows. */
+  failure?: string;
+}
+
+/** One self-check of the run the self-fix loop verifies. Green checks come
+ *  along too: every check re-runs after each fix attempt, so a fix that
+ *  breaks a previously-green check is caught immediately. */
+export interface SelfFixCheck {
+  label: string;
+  checkCommand: string;
+  ok: boolean;
+  /** Evidence for red checks — the fix prompt shows it. */
+  failure?: string;
+}
+
+/** Attempt budget for the self-fix loop before it hands back to the user. */
+export const SELF_FIX_MAX_ATTEMPTS = 2;
+
+/** Marker every fix-run task opens with. Rust's Autopilot self-fix watch uses
+ *  the same prefix (`maintenance::FIX_TASK_PREFIX`) to tell a fix run apart
+ *  from a user run — keep the two in sync. */
+export const SELF_FIX_TASK_PREFIX = "Maintenance self-fix";
+
+/** Task marker for the SECOND automatic pass — the one backoff retry a failed
+ *  first pass earns. Rust's watch closes the automatic budget after a red
+ *  retry (`maintenance::FIX_RETRY_TASK_PREFIX`) — keep the two in sync. It
+ *  also matches SELF_FIX_TASK_PREFIX, which is why the watch checks it first. */
+export const SELF_FIX_RETRY_TASK_PREFIX = "Maintenance self-fix retry";
+
+/** Automatic passes budgeted per problem: the first pass plus one backoff
+ *  retry that starts on the NEXT Autopilot scan — the scan gap is the
+ *  backoff; a failed pass is never retried inline. After a failed retry the
+ *  manual Fix card button is the only way forward. */
+export const SELF_FIX_MAX_AUTO_PASSES = 2;
+
+/** Follow-up pass after `spentPass` failed: 1 → 2 (the single backoff retry),
+ *  capped at SELF_FIX_MAX_AUTO_PASSES so the automatic budget can never loop. */
+export function nextSelfFixPass(spentPass: number): number {
+  return Math.min(spentPass + 1, SELF_FIX_MAX_AUTO_PASSES);
+}
+
+/** One row of the green/red re-check summary. `detail` is clamped evidence
+ *  for red rows; green rows stay silent even if an old failure is recorded. */
+export interface RecheckRow {
+  label: string;
+  ok: boolean;
+  detail: string | null;
+}
+
+export interface RecheckSummary {
+  rows: RecheckRow[];
+  green: number;
+  red: number;
+  allGreen: boolean;
+  verdict: string;
+}
+
+/** Green/red re-check summary for a self-fix round: every check (green ones
+ *  too — a fix can break them) with its verdict, plus the short headline the
+ *  card shows next to the rollback button. */
+export function recheckSummary(checks: SelfFixCheck[]): RecheckSummary {
+  const rows: RecheckRow[] = checks.map((check) => {
+    const raw = !check.ok ? (check.failure ?? "").trim() : "";
+    return {
+      label: check.label,
+      ok: check.ok,
+      detail: raw ? (raw.length > 160 ? `${raw.slice(0, 160)}\u2026` : raw) : null,
+    };
+  });
+  const green = rows.filter((row) => row.ok).length;
+  const red = rows.length - green;
+  return {
+    rows,
+    green,
+    red,
+    allGreen: rows.length > 0 && red === 0,
+    verdict:
+      rows.length === 0
+        ? "no checks recorded"
+        : red === 0
+          ? "all green"
+          : `${red} still red`,
+  };
+}
+
+/** The green/red re-check summary card body shared by every self-fix card:
+ *  one row per check (✅/❌) with the failure evidence inline. */
+export function RecheckSummaryCard({ checks }: { checks: SelfFixCheck[] }) {
+  const summary = recheckSummary(checks);
+  return (
+    <div
+      className={`studio-chat-card__recheck studio-chat-card__recheck--${summary.allGreen ? "green" : "red"}`}
+    >
+      <div className="studio-chat-card__recheck-head">
+        <span className="studio-chat-card__recheck-title">Re-check summary</span>
+        <span className="studio-chat-card__recheck-verdict">{summary.verdict}</span>
+      </div>
+      <ul className="studio-chat-card__recheck-list">
+        {summary.rows.map((row) => (
+          <li
+            key={row.label}
+            className={`studio-chat-card__recheck-row studio-chat-card__recheck-row--${row.ok ? "ok" : "fail"}`}
+          >
+            <span aria-hidden>{row.ok ? "✅" : "❌"}</span>
+            <span className="studio-chat-card__recheck-label">{row.label}</span>
+            {row.detail && (
+              <span className="studio-chat-card__recheck-detail">{row.detail}</span>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** Suggested next steps for an escalated Fix card whose fix budget ran out:
+ *  one-click rollback first (when a checkpoint exists), then the manual
+ *  paths. `canFix` is false when the project opted out of self-editing —
+ *  then the code-agent step becomes a plain re-check step. */
+export function fixNextSteps(
+  checks: SelfFixCheck[],
+  rollback: { sha: string } | null | undefined,
+  canFix = true,
+): string[] {
+  const labels =
+    checks
+      .filter((check) => !check.ok)
+      .map((check) => check.label)
+      .join(", ") || "the failing checks";
+  const steps: string[] = [];
+  if (rollback) {
+    steps.push(
+      `Roll back to checkpoint ${rollback.sha.slice(0, 8)} to restore the pre-fix state — one click, nothing kept from the fix passes.`,
+    );
+  }
+  steps.push(
+    `Fix ${labels} by hand — the evidence above is the latest, straight from the check output.`,
+  );
+  steps.push(
+    canFix
+      ? "Click Fix with code agent for one more pass once you have changed something, or re-run the checks from the Code workspace to confirm your fix."
+      : "Re-run the checks from the Code workspace to confirm your fix — or allow self-editing in Settings to let the code agent try again.",
+  );
+  return steps;
+}
+
+/** Escalation block for a Fix card whose fix budget ran out: the latest
+ *  failure evidence per red check (the re-check overwrote it last), then the
+ *  concrete suggested next steps. */
+export function FixEscalationCard({
+  checks,
+  rollback,
+  canFix = true,
+}: {
+  checks: SelfFixCheck[];
+  rollback?: { sha: string; label: string };
+  canFix?: boolean;
+}) {
+  const red = checks.filter((check) => !check.ok);
+  const steps = fixNextSteps(checks, rollback, canFix);
+  return (
+    <div className="studio-chat-card__escalation">
+      <div className="studio-chat-card__escalation-head">
+        ⚠️ Needs you — the fix budget ran out
+      </div>
+      {red.map((check) => (
+        <div key={check.label} className="studio-chat-card__escalation-evidence">
+          <div className="studio-chat-card__escalation-label">
+            Latest failure evidence — {check.label} ({check.checkCommand})
+          </div>
+          <pre className="studio-chat-card__escalation-pre">
+            {(check.failure ?? "no output captured").trim()}
+          </pre>
+        </div>
+      ))}
+      <div className="studio-chat-card__escalation-steps">
+        <div className="studio-chat-card__escalation-steps-title">What to do next</div>
+        <ol className="studio-chat-card__escalation-list">
+          {steps.map((step) => (
+            <li key={step}>{step}</li>
+          ))}
+        </ol>
+      </div>
+    </div>
+  );
+}
+
+/** Whether red post-run checks start the self-fix loop by themselves instead
+ *  of leaving the manual Fix card. The Settings option ("Auto-fix failing
+ *  checks" — `autopilot.autoSelfFix`) is the only switch: the Autopilot
+ *  master switch gates the scheduled scans (types/autopilot.ts), not this
+ *  immediate loop. */
+export function shouldAutoSelfFix(
+  settings: { autopilot?: { autoSelfFix?: boolean } } | null | undefined,
+  allowCodeEdits: boolean,
+  projectAllowsSelfEdit = true,
+): boolean {
+  return Boolean(settings?.autopilot?.autoSelfFix) && allowCodeEdits && projectAllowsSelfEdit;
+}
+
+/** When the Unity re-check reads a console that never refreshed, its verdict
+ *  may be stale — say so instead of blaming the fix. The automatic compile
+ *  trigger makes this rare; the hint only fires when the trigger saw no
+ *  refresh AND the output is identical to the previous failure. */
+export function unityStaleHint(
+  report: Pick<UnityVerifyReport, "source" | "output" | "refreshed">,
+  previousFailure: string | undefined,
+): string | null {
+  if (report.source !== "console" || report.refreshed) return null;
+  if (previousFailure === undefined || report.output !== previousFailure) return null;
+  return " — Unity has not recompiled (the automatic trigger saw no refresh) — open the Editor once, then re-check";
+}
+
+/** Tail of a failed command's output — the fix prompt's evidence. */
+export function failureText(result: CommandRunResult): string {
+  const raw = [result.spawnError ? `spawn failed — ${result.spawnError}` : "", result.stderr, result.stdout]
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+  return raw.length > 4000 ? raw.slice(-4000) : raw;
+}
+
+/** Task prompt for one self-fix attempt: what is red (with evidence), and
+ *  which green checks must stay green. */
+export function selfFixTask(checks: SelfFixCheck[], attempt: number, pass = 1): string {
+  const red = checks.filter((check) => !check.ok);
+  const green = checks.filter((check) => check.ok);
+  const prefix = pass >= 2 ? SELF_FIX_RETRY_TASK_PREFIX : SELF_FIX_TASK_PREFIX;
+  const report = red
+    .map(
+      (check) =>
+        `### ${check.label} (command: ${check.checkCommand})\n${(check.failure ?? "no output captured").trim()}`,
+    )
+    .join("\n\n");
+  return [
+    `${prefix} (attempt ${attempt}): the previous ${pass >= 2 ? "fix pass" : "run"} left failing checks in this project.`,
+    "Make the smallest change that turns every red check below green WITHOUT breaking the checks listed under \"must stay green\" — all of them re-run after your changes. Fix the real cause — do not delete or weaken tests, skip lint rules, or silence errors.",
+    "Read and write project files as needed; run the check commands yourself with run_command to confirm the fix.",
+    ...(checks.some((check) => check.checkCommand === UNITY_CHECK_COMMAND)
+      ? [
+          "The Unity console checks (command unity://console) come from Unity's own compiler — fix the C# their errors point at. You cannot run unity://console yourself; it is verified automatically after your run (a real Unity compile, or the Editor's console).",
+        ]
+      : []),
+    ...(green.length > 0
+      ? [
+          `### Must stay green\n${green
+            .map((check) => `- ${check.label} (command: ${check.checkCommand})`)
+            .join("\n")}`,
+        ]
+      : []),
+    report,
+  ].join("\n\n");
+}
+
+/**
+ * Green/red badge line for the dashboard chat after the auto build/test run:
+ * one ✅/❌ chip per check plus a short verdict. Empty when nothing ran.
+ */
+export function checksBadgeLine(checks: AutoCheckResult[]): string {
+  if (checks.length === 0) return "";
+  const chips = checks.map(
+    (check) => `${check.ok ? "✅" : "❌"} ${check.label}${check.detail ? ` (${check.detail})` : ""}`,
+  );
+  const allGreen = checks.every((check) => check.ok);
+  return `**Auto checks:** ${chips.join(" · ")} — ${allGreen ? "all green" : "needs attention"}`;
+}
+
+/** Classify one command result into the badge's ok/detail pair. */
+export function checkDetail(result: CommandRunResult): { ok: boolean; detail: string } {
+  const seconds = `${Math.max(1, Math.round(result.durationMs / 1000))}s`;
+  if (result.spawnError) return { ok: false, detail: `spawn failed — ${result.spawnError}` };
+  if (result.timedOut) return { ok: false, detail: `timed out after ${seconds}` };
+  if (result.exitCode === 0) return { ok: true, detail: seconds };
+  return { ok: false, detail: `exit ${result.exitCode ?? "?"} in ${seconds}` };
+}
+
+/** Context-aware follow-up hint for a failed code generation. A local
+ *  "model not found" gets an `ollama pull` hint; cloud quota/503 errors get
+ *  the cloud hint — never blame Gemini for a local runtime problem. */
+export function codeFailureHint(error: string): string {
+  const lower = error.toLowerCase();
+  const model = error.match(/model '([^']+)'/i)?.[1] ?? "your model";
+  if (lower.includes("local") && (lower.includes("not found") || lower.includes("not installed"))) {
+    return `(The model isn't installed on your local runtime — run \`ollama pull ${model}\` in a terminal, or pick an installed model in the Model dropdown / ⚙️ AI Settings.)`;
+  }
+  if (lower.includes("503") || lower.includes("quota") || lower.includes("rate limit")) {
+    return "(A working model is needed for code — check ⚙️ AI Settings → Test. Free cloud models sometimes return 503; try again.)";
+  }
+  return "(A working model is needed for code — check ⚙️ AI Settings → Test.)";
+}
+
+/** Last autopilot notice posted to the chat — a persistent problem must not
+ *  re-post on every dashboard mount or interval tick. Session-scoped on
+ *  purpose (module state survives remounts, resets on app restart). */
+let lastAutopilotNotice = "";
+
+/** Which code run the Autopilot self-fix watch already started a fix run for —
+ *  one automatic pass per run, session-scoped like the notice dedupe. */
+let autoSelfFixRunId = "";
 
 /** Job id carried by an image-job failure — enables the Retry now button. */
 function imageJobIdOf(error: unknown): string | undefined {
@@ -258,6 +793,7 @@ const INTENT_LABEL: Record<string, string> = {
   model3d: "Direct 3D (text-to-3D)",
   full_pipeline: "Full pipeline (concept → 3D → optimize)",
   asset_pack: "Complete asset pack (autonomous: image → 3D → approve → Unity)",
+  full_game: "Full game, one prompt (design → code → assets → engine)",
   code: "Code / App (any language)",
   chat: "Question / advice",
 };
@@ -269,18 +805,11 @@ const QUICK_PROMPTS = [
   "Rugged sci-fi crate 3D asset for my game",
 ];
 
-/** Engine shortcuts for Agent mode — one click routes the job to that engine. */
-const ENGINE_BUTTONS: { id: string; label: string; icon: string; prefix: string }[] = [
-  { id: "image", label: "Images", icon: "🖼️", prefix: "Just one image: " },
-  { id: "video", label: "Videos", icon: "🎬", prefix: "Just a video: " },
-  { id: "3d", label: "3D Generation", icon: "🧊", prefix: "Direct 3D model: " },
-  { id: "pipeline", label: "1 Prompt Pipeline", icon: "⚡", prefix: "Full pipeline, one prompt: " },
-];
-
 const AGENT_EXAMPLE_PROMPTS = [
-  "Make a neon sports car, AAA quality",
+  "Make a neon sports car, AAA quality — full game",
   "Just one image: cyberpunk bike",
   "Just a video: sunset drive along the coast",
+  "Direct 3D model: rugged sci-fi crate",
 ];
 
 const MIDJOURNEY_EXAMPLE_PROMPTS = [
@@ -319,6 +848,52 @@ const CHAT_SYSTEM_PROMPT =
   "You can help with Unity/C#, game design, shaders, Blender, asset pipelines, and using this app itself.\n" +
   "End substantive answers with a short 'Next steps:' list — written in the user's language — of 1-3 concrete suggestions.";
 
+import {
+  describeEditorApiRefs,
+  findEditorApiRefs,
+  GAME_DESIGN_SYSTEM,
+  GAME_FILE_SPECS,
+  gameFileSystemPrompt,
+  gameFileUserPrompt,
+  gamePassLabel,
+  parseSingleGeneratedFile,
+  runGameBuilderCall,
+  UNITY_GAME_KIT,
+  UNITY_URP_UPGRADE_KIT,
+  type GeneratedGameFile,
+} from "../services/unityGameBuilder";
+import { buildGraphicsReport, formatGraphicsReport } from "../services/graphicsReport";
+import { buildSceneLook } from "../services/gamePreview";
+import type { SceneLook } from "../services/gamePreview";
+import { GamePreviewPanel } from "../components/GamePreviewPanel";
+import { UnityLauncherCard } from "../components/UnityLauncherCard";
+
+/**
+ * Split a multi-file code response into `// FILE: <path>` blocks. Exported
+ * for unit tests — the full-game pipeline depends on this parsing.
+ */
+export function parseGeneratedFiles(content: string): { fileName: string; content: string }[] {
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const files: { fileName: string; content: string }[] = [];
+  let current: { fileName: string; lines: string[] } | null = null;
+  for (const line of lines) {
+    const marker = line.match(/^\/\/\s*FILE:\s*(\S+)\s*$/i);
+    if (marker) {
+      if (current) files.push({ fileName: current.fileName, content: current.lines.join("\n") });
+      current = { fileName: marker[1], lines: [] };
+    } else if (current) {
+      current.lines.push(line);
+    }
+  }
+  if (current) files.push({ fileName: current.fileName, content: current.lines.join("\n") });
+  return files
+    .map((file) => ({
+      fileName: file.fileName,
+      content: file.content.replace(/^```[a-z]*\s*/i, "").replace(/```\s*$/, "").trim(),
+    }))
+    .filter((file) => file.content.length > 0);
+}
+
 const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
 const detectCategory = (subject: string): { profile: Model3dProcessingProfile; unity: string } => {
@@ -348,9 +923,38 @@ export async function invokeChatGuarded(
       maxTokens: tokens,
       temperature,
     });
-  const response = await call(maxTokens);
-  if (response.content && response.content.trim().length > 0) return response;
-  return call(Math.max(maxTokens * 4, 1200));
+  const attempt = async () => {
+    const response = await call(maxTokens);
+    if (response.content && response.content.trim().length > 0) return response;
+    return call(Math.max(maxTokens * 4, 1200));
+  };
+  try {
+    return await attempt();
+  } catch (err) {
+    // Offline-engine recovery: when the LOCAL engine (llama-server / Ollama)
+    // died mid-session, restart it once (idempotent) and retry before giving
+    // up — "offline models kabhi fail ho jate hain" was a dead engine with no
+    // recovery path. Cloud failures never match and rethrow unchanged.
+    if (!isLocalEngineTransportError(err)) throw err;
+    await localAiStart().catch(() => undefined);
+    return attempt();
+  }
+}
+
+/** True when a chat failure is a loopback-engine transport error — the local
+ *  AI engine is dead or mid-restart. The error text carries the loopback URL,
+ *  so cloud failures (which also say "error sending request") never trigger
+ *  engine recovery. */
+export function isLocalEngineTransportError(error: unknown): boolean {
+  const message = error instanceof Error
+    ? error.message
+    : typeof error === "string"
+      ? error
+      : "";
+  const loopback = /\b127\.0\.0\.1\b|localhost|\[::1\]/i.test(message);
+  const transport =
+    /(error sending request|connection refused|connection reset|failed to fetch|transport error|socket hang up|actively refused)/i.test(message);
+  return loopback && transport;
 }
 
 export const FILE_CITATION_MARKER = "📄 **Read for this answer:**";
@@ -505,16 +1109,51 @@ export function writeModeModel(mode: ChatMode, sel: ModeModel): void {
 export function StudioChatPage({
   currentProject,
   onOpenProjectModal,
+  settings,
+  onClearAvailabilityChange,
 }: {
   currentProject?: ProjectInfo | null;
   onOpenProjectModal?: (mode: "create" | "open", scope?: EngineProjectScope) => void;
+  /** App settings (live) — the command-execution policy drives the composer
+   *  hint and the approval dialog's wording. */
+  settings?: AppSettings | null;
+  /** Reports whether the top-bar "Clear history" action can run right now. */
+  onClearAvailabilityChange?: (canClear: boolean) => void;
 }) {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
+  // Code Studio merged into the dashboard: a docked file tree/editor/build
+  // workspace that auto-opens when a prompt starts coding work.
+  const [codeDockOpen, setCodeDockOpen] = useState(false);
+  const [codeDockKey, setCodeDockKey] = useState(0);
   const [input, setInput] = useState("");
+  /** Arrow-key recall: which sent message is shown (null = typing fresh). */
+  const [historyPos, setHistoryPos] = useState<number | null>(null);
+  /** Text preserved while history navigation is active. */
+  const draftRef = useRef("");
+  /** Sent user messages, oldest first — the ArrowUp/ArrowDown history. */
+  const sentHistory = useMemo(
+    () => messages.filter((m) => m.role === "user").map((m) => m.text),
+    [messages],
+  );
   const [busy, setBusy] = useState(false);
-  const [allowCodeEdits, setAllowCodeEdits] = useState(false);
+  // Write access is the default: the agent edits project files unless the
+  // user opts out. Persisted intent is per-session state (checkbox in the
+  // composer), so a fresh chat starts ready to write.
+  // Per-project self-edit opt-out (the repo toggle in Settings): false means
+  // this repo never self-edits — no auto-fix loop and no Fix card here.
+  const projectSelfEditAllowed = currentProject?.manifest.autoSelfEdit !== false;
+  const [allowCodeEdits, setAllowCodeEdits] = useState(true);
+  // Optional high-end graphics mode: generated full games get the URP upgrade
+  // pass (bloom + color grading + Shader Graph materials). Per-session opt-in
+  // via the composer checkbox — the pass is only installed when it is on.
+  const [highEndGraphics, setHighEndGraphics] = useState(false);
   const [activeCodeRun, setActiveCodeRun] = useState<string | null>(null);
   const activeCodeRunRef = useRef<string | null>(null);
+  // Ref mirror for the autopilot scan closure (it must not restart on toggle).
+  const allowCodeEditsRef = useRef(allowCodeEdits);
+  useEffect(() => {
+    allowCodeEditsRef.current = allowCodeEdits;
+  }, [allowCodeEdits]);
   const [uiError, setUiError] = useState("");
   const [historyReady, setHistoryReady] = useState(false);
   const [followLatest, setFollowLatest] = useState(true);
@@ -524,11 +1163,46 @@ export function StudioChatPage({
     if (activeCodeRunRef.current) void cancelCodeAgent(activeCodeRunRef.current).catch(() => undefined);
   }, []);
   const scrollRef = useRef<HTMLDivElement>(null);
+  /** Scroll-position indicator track (thumb placed via CSS custom props). */
+  const scrollbarRef = useRef<HTMLDivElement>(null);
+  /**
+   * Sync the indicator thumb with the log's scroll box. Imperative CSS-var
+   * update on purpose: scroll fires at wheel speed and must not re-render
+   * the message tree.
+   */
+  const syncScrollThumb = () => {
+    const el = scrollRef.current;
+    const bar = scrollbarRef.current;
+    if (!el || !bar) return;
+    const { topPct, heightPct } = chatScrollThumb({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    });
+    bar.style.setProperty("--thumb-top", `${topPct.toFixed(2)}%`);
+    bar.style.setProperty("--thumb-height", `${heightPct.toFixed(2)}%`);
+  };
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const messagesRef = useRef<ChatMsg[]>([]);
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+
+  // Auto-size the composer textarea to its content (capped at
+  // COMPOSER_MAX_HEIGHT_PX) so long prompts stay readable without the box
+  // taking over the conversation. Empty input falls back to the compact
+  // rows=2 height because scrollHeight never drops below clientHeight.
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    // scrollHeight covers content+padding; add the border so border-box
+    // sizing does not clip the last line.
+    const borderPx = el.offsetHeight - el.clientHeight;
+    const { heightPx, overflowY } = composerBoxFor(el.scrollHeight + borderPx);
+    el.style.height = `${heightPx}px`;
+    el.style.overflowY = overflowY;
+  }, [input]);
 
   const [llmConfig, setLlmConfig] = useState<LlmConfig | null>(null);
   // The mode pills are gone — one unified chat. "agent" (auto-detect intent:
@@ -539,6 +1213,22 @@ export function StudioChatPage({
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const toggleCollapsed = (id: string) =>
     setCollapsed((prev) => ({ ...prev, [id]: !prev[id] }));
+  /** Pending `run_command` approval from the agent (Codex-style prompt: Allow
+   *  this time / Always allow / Deny). */
+  const [commandApproval, setCommandApproval] = useState<CommandApprovalRequest | null>(null);
+  useEffect(() => {
+    const unlistenPromise = listen<CommandApprovalRequest>(COMMAND_APPROVAL_EVENT, (event) => {
+      setCommandApproval(event.payload);
+    });
+    return () => {
+      unlistenPromise.then((unlisten) => unlisten()).catch(() => undefined);
+    };
+  }, []);
+  const respondToCommandApproval = (decision: CommandApprovalDecision) => {
+    const request = commandApproval;
+    setCommandApproval(null);
+    if (request) void resolveCommandApproval(request.requestId, decision).catch(() => undefined);
+  };
   /** Mark all running steps done (hiding their command reports), then append
    *  a new running step. Returns step id. */
   const addWorkStep = (msgId: string, icon: WorkStepIcon, label: string, command?: string): string => {
@@ -560,15 +1250,53 @@ export function StudioChatPage({
     );
     return stepId;
   };
-  /** Update the live command report of a running step. */
-  const setStepCommand = (msgId: string, stepId: string, command: string) => {
+  /** Queue a step that will run later — the per-file generation passes show
+   *  the whole pipeline upfront (⏳ waiting → running → done/error). Unlike
+   *  addWorkStep this leaves any running step untouched. */
+  const queueWorkStep = (msgId: string, icon: WorkStepIcon, label: string): string => {
+    const stepId = newId();
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === msgId
+          ? {
+              ...m,
+              steps: [...(m.steps ?? []), { id: stepId, icon, label, status: "queued" as const }],
+            }
+          : m,
+      ),
+    );
+    return stepId;
+  };
+  /** Start a queued step (any other running step finishes first). */
+  const startWorkStep = (msgId: string, stepId: string, command?: string) => {
     setMessages((prev) =>
       prev.map((m) =>
         m.id === msgId
           ? {
               ...m,
               steps: (m.steps ?? []).map((s) =>
-                s.id === stepId && s.status === "running" ? { ...s, command } : s,
+                s.id === stepId
+                  ? { ...s, status: "running" as const, command }
+                  : s.status === "running"
+                    ? { ...s, status: "done" as const, command: undefined }
+                    : s,
+              ),
+            }
+          : m,
+      ),
+    );
+  };
+  /** Update the live command report (and percent bar) of a running step. */
+  const setStepCommand = (msgId: string, stepId: string, command: string, progress?: number | null) => {
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === msgId
+          ? {
+              ...m,
+              steps: (m.steps ?? []).map((s) =>
+                s.id === stepId && s.status === "running"
+                  ? { ...s, command, progress: progress ?? undefined }
+                  : s,
               ),
             }
           : m,
@@ -608,7 +1336,8 @@ export function StudioChatPage({
       ),
     );
   };
-  /** Mark every still-running step as failed (hides their command reports). */
+  /** Mark every still-running (or never-started) step as failed — queued
+   *  passes that will never run stay honest instead of lingering grey. */
   const failRunningSteps = (msgId: string, error: string) => {
     setMessages((prev) =>
       prev.map((m) =>
@@ -616,7 +1345,7 @@ export function StudioChatPage({
           ? {
               ...m,
               steps: (m.steps ?? []).map((s) =>
-                s.status === "running"
+                s.status === "running" || s.status === "queued"
                   ? { ...s, status: "error" as const, command: undefined, result: error }
                   : s,
               ),
@@ -711,6 +1440,68 @@ export function StudioChatPage({
       .catch(() => setLlmConfig(null));
   }, []);
 
+  // Autopilot self-maintenance: one scan after the thread loads, then one per
+  // interval while the dashboard is open. A scan that healed something (or
+  // needs attention) posts its green/red badge here, deduped so a persistent
+  // problem does not repeat itself; a clean scan stays silent. Full reports
+  // live on the Diagnostics page.
+  useEffect(() => {
+    if (browserPreview || !historyReady) return;
+    const autopilot = settings?.autopilot;
+    if (!autopilot?.enabled) return;
+    let cancelled = false;
+    const scan = async () => {
+      try {
+        const report = await runAutopilot();
+        if (cancelled) return;
+        const notice = autopilotChatNotice(report);
+        if (notice && notice !== lastAutopilotNotice) {
+          lastAutopilotNotice = notice;
+          pushAgent(notice);
+        }
+        // Self-fix watch: a red last run gets an automatic fix pass (plus
+        // one backoff retry after a failed pass); skipped while a code agent
+        // run is in flight.
+        if (!activeCodeRunRef.current) void maybeAutoFix(true);
+      } catch {
+        /* self-maintenance is best-effort; details live in Diagnostics */
+      }
+    };
+    void scan();
+    const minutes = Math.max(15, autopilot.intervalMinutes || 60);
+    const timer = window.setInterval(() => void scan(), minutes * 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- pushAgent is stable per render; re-subscribing on it would restart the interval every message.
+  }, [browserPreview, historyReady, settings]);
+
+  /** Clear both saved histories and reset the thread to the welcome note.
+   *  The button lives in App's workspace header; it triggers this handler
+   *  through a window event so the chat state stays here. */
+  const handleClearHistory = () => {
+    if (busy || !historyReady || browserPreview) return;
+    if (!window.confirm("Clear saved chat history?")) return;
+    Promise.all([clearChatHistory("agent"), clearChatHistory("chat")])
+      .then(() => {
+        setMessages([{ id: newId(), role: "agent", text: AGENT_WELCOME, time: Date.now() }]);
+      })
+      .catch((error) => setUiError(`History could not be cleared: ${describeError(error)}`));
+  };
+
+  // Registered without a deps array so the listener always sees fresh state.
+  useEffect(() => {
+    const onClearHistory = () => handleClearHistory();
+    window.addEventListener("nexora::clear-chat-history", onClearHistory);
+    return () => window.removeEventListener("nexora::clear-chat-history", onClearHistory);
+  });
+
+  // Keep the top-bar button's enabled state in sync with the chat's own.
+  useEffect(() => {
+    onClearAvailabilityChange?.(!(busy || !historyReady || browserPreview));
+  }, [busy, historyReady, browserPreview, onClearAvailabilityChange]);
+
   // Mode restore removed along with the pills — the chat is always "agent"
   // (auto-detect). Stale prefs from previous versions are ignored.
   // Once config AND the backend model lists have loaded, apply the current
@@ -746,6 +1537,25 @@ export function StudioChatPage({
     };
   }, []);
 
+  // The user's own local engine (Ollama / bundled llama) — the models
+  // actually installed on this PC. Probed live so the dropdown shows the
+  // user's own models (qwen2.5-coder:*, gemma3:1b, …) immediately, without
+  // waiting for a provider-catalog scan. At call time the backend mirrors
+  // this behaviour: llm.rs call_local falls back to an installed model when
+  // the configured one is missing.
+  const [installedLocalModels, setInstalledLocalModels] = useState<string[]>([]);
+  const refreshInstalledLocalModels = useCallback(async () => {
+    try {
+      const info = await localAiStatus();
+      setInstalledLocalModels(info.installedModels ?? []);
+    } catch {
+      // Engine not running / probe failed — keep the last known list.
+    }
+  }, []);
+  useEffect(() => {
+    void refreshInstalledLocalModels();
+  }, [refreshInstalledLocalModels]);
+
   const configuredModels: [LlmProviderId, LlmProviderConfig][] = llmConfig
     ? (Object.entries(llmConfig.providers) as [LlmProviderId, LlmProviderConfig][]).filter(
         ([, cfg]) =>
@@ -776,6 +1586,11 @@ export function StudioChatPage({
       // Backend list is authoritative; PROVIDER_MODELS is a last-resort
       // fallback only if the backend fetch hasn't completed yet.
       const models = [...(backendProviders[pid] ?? PROVIDER_MODELS[pid] ?? [])];
+      // Local: the models installed on this PC lead the group (dedup) — the
+      // user's own Ollama models first, curated defaults after.
+      if (pid === "local") {
+        models.unshift(...installedLocalModels.filter((m) => !models.includes(m)));
+      }
       // Keep a saved custom model selectable even if it is not in the shared list.
       if (cfg?.model && !models.includes(cfg.model)) models.push(cfg.model);
       if (models.length > 0) modelGroups.push({ pid, configured: isConfigured(pid), models });
@@ -798,9 +1613,12 @@ export function StudioChatPage({
       const text = isConfigurable
         ? `Active model: ${providerDisplayName(pid)} — ${model} ✓`
         : `${providerDisplayName(pid)} selected but not configured — add an API key in ⚙️ AI Settings to use it (the previous model stays active).`;
+      const localInstalled = pid === "local" && installedLocalModels.includes(model);
       const lockedHint = isConfigurable
         ? pid === "local"
-          ? "\n\n🏠 This model runs on your PC — first use walks a small setup: if no engine is live, open ⚙️ AI Settings and click 🚀 Set up offline AI. It downloads the model once (~4.7 GB after which you're fully offline), starts the engine, and switches me over automatically."
+          ? localInstalled
+            ? `\n\n🏠 ${model} runs on your PC — already installed, no download or API key needed.`
+            : "\n\n🏠 This model runs on your PC — first use walks a small setup: if no engine is live, open ⚙️ AI Settings and click 🚀 Set up offline AI. It downloads the model once (~4.7 GB after which you're fully offline), starts the engine, and switches me over automatically."
           : ""
         : "";
       setMessages((prev) => [...prev, { id, role: "agent", text: text + lockedHint, time }]);
@@ -848,9 +1666,19 @@ export function StudioChatPage({
 
   useEffect(() => {
     if (followLatestRef.current) {
+      // Instant on purpose: during agent streaming this effect re-runs per
+      // update, and chained smooth animations would jitter. User-initiated
+      // scrolls (keys, "Latest message") are the smooth ones.
       scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "instant" });
     }
+    syncScrollThumb();
   }, [messages]);
+
+  // The indicator must track window resizes too, not just scroll/messages.
+  useEffect(() => {
+    window.addEventListener("resize", syncScrollThumb);
+    return () => window.removeEventListener("resize", syncScrollThumb);
+  }, []);
 
   const pushUser = (text: string) => {
     const id = newId();
@@ -881,11 +1709,18 @@ export function StudioChatPage({
     }
   };
 
-  const pollJob = async <T,>(fetcher: () => Promise<T>, statusOf: (r: T) => string, timeoutMs: number): Promise<T> => {
+  const pollJob = async <T,>(
+    fetcher: () => Promise<T>,
+    statusOf: (r: T) => string,
+    timeoutMs: number,
+    /** Live per-tick side report (e.g. step percent) while the job runs. */
+    onTick?: (r: T) => void | Promise<void>,
+  ): Promise<T> => {
     const start = Date.now();
     for (;;) {
       const result = await fetcher();
       if (terminal(statusOf(result))) return result;
+      await onTick?.(result);
       if (Date.now() - start > timeoutMs) throw new Error("timeout — job zyada waqt le raha hai");
       await new Promise((resolve) => setTimeout(resolve, 3000));
     }
@@ -901,7 +1736,7 @@ export function StudioChatPage({
       ?? (await createImageGenerationJob({
         request: {
           schemaVersion: 1,
-          prompt: plan.subject,
+          prompt: composeImagePrompt(plan.subject, plan.quality),
           negativePrompt: plan.negativePrompt ?? "",
           width: 768,
           height: 768,
@@ -913,11 +1748,17 @@ export function StudioChatPage({
         providerId: "local.a1111",
       })).job.jobId;
     jobHolder.jobId = jobId;
-    setStepCommand(msgId, stepId, `image job ${jobId.slice(0, 8)}… — running`);
+    setStepCommand(msgId, stepId, imageJobCommand(jobId, null));
     const result = await pollJob(
       () => getImageGenerationResult(jobId),
       (r) => r.status,
       20 * 60 * 1000,
+      // Live percent inline on the plan card (same number the Job Monitor
+      // shows) — the job's progress column, updated by the image backend.
+      async () => {
+        const job = await getJobDetails(jobId).catch(() => null);
+        if (job) setStepCommand(msgId, stepId, imageJobCommand(jobId, job.progress), job.progress);
+      },
     ).catch((err) => {
       // Carry the job id so the error bubble can offer Retry now.
       throw Object.assign(err instanceof Error ? err : new Error(String(err)), { jobId });
@@ -956,11 +1797,17 @@ export function StudioChatPage({
       },
       providerId: "local.hunyuan",
     });
-    setStepCommand(msgId, stepId, `3D job ${created.job.jobId.slice(0, 8)}… — running`);
+    setStepCommand(msgId, stepId, model3dJobCommand(created.job.jobId, null));
     const result = await pollJob(
       () => getHunyuanGenerationResult(created.job.jobId),
       (r) => r.status,
       110 * 60 * 1000,
+      // Live percent inline — same mechanism as video: the job's progress
+      // column, refreshed by the Hunyuan backend while the mesh generates.
+      async () => {
+        const job = await getJobDetails(created.job.jobId).catch(() => null);
+        if (job) setStepCommand(msgId, stepId, model3dJobCommand(created.job.jobId, job.progress), job.progress);
+      },
     );
     if (result.status !== "completed" || !result.assetIds.length) {
       throw new Error(`3D job ${result.status} — see the Jobs page for details`);
@@ -976,11 +1823,21 @@ export function StudioChatPage({
       profile,
       quality: "master",
     });
-    setStepCommand(msgId, optId, `blender job ${processing.job.jobId.slice(0, 8)}… — optimizing`);
+    setStepCommand(msgId, optId, blenderJobCommand(processing.job.jobId, null));
     const processed = await pollJob(
       () => getModel3dProcessingResult(processing.job.jobId),
       (r) => r.status,
       30 * 60 * 1000,
+      // Live percent inline on the plan card (same number the Job Monitor
+      // shows) — the job's progress column, updated by the Blender pipeline;
+      // before the first job-level update the processing stage's own percent
+      // keeps the step honest.
+      async (r) => {
+        const job = await getJobDetails(processing.job.jobId).catch(() => null);
+        const jobProgress = job ? job.progress : 0;
+        const progress = jobProgress > 0 ? jobProgress : r.progress > 0 ? r.progress : null;
+        setStepCommand(msgId, optId, blenderJobCommand(processing.job.jobId, progress), progress);
+      },
     );
     if (processed.status !== "completed") {
       failWorkStep(msgId, optId, processed.status);
@@ -994,7 +1851,104 @@ export function StudioChatPage({
    *  mobile) — runs the local tool-using code agent when a project is open
    *  (read → write → syntax-check loop, audited in the project DB), and falls
    *  back to the one-shot generator + review card when no project is open. */
+  /**
+   * Post-run self-checks: run the project's own Build and Test commands right
+   * after a code agent run and report green/red. Runs through the normal
+   * command policy — "ask" mode pops the existing approval dialog first.
+   * Best-effort: a detection failure or denied command just becomes a ❌.
+   */
+  const runAutoChecks = async (msgId: string, runId?: string): Promise<AutoCheckResult[]> => {
+    let info;
+    try {
+      info = await detectProjectType();
+    } catch {
+      return [];
+    }
+    const checks: AutoCheckResult[] = [];
+    // Lint joins build/test so the self-fix loop can repair lint errors too.
+    for (const kind of ["build", "test", "lint"]) {
+      const action =
+        info.actions.find((a) => a.label.toLowerCase() === kind) ??
+        info.actions.find((a) => a.label.toLowerCase().includes(kind));
+      if (!action) continue;
+      const stepId = addWorkStep(msgId, "run", `Auto check: ${action.label}`, "run_command");
+      try {
+        const result = await runProjectCommand(action.command);
+        const { ok, detail } = checkDetail(result);
+        checks.push({
+          label: action.label,
+          ok,
+          detail,
+          command: action.command,
+          failure: ok ? undefined : failureText(result),
+        });
+        if (ok) completeWorkStep(msgId, stepId, detail);
+        else failWorkStep(msgId, stepId, detail);
+      } catch (error) {
+        const detail = describeError(error);
+        checks.push({
+          label: action.label,
+          ok: false,
+          detail,
+          command: action.command,
+          failure: detail,
+        });
+        failWorkStep(msgId, stepId, detail);
+      }
+    }
+    // Unity compile: Unity compiles in its own Editor, so no build/test
+    // command sees its errors. Read the Unity console (Editor log) instead
+    // and hand the current compile errors to the self-fix loop as evidence.
+    if (info.kinds.includes("unity")) {
+      const stepId = addWorkStep(msgId, "run", "Auto check: Unity compile", "run_command");
+      try {
+        // A real batchmode compile with the installed Unity Editor when no
+        // Editor has the project open; otherwise the Editor's console.
+        const report = await verifyUnityCompile();
+        if (report.errors.length === 0) {
+          checks.push({
+            label: "Unity compile",
+            ok: true,
+            detail: report.detail,
+            command: UNITY_CHECK_COMMAND,
+          });
+          completeWorkStep(msgId, stepId, report.detail);
+        } else {
+          checks.push({
+            label: "Unity compile",
+            ok: false,
+            detail: report.detail,
+            command: UNITY_CHECK_COMMAND,
+            failure: report.output,
+          });
+          failWorkStep(msgId, stepId, report.detail);
+        }
+      } catch {
+        // No Unity toolchain at all — skip the check instead of reporting a
+        // false red.
+        completeWorkStep(msgId, stepId, "no Unity toolchain found — skipped");
+      }
+    }
+    // Persist the verdicts so the Autopilot self-fix watch can see whether
+    // the last code-agent run left red checks (idempotent per run).
+    if (runId) {
+      recordCodeAgentChecks(
+        runId,
+        checks.map((check) => ({
+          label: check.label,
+          command: check.command ?? "",
+          ok: check.ok,
+          failure: check.failure ?? null,
+        })),
+      ).catch(() => undefined);
+    }
+    return checks;
+  };
+
   const runCode = async (plan: AgentPlan, msgId: string, originalPrompt: string) => {
+    // Prompt in → auto-coding: the merged Code workspace opens right away so
+    // the user sees files, editor and build/run without leaving the dashboard.
+    setCodeDockOpen(true);
     // Fast path — the Nexora Code Agent (project open).
     let agentRan = false;
     // Read-only applies to projectless generation too: generation returns a review card,
@@ -1018,18 +1972,64 @@ export function StudioChatPage({
           completeWorkStep(msgId, readId, result.status === "succeeded" ? `${result.stepsUsed} steps, ${result.filesWritten.length} file(s)` : result.status);
           for (const step of result.steps) {
             if (step.intent === "finalize") continue;
-            const stepId = addWorkStep(msgId, step.intent === "write_files" ? "write" : "read", `${step.summary} (${step.durationMs} ms)`);
+            const stepIcon = step.intent === "write_files" ? "write" : step.intent === "run_command" ? "run" : "read";
+            const stepId = addWorkStep(msgId, stepIcon, `${step.summary} (${step.durationMs} ms)`);
             if (step.errorMessage) failWorkStep(msgId, stepId, step.errorMessage);
             else completeWorkStep(msgId, stepId);
           }
           const fileLines = result.filesWritten
             .map((f) => `\`${f.relPath}\` — ${formatBytes(f.bytesWritten)}${f.syntaxChecked ? (f.syntaxCheckPassed ? " ✓" : " ⚠️") : " (unchecked)"}`)
             .join("  \n  ");
-          updateMsg(msgId, {
-            text: `**${result.status === "succeeded" ? "Done" : result.status === "needs_input" ? "Needs input" : result.status === "cancelled" ? "Stopped" : "Run failed"}** ${result.summary}\n\n${fileLines ? `Touched files:\n  ${fileLines}\n\n` : ""}${result.errorMessage ? `⚠️ ${result.errorMessage}` : ""}`.trim(),
-            card: undefined,
-          });
+          const doneText = `**${result.status === "succeeded" ? "Done" : result.status === "needs_input" ? "Needs input" : result.status === "cancelled" ? "Stopped" : "Run failed"}** ${result.summary}\n\n${fileLines ? `Touched files:\n  ${fileLines}\n\n` : ""}${result.errorMessage ? `⚠️ ${result.errorMessage}` : ""}`.trim();
+          updateMsg(msgId, { text: doneText, card: undefined });
           agentRan = true;
+          // Self-checks: the project's own build + test commands run right
+          // after a successful run and leave a green/red badge below.
+          if (result.status === "succeeded") {
+            const checks = await runAutoChecks(msgId, result.runId);
+            const badge = checksBadgeLine(checks);
+            if (badge) {
+              updateMsg(msgId, { text: `${doneText}\n\n${badge}`, card: undefined });
+            }
+            // Red self-checks open the self-coding maintenance loop: a
+            // one-click card that checkpoints with git and has the code agent
+            // fix its own failing tests/lint, with one-click rollback after.
+            // The loop verifies EVERY check of this run (green + red) after
+            // each attempt, so a fix that breaks a green check is caught
+            // immediately instead of at the next run.
+            const selfFixChecks: SelfFixCheck[] = checks
+              .filter((check) => (check.command ?? "") !== "")
+              .map((check) => ({
+                label: check.label,
+                checkCommand: check.command ?? "",
+                ok: check.ok,
+                failure: check.ok ? undefined : check.failure,
+              }));
+            const failing = selfFixChecks.filter((check) => !check.ok);
+            if (failing.length > 0 && !browserPreview) {
+              // Settings → "Auto-fix failing checks": the fix run starts
+              // itself. Anything that stops it (option off, read-only edits,
+              // the pending query failing) leaves the manual Fix card.
+              const autoStarted =
+                shouldAutoSelfFix(settings, allowCodeEdits, projectSelfEditAllowed) &&
+                (await maybeAutoFix(false));
+              if (!autoStarted) {
+                const redLabels = failing.map((check) => check.label).join(", ");
+                pushAgent(
+                  projectSelfEditAllowed
+                    ? `🛠 **Self-fix available** — ${redLabels} went red after this run. Take a git checkpoint and let the code agent fix ${failing.length > 1 ? "them" : "it"} automatically; one click rolls everything back.`
+                    : `🛠 **Checks went red** — ${redLabels}. This project has self-editing turned off, so the code agent will not touch it (fix by hand, or allow self-editing in Settings). The re-check summary below shows what needs work.`,
+                  {
+                    kind: "maintenance",
+                    status: "error",
+                    label: `Self-fix: ${failing.map((check) => check.label).join(", ")}`,
+                    error: `${failing.map((check) => check.label).join(", ")} still failing`,
+                    selfFix: { checks: selfFixChecks },
+                  },
+                );
+              }
+            }
+          }
         } catch (err) {
           failWorkStep(msgId, readId, describeError(err));
           updateMsg(msgId, { text: `Code agent failed: ${describeError(err)}. No automatic retry or alternate write path was used.`, card: undefined });
@@ -1037,6 +2037,9 @@ export function StudioChatPage({
         } finally {
           activeCodeRunRef.current = null;
           setActiveCodeRun(null);
+          // The run wrote files — remount the docked workspace so its file
+          // tree shows the result immediately.
+          setCodeDockKey((key) => key + 1);
         }
       }
     } catch (error) {
@@ -1118,7 +2121,7 @@ export function StudioChatPage({
     } catch (err) {
       failWorkStep(msgId, readId, describeError(err));
       updateMsg(msgId, {
-        text: `Code generation failed: ${describeError(err)}\n(A working model is needed for code — check ⚙️ AI Settings → Test. Free Gemini models sometimes return 503; try again.)`,
+        text: `Code generation failed: ${describeError(err)}\n${codeFailureHint(describeError(err))}`,
         card: undefined,
       });
     }
@@ -1191,6 +2194,183 @@ export function StudioChatPage({
         text: `${stepLog.join("  ")}\n🏁 Asset pack complete! (Unity deploy failed — use the 🎮 Send to Unity button on the card to retry.)`,
       });
     }
+  };
+
+  /**
+   * One prompt → ready-to-play game: hero asset (image → 3D → approved) +
+   * complete gameplay code (bootstrap / player / game rules) + assembly into
+   * the installed Unity project. The user presses Play and the game runs.
+   */
+  const runFullGame = async (plan: AgentPlan, msgId: string, originalPrompt: string, highEnd: boolean) => {
+    const stepLog: string[] = [];
+    const mark = (n: number, total: number, text: string) => {
+      stepLog.push(`✓ Step ${n}/${total}`);
+      updateMsg(msgId, { text: `${stepLog.join("  ")}\n${text}` });
+    };
+    const total = 5;
+
+    // 1/5 — hero concept image.
+    updateMsg(msgId, { text: "Step 1/5 — Generating the hero concept image…" });
+    const holder: { jobId?: string } = {};
+    const { assetId: imageAssetId } = await runImage(plan, msgId, holder);
+    await approveImageAsset(imageAssetId, holder.jobId ?? null);
+    mark(1, total, "Step 1/5 ✓ Hero concept image ready & approved.");
+
+    // 2/5 — hero 3D asset.
+    updateMsg(msgId, {
+      text: `${stepLog.join("  ")}\nStep 2/5 — Building the hero 3D asset (${QUALITY_LABEL[plan.quality]}). On a 4 GB GPU this can take ~25-40 minutes…`,
+    });
+    const { assetId: assetId3d, processingJobId } = await runModel3d(plan, msgId, imageAssetId);
+    await approveModel3dAsset({ assetId: assetId3d, processingJobId });
+    mark(2, total, "Step 2/5 ✓ Hero 3D asset generated & approved.");
+
+    // 3/5 — full game code, generated file by file: one LLM call per file so
+    // a big game never truncates mid-file, all driven by one shared design
+    // brief so the six systems stay consistent.
+    updateMsg(msgId, { text: `${stepLog.join("  ")}\nStep 3/5 — Designing the game, then writing every system file by file…` });
+    // Per-file generation progress: one timeline step per game system pass,
+    // all queued upfront so the user sees the whole 6-pass pipeline with live
+    // status (⏳ waiting → ✍️ writing → ✅ done / ❌ failed).
+    const designId = addWorkStep(msgId, "think", "Game design brief", "llm_chat_command — GAME_DESIGN_SYSTEM");
+    const passIds = GAME_FILE_SPECS.map((spec, index) =>
+      queueWorkStep(msgId, "write", `${index + 1}/${GAME_FILE_SPECS.length} ${gamePassLabel(spec)}`),
+    );
+    const design = await runGameBuilderCall(GAME_DESIGN_SYSTEM, originalPrompt, 1200).catch(
+      () => originalPrompt,
+    );
+    completeWorkStep(msgId, designId, "shared brief ready");
+    const files: GeneratedGameFile[] = [];
+    for (const [index, spec] of GAME_FILE_SPECS.entries()) {
+      const passId = passIds[index];
+      updateMsg(msgId, {
+        text: `${stepLog.join("  ")}\nStep 3/5 — Writing ${gamePassLabel(spec)} (${index + 1}/${GAME_FILE_SPECS.length})…`,
+      });
+      startWorkStep(msgId, passId, `llm_chat_command — pass ${index + 1}/${GAME_FILE_SPECS.length}`);
+      let file: GeneratedGameFile | null = null;
+      let rejection: string | null = null;
+      for (let attempt = 0; attempt < 2 && !file; attempt++) {
+        if (attempt > 0) {
+          setStepCommand(
+            msgId,
+            passId,
+            `llm_chat_command — pass ${index + 1}/${GAME_FILE_SPECS.length} · retrying (attempt ${attempt + 1}/2${rejection ? ` — ${rejection}` : ""})`,
+          );
+        }
+        const content = await runGameBuilderCall(
+          gameFileSystemPrompt(spec, highEnd),
+          gameFileUserPrompt(spec, design, originalPrompt, rejection),
+          4000,
+        ).catch(() => "");
+        const parsed = parseSingleGeneratedFile(content, spec.relPath);
+        // Runtime-only guard: code touching UnityEditor/editor-only APIs is
+        // rejected HERE — before it can ever reach `unity_write_script` — and
+        // the retry is told exactly why so the model can rewrite the file.
+        const refs = parsed.content ? findEditorApiRefs(parsed.content) : [];
+        rejection = refs.length > 0 ? describeEditorApiRefs(refs) : null;
+        if (parsed.content && refs.length === 0) file = parsed;
+      }
+      if (!file) {
+        if (rejection) {
+          failWorkStep(msgId, passId, `rejected — ${rejection}`);
+          throw new Error(`${spec.relPath} was rejected: ${rejection} — try again`);
+        }
+        failWorkStep(msgId, passId, `the model returned no code for ${spec.relPath}`);
+        throw new Error(`the game-code model returned nothing for ${spec.relPath} — try again`);
+      }
+      files.push(file);
+      completeWorkStep(msgId, passId, `${file.content.split("\n").length} lines`);
+    }
+    mark(3, total, `Step 3/5 ✓ Gameplay code ready (${files.map((f) => `\`${f.fileName.split("/").pop() ?? f.fileName}\``).join(", ")}).`);
+
+    // Post-build report card: which AAA graphics signals the assembled game
+    // code actually contains (shadows, fog, particles, materials, …) — shown
+    // whether or not a Unity project is open yet.
+    const graphicsReport = formatGraphicsReport(
+      buildGraphicsReport([
+        ...UNITY_GAME_KIT,
+        ...(highEnd ? UNITY_URP_UPGRADE_KIT : []),
+        ...files,
+      ]),
+    );
+
+    // Game preview panel: a 2D mockup of the look the code just set up
+    // (lighting rig, materials, camera) — posted the moment the game code is
+    // complete, so the user sees the scene's look in-app BEFORE opening Unity
+    // (whether or not a Unity project is open yet).
+    pushAgent(
+      "🖼️ **Game preview** — lighting, materials and camera of the game, drawn from the code just generated (a 2D mockup — Unity renders the real thing):",
+      {
+        kind: "game_preview",
+        status: "ready",
+        label: "Game look preview — lighting · materials · camera",
+        look: buildSceneLook(files, design),
+      },
+    );
+
+    // 4/5 + 5/5 — assemble into the installed engine.
+    const root = await discoverUnityProject();
+    if (!root) {
+      updateMsg(msgId, {
+        text: `${stepLog.join("  ")}\nStep 4/5 — No Unity project found, so the game was not assembled. Create or open a Unity project (Projects → New Unity Project), then ask me again — the hero asset is safe in the Assets library.
+
+${graphicsReport}`,
+      });
+      updateCard(msgId, { kind: "code", status: "ready", label: files[0].fileName, fileName: files[0].fileName, content: files[0].content, busy: false });
+      return;
+    }
+    updateMsg(msgId, { text: `${stepLog.join("  ")}\nStep 4/5 — Installing the NexoraKit graphics kit${highEnd ? " + URP high-end upgrade pass" : ""} + game scripts into the Unity project…` });
+    for (const kitFile of UNITY_GAME_KIT) {
+      await invoke<string>("unity_write_script", { relPath: kitFile.fileName, content: kitFile.content });
+    }
+    if (highEnd) {
+      for (const upgradeFile of UNITY_URP_UPGRADE_KIT) {
+        await invoke<string>("unity_write_script", { relPath: upgradeFile.fileName, content: upgradeFile.content });
+      }
+    }
+    for (const file of files) {
+      await invoke<string>("unity_write_script", { relPath: file.fileName, content: file.content });
+    }
+    // High-end mode: the manifest step adds the URP package so Unity resolves
+    // it on the next refresh. An existing URP pin is respected; a failure is
+    // reported but never blocks the game itself.
+    let urpNote = "";
+    if (highEnd) {
+      urpNote = await enableUnityUrp()
+        .then((report) => `\n✨ ${report.detail}`)
+        .catch((error) => `\n⚠ Could not add URP to the project manifest: ${presentCodeWorkspaceError(error)} — the game still runs, without the high-end pass.`);
+    }
+    mark(4, total, `Step 4/5 ✓ ${UNITY_GAME_KIT.length + (highEnd ? UNITY_URP_UPGRADE_KIT.length : 0)} kit + ${files.length} game scripts installed in \`Assets/Scripts/Nexora/\`.${urpNote}`);
+
+    updateMsg(msgId, { text: `${stepLog.join("  ")}\nStep 5/5 — Deploying the hero 3D asset into the project…` });
+    const { unity } = detectCategory(plan.subject);
+    await deployModel3dToUnity(assetId3d, root, unity);
+    updateCard(msgId, {
+      kind: "model3d",
+      status: "deployed",
+      assetId: assetId3d,
+      processingJobId,
+      label: plan.subject,
+      unityRoot: root,
+      busy: false,
+    });
+    mark(5, total, "Step 5/5 ✓ Hero asset deployed.");
+    updateMsg(msgId, {
+      text: `${stepLog.join("  ")}\n\n🎮 **Your game is ready to play.** Open the Unity project, open ANY scene and press **Play** — the game builds itself at runtime (no scene setup needed).${highEnd ? " ✨ High-end graphics activate on Play — bloom, ACES color grading and Shader Graph materials (let Unity finish importing the URP package first)." : ""}
+
+${graphicsReport}`,
+    });
+    // One-click launcher: the batchmode compile check runs first (the Editor
+    // locks the project once it has it open, so no fresh compile can run
+    // after), then Unity opens with the generated game.
+    pushAgent(
+      "🚀 **Open in Unity** — one click runs a batchmode compile check, then opens the project in the Editor. Open ANY scene there and press **Play**:",
+      {
+        kind: "unity_launcher",
+        status: "ready",
+        label: `Open in Unity — ${root}`,
+        unityRoot: root,
+      },
+    );
   };
 
   /**
@@ -1314,7 +2494,7 @@ export function StudioChatPage({
         const isGreeting = /^(hi+|hey+|hello+|yo+|sup|aoa|namaste|salam|assalam|asalam|kia hal|kya hal|kaise ho|kaisa he|kaisay ho)/i.test(t);
         const isHowAreYou = /\b(how are you|kaise ho|kaisa he|kaisay ho|kia hal|kya hal|kaisi halat|hal chal)\b/i.test(t);
         const isThanks = /^(thanks?|thank,?you|shukriya|bye|ok(ay)?|great|nice|cool|awesome)\b/i.test(t);
-        const line = roman
+        let line = roman
           ? isThanks
             ? "Koi baat nahi! 👋"
             : isHowAreYou || isGreeting
@@ -1325,6 +2505,18 @@ export function StudioChatPage({
             : isHowAreYou || isGreeting
               ? "I'm doing great, thanks! 😊 What are we building today — image, video, 3D, or code?"
               : "Sure — ask me anything! 😊";
+        // Human touch: sending the identical canned line twice in a row reads
+        // like a bot. If the last assistant bubble already says this, answer
+        // with a short natural variant instead of a copy-paste.
+        const lastReply = messagesRef.current
+          .slice()
+          .reverse()
+          .find((m) => m.role === "agent");
+        if (lastReply?.text === line) {
+          line = roman
+            ? "Sab theek! 😊 Ab bataiye — kya banayein?"
+            : "All good! 😊 What should we make this time — image, video, 3D, or code?";
+        }
         updateMsg(msgId, { text: line, card: undefined });
         return;
       }
@@ -1470,11 +2662,18 @@ export function StudioChatPage({
           },
           providerId: VIDEO_PROVIDER_ID,
         });
-        setStepCommand(msgId, vidId, `video job ${created.job.jobId.slice(0, 8)}… — running`);
+        const videoJobId = created.job.jobId;
+        setStepCommand(msgId, vidId, videoJobCommand(videoJobId, null));
         const result = await pollJob(
-          () => getVideoGenerationResult(created.job.jobId),
+          () => getVideoGenerationResult(videoJobId),
           (r) => r.status,
           30 * 60 * 1000,
+          // Live percent inline on the plan card (same number the Job Monitor
+          // shows) — the job's progress column, updated by the video backend.
+          async () => {
+            const job = await getJobDetails(videoJobId).catch(() => null);
+            if (job) setStepCommand(msgId, vidId, videoJobCommand(videoJobId, job.progress), job.progress);
+          },
         );
         if (result.status !== "completed" || !result.assetIds.length) {
           throw new Error(`video job ${result.status}`);
@@ -1544,14 +2743,6 @@ export function StudioChatPage({
       .slice(-16)
       .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.text }));
 
-  const handleEngineButton = (engine: string) => {
-    const btn = ENGINE_BUTTONS.find((b) => b.id === engine);
-    if (!btn || busy) return;
-    const subject = input.trim();
-    if (!subject) return;
-    void runAgent(`${btn.prefix}${subject}`);
-  };
-
   const runAgent = async (prompt: string) => {
     if (busy || !historyReady) return;
     if (browserPreview) {
@@ -1562,6 +2753,8 @@ export function StudioChatPage({
     followLatestRef.current = true;
     setFollowLatest(true);
     setInput("");
+    setHistoryPos(null);
+    draftRef.current = "";
     setBusy(true);
     pushUser(prompt);
     // Simple smalltalk/salams skip the plan interpreter AND the work timeline
@@ -1635,6 +2828,10 @@ export function StudioChatPage({
         await runAssetPack(plan, planMsgId);
         return;
       }
+      if (plan.intent === "full_game") {
+        await runFullGame(plan, planMsgId, prompt, highEndGraphics);
+        return;
+      }
       await runPlan(plan, planMsgId, prompt, small);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1645,6 +2842,20 @@ export function StudioChatPage({
       if (!small) finishWork(planMsgId);
       setBusy(false);
     }
+  };
+
+  /** Terminal-style ArrowUp/ArrowDown recall of sent messages. */
+  const stepHistory = (direction: -1 | 1) => {
+    const step = composerHistoryStep(sentHistory.length, historyPos, direction);
+    if (step.kind === "none") return;
+    if (step.kind === "draft") {
+      setHistoryPos(null);
+      setInput(draftRef.current);
+      return;
+    }
+    if (historyPos === null) draftRef.current = input;
+    setHistoryPos(step.index);
+    setInput(sentHistory[step.index]);
   };
 
   const handleSend = async () => {
@@ -1760,7 +2971,16 @@ export function StudioChatPage({
     const isDone = msg.finishedAt !== undefined;
     const elapsed = msg.startedAt ? (msg.finishedAt ?? Date.now()) - msg.startedAt : 0;
     const isCollapsed = collapsed[msg.id] ?? isDone;
-    const doneCount = steps.filter((s) => s.status !== "running").length;
+    const doneCount = workDoneCount(steps);
+    const overall = overallStepProgress(steps);
+    const hasError = steps.some((s) => s.status === "error");
+    const overallFill = [
+      "studio-work__overall-fill",
+      stepBarShimmer(isDone ? "done" : "running", overall) ? "studio-work__step-bar--shimmer" : "",
+      hasError ? "studio-work__overall-fill--error" : isDone ? "studio-work__overall-fill--done" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
     return (
       <div className="studio-work">
         <button
@@ -1773,14 +2993,28 @@ export function StudioChatPage({
           <span className="studio-work__title">
             {isDone ? `Worked for ${formatDuration(elapsed)}` : "Working…"}
           </span>
+          <span className="studio-work__overall" aria-hidden="true">
+            <span className={overallFill} style={{ width: `${overall}%` }} />
+          </span>
           <span className={`studio-work__chevron${isCollapsed ? " studio-work__chevron--collapsed" : ""}`}>▾</span>
         </button>
         {!isCollapsed && (
           <div className="studio-work__steps">
             {steps.map((step) => (
               <div key={step.id} className={`studio-work__step studio-work__step--${step.status}`}>
+                <span
+                  className={`studio-work__step-bar${stepBarShimmer(step.status, step.progress) ? " studio-work__step-bar--shimmer" : ""}`}
+                  aria-hidden="true"
+                  style={{ width: `${stepBarPercent(step.status, step.progress)}%` }}
+                />
                 <span className="studio-work__step-icon" aria-hidden="true">
-                  {step.status === "error" ? "❌" : step.status === "done" ? "✅" : WORK_ICON[step.icon]}
+                  {step.status === "error"
+                    ? "❌"
+                    : step.status === "done"
+                      ? "✅"
+                      : step.status === "queued"
+                        ? "⏳"
+                        : WORK_ICON[step.icon]}
                 </span>
                 <span className="studio-work__step-text">
                   {step.label}
@@ -1809,6 +3043,298 @@ export function StudioChatPage({
     );
   };
 
+  /** Post the fix run's verdict back to the Autopilot badge so the chat shows
+   *  the green/red chip the moment the automatic fix lands — without waiting
+   *  for the next scheduled scan. */
+  const selfFixBadgeSuffix = async (): Promise<string> => {
+    try {
+      const outcome = await selfFixOutcome();
+      return `\n\n${autopilotChipLine(outcome)}`;
+    } catch {
+      return ""; // the badge is cosmetic — never block the fix report
+    }
+  };
+
+  /** Self-coding maintenance loop: git checkpoint → code agent fix → re-run
+   *  every check (green ones too) → repeat until green or the attempt budget
+   *  runs out. One call = one automatic pass — the card's `selfFix.pass` says
+   *  which (1 = first pass, 2 = the one backoff retry on a later scan). Every
+   *  fix starts from a checkpoint, so one click can roll it back. */
+  const handleSelfFix = async (msgId: string, card: ResultCard) => {
+    const selfFix = card.selfFix;
+    if (!selfFix || card.busy) return;
+    // Per-project opt-out: this repo never self-edits — no fix run even if a
+    // stale card or a pending query asks for one (the backend refuses too).
+    if (!projectSelfEditAllowed) return;
+    const pass = selfFix.pass ?? 1;
+    // The card title names the red checks; every check (green + red) is
+    // re-verified after each attempt.
+    const labels = selfFix.checks
+      .filter((check) => !check.ok)
+      .map((check) => check.label)
+      .join(", ");
+    updateMsg(msgId, {
+      text: "🛠 Self-fix: taking a git checkpoint before touching anything...",
+      card: { ...card, status: "working", busy: true, error: undefined },
+    });
+    let checkpoint: MaintenanceCheckpoint;
+    try {
+      checkpoint = await createMaintenanceCheckpoint(`self-fix — ${labels}`);
+    } catch (error) {
+      const message = describeError(error);
+      updateMsg(msgId, {
+        text: `Self-fix stopped: ${message}`,
+        card: { ...card, status: "error", busy: false, error: message },
+      });
+      return;
+    }
+    const rollback = { sha: checkpoint.sha, label: checkpoint.label };
+    const checks: SelfFixCheck[] = selfFix.checks.map((check) => ({ ...check }));
+    // Fresh project id — the Autopilot auto-start path runs from a scan
+    // closure that may predate a project switch.
+    const projectId = await invoke<{ manifest?: { projectId?: string } }>("get_current_project")
+      .then((probe) => probe?.manifest?.projectId ?? "")
+      .catch(() => currentProject?.manifest.projectId ?? "");
+    let fixRunId: string | null = null;
+    try {
+      for (let attempt = 1; attempt <= SELF_FIX_MAX_ATTEMPTS; attempt++) {
+        updateMsg(msgId, {
+          text: `🛠 Self-fix${pass >= 2 ? " retry" : ""} attempt ${attempt}/${SELF_FIX_MAX_ATTEMPTS}: the code agent is fixing ${labels} (checkpoint ${checkpoint.sha.slice(0, 8)})...`,
+          card: {
+            ...card,
+            status: "working",
+            busy: true,
+            error: undefined,
+            selfFix: { checks, pass },
+            rollback,
+          },
+        });
+        const requestId = crypto.randomUUID();
+        activeCodeRunRef.current = requestId;
+        setActiveCodeRun(requestId);
+        try {
+          const result = await runCodeAgent({
+            schemaVersion: 1,
+            task: selfFixTask(checks, attempt, pass),
+            focusFiles: [],
+            requestId,
+            expectedProjectId: projectId,
+            allowWrites: true,
+          });
+          fixRunId = result.runId;
+          if (result.errorMessage) {
+            updateMsg(msgId, { text: `🛠 Self-fix: code agent reported ${result.errorMessage}` });
+          }
+        } finally {
+          activeCodeRunRef.current = null;
+          setActiveCodeRun(null);
+        }
+        // Re-run EVERY check from the original run through the normal command
+        // policy — green ones too, so a fix that breaks a green check is
+        // caught here instead of at the user's next run.
+        const round: CheckRecord[] = [];
+        for (const check of checks) {
+          const stepId = addWorkStep(msgId, "run", `Re-check: ${check.label}`, "run_command");
+          try {
+            // Unity compile has no shell command — its verdict lives in the
+            // Unity console, which refreshes when the user recompiles in the
+            // Editor. Re-read it instead of executing anything.
+            if (check.checkCommand === UNITY_CHECK_COMMAND) {
+              const report = await verifyUnityCompile();
+              const ok = report.errors.length === 0;
+              let detail = report.detail;
+              const staleHint = unityStaleHint(report, check.failure);
+              if (!ok && staleHint) {
+                detail += staleHint;
+              }
+              if (ok) {
+                completeWorkStep(msgId, stepId, detail);
+              } else {
+                failWorkStep(msgId, stepId, detail);
+              }
+              check.ok = ok;
+              check.failure = ok ? undefined : report.output;
+              round.push({
+                label: check.label,
+                command: check.checkCommand,
+                ok,
+                failure: ok ? null : report.output,
+              });
+              continue;
+            }
+            const outcome = await runProjectCommand(check.checkCommand);
+            const { ok, detail } = checkDetail(outcome);
+            if (ok) {
+              completeWorkStep(msgId, stepId, detail);
+            } else {
+              failWorkStep(msgId, stepId, detail);
+            }
+            check.ok = ok;
+            check.failure = ok ? undefined : failureText(outcome);
+            round.push({
+              label: check.label,
+              command: check.checkCommand,
+              ok,
+              failure: ok ? null : (check.failure ?? null),
+            });
+          } catch (error) {
+            const detail = describeError(error);
+            failWorkStep(msgId, stepId, detail);
+            check.ok = false;
+            check.failure = detail;
+            round.push({ label: check.label, command: check.checkCommand, ok: false, failure: detail });
+          }
+        }
+        // Record this round under the fix run so the self-fix watch sees the
+        // fix run's own verdict (and never auto-fixes it a second time).
+        if (fixRunId) {
+          // Await so the Autopilot chip below sees this round's verdict.
+          await recordCodeAgentChecks(fixRunId, round).catch(() => undefined);
+        }
+        // Every check re-ran — anything still red goes to the next attempt,
+        // whose prompt gets the fresh verdicts (green ones listed as
+        // "must stay green").
+        const stillFailing = checks.filter((check) => !check.ok);
+        if (stillFailing.length === 0) {
+          const badge = await selfFixBadgeSuffix();
+          updateMsg(msgId, {
+            text: `✅ **Self-fix complete** — ${labels} ${checks.length > 1 ? "are" : "is"} green after ${attempt} attempt${attempt > 1 ? "s" : ""}. A git checkpoint (${checkpoint.sha.slice(0, 8)}) was taken first — roll back any time to undo the fix.${badge}`,
+            card: {
+              kind: "maintenance",
+              status: "ready",
+              label: `Self-fix: ${labels}`,
+              // The round's re-check verdicts stay on the card — the green/red
+              // summary (and the rollback button) is the round's receipt.
+              selfFix: { checks, pass },
+              rollback,
+              busy: false,
+            },
+          });
+          return;
+        }
+      }
+      const badge = await selfFixBadgeSuffix();
+      // A failed FIRST pass still has its one backoff retry — it starts on
+      // the next Autopilot scan (never inline: that gap is the backoff).
+      const verdict =
+        pass >= 2
+          ? `❌ **Self-fix gave up** after ${SELF_FIX_MAX_ATTEMPTS} attempts — ${labels} still failing. The Fix card below has the latest failure evidence and what to do next (including one-click rollback).${badge}`
+          : `⚠️ **Self-fix pass failed** after ${SELF_FIX_MAX_ATTEMPTS} attempts — ${labels} still failing. One backoff retry runs on the next Autopilot scan; roll back to the checkpoint any time to undo this pass.${badge}`;
+      updateMsg(msgId, {
+        text: verdict,
+        card: {
+          kind: "maintenance",
+          status: "error",
+          label: `Self-fix: ${labels}`,
+          error: `${checks.filter((check) => !check.ok).map((check) => check.label).join(", ")} still failing`,
+          selfFix: {
+            checks,
+            pass: nextSelfFixPass(pass),
+            // The budget is spent exactly when the final automatic pass just
+            // failed — that card escalates with evidence + next steps.
+            escalated: pass >= SELF_FIX_MAX_AUTO_PASSES,
+          },
+          rollback,
+          busy: false,
+        },
+      });
+    } catch (error) {
+      const message = describeError(error);
+      updateMsg(msgId, {
+        text: `Self-fix stopped: ${message}`,
+        card: {
+          kind: "maintenance",
+          status: "error",
+          label: `Self-fix: ${labels}`,
+          error: message,
+          selfFix: { checks, pass },
+          rollback,
+          busy: false,
+        },
+      });
+    }
+  };
+
+  /** One-click rollback: restore the git checkpoint taken before the self-fix. */
+  const handleRollback = async (msgId: string, card: ResultCard) => {
+    const rollback = card.rollback;
+    if (!rollback || card.busy) return;
+    updateMsg(msgId, {
+      text: `↩ Rolling back to checkpoint ${rollback.sha.slice(0, 8)}...`,
+      card: { ...card, status: "working", busy: true },
+    });
+    try {
+      const result = await rollbackToCheckpoint(rollback.sha);
+      updateMsg(msgId, {
+        text: `↩ **Rolled back** — the project is back at checkpoint ${result.sha.slice(0, 8)} (${result.label}). The self-fix changes were undone.`,
+        card: {
+          ...card,
+          status: "ready",
+          busy: false,
+          error: undefined,
+          label: `${card.label} — rolled back`,
+          rollback: undefined,
+        },
+      });
+    } catch (error) {
+      const message = describeError(error);
+      updateMsg(msgId, {
+        text: `Rollback failed: ${message}`,
+        card: { ...card, status: "error", busy: false, error: message },
+      });
+    }
+  };
+
+  /** Autopilot self-fix watch: when the last code-agent run left red
+   *  auto-checks, start the maintenance fix run automatically — one pass per
+   *  run, plus the one backoff retry a failed pass earns (it starts on a
+   *  later scan, never inline). Returns true when a fix run was started (or
+   *  already was), so the caller can leave the manual one-click card behind
+   *  otherwise. */
+  const maybeAutoFix = async (fromScan: boolean): Promise<boolean> => {
+    if (browserPreview) return false;
+    // The Settings option ("Auto-fix failing checks" — shouldAutoSelfFix) is
+    // the only switch: the Autopilot master gate covers the scheduled scans,
+    // not this immediate loop. Automatic runs write files — only with edits
+    // allowed; the manual card button is the explicit opt-in in read-only.
+    if (!shouldAutoSelfFix(settings, allowCodeEditsRef.current, projectSelfEditAllowed)) return false;
+    if (fromScan && activeCodeRunRef.current) return false;
+    let pending: PendingSelfFix | null = null;
+    try {
+      pending = await selfFixPending();
+    } catch {
+      return false;
+    }
+    if (!pending) return false;
+    if (pending.runId === autoSelfFixRunId) return true;
+    autoSelfFixRunId = pending.runId;
+    const checks: SelfFixCheck[] = pending.checks.map((check) => ({
+      label: check.label,
+      checkCommand: check.command,
+      ok: check.ok,
+      failure: check.ok ? undefined : (check.failure ?? undefined),
+    }));
+    // The card title names the red checks; the fix run re-verifies them all.
+    const labels = checks
+      .filter((check) => !check.ok)
+      .map((check) => check.label)
+      .join(", ");
+    const card: ResultCard = {
+      kind: "maintenance",
+      status: "working",
+      label: `Self-fix: ${labels}`,
+      selfFix: { checks, pass: pending.pass },
+    };
+    const msgId = pushAgent(
+      pending.pass >= 2
+        ? `🤖 **Autopilot** — ${labels} still red after the first fix pass. Starting the one backoff retry: git checkpoint first, one-click rollback after.`
+        : `🤖 **Autopilot** — ${labels} went red after the last code run. Starting an automatic fix run: git checkpoint first, one-click rollback after.`,
+      card,
+    );
+    await handleSelfFix(msgId, card);
+    return true;
+  };
+
   const renderCard = (msg: ChatMsg) => {
     const card = msg.card;
     if (!card) return null;
@@ -1830,6 +3356,8 @@ export function StudioChatPage({
           <span className="studio-chat-card__label">{card.label}</span>
           {card.assetId && <code>{card.assetId.slice(0, 13)}…</code>}
         </div>
+        {card.kind === "game_preview" && card.look && <GamePreviewPanel look={card.look} />}
+        {card.kind === "unity_launcher" && <UnityLauncherCard projectRoot={card.unityRoot ?? ""} />}
         {card.kind === "code" && card.content && (
           <pre className="studio-chat-card__code">
             {card.content.length > 4000
@@ -1838,6 +3366,14 @@ export function StudioChatPage({
           </pre>
         )}
         {card.error && <div className="studio-chat-card__error">{card.error}</div>}
+        {card.selfFix && <RecheckSummaryCard checks={card.selfFix.checks} />}
+        {card.selfFix?.escalated && (
+          <FixEscalationCard
+            checks={card.selfFix.checks}
+            rollback={card.rollback}
+            canFix={projectSelfEditAllowed}
+          />
+        )}
         {card.status === "deployed" && card.unityRoot && (
           <div className="studio-chat-card__ok">Unity ✓ {card.unityRoot}</div>
         )}
@@ -1880,6 +3416,20 @@ export function StudioChatPage({
               🔁 Retry now
             </button>
           )}
+          {card.kind === "maintenance" &&
+            card.selfFix &&
+            projectSelfEditAllowed &&
+            card.selfFix.checks.some((check) => !check.ok) &&
+            (card.status === "ready" || card.status === "error") && (
+              <button className="btn btn--primary" disabled={card.busy} onClick={() => void handleSelfFix(msg.id, card)}>
+                🛠 Fix with code agent
+              </button>
+            )}
+          {card.rollback && !card.busy && (
+            <button className="btn" onClick={() => void handleRollback(msg.id, card)}>
+              ↩ Roll back to checkpoint
+            </button>
+          )}
         </div>
       </div>
     );
@@ -1887,49 +3437,35 @@ export function StudioChatPage({
 
   return (
     <div className="studio-chat">
-      <div className="studio-chat__header">
-        <div>
-          <span className="studio-chat__eyebrow">NEXORA / CREATIVE WORKSPACE</span>
-          <h1>What shall we build?</h1>
-          <p>
-            One conversation for code, design, and game assets. Your tools, your workspace.
-            {currentProject ? ` Working in ${currentProject.manifest.name}.` : " Open a project for coding tasks."}
-          </p>
-        </div>
-        <div className="studio-chat__header-actions">
-          <button
-            className="btn btn--sm"
-            title="Clear saved history"
-            aria-label="Clear saved history"
-            disabled={busy || !historyReady || browserPreview}
-            onClick={() => {
-              if (!window.confirm("Clear saved chat history?")) return;
-              Promise.all([clearChatHistory("agent"), clearChatHistory("chat")])
-                .then(() => {
-                  setMessages([{ id: newId(), role: "agent", text: AGENT_WELCOME, time: Date.now() }]);
-                })
-                .catch((error) => setUiError(`History could not be cleared: ${describeError(error)}`));
-            }}
-          >
-            Clear history
-          </button>
-          {!currentProject && onOpenProjectModal && (
-            <button className="btn btn--primary" onClick={() => onOpenProjectModal("open")}>
-              Open Project
-            </button>
-          )}
-        </div>
-      </div>
-
       {browserPreview && <div className="studio-chat__notice" role="status">Design preview · Desktop tools and saved history are unavailable in this browser.</div>}
       {uiError && <div className="studio-chat__notice studio-chat__notice--error" role="alert">{uiError}</div>}
+      <div className="studio-chat__log-wrap">
       <div className="studio-chat__messages" ref={scrollRef} role="log" aria-label="Conversation" aria-live="polite" aria-busy={busy}
+        tabIndex={0}
+        onKeyDown={(e) => {
+          // Clicking the working area focuses this scroller (tabIndex=0);
+          // without that the arrow keys land on the page shell and scroll the
+          // wrong container. Only scroll keys are claimed here, so typing in
+          // a card's text field and browser shortcuts behave normally.
+          if (e.ctrlKey || e.metaKey || e.altKey || isTypingTarget(e.target)) return;
+          const el = scrollRef.current;
+          if (!el) return;
+          const nextTop = chatLogScrollTop(e.key, {
+            scrollTop: el.scrollTop,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+          });
+          if (nextTop === null) return;
+          e.preventDefault();
+          el.scrollTo({ top: nextTop, behavior: "smooth" });
+        }}
         onScroll={() => {
           const el = scrollRef.current;
           if (!el) return;
           const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 100;
           followLatestRef.current = nearBottom;
           setFollowLatest(nearBottom);
+          syncScrollThumb();
         }}>
         {messages.map((msg) => (
           <div key={msg.id} className={`studio-chat__row ${msg.role === "user" ? "studio-chat__row--user" : "studio-chat__row--agent"}`}>
@@ -1978,19 +3514,88 @@ export function StudioChatPage({
           </div>
         )}
       </div>
+        <div className="studio-chat__scroll-track" ref={scrollbarRef} aria-hidden="true">
+          <div className="studio-chat__scroll-thumb" />
+        </div>
+      </div>
 
       {!followLatest && <button className="studio-chat__jump btn btn--sm" onClick={() => {
         followLatestRef.current = true;
         setFollowLatest(true);
-        scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "instant" });
+        scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
       }}>↓ Latest message</button>}
+      {codeDockOpen && (
+        <section className="studio-chat__code-dock" aria-label="Code workspace">
+          <div className="studio-chat__code-dock-head">
+            <span>Code workspace — project files, editor, build &amp; run</span>
+            <button className="btn btn--sm" onClick={() => setCodeDockOpen(false)}>Hide</button>
+          </div>
+          <div className="studio-chat__code-dock-body">
+            <CodeStudioPage key={codeDockKey} settings={settings} />
+          </div>
+        </section>
+      )}
       <div className="studio-chat__composer">
         <div className="studio-chat__permissions">
           <label><input type="checkbox" checked={allowCodeEdits} disabled={busy || !currentProject || browserPreview}
             onChange={(event) => setAllowCodeEdits(event.target.checked)} /> Allow agent to edit project files</label>
-          <span>{allowCodeEdits ? "Edits enabled · review saved changes" : "Read-only by default"} · No command execution</span>
+          <label title="Optional URP upgrade pass for generated games: bloom, color grading and Shader Graph materials"><input type="checkbox" checked={highEndGraphics} disabled={busy || browserPreview}
+            onChange={(event) => setHighEndGraphics(event.target.checked)} /> High-end graphics (URP)</label>
+          <span>{allowCodeEdits ? "Edits enabled · review saved changes" : "Read-only · no file edits"} · {commandExecutionHint(settings?.commandExecution)}</span>
+          <button className="btn btn--sm studio-chat__dock-toggle" aria-pressed={codeDockOpen}
+            onClick={() => setCodeDockOpen((open) => !open)}>
+            {codeDockOpen ? "Hide code workspace" : "Code workspace"}
+          </button>
         </div>
-        {(mode !== "agent" || false) && null}
+        <div className="studio-chat__inputrow">
+          <textarea
+            className="studio-chat__input"
+            // Compact by default so more conversation stays visible.
+            ref={inputRef}
+            rows={2}
+            aria-label="Message Nexora"
+            aria-describedby="composer-hint"
+            disabled={!historyReady}
+            maxLength={32768}
+            value={input}
+            placeholder="Type one prompt for anything: image, video, 3D, an app or website (APK, web, desktop) — or 'full game: neon racing, AAA quality'..."
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void handleSend();
+                return;
+              }
+              // ArrowUp/ArrowDown recall sent messages (terminal-style), but
+              // only from the first/last logical line so multi-line editing
+              // keeps normal caret movement.
+              const start = e.currentTarget.selectionStart ?? input.length;
+              const end = e.currentTarget.selectionEnd ?? start;
+              if (e.key === "ArrowUp" && caretOnFirstLine(input, start)) {
+                e.preventDefault();
+                stepHistory(-1);
+              } else if (e.key === "ArrowDown" && historyPos !== null && caretOnLastLine(input, end)) {
+                e.preventDefault();
+                stepHistory(1);
+              }
+            }}
+          />
+          <button
+            className="btn btn--primary studio-chat__send studio-chat__send--freebuff"
+            onClick={() => void handleSend()}
+            disabled={busy || !input.trim()}
+            aria-label="Send"
+            title="Send"
+          >
+            {busy ? "…" : "↑"}
+          </button>
+        </div>
+        <div className="studio-chat__composer-footer">
+          <span id="composer-hint">Enter to send · Shift+Enter for a new line · AI output needs review</span>
+          {activeCodeRun && <button className="btn btn--sm" onClick={() => {
+            void cancelCodeAgent(activeCodeRun).catch((error) => setUiError(`Could not stop the run: ${describeError(error)}`));
+          }}>■ Stop code agent</button>}
+        </div>
         {configuredModels.length > 0 ? (
           <div className="studio-chat__modelbar">
             <span className="studio-chat__modelbar-label">Model:</span>
@@ -2000,17 +3605,33 @@ export function StudioChatPage({
               disabled={busy}
               value={`${llmConfig?.activeProvider ?? ""}|${llmConfig?.providers[llmConfig?.activeProvider ?? ""]?.model ?? ""}`}
               onChange={(e) => void handleModelSelect(e.target.value)}
+              onFocus={() => void refreshInstalledLocalModels()}
             >
               {modelGroups.map((group) => (
                 <optgroup
                   key={group.pid}
                   label={`${providerIcon(group.pid)} ${providerDisplayName(group.pid)}${group.configured || group.pid === "local" ? "" : " — add API key"}`}
                 >
-                  {group.models.map((model) => (
-                    <option key={`${group.pid}|${model}`} value={`${group.pid}|${model}`} disabled={!group.configured}>
-                      {group.configured ? model : `🔒 ${model}`}
-                    </option>
-                  ))}
+                  {group.models.map((model) => {
+                    // Local: flag a model the PC doesn't actually have — the
+                    // backend substitutes an installed one at call time, but
+                    // the dropdown should tell the truth. The bundled managed
+                    // model (nexora-*) is not an Ollama tag, so never flag it.
+                    const missingLocal =
+                      group.pid === "local" &&
+                      installedLocalModels.length > 0 &&
+                      !installedLocalModels.includes(model) &&
+                      !model.startsWith("nexora-");
+                    return (
+                      <option key={`${group.pid}|${model}`} value={`${group.pid}|${model}`} disabled={!group.configured}>
+                        {group.configured
+                          ? missingLocal
+                            ? `⚠️ ${model} — not installed`
+                            : model
+                          : `🔒 ${model}`}
+                      </option>
+                    );
+                  })}
                 </optgroup>
               ))}
             </select>
@@ -2044,55 +3665,34 @@ export function StudioChatPage({
             </button>
           </div>
         )}
-        <div className="studio-chat__inputrow">
-          <textarea
-            className="studio-chat__input"
-            ref={inputRef}
-            rows={3}
-            aria-label="Message Nexora"
-            aria-describedby="composer-hint"
-            disabled={!historyReady}
-            maxLength={32768}
-            value={input}
-            placeholder="Chat with me, ask for code, or type: 'Make a neon sports car, AAA quality'..."
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void handleSend();
-              }
-            }}
-          />
-          <button
-            className="btn btn--primary studio-chat__send studio-chat__send--freebuff"
-            onClick={() => void handleSend()}
-            disabled={busy || !input.trim()}
-            aria-label="Send"
-            title="Send"
-          >
-            {busy ? "…" : "↑"}
-          </button>
-        </div>
-        <div className="studio-chat__composer-footer">
-          <span id="composer-hint">Enter to send · Shift+Enter for a new line · AI output needs review</span>
-          {activeCodeRun && <button className="btn btn--sm" onClick={() => {
-            void cancelCodeAgent(activeCodeRun).catch((error) => setUiError(`Could not stop the run: ${describeError(error)}`));
-          }}>■ Stop code agent</button>}
-        </div>
-        <div className="studio-chat__engines studio-chat__engines--below">
-            {ENGINE_BUTTONS.map((btn) => (
-              <button
-                key={btn.id}
-                className="studio-chat__engine-btn"
-                title={input.trim() ? `Runs the ${btn.label} on: ${input.trim().slice(0, 60)}` : `Type your subject above, then click — runs the ${btn.label} on it`}
-                disabled={busy}
-                onClick={() => handleEngineButton(btn.id)}
-              >
-                {btn.icon} {btn.label}
-              </button>
-            ))}
-        </div>
       </div>
+      {commandApproval && (
+        <div className="command-approval" role="dialog" aria-modal="true" aria-label="Approve command">
+          <div className="command-approval__card">
+            <h3>Run this command?</h3>
+            <p className="command-approval__context">
+              The agent wants to run a command in <code>{commandApproval.cwd}</code>:
+            </p>
+            <pre className="command-approval__command">{commandApproval.command}</pre>
+            <p className="command-approval__note">
+              Nothing runs without your approval. “Always allow” trusts every future{" "}
+              <strong>{commandApproval.trustKey || "command"}</strong> command — you can change or
+              clear this later in Settings → Command execution.
+            </p>
+            <div className="command-approval__actions">
+              <button type="button" className="command-approval__deny" onClick={() => respondToCommandApproval("deny")}>
+                Deny
+              </button>
+              <button type="button" className="command-approval__once" onClick={() => respondToCommandApproval("once")}>
+                Allow this time
+              </button>
+              <button type="button" className="command-approval__always" onClick={() => respondToCommandApproval("always")}>
+                {alwaysAllowLabel(commandApproval.trustKey)}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

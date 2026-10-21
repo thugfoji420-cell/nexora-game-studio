@@ -174,13 +174,28 @@ export const formatGib = (mib: number | null | undefined): string =>
 export const formatMemory = (mib: number | null | undefined): string =>
   mib !== null && mib !== undefined && Number.isFinite(mib) && mib >= 1024 ? formatGib(mib) : formatMib(mib);
 
-export const canRunProviderDiagnostic = (provider: ProviderView): boolean =>
-  provider.manifest.enabled
-  && provider.manifest.classification === "local"
-  && provider.manifest.executionMode === "internalMock"
-  && (provider.health.state === "healthy" || provider.health.state === "degraded")
-  && (provider.fit.status === "compatible" || provider.fit.status === "compatible_with_warning")
-  && provider.manifest.capabilities.length > 0;
+/** Registry chat providers carrying the per-model health/diagnostic treatment. */
+export const chatProviderIds = [
+  "cloud.gemini.chat",
+  "cloud.openai.chat",
+  "cloud.anthropic.chat",
+] as const;
+
+export const canRunProviderDiagnostic = (provider: ProviderView): boolean => {
+  const gates = provider.manifest.enabled
+    && (provider.health.state === "healthy" || provider.health.state === "degraded")
+    && (provider.fit.status === "compatible" || provider.fit.status === "compatible_with_warning")
+    && provider.manifest.capabilities.length > 0;
+  // Diagnostics run on the bounded local mocks and on the cloud chat
+  // providers (Gemini, OpenAI, Anthropic), whose diagnostics perform the
+  // real per-model probe.
+  const localMock = provider.manifest.classification === "local"
+    && provider.manifest.executionMode === "internalMock";
+  const chatProvider = (chatProviderIds as readonly string[]).includes(provider.manifest.providerId)
+    && provider.manifest.classification === "remote"
+    && provider.manifest.executionMode === "remoteApi";
+  return gates && (localMock || chatProvider);
+};
 
 export const diagnosticCapability = (provider: ProviderView): Capability | undefined =>
   provider.manifest.capabilities.includes("text_to_image")

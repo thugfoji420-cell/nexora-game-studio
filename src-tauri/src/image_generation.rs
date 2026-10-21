@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     project::ProjectState,
-    providers::{unknown_license, LicenseMetadata},
+    providers::{Classification, LicenseMetadata, ProviderManifest, valid_version},
 };
 
 pub const PROVIDER_ID: &str = "local.a1111";
@@ -78,25 +78,29 @@ struct GeminiContent {
 
 #[derive(Deserialize)]
 struct GeminiPart {
-    #[serde(default)]
-    text: Option<String>,
     #[serde(rename = "inlineData", alias = "inline_data")]
     inline_data: Option<GeminiInlineData>,
 }
 
 #[derive(Deserialize)]
 struct GeminiInlineData {
-    #[serde(rename = "mimeType", alias = "mime_type", default)]
-    mime_type: Option<String>,
     #[serde(default)]
     data: String,
 }
-pub const PROVIDER_VERSION: &str = "1.0.0";
 pub const IMAGE_JOB_TYPE: &str = "image.generate";
 const CONFIG_SCHEMA_VERSION: u32 = 1;
 const REQUEST_SCHEMA_VERSION: u32 = 1;
 const MAX_RESPONSE_BYTES: u64 = 40 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Commercial-safe fallback checkpoint: SDXL base 1.0 ships under the
+/// CreativeML OpenRAIL++-M license, which allows commercial use. Kept next
+/// to the primary checkpoint in the A1111 models folder; both the in-request
+/// fallback and the Image Generator quick switch name it as the A1111
+/// checkpoint filename (`sd_model_checkpoint` resolves title or filename).
+pub const SDXL_BASE_CHECKPOINT: &str = "sd_xl_base_1.0.safetensors";
+/// License reference surfaced with [`SDXL_BASE_CHECKPOINT`] listings.
+pub const SDXL_BASE_LICENSE: &str = "CreativeML OpenRAIL++-M (commercial use allowed)";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -113,6 +117,12 @@ pub struct ImageProviderConfig {
     /// Image model id for the cloud provider (e.g. "gemini-nano-banana-2.1").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_model: Option<String>,
+    /// Local A1111 checkpoint to select for generation (an SDXL checkpoint
+    /// name such as "Juggernaut-XI-byRunDiffusion-Lightning"). Sent as
+    /// `override_settings.sd_model_checkpoint`; when absent A1111 keeps its
+    /// currently loaded checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_checkpoint: Option<String>,
 }
 
 impl Default for ImageProviderConfig {
@@ -125,6 +135,7 @@ impl Default for ImageProviderConfig {
             timeout_seconds: 60,
             gemini_api_key: None,
             gemini_model: None,
+            local_checkpoint: None,
         }
     }
 }
@@ -242,21 +253,26 @@ pub struct ImageJobPayload {
     pub request: ImageGenerationRequest,
     /// Cloud-only: AI Studio key captured at job creation so the worker
     /// thread can call generateContent without reading the LLM config.
-    /// None for local.a1111 jobs; never serialized to the UI.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// None for local.a1111 jobs. NEVER serialized: payload JSON is
+    /// persisted to the project database (and rewritten on crop-retry
+    /// reseeding), so serializing this would leak the credential to disk.
+    /// `execute_cloud_at` falls back to the provider config's key whenever
+    /// this is absent (e.g. a payload recovered from the database).
+    #[serde(default, skip_serializing)]
     pub gemini_api_key: Option<String>,
 }
 
 impl ImageJobPayload {
-    /// The same request as an offline `local.a1111` command: the failover
-    /// chain runs this when the cloud provider is rate limited. The API key
-    /// never travels to the local provider, and promotion records whichever
+    /// The same request as a command for `manifest`'s provider, run by the
+    /// failover chain when an earlier leg is rate limited. The manifest
+    /// drives the provenance metadata (id, version, license) and the API
+    /// key never travels to another provider; promotion records whichever
     /// provider actually generated the output.
-    pub fn as_local_fallback(&self) -> ImageJobPayload {
+    pub fn as_fallback_for(&self, manifest: &ProviderManifest) -> ImageJobPayload {
         ImageJobPayload {
-            provider_id: PROVIDER_ID.into(),
-            provider_version: PROVIDER_VERSION.into(),
-            provider_license: unknown_license(),
+            provider_id: manifest.provider_id.clone(),
+            provider_version: manifest.version.clone(),
+            provider_license: manifest.license.clone(),
             request: self.request.clone(),
             gemini_api_key: None,
         }
@@ -292,14 +308,25 @@ pub enum ImageError {
     Timeout,
     #[error("image provider returned retryable status {0}")]
     Server(u16),
-    /// Every command in the failover chain failed. `trail` lists each provider
-    /// with its reason in order, e.g. "cloud.gemini (429 rate limited) →
-    /// local.a1111 (image provider unavailable: ...)".
-    #[error("image provider failover exhausted: {trail}")]
-    FailoverExhausted { trail: String },
-    #[error("generated concept was cropped (subject touches the image edge); retrying with a fresh seed")]
+    /// Every command in the failover chain failed. `failures` records each
+    /// provider with its reason in order — structured, so per-provider
+    /// failure metrics never parse prose. The display message derives from
+    /// the records via `render_trail` + `recovery_hint`, e.g. "cloud.gemini
+    /// (429 rate limited) → local.a1111 (image provider unavailable: ...)
+    /// Recovery: ...".
+    #[error(
+        "image provider failover exhausted: {}{}",
+        render_trail(.failures),
+        recovery_hint(.failures)
+    )]
+    FailoverExhausted { failures: Vec<ProviderFailure> },
+    #[error(
+        "generated concept was cropped (subject touches the image edge); retrying with a fresh seed"
+    )]
     CroppedComposition,
-    #[error("generated concept still failed the 3D-safety gate after all retries (subject too large in frame or cropped)")]
+    #[error(
+        "generated concept still failed the 3D-safety gate after all retries (subject too large in frame or cropped)"
+    )]
     CompositionRejected,
     #[error("local image provider rejected request with status {0}")]
     Rejected(u16),
@@ -355,8 +382,24 @@ fn endpoint(config: &ImageProviderConfig, path: &str) -> Result<Url, ImageError>
     Ok(url)
 }
 
+/// Provider probe — safe from ANY caller context. The body runs on its own
+/// OS thread because `reqwest::blocking` clients own an internal runtime that
+/// panics when created or dropped inside an async runtime ("Cannot drop a
+/// runtime in a context where blocking is not allowed"). This used to kill
+/// the async create command mid-flight and hang the job card at "creating".
 pub fn health(config: &ImageProviderConfig) -> Result<(), ImageError> {
-    if config.gemini_api_key.as_deref().is_some_and(|key| !key.trim().is_empty()) {
+    let config = config.clone();
+    std::thread::spawn(move || health_blocking(&config))
+        .join()
+        .unwrap_or_else(|_| Err(ImageError::Unavailable("health probe panicked".into())))
+}
+
+fn health_blocking(config: &ImageProviderConfig) -> Result<(), ImageError> {
+    if config
+        .gemini_api_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty())
+    {
         // Cloud Gemini: the key itself is the only requirement. A cheap
         // models.list call proves the key actually works.
         if !config.enabled {
@@ -371,7 +414,10 @@ pub fn health(config: &ImageProviderConfig) -> Result<(), ImageError> {
             .build()
             .map_err(|error| ImageError::Http(error.to_string()))?
             .get(&url)
-            .header("x-goog-api-key", config.gemini_api_key.clone().unwrap_or_default())
+            .header(
+                "x-goog-api-key",
+                config.gemini_api_key.clone().unwrap_or_default(),
+            )
             .send()
             .map_err(classify_transport)?;
         return classify_status(response.status());
@@ -427,7 +473,12 @@ pub fn execute_http(
             }
         }
     }
-    let body = serde_json::json!({
+    let checkpoint = config
+        .local_checkpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let mut body = serde_json::json!({
         "prompt": request.prompt,
         "negative_prompt": request.negative_prompt.as_deref().unwrap_or(""),
         "width": request.width,
@@ -435,11 +486,18 @@ pub fn execute_http(
         "seed": request.seed.unwrap(),
         "steps": request.steps,
         "cfg_scale": request.guidance,
+        "sampler_name": sampler_for_model(checkpoint),
         "batch_size": request.output_count,
         "n_iter": 1,
         "send_images": true,
         "save_images": false
     });
+    if let Some(checkpoint) = checkpoint {
+        // Select the configured checkpoint for this request and keep it loaded
+        // afterwards (swapping models per request would be pure overhead).
+        body["override_settings"] = serde_json::json!({ "sd_model_checkpoint": checkpoint });
+        body["override_settings_restore_afterwards"] = serde_json::json!(false);
+    }
     let mut response = client(config)?
         .post(endpoint(config, "/sdapi/v1/txt2img")?)
         .json(&body)
@@ -458,12 +516,270 @@ pub fn execute_http(
     Ok(bytes)
 }
 
+/// SD1.x-family checkpoint name markers. Those models are trained at
+/// 512×512 and generate structurally broken outputs above it — the model
+/// stitches several partial subjects together (a wheel inside a body panel,
+/// the subject cut mid-frame). Positive identification only: an
+/// unrecognized checkpoint name keeps the requested size.
+const SD1_FAMILY_MARKERS: [&str; 10] = [
+    "v1-5",
+    "v1_5",
+    "v1.5",
+    "sd15",
+    "sd-1.5",
+    "sd-v1",
+    "v1-4",
+    "v1_4",
+    "v1.4",
+    "1-5-pruned",
+];
+
+/// True when `model` names an SD1.x checkpoint (see [`SD1_FAMILY_MARKERS`]).
+fn is_sd1_family(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    SD1_FAMILY_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Fits `width × height` into the model's native ceiling, rounded onto the
+/// 64px grid A1111 requires. Unchanged when the model is not SD1-family or
+/// the size already fits.
+fn adapt_size_to_model(model: &str, width: u32, height: u32) -> (u32, u32) {
+    const SD1_MAX_SIDE: u32 = 512;
+    if !is_sd1_family(model) {
+        return (width, height);
+    }
+    let longest = width.max(height);
+    if longest <= SD1_MAX_SIDE {
+        return (width, height);
+    }
+    let scale = SD1_MAX_SIDE as f32 / longest as f32;
+    let shrink = |side: u32| (((side as f32 * scale / 64.0).round() as u32) * 64).clamp(256, 1024);
+    (shrink(width), shrink(height))
+}
+
+/// SD1.x outputs melt above their native resolution — rewrite the request
+/// size in place so the A1111 body, the response dimension check and the
+/// recorded provenance settings all agree on the size actually generated.
+fn adapt_request_to_model(request: &mut ImageGenerationRequest, model: &str) {
+    (request.width, request.height) = adapt_size_to_model(model, request.width, request.height);
+}
+
+/// Few-step distilled checkpoint families (Lightning/Turbo/Hyper/LCM). Their
+/// published recipes assume a single-digit step budget and near-1 guidance —
+/// standard SD1/SDXL schedules burn the image to a crisp.
+const FEW_STEP_MARKERS: [&str; 4] = ["lightning", "turbo", "hyper", "lcm"];
+
+/// True when `model` names a few-step distilled checkpoint.
+fn is_few_step_family(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    FEW_STEP_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// True when `name` names the commercial-safe SDXL base 1.0 checkpoint
+/// (filename with or without extension, any case, optional A1111 hash
+/// suffix). Exact match only — "sd_xl_base_1.0_refiner" is a different model.
+fn is_sdxl_base_checkpoint(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stem = lower.split(" [").next().unwrap_or(&lower).trim();
+    let stem = stem.strip_suffix(".safetensors").unwrap_or(stem);
+    stem == "sd_xl_base_1.0"
+}
+
+/// Clamp the request to a few-step checkpoint's recipe (Juggernaut XI
+/// Lightning publishes 5–7 steps at CFG 1.5–2.0). Longer schedules or higher
+/// guidance overcook the output; 8/2.0 keeps the ceiling of the family.
+fn adapt_request_to_few_step(request: &mut ImageGenerationRequest) {
+    request.steps = request.steps.min(8);
+    request.guidance = request.guidance.min(2.0);
+}
+
+/// Sampler pairings: few-step checkpoints are distilled for DPM++ SDE;
+/// everything else keeps A1111's default ("Euler a") explicitly so the body
+/// is deterministic regardless of what the A1111 UI was left on.
+fn sampler_for_model(model: Option<&str>) -> &'static str {
+    if model.is_some_and(is_few_step_family) {
+        "DPM++ SDE Karras"
+    } else {
+        "Euler a"
+    }
+}
+
+/// Reads the loaded checkpoint name from an A1111 `/sdapi/v1/options`
+/// response; unknown shapes answer `None` (no adaptation).
+fn checkpoint_from_options(options: &serde_json::Value) -> Option<String> {
+    options
+        .get("sd_model_checkpoint")
+        .or_else(|| options.get("sd_checkpoint_name"))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 256)
+        .map(str::to_string)
+}
+
+/// Probes which checkpoint A1111 has loaded. Any failure answers `None`:
+/// size adaptation is an optimization, never a precondition for generating.
+fn probe_checkpoint(config: &ImageProviderConfig) -> Option<String> {
+    let response = client(config)
+        .ok()?
+        .get(endpoint(config, "/sdapi/v1/options").ok()?)
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = response.json().ok()?;
+    checkpoint_from_options(&body)
+}
+
+/// A checkpoint A1111 can load, from its live `/sdapi/v1/sd-models` list.
+/// `name` is the A1111 checkpoint filename — the exact value a quick switch
+/// should pin as `localCheckpoint` (title or filename both resolve).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointInfo {
+    pub name: String,
+    pub few_step: bool,
+    pub sd1_family: bool,
+    pub commercial_safe: bool,
+    pub license: String,
+}
+
+/// Family and license classification for one checkpoint name. Only SDXL
+/// base 1.0 is claimed commercial-safe (CreativeML OpenRAIL++-M); anything
+/// else is honestly "unknown" rather than assumed safe.
+fn checkpoint_info_for(name: &str) -> CheckpointInfo {
+    let commercial_safe = is_sdxl_base_checkpoint(name);
+    CheckpointInfo {
+        name: name.to_string(),
+        few_step: is_few_step_family(name),
+        sd1_family: is_sd1_family(name),
+        commercial_safe,
+        license: if commercial_safe {
+            SDXL_BASE_LICENSE.to_string()
+        } else {
+            "Unknown — verify before commercial use".to_string()
+        },
+    }
+}
+
+/// The checkpoints A1111 can currently load, in its listing order. Read-only
+/// metadata for the Image Generator quick switch.
+pub fn list_checkpoints(config: &ImageProviderConfig) -> Result<Vec<CheckpointInfo>, ImageError> {
+    let response = client(config)?
+        .get(endpoint(config, "/sdapi/v1/sd-models")?)
+        .send()
+        .map_err(classify_transport)?;
+    classify_status(response.status())?;
+    let models: Vec<serde_json::Value> = response
+        .json()
+        .map_err(|error| ImageError::Malformed(format!("invalid model list: {error}")))?;
+    Ok(models
+        .iter()
+        .filter_map(checkpoint_name)
+        .map(|name| checkpoint_info_for(&name))
+        .collect())
+}
+
+/// A1111 model-list entry → the override-safe checkpoint name: the file
+/// basename (what `get_closet_checkpoint_match` resolves), falling back to
+/// the title with its display-hash suffix stripped.
+fn checkpoint_name(entry: &serde_json::Value) -> Option<String> {
+    let name = entry
+        .get("filename")
+        .and_then(|value| value.as_str())
+        .map(|path| path.rsplit(['/', '\\']).next().unwrap_or(path).to_string())
+        .or_else(|| {
+            entry
+                .get("title")
+                .and_then(|value| value.as_str())
+                .map(|title| title.split(" [").next().unwrap_or(title).trim().to_string())
+        })?
+        .trim()
+        .to_string();
+    (!name.is_empty() && name.len() <= 256).then_some(name)
+}
+
+/// Providers with an execution adapter in this module. Chain membership
+/// needs BOTH a manifest and an adapter: a manifest-declared provider
+/// without one cannot be executed here, and running it through the wrong
+/// wire protocol under its own label would falsify provenance. Adding
+/// provider N means registering its manifest AND adding the adapter arm in
+/// `execute_http`.
+fn has_adapter(provider_id: &str) -> bool {
+    matches!(provider_id, PROVIDER_ID | CLOUD_PROVIDER_ID)
+}
+
+/// Fallback leg label in the failover trail; offline providers say so.
+fn fallback_label(manifest: &ProviderManifest) -> String {
+    let suffix = match manifest.classification {
+        Classification::Local => "offline fallback",
+        Classification::Remote => "fallback",
+    };
+    format!("{} ({suffix})", manifest.provider_id)
+}
+
+/// True when a failed local leg should retry on the commercial-safe
+/// checkpoint. Model-attributable failures only (A1111 server errors,
+/// crashes, garbage responses): 429 is a provider quota signal the failover
+/// chain owns, and request-shaped errors would fail on every checkpoint. A
+/// fallback never re-runs itself — the primary must differ from SDXL base.
+fn checkpoint_fallback_applies(
+    error: &ImageError,
+    config: &ImageProviderConfig,
+    provider_id: &str,
+) -> bool {
+    let model_attributable = match error {
+        ImageError::Server(status) => *status != 429,
+        ImageError::Http(_) | ImageError::Malformed(_) => true,
+        _ => false,
+    };
+    provider_id == PROVIDER_ID
+        && model_attributable
+        && config
+            .local_checkpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .is_some_and(|name| !is_sdxl_base_checkpoint(name))
+}
+
+/// The fallback leg's command: the same request re-adapted to the fallback
+/// checkpoint (SDXL base is neither SD1.x nor few-step, so the user's
+/// size/steps/guidance survive) with the checkpoint pinned to SDXL base.
+fn checkpoint_fallback_payload(payload: &ImageJobPayload) -> ImageJobPayload {
+    let mut fallback = payload.clone();
+    adapt_request_to_model(&mut fallback.request, SDXL_BASE_CHECKPOINT);
+    if is_few_step_family(SDXL_BASE_CHECKPOINT) {
+        adapt_request_to_few_step(&mut fallback.request);
+    }
+    fallback
+}
+
+/// The structured trail records live in `providers` — one shape shared by
+/// the image and video failover chains (and their `provider_failed` job
+/// events). Re-exported here so image-side call sites read naturally.
+pub use crate::providers::{ProviderFailure, ProviderFailureKind, recovery_hint, render_trail};
+
 /// One provider attempt in a failover chain: `label` names the provider in
 /// the failover trail, `payload` is the command the provider executes.
 #[derive(Clone, Debug)]
 pub struct FailoverCommand {
-    pub label: &'static str,
+    pub label: String,
     pub payload: ImageJobPayload,
+}
+
+impl FailoverCommand {
+    /// Structured record of this leg failing, for the chain trail.
+    fn failure(&self, kind: ProviderFailureKind, detail: &str) -> ProviderFailure {
+        ProviderFailure {
+            provider_id: self.payload.provider_id.clone(),
+            label: self.label.clone(),
+            kind,
+            detail: detail.to_string(),
+        }
+    }
 }
 
 /// Success of a failover chain: the raw provider bytes plus the command that
@@ -473,15 +789,25 @@ pub struct FailoverCommand {
 pub struct FailoverOutcome {
     pub payload: ImageJobPayload,
     pub bytes: Vec<u8>,
-    /// Abandoned commands with their reasons, in order (None = no failover).
-    pub failed_over_from: Option<String>,
+    /// Structured records of the legs abandoned before the successful one,
+    /// in order (empty = no failover). The display trail derives from these.
+    pub failures: Vec<ProviderFailure>,
+}
+
+impl FailoverOutcome {
+    /// Display trail of the abandoned providers (`None` = no failover).
+    /// Derived from `failures` — never a separately stored string.
+    pub fn failed_over_from(&self) -> Option<String> {
+        (!self.failures.is_empty()).then(|| render_trail(&self.failures))
+    }
 }
 
 /// Executes image-generation commands in order and fails over to the next
 /// command when the current one is rate limited (HTTP 429). This is the auto
-/// provider fallback: a cloud.gemini quota hit runs the offline local.a1111
+/// provider fallback: a quota hit on one provider runs the next chain
 /// command inside the SAME attempt instead of spending the attempt waiting
-/// out the cloud quota window.
+/// out the quota window. The chain is N-provider and manifest-driven — see
+/// `for_payload` and `ProviderRegistry::failover_candidates`.
 ///
 /// Any non-429 error is terminal for the chain — permanent rejections are
 /// request-shaped (they reject on every provider) and other transient errors
@@ -490,12 +816,14 @@ pub struct FailoverOutcome {
 /// exact error classification.
 pub struct FailoverCommandExecutor {
     commands: Vec<FailoverCommand>,
+    engine_healer: Option<std::sync::Arc<crate::providers::EngineHealer>>,
 }
 
 impl FailoverCommandExecutor {
     pub fn new(command: FailoverCommand) -> Self {
         Self {
             commands: vec![command],
+            engine_healer: None,
         }
     }
 
@@ -504,64 +832,161 @@ impl FailoverCommandExecutor {
         self
     }
 
-    /// The standard image-job chain: the job's own provider first, with the
-    /// offline local.a1111 provider as rate-limit fallback for cloud jobs.
-    pub fn for_payload(payload: &ImageJobPayload) -> Self {
-        let primary = FailoverCommand {
-            label: if payload.provider_id == CLOUD_PROVIDER_ID {
-                "cloud.gemini"
-            } else {
-                "local.a1111"
-            },
+    /// Self-healing hook: when a local engine is unreachable, the chain
+    /// restarts it (via the runtime manager, behind this hook) and retries
+    /// that leg once before abandoning it.
+    pub fn with_engine_healer(
+        mut self,
+        heal: std::sync::Arc<crate::providers::EngineHealer>,
+    ) -> Self {
+        self.engine_healer = Some(heal);
+        self
+    }
+
+    /// The manifest-driven image-job chain: the job's own provider first
+    /// (its payload verbatim — a cloud job's API key rides only on this
+    /// leg), then every `candidates` entry with an execution adapter here,
+    /// in the registry's chain order and de-duplicated against the primary.
+    /// Candidates come from
+    /// `ProviderRegistry::failover_candidates(Capability::TextToImage)`;
+    /// each fallback leg carries its manifest's provenance metadata and no
+    /// key.
+    pub fn for_payload(payload: &ImageJobPayload, candidates: &[ProviderManifest]) -> Self {
+        let mut chain = Self::new(FailoverCommand {
+            label: payload.provider_id.clone(),
             payload: payload.clone(),
-        };
-        if payload.provider_id == CLOUD_PROVIDER_ID {
-            Self::new(primary).then(FailoverCommand {
-                label: "local.a1111 (offline fallback)",
-                payload: payload.as_local_fallback(),
-            })
-        } else {
-            Self::new(primary)
+        });
+        for manifest in candidates {
+            if manifest.provider_id == payload.provider_id || !has_adapter(&manifest.provider_id) {
+                continue;
+            }
+            chain = chain.then(FailoverCommand {
+                label: fallback_label(manifest),
+                payload: payload.as_fallback_for(manifest),
+            });
         }
+        chain
     }
 
     pub fn execute(self, config: &ImageProviderConfig) -> Result<FailoverOutcome, ImageError> {
-        self.execute_with(config, execute_http)
+        self.execute_with_probe(config, execute_http, probe_checkpoint)
     }
 
+    /// Test seam: `run` replaces the HTTP adapter and the checkpoint probe
+    /// is inert, so tests execute legs exactly as submitted.
+    #[cfg(test)]
     fn execute_with(
         self,
         config: &ImageProviderConfig,
         run: impl Fn(&ImageJobPayload, &ImageProviderConfig) -> Result<Vec<u8>, ImageError>,
     ) -> Result<FailoverOutcome, ImageError> {
+        self.execute_with_probe(config, run, |_| None)
+    }
+
+    fn execute_with_probe(
+        self,
+        config: &ImageProviderConfig,
+        run: impl Fn(&ImageJobPayload, &ImageProviderConfig) -> Result<Vec<u8>, ImageError>,
+        probe: impl Fn(&ImageProviderConfig) -> Option<String>,
+    ) -> Result<FailoverOutcome, ImageError> {
+        let healer = self.engine_healer.clone();
         let total = self.commands.len();
         let mut commands = self.commands.into_iter();
         let mut current = commands
             .next()
             .ok_or_else(|| ImageError::InvalidConfig("failover chain is empty".into()))?;
-        let mut trail: Vec<String> = Vec::new();
+        let mut failures: Vec<ProviderFailure> = Vec::new();
+        let mut healed_leg = false;
         loop {
-            let last = trail.len() + 1 >= total;
-            match run(&current.payload, config) {
+            let last = failures.len() + 1 >= total;
+            // SD1.x checkpoints melt above their native 512px (wheels inside
+            // body panels, subjects cut mid-frame) — adapt the leg's request
+            // to the loaded checkpoint before executing it. The mutated
+            // request travels with the outcome so the response dimension
+            // check and the recorded provenance settings both see the size
+            // actually generated.
+            let mut payload = current.payload.clone();
+            if payload.provider_id == PROVIDER_ID {
+                // Prefer the configured checkpoint name (what
+                // override_settings will actually load) and fall back to the
+                // probe of whatever A1111 currently has loaded.
+                let model = config
+                    .local_checkpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| probe(config));
+                if let Some(model) = model {
+                    adapt_request_to_model(&mut payload.request, &model);
+                    if is_few_step_family(&model) {
+                        adapt_request_to_few_step(&mut payload.request);
+                    }
+                }
+            }
+            match run(&payload, config) {
                 Ok(bytes) => {
                     return Ok(FailoverOutcome {
-                        payload: current.payload,
+                        payload,
                         bytes,
-                        failed_over_from: (!trail.is_empty()).then(|| trail.join(" → ")),
+                        failures,
                     });
                 }
                 Err(error) if !last && matches!(error, ImageError::Server(429)) => {
-                    trail.push(format!("{} (429 rate limited)", current.label));
+                    failures.push(
+                        current.failure(ProviderFailureKind::RateLimited, "429 rate limited"),
+                    );
                     current = commands.next().expect("chain length pre-checked");
+                    healed_leg = false;
                 }
                 Err(error) => {
-                    if trail.is_empty() {
+                    // Self-healing failover: an unreachable local engine is
+                    // restarted through the runtime manager and its leg
+                    // retried once before the chain abandons it. A refused or
+                    // failed heal falls through to the normal handling below.
+                    if !healed_leg
+                        && matches!(
+                            error,
+                            ImageError::Unavailable(_) | ImageError::Timeout | ImageError::Http(_)
+                        )
+                        && let (Some(runtime_id), Some(heal)) = (
+                            crate::providers::engine_runtime_id(&current.payload.provider_id),
+                            healer.as_ref(),
+                        )
+                    {
+                        healed_leg = true;
+                        if heal(&runtime_id) {
+                            continue;
+                        }
+                    }
+                    // Checkpoint-level fallback: a configured checkpoint that
+                    // fails for a model-attributable reason retries once on
+                    // the commercial-safe SDXL base inside the SAME attempt.
+                    // The leg is rebuilt from the untouched request so the
+                    // primary's few-step clamp does not leak into the
+                    // fallback, and provenance stays truthful either way —
+                    // the response info names the checkpoint that actually
+                    // generated.
+                    if checkpoint_fallback_applies(&error, config, &current.payload.provider_id) {
+                        let fallback_payload = checkpoint_fallback_payload(&current.payload);
+                        let fallback_config = ImageProviderConfig {
+                            local_checkpoint: Some(SDXL_BASE_CHECKPOINT.to_string()),
+                            ..config.clone()
+                        };
+                        if let Ok(bytes) = run(&fallback_payload, &fallback_config) {
+                            return Ok(FailoverOutcome {
+                                payload: fallback_payload,
+                                bytes,
+                                failures,
+                            });
+                        }
+                    }
+                    if failures.is_empty() {
                         return Err(error);
                     }
-                    trail.push(format!("{} ({error})", current.label));
-                    return Err(ImageError::FailoverExhausted {
-                        trail: trail.join(" → "),
-                    });
+                    failures
+                        .push(current.failure(ProviderFailureKind::Terminal, &error.to_string()));
+                    return Err(ImageError::FailoverExhausted { failures });
                 }
             }
         }
@@ -585,7 +1010,7 @@ fn execute_cloud_at(
     base_url: &str,
 ) -> Result<Vec<u8>, ImageError> {
     let key = payload_key
-        .or_else(|| config.gemini_api_key.as_deref())
+        .or(config.gemini_api_key.as_deref())
         .map(str::trim)
         .filter(|key| !key.is_empty())
         .ok_or_else(|| {
@@ -610,7 +1035,9 @@ fn execute_cloud_at(
         .read_to_end(&mut models_bytes)
         .map_err(classify_body_io)?;
     if models_bytes.len() as u64 > MAX_RESPONSE_BYTES {
-        return Err(ImageError::Malformed("Gemini model list exceeds 40 MiB".into()));
+        return Err(ImageError::Malformed(
+            "Gemini model list exceeds 40 MiB".into(),
+        ));
     }
     let models: GeminiModelsResponse = serde_json::from_slice(&models_bytes)
         .map_err(|_| ImageError::Malformed("invalid Gemini model-list JSON".into()))?;
@@ -623,7 +1050,8 @@ fn execute_cloud_at(
     let model = resolve_cloud_image_model(&models, preferred_model)?;
     let url = format!(
         "{}/v1/models/{}:generateContent",
-        base_url.trim_end_matches('/'), model
+        base_url.trim_end_matches('/'),
+        model
     );
     // When two variants are requested we ask twice — Nano Banana always
     // returns exactly one image per call.
@@ -665,9 +1093,7 @@ fn execute_cloud_at(
             .filter_map(|c| c.content.as_ref())
             .flat_map(|c| c.parts.iter())
             .find_map(|p| p.inline_data.as_ref())
-            .ok_or_else(|| {
-                ImageError::Malformed("no image data in Gemini response".into())
-            })?;
+            .ok_or_else(|| ImageError::Malformed("no image data in Gemini response".into()))?;
         encoded.push(data.data.clone());
     }
     // A1111-style wrapper: parse_response reads images[] + optional info.
@@ -900,8 +1326,11 @@ fn output_seeds(
 }
 
 pub fn validate_payload(payload: &ImageJobPayload) -> Result<(), ImageError> {
-    if !matches!(payload.provider_id.as_str(), PROVIDER_ID | CLOUD_PROVIDER_ID)
-        || payload.provider_version != PROVIDER_VERSION
+    // Provider ids are restricted to providers with an execution adapter;
+    // the version follows the manifest grammar (manifests are data, so
+    // versions move with them) instead of one pinned constant.
+    if !has_adapter(&payload.provider_id)
+        || !valid_version(&payload.provider_version)
         || payload.request.seed.is_none()
     {
         return Err(ImageError::InvalidRequest(
@@ -1070,12 +1499,43 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// Best-of-N composition-gate verdict for one generated candidate, judged on
+/// the candidate as generated (before any repair).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VariantGate {
+    /// Passed the composition gate untouched.
+    Clean,
+    /// Failed as generated but was repaired onto a margined canvas.
+    Repaired,
+    /// Failed and could not be repaired.
+    Failed,
+}
+
+/// Best-of-N selection: surface the first clean candidate, else the first
+/// repaired one. `None` only when every candidate failed the gate.
+pub fn select_winning_variant(verdicts: &[VariantGate]) -> Option<usize> {
+    verdicts
+        .iter()
+        .position(|v| *v == VariantGate::Clean)
+        .or_else(|| verdicts.iter().position(|v| *v == VariantGate::Repaired))
+}
+
+/// True only when the whole batch failed the gate: only then is a reseeded
+/// retry better than surfacing what we have. One bad variant never sinks a
+/// batch that contains a passing one.
+pub fn variants_need_requeue(verdicts: &[VariantGate]) -> bool {
+    !verdicts.is_empty() && verdicts.iter().all(|v| *v == VariantGate::Failed)
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageGenerationResult {
     pub job_id: String,
     pub status: String,
     pub asset_ids: Vec<String>,
+    /// Best-of-N: the asset that passes the composition gate — surfaced and
+    /// pre-selected in the variant selector. `None` when no variant passed.
+    pub selected_asset_id: Option<String>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
 }
@@ -1093,20 +1553,37 @@ pub fn get_result(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(|error| ImageError::InvalidRequest(error.to_string()))?;
-    let mut statement = db
-        .prepare(
-            "SELECT asset_id FROM asset_provenance WHERE generating_job_id=?1 ORDER BY asset_id",
-        )
-        .map_err(|error| ImageError::InvalidRequest(error.to_string()))?;
-    let asset_ids = statement
-        .query_map([job_id], |row| row.get(0))
-        .map_err(|error| ImageError::InvalidRequest(error.to_string()))?
-        .collect::<Result<Vec<String>, _>>()
-        .map_err(|error| ImageError::InvalidRequest(error.to_string()))?;
+    let assets = {
+        let mut statement = db
+            .prepare(
+                "SELECT p.asset_id, a.managed_master_path FROM asset_provenance p JOIN assets a ON a.asset_id = p.asset_id WHERE p.generating_job_id=?1 ORDER BY p.asset_id",
+            )
+            .map_err(|error| ImageError::InvalidRequest(error.to_string()))?;
+        statement
+            .query_map([job_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| ImageError::InvalidRequest(error.to_string()))?
+            .collect::<Result<Vec<(String, String)>, _>>()
+            .map_err(|error| ImageError::InvalidRequest(error.to_string()))?
+    };
+    drop(db);
+    // Best-of-N surfacing: the variant whose stored master passes the
+    // composition gate. Assets are promoted winner-first (the worker reorders
+    // the batch), so the first passing one is the surfaced candidate.
+    let selected_asset_id = assets
+        .iter()
+        .find(|(_, master_path)| {
+            fs::read(master_path)
+                .map(|bytes| !crate::source_normalization::subject_touches_border(&bytes))
+                .unwrap_or(false)
+        })
+        .map(|(asset_id, _)| asset_id.clone());
     Ok(ImageGenerationResult {
         job_id: job_id.into(),
         status,
-        asset_ids,
+        asset_ids: assets.into_iter().map(|(asset_id, _)| asset_id).collect(),
+        selected_asset_id,
         error_code,
         error_message,
     })
@@ -1115,11 +1592,15 @@ pub fn get_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::{LicenseStatus, ProviderRegistry};
+    use crate::providers::{
+        Capability, Classification, ExecutionMode, HardwareRequirements, HealthCheckType,
+        LicenseStatus, Permission, ProviderManifest, ProviderNature, ProviderRegistry,
+        ProviderType, ResourceClass,
+    };
     use image::{DynamicImage, ImageBuffer, Rgb, Rgba};
     use std::io::Cursor;
     use tempfile::tempdir;
-    use test_support::{ok_response, response, MockHttpServer};
+    use test_support::{MockHttpServer, ok_response, response};
 
     fn project() -> (tempfile::TempDir, ProjectState) {
         let dir = tempdir().unwrap();
@@ -1163,7 +1644,9 @@ mod tests {
     fn payload() -> ImageJobPayload {
         ImageJobPayload {
             provider_id: PROVIDER_ID.into(),
-            provider_version: PROVIDER_VERSION.into(),
+            // Job payloads are stamped from the provider manifest at
+            // creation (see jobs.rs); this matches the built-in manifests.
+            provider_version: "1.0.0".into(),
             provider_license: LicenseMetadata {
                 status: LicenseStatus::Unknown,
                 name: None,
@@ -1186,6 +1669,27 @@ mod tests {
     fn http_fixture_sequence(responses: Vec<Vec<u8>>) -> (String, MockHttpServer) {
         let server = MockHttpServer::serve(responses);
         (server.base_url().to_string(), server)
+    }
+
+    #[test]
+    fn health_probe_is_safe_to_call_from_an_async_context() {
+        // Regression: reqwest::blocking clients panic when created or dropped
+        // on an async runtime worker ("Cannot drop a runtime in a context
+        // where blocking is not allowed") — this killed the async create
+        // command and hung the job card at "creating". The probe must survive
+        // an async caller and answer with a plain error for a dead engine.
+        let config = ImageProviderConfig {
+            enabled: true,
+            base_url: "http://127.0.0.1:1".into(),
+            timeout_seconds: 2,
+            ..Default::default()
+        };
+        let verdict = tauri::async_runtime::block_on(async move {
+            tauri::async_runtime::spawn(async move { health(&config) })
+                .await
+                .expect("health probe must not panic the async runtime")
+        });
+        assert!(verdict.is_err(), "dead engine must be a plain error");
     }
 
     #[test]
@@ -1334,7 +1838,8 @@ mod tests {
         assert!(ImageError::Timeout.retryable());
         assert!(ImageError::Unavailable("offline".into()).retryable());
         assert!(!ImageError::Malformed("bad image".into()).retryable());
-    }    #[test]
+    }
+    #[test]
     fn cloud_image_job_discovers_key_available_model_and_works_when_local_provider_is_disabled() {
         let image_data = encoded(ImageFormat::Png);
         let models = serde_json::to_vec(&serde_json::json!({
@@ -1349,7 +1854,8 @@ mod tests {
                 {"text": "A test image"},
                 {"inlineData": {"mimeType": "image/png", "data": image_data}}
             ]}}]
-        })).unwrap();
+        }))
+        .unwrap();
         let (base_url, captured) =
             http_fixture_sequence(vec![ok_response(&models), ok_response(&generated)]);
         let config = ImageProviderConfig {
@@ -1360,7 +1866,13 @@ mod tests {
         let mut cloud_payload = payload();
         cloud_payload.provider_id = CLOUD_PROVIDER_ID.into();
         cloud_payload.gemini_api_key = Some("test-api-key".into());
-        let bytes = execute_cloud_at(&cloud_payload.request, &config, cloud_payload.gemini_api_key.as_deref(), &base_url).unwrap();
+        let bytes = execute_cloud_at(
+            &cloud_payload.request,
+            &config,
+            cloud_payload.gemini_api_key.as_deref(),
+            &base_url,
+        )
+        .unwrap();
         let wrapper: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(wrapper["info"]["model"], "gemini-3.1-flash-image");
         assert_eq!(wrapper["images"].as_array().unwrap().len(), 1);
@@ -1369,8 +1881,13 @@ mod tests {
         assert!(list_request.head().starts_with("GET /v1/models HTTP/1.1"));
         assert_eq!(list_request.header("x-goog-api-key"), Some("test-api-key"));
         let generate_request = captured.next_request();
-        assert!(generate_request.head().starts_with("POST /v1/models/gemini-3.1-flash-image:generateContent HTTP/1.1"));
-        let request_json: serde_json::Value = serde_json::from_slice(generate_request.body()).unwrap();
+        assert!(
+            generate_request
+                .head()
+                .starts_with("POST /v1/models/gemini-3.1-flash-image:generateContent HTTP/1.1")
+        );
+        let request_json: serde_json::Value =
+            serde_json::from_slice(generate_request.body()).unwrap();
         assert_eq!(request_json["contents"][0]["parts"][0]["text"], "fixture");
     }
 
@@ -1383,10 +1900,18 @@ mod tests {
                 {"name": "models/gemini-nano-banana-2.1", "supportedGenerationMethods": ["countTokens"]}
             ]
         })).unwrap();
-        assert_eq!(resolve_cloud_image_model(&models, "custom-image-model").unwrap(), "custom-image-model");
-        assert_eq!(resolve_cloud_image_model(&models, CLOUD_DEFAULT_MODEL).unwrap(), "gemini-3.1-flash-image");
+        assert_eq!(
+            resolve_cloud_image_model(&models, "custom-image-model").unwrap(),
+            "custom-image-model"
+        );
+        assert_eq!(
+            resolve_cloud_image_model(&models, CLOUD_DEFAULT_MODEL).unwrap(),
+            "gemini-3.1-flash-image"
+        );
         let unavailable = GeminiModelsResponse { models: vec![] };
-        assert!(matches!(resolve_cloud_image_model(&unavailable, CLOUD_DEFAULT_MODEL), Err(ImageError::InvalidConfig(message)) if message.contains("no supported image-generation model")));
+        assert!(
+            matches!(resolve_cloud_image_model(&unavailable, CLOUD_DEFAULT_MODEL), Err(ImageError::InvalidConfig(message)) if message.contains("no supported image-generation model"))
+        );
     }
 
     #[test]
@@ -1398,7 +1923,9 @@ mod tests {
         let client = Client::builder().no_proxy().build().unwrap();
         let mut response = client.get(format!("{base_url}/missing")).send().unwrap();
         let error = classify_cloud_status(&mut response).unwrap_err();
-        assert!(matches!(error, ImageError::CloudRejected { status: 404, ref message } if message.contains("Not found")));
+        assert!(
+            matches!(error, ImageError::CloudRejected { status: 404, ref message } if message.contains("Not found"))
+        );
         assert!(!error.retryable());
         assert!(error.to_string().contains("Gemini image provider"));
     }
@@ -1466,10 +1993,11 @@ mod tests {
     }
 
     // ---- auto provider fallback (failover command executor) ----------------
-    // Contract: a 429 (rate limit) on the primary command runs the offline
-    // fallback command in the SAME attempt and returns ITS payload so
+    // Contract: a 429 (rate limit) on a chain leg runs the next manifest-
+    // declared provider in the SAME attempt and returns ITS payload so
     // promotion records the provider that actually generated the output;
     // any other error stops the chain with the provider error unchanged.
+    // Chain membership and order come from the provider manifest registry.
 
     fn cloud_payload() -> ImageJobPayload {
         let mut payload = payload();
@@ -1478,21 +2006,182 @@ mod tests {
         payload
     }
 
+    /// Fixture manifest for chain-building tests. Distinctive version and
+    /// license prove that fallback provenance comes from the manifest data,
+    /// not from module constants.
+    fn chain_manifest(id: &str, classification: Classification) -> ProviderManifest {
+        ProviderManifest {
+            schema_version: crate::providers::PROVIDER_MANIFEST_SCHEMA_VERSION,
+            provider_id: id.into(),
+            display_name: id.into(),
+            version: "2.0.0".into(),
+            provider_type: ProviderType::ImageGeneration,
+            execution_mode: match classification {
+                Classification::Local => ExecutionMode::LocalHttp,
+                Classification::Remote => ExecutionMode::RemoteApi,
+            },
+            nature: ProviderNature::Real,
+            classification,
+            enabled: true,
+            capabilities: vec![Capability::TextToImage],
+            health_check: HealthCheckType::Manual,
+            requirements: HardwareRequirements {
+                min_ram_mib: None,
+                recommended_ram_mib: None,
+                min_vram_mib: None,
+                recommended_vram_mib: None,
+                gpu_required: false,
+                supported_gpu_vendors: Vec::new(),
+                cpu_fallback: false,
+                min_disk_mib: None,
+                exclusive: false,
+                resource_class: ResourceClass::Minimal,
+            },
+            license: LicenseMetadata {
+                status: LicenseStatus::Unknown,
+                name: Some(format!("{id}-license")),
+                model_license: None,
+                commercial_use_allowed: None,
+                source_reference: None,
+            },
+            permissions: vec![Permission::Network],
+        }
+    }
+
+    fn standard_candidates() -> [ProviderManifest; 2] {
+        [
+            chain_manifest(PROVIDER_ID, Classification::Local),
+            chain_manifest(CLOUD_PROVIDER_ID, Classification::Remote),
+        ]
+    }
+
     #[test]
-    fn failover_chain_puts_offline_local_after_cloud_and_never_leaks_the_key() {
-        let chain = FailoverCommandExecutor::for_payload(&cloud_payload());
+    fn failover_chain_is_built_from_the_provider_manifest_and_never_leaks_the_key() {
+        let mut candidates = standard_candidates().to_vec();
+        candidates.push(chain_manifest("cloud.other", Classification::Remote));
+        let chain = FailoverCommandExecutor::for_payload(&cloud_payload(), &candidates);
+        // Primary first (de-duplicated from the candidates), then the
+        // manifest candidates in registry order. `cloud.other` has no
+        // execution adapter here, so it cannot join the chain — running it
+        // through the wrong wire protocol would falsify provenance.
         assert_eq!(chain.commands.len(), 2);
         assert_eq!(chain.commands[0].label, "cloud.gemini");
         assert_eq!(chain.commands[0].payload.provider_id, CLOUD_PROVIDER_ID);
+        assert!(chain.commands[0].payload.gemini_api_key.is_some());
+        assert_eq!(chain.commands[1].label, "local.a1111 (offline fallback)");
         let fallback = &chain.commands[1].payload;
         assert_eq!(fallback.provider_id, PROVIDER_ID);
-        assert_eq!(fallback.provider_version, PROVIDER_VERSION);
+        // Fallback provenance metadata comes from the manifest data.
+        assert_eq!(fallback.provider_version, "2.0.0");
+        assert_eq!(
+            fallback.provider_license.name.as_deref(),
+            Some("local.a1111-license")
+        );
         assert!(fallback.gemini_api_key.is_none());
-        assert_eq!(fallback.request.seed, chain.commands[0].payload.request.seed);
-        // A local job is its own single command — no phantom fallback leg.
-        let local = FailoverCommandExecutor::for_payload(&payload());
-        assert_eq!(local.commands.len(), 1);
-        assert_eq!(local.commands[0].payload.provider_id, PROVIDER_ID);
+        assert_eq!(
+            fallback.request.seed,
+            chain.commands[0].payload.request.seed
+        );
+    }
+
+    #[test]
+    fn failover_chain_gives_local_jobs_the_remaining_manifest_providers() {
+        // N-provider generalization: a local job is no longer a dead-end
+        // single command — the manifest registry supplies the remaining
+        // providers, so a local 429 can be absorbed by a remote leg. The
+        // remote leg carries no key of its own.
+        let chain = FailoverCommandExecutor::for_payload(&payload(), &standard_candidates());
+        assert_eq!(chain.commands.len(), 2);
+        assert_eq!(chain.commands[0].label, PROVIDER_ID);
+        assert_eq!(chain.commands[1].label, "cloud.gemini (fallback)");
+        assert_eq!(chain.commands[1].payload.provider_id, CLOUD_PROVIDER_ID);
+        assert!(chain.commands[1].payload.gemini_api_key.is_none());
+    }
+
+    #[test]
+    fn self_healing_retries_the_local_leg_once_when_the_engine_recovers() {
+        // "The failover chain hits an unreachable local engine": the healer
+        // (runtime manager) brings A1111 back and the SAME leg runs again
+        // before the chain abandons it — no failure recorded, no fallback.
+        let heal_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let outcomes = std::cell::RefCell::new(vec![
+            Err(ImageError::Unavailable(
+                "error sending request for url (http://127.0.0.1:7860/sdapi/v1/txt2img)".into(),
+            )),
+            Ok(b"generated".to_vec()),
+        ]);
+        let recorder = heal_calls.clone();
+        let executor = FailoverCommandExecutor::new(FailoverCommand {
+            label: PROVIDER_ID.into(),
+            payload: payload(),
+        })
+        .with_engine_healer(std::sync::Arc::new(move |runtime_id: &str| {
+            recorder.lock().unwrap().push(runtime_id.to_string());
+            true
+        }));
+        let outcome = executor
+            .execute_with(&ImageProviderConfig::default(), |_command, _config| {
+                outcomes.borrow_mut().remove(0)
+            })
+            .expect("the healed leg must succeed");
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+        assert_eq!(outcome.payload.provider_id, PROVIDER_ID);
+        assert_eq!(
+            *heal_calls.lock().unwrap(),
+            vec!["automatic1111".to_string()]
+        );
+    }
+
+    #[test]
+    fn failed_heal_falls_through_to_the_regular_chain_behavior() {
+        // The healer says the engine could not be brought back: the leg is
+        // NOT retried and the chain keeps its exact error classification.
+        let heal_calls = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let recorder = heal_calls.clone();
+        let executor = FailoverCommandExecutor::new(FailoverCommand {
+            label: PROVIDER_ID.into(),
+            payload: payload(),
+        })
+        .with_engine_healer(std::sync::Arc::new(move |_runtime_id: &str| {
+            *recorder.lock().unwrap() += 1;
+            false
+        }));
+        let error = executor
+            .execute_with(&ImageProviderConfig::default(), |_command, _config| {
+                Err(ImageError::Unavailable(
+                    "error sending request for url".into(),
+                ))
+            })
+            .unwrap_err();
+        assert!(matches!(error, ImageError::Unavailable(_)));
+        assert_eq!(*heal_calls.lock().unwrap(), 1, "one heal per leg");
+    }
+
+    #[test]
+    fn remote_legs_are_never_healed() {
+        // Cloud providers have no engine to start — the healer must not run.
+        let heal_calls = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let recorder = heal_calls.clone();
+        let executor =
+            FailoverCommandExecutor::for_payload(&cloud_payload(), &standard_candidates())
+                .with_engine_healer(std::sync::Arc::new(move |_runtime_id: &str| {
+                    *recorder.lock().unwrap() += 1;
+                    true
+                }));
+        let error = executor
+            .execute_with(&ImageProviderConfig::default(), |_command, _config| {
+                Err(ImageError::Unavailable("connection refused".into()))
+            })
+            .unwrap_err();
+        assert!(matches!(error, ImageError::Unavailable(_)));
+        assert_eq!(*heal_calls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn failover_chain_without_candidates_stays_a_single_command() {
+        let chain = FailoverCommandExecutor::for_payload(&payload(), &[]);
+        assert_eq!(chain.commands.len(), 1);
+        assert_eq!(chain.commands[0].payload.provider_id, PROVIDER_ID);
     }
 
     #[test]
@@ -1502,8 +2191,10 @@ mod tests {
         // payload (not the cloud one) is what promotion records.
         let bytes = b"generated".to_vec();
         let calls = std::cell::RefCell::new(Vec::new());
-        let outcomes = std::cell::RefCell::new(vec![Err(ImageError::Server(429)), Ok(bytes.clone())]);
-        let executor = FailoverCommandExecutor::for_payload(&cloud_payload());
+        let outcomes =
+            std::cell::RefCell::new(vec![Err(ImageError::Server(429)), Ok(bytes.clone())]);
+        let executor =
+            FailoverCommandExecutor::for_payload(&cloud_payload(), &standard_candidates());
         let outcome = executor
             .execute_with(&ImageProviderConfig::default(), |command, _config| {
                 calls.borrow_mut().push(command.provider_id.clone());
@@ -1517,7 +2208,7 @@ mod tests {
         assert_eq!(outcome.payload.provider_id, PROVIDER_ID);
         assert_eq!(outcome.bytes, bytes);
         assert_eq!(
-            outcome.failed_over_from.as_deref(),
+            outcome.failed_over_from().as_deref(),
             Some("cloud.gemini (429 rate limited)")
         );
     }
@@ -1527,7 +2218,8 @@ mod tests {
         // A permanent rejection is request-shaped — running it on the offline
         // provider would only duplicate the failure and muddy the error.
         let calls = std::cell::RefCell::new(Vec::new());
-        let executor = FailoverCommandExecutor::for_payload(&cloud_payload());
+        let executor =
+            FailoverCommandExecutor::for_payload(&cloud_payload(), &standard_candidates());
         let error = executor
             .execute_with(&ImageProviderConfig::default(), |command, _config| {
                 calls.borrow_mut().push(command.provider_id.clone());
@@ -1540,7 +2232,8 @@ mod tests {
 
     #[test]
     fn failover_executor_reports_the_full_trail_and_stays_retryable() {
-        let executor = FailoverCommandExecutor::for_payload(&cloud_payload());
+        let executor =
+            FailoverCommandExecutor::for_payload(&cloud_payload(), &standard_candidates());
         let outcomes = std::cell::RefCell::new(vec![
             Err(ImageError::Server(429)),
             Err(ImageError::Unavailable("provider is disabled".into())),
@@ -1550,9 +2243,10 @@ mod tests {
                 outcomes.borrow_mut().remove(0)
             })
             .unwrap_err();
-        let ImageError::FailoverExhausted { trail } = &error else {
+        let ImageError::FailoverExhausted { failures } = &error else {
             panic!("unexpected error: {error:?}");
         };
+        let trail = render_trail(failures);
         assert!(trail.contains("cloud.gemini (429 rate limited)"), "{trail}");
         assert!(trail.contains("local.a1111 (offline fallback)"), "{trail}");
         assert!(trail.contains("provider is disabled"), "{trail}");
@@ -1567,12 +2261,616 @@ mod tests {
         // finish path decides permanent vs transient from the variant.
         let outcomes =
             std::cell::RefCell::new(vec![Err(ImageError::Malformed("bad image".into()))]);
-        let error = FailoverCommandExecutor::for_payload(&payload())
+        let error = FailoverCommandExecutor::for_payload(&payload(), &[])
             .execute_with(&ImageProviderConfig::default(), |_command, _config| {
                 outcomes.borrow_mut().remove(0)
             })
             .unwrap_err();
         assert!(matches!(error, ImageError::Malformed(_)), "{error:?}");
+    }
+
+    #[test]
+    fn failover_executor_runs_every_leg_of_an_n_provider_chain_in_order() {
+        // The chain machinery is N-ary end to end: three legs, rate limits
+        // between them, success on the last. Provenance records the leg that
+        // actually produced the bytes and the trail lists the abandoned legs
+        // in order.
+        let calls = std::cell::RefCell::new(Vec::new());
+        let outcomes = std::cell::RefCell::new(vec![
+            Err(ImageError::Server(429)),
+            Err(ImageError::Server(429)),
+            Ok(b"generated".to_vec()),
+        ]);
+        let mut second = payload();
+        second.provider_version = "2.0.0".into();
+        let mut third = payload();
+        third.provider_version = "3.0.0".into();
+        let executor = FailoverCommandExecutor::new(FailoverCommand {
+            label: "one".into(),
+            payload: payload(),
+        })
+        .then(FailoverCommand {
+            label: "two".into(),
+            payload: second,
+        })
+        .then(FailoverCommand {
+            label: "three".into(),
+            payload: third,
+        });
+        let outcome = executor
+            .execute_with(&ImageProviderConfig::default(), |command, _config| {
+                calls.borrow_mut().push(command.provider_version.clone());
+                outcomes.borrow_mut().remove(0)
+            })
+            .unwrap();
+        assert_eq!(
+            calls.into_inner(),
+            vec![
+                "1.0.0".to_string(),
+                "2.0.0".to_string(),
+                "3.0.0".to_string()
+            ]
+        );
+        assert_eq!(outcome.bytes, b"generated".to_vec());
+        assert_eq!(outcome.payload.provider_version, "3.0.0");
+        assert_eq!(
+            outcome.failed_over_from().as_deref(),
+            Some("one (429 rate limited) → two (429 rate limited)")
+        );
+    }
+
+    #[test]
+    fn failover_executor_exhausts_an_n_provider_chain_with_the_full_trail() {
+        let outcomes = std::cell::RefCell::new(vec![
+            Err(ImageError::Server(429)),
+            Err(ImageError::Server(429)),
+            Err(ImageError::Unavailable("provider is disabled".into())),
+        ]);
+        let executor = FailoverCommandExecutor::new(FailoverCommand {
+            label: "one".into(),
+            payload: payload(),
+        })
+        .then(FailoverCommand {
+            label: "two".into(),
+            payload: payload(),
+        })
+        .then(FailoverCommand {
+            label: "three".into(),
+            payload: payload(),
+        });
+        let error = executor
+            .execute_with(&ImageProviderConfig::default(), |_command, _config| {
+                outcomes.borrow_mut().remove(0)
+            })
+            .unwrap_err();
+        let ImageError::FailoverExhausted { failures } = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(
+            render_trail(failures),
+            "one (429 rate limited) → two (429 rate limited) → three (image provider unavailable: provider is disabled)"
+        );
+        assert!(error.retryable(), "{error}");
+    }
+
+    #[test]
+    fn failover_trail_is_structured_per_provider_records_with_derived_display() {
+        // The trail is machine-readable: every abandoned provider is a
+        // ProviderFailure record (id, label, kind, detail) and the display
+        // string is DERIVED from those records — so per-provider failure
+        // metrics never parse prose. Covers both trail surfaces: the
+        // exhausted chain and the success-after-failover outcome.
+        let mut second = payload();
+        second.provider_id = CLOUD_PROVIDER_ID.into();
+        let outcomes = std::cell::RefCell::new(vec![
+            Err(ImageError::Server(429)),
+            Err(ImageError::Server(429)),
+            Err(ImageError::Unavailable("provider is disabled".into())),
+        ]);
+        let executor = FailoverCommandExecutor::new(FailoverCommand {
+            label: "local.a1111 (offline fallback)".into(),
+            payload: payload(),
+        })
+        .then(FailoverCommand {
+            label: "cloud.gemini (fallback)".into(),
+            payload: second,
+        })
+        .then(FailoverCommand {
+            label: "cloud.other (fallback)".into(),
+            payload: ImageJobPayload {
+                provider_id: "cloud.other".into(),
+                ..payload()
+            },
+        });
+        let error = executor
+            .execute_with(&ImageProviderConfig::default(), |_command, _config| {
+                outcomes.borrow_mut().remove(0)
+            })
+            .unwrap_err();
+        let ImageError::FailoverExhausted { failures } = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        // Per-provider records: id and display label stay separate fields,
+        // kind distinguishes failed-over legs from the terminal one, and
+        // detail is the exact trail reason.
+        assert_eq!(
+            failures,
+            &vec![
+                ProviderFailure {
+                    provider_id: PROVIDER_ID.into(),
+                    label: "local.a1111 (offline fallback)".into(),
+                    kind: ProviderFailureKind::RateLimited,
+                    detail: "429 rate limited".into(),
+                },
+                ProviderFailure {
+                    provider_id: CLOUD_PROVIDER_ID.into(),
+                    label: "cloud.gemini (fallback)".into(),
+                    kind: ProviderFailureKind::RateLimited,
+                    detail: "429 rate limited".into(),
+                },
+                ProviderFailure {
+                    provider_id: "cloud.other".into(),
+                    label: "cloud.other (fallback)".into(),
+                    kind: ProviderFailureKind::Terminal,
+                    detail: "image provider unavailable: provider is disabled".into(),
+                },
+            ]
+        );
+        // The display string is derived from the records — the pinned trail
+        // format plus the derived recovery guidance, never an independently
+        // stored string. This chain rate-limited twice and hit a disabled
+        // provider; the local leg answered (429), so no engine-start hint.
+        assert_eq!(
+            error.to_string(),
+            "image provider failover exhausted: local.a1111 (offline fallback) (429 rate limited) → cloud.gemini (fallback) (429 rate limited) → cloud.other (fallback) (image provider unavailable: provider is disabled) Recovery: a provider is rate limited — wait a few minutes for its quota to reset, then retry; a provider is disabled — enable it in AI Settings → Providers."
+        );
+        // Records serialize camelCase for metrics consumers and survive a
+        // JSON round trip (the durable trail persists them as JSON).
+        let json = serde_json::to_value(&failures[0]).unwrap();
+        assert_eq!(json["providerId"], PROVIDER_ID);
+        assert_eq!(json["label"], "local.a1111 (offline fallback)");
+        assert_eq!(json["kind"], "rateLimited");
+        assert_eq!(json["detail"], "429 rate limited");
+        let round_trip: ProviderFailure =
+            serde_json::from_str(&serde_json::to_string(&failures[2]).unwrap()).unwrap();
+        assert_eq!(round_trip, failures[2]);
+        // The success-after-failover outcome carries the same records and
+        // derives its display trail from them.
+        let outcomes = std::cell::RefCell::new(vec![
+            Err(ImageError::Server(429)),
+            Ok(b"generated".to_vec()),
+        ]);
+        let outcome =
+            FailoverCommandExecutor::for_payload(&cloud_payload(), &standard_candidates())
+                .execute_with(&ImageProviderConfig::default(), |_command, _config| {
+                    outcomes.borrow_mut().remove(0)
+                })
+                .unwrap();
+        assert_eq!(
+            outcome.failures,
+            vec![ProviderFailure {
+                provider_id: CLOUD_PROVIDER_ID.into(),
+                label: "cloud.gemini".into(),
+                kind: ProviderFailureKind::RateLimited,
+                detail: "429 rate limited".into(),
+            }]
+        );
+        assert_eq!(
+            outcome.failed_over_from().as_deref(),
+            Some("cloud.gemini (429 rate limited)")
+        );
+    }
+
+    #[test]
+    fn validate_payload_follows_the_manifest_version_grammar() {
+        // Manifests are data: versions move with them, so the persisted-
+        // metadata check validates the version shape instead of pinning one
+        // constant. Provider ids stay restricted to providers with an
+        // execution adapter.
+        let mut accepted = payload();
+        accepted.provider_version = "2.3.4".into();
+        assert!(validate_payload(&accepted).is_ok());
+        for version in ["banana", "1.0", "1.0.0.0", ""] {
+            let mut rejected = payload();
+            rejected.provider_version = version.into();
+            assert!(validate_payload(&rejected).is_err(), "{version:?}");
+        }
+        let mut foreign = payload();
+        foreign.provider_id = "cloud.other".into();
+        assert!(validate_payload(&foreign).is_err());
+    }
+
+    // ---- live 429 failover validation (real Gemini + real A1111) ----------
+    // Requires a live Gemini key in the app's llm_config.json and a running
+    // local A1111 API. A quota burner keeps the live Gemini bucket exhausted
+    // so the job's cloud leg meets an AUTHENTIC HTTP 429 on the wire, and the
+    // same attempt must switch over to A1111 and finish. Evidence: the
+    // structured provider_failed record, the derived trail in job progress,
+    // provenance naming the fallback, and attempt_count == 1.
+
+    fn live_gemini_key() -> String {
+        let path = dirs::data_local_dir()
+            .expect("no local data dir")
+            .join("com.nexora.gamestudio")
+            .join("llm_config.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        let value: serde_json::Value =
+            serde_json::from_str(&raw).expect("llm_config.json is not valid JSON");
+        let key = value
+            .get("providers")
+            .and_then(|providers| providers.get("gemini"))
+            .and_then(|gemini| gemini.get("apiKey"))
+            .and_then(|key| key.as_str())
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .expect("no live Gemini key in llm_config.json (providers.gemini.apiKey)");
+        key.to_string()
+    }
+
+    #[test]
+    #[ignore = "live validation: burns real Gemini quota to induce an authentic 429 and generates one real A1111 image; set NEXORA_REAL_FAILOVER_PROJECT to a new evidence project path"]
+    fn real_gemini_429_fails_over_to_local_a1111_in_one_attempt() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let project_root = std::env::var("NEXORA_REAL_FAILOVER_PROJECT")
+            .expect("set NEXORA_REAL_FAILOVER_PROJECT to a new evidence project path");
+        let project_root = std::path::PathBuf::from(project_root);
+        assert!(
+            !project_root.exists(),
+            "evidence project path must not already exist"
+        );
+        let burn_budget: usize = std::env::var("NEXORA_LIVE_BURN_BUDGET")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(20);
+
+        let api_key = live_gemini_key();
+        eprintln!("[live] Gemini key loaded from app config (value never printed)");
+
+        // The local leg config exactly as the app ships it (shared config —
+        // the documented gap; the cloud leg ignores base_url).
+        let config = ImageProviderConfig {
+            enabled: true,
+            base_url: "http://127.0.0.1:7860".into(),
+            timeout_seconds: 300,
+            ..ImageProviderConfig::default()
+        };
+        health(&config).expect("A1111 health validation failed");
+        eprintln!("[live] local A1111 healthy at {}", config.base_url);
+
+        let project =
+            crate::project::ProjectState::create(&project_root, "Live 429 Failover Evidence")
+                .expect("evidence project creation failed");
+        let mut registry = crate::providers::ProviderRegistry::phase8(true, false).unwrap();
+        registry
+            .set_local_a1111_state(true, crate::providers::HealthState::Healthy, None)
+            .unwrap();
+        registry
+            .set_cloud_gemini_state(true, crate::providers::HealthState::Healthy, None)
+            .unwrap();
+        let candidates = registry.failover_candidates(crate::providers::Capability::TextToImage);
+        assert_eq!(candidates.len(), 2, "{candidates:?}");
+
+        // Quota burner: rapid parallel calls to the SAME live model the job
+        // will use, until the rate limiter answers with an authentic 429.
+        // Accepted calls are real (discarded) generations — burn_budget
+        // bounds the spend. It keeps running through the job's cloud call so
+        // the switchover window cannot slip past a quota reset.
+        let stop = Arc::new(AtomicBool::new(false));
+        let burner = {
+            let key = api_key.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut budget = burn_budget;
+                let mut saw_429 = false;
+                while budget > 0 && !stop.load(Ordering::Relaxed) {
+                    let wave = budget.min(5);
+                    budget -= wave;
+                    let mut handles = Vec::new();
+                    for _ in 0..wave {
+                        let key = key.clone();
+                        handles.push(std::thread::spawn(move || {
+                            execute_cloud_at(
+                                &request(1),
+                                &ImageProviderConfig::default(),
+                                Some(&key),
+                                CLOUD_BASE_URL,
+                            )
+                            .err()
+                        }));
+                    }
+                    for handle in handles {
+                        if let Some(ImageError::Server(429)) = handle.join().unwrap_or(None) {
+                            saw_429 = true;
+                        }
+                    }
+                    if saw_429 {
+                        eprintln!("[live] authentic 429 on the wire — bucket exhausted");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                saw_429
+            })
+        };
+
+        // The job exactly as the app creates it: cloud.gemini primary, live
+        // key stamped on the payload (it never travels to the fallback).
+        let created = crate::jobs::create_image_generation_with_key(
+            &project,
+            &registry,
+            &crate::hardware::HardwareSnapshot::unknown(),
+            crate::jobs::CreateImageGenerationJobInput {
+                request: ImageGenerationRequest {
+                    schema_version: 1,
+                    // Center-weighted with generous margins so the app's
+                    // edge-crop quality gate lets a good fallback output
+                    // through (the switchover is the subject here, not art).
+                    prompt: "a single small glowing blue crystal centered on a plain dark background, large empty margins, minimalist".into(),
+                    negative_prompt: Some("blurry, low quality, text, watermark, logo, crowded, frame-filling".into()),
+                    width: 512,
+                    height: 512,
+                    seed: None,
+                    steps: 20,
+                    guidance: 7.0,
+                    output_count: 1,
+                },
+                provider_id: Some(CLOUD_PROVIDER_ID.into()),
+            },
+            api_key,
+        )
+        .expect("durable image job creation failed")
+        .job;
+
+        let started = std::time::Instant::now();
+        assert!(
+            crate::jobs::tick_with_configs(
+                &project,
+                "live-429-failover",
+                crate::jobs::TickInputs {
+                    image_config: Some(&config),
+                    image_failover: Some(&candidates),
+                    ..Default::default()
+                },
+            )
+            .expect("worker execution failed")
+        );
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        let burner_observed_429 = burner.join().unwrap_or(false);
+
+        let completed = crate::jobs::get(&project, &created.job_id).unwrap();
+        // Same-attempt switchover: the failover must not cost an attempt.
+        assert_eq!(
+            completed.attempt_count, 1,
+            "the switchover must not cost an attempt: {completed:?}"
+        );
+
+        let details = crate::jobs::details(&project, &created.job_id).unwrap();
+        // Evidence 1: structured per-provider failure record for the
+        // abandoned cloud leg (machine-readable, kind = rateLimited).
+        let records: Vec<crate::providers::ProviderFailure> = details
+            .events
+            .iter()
+            .filter(|event| event.event_type == "provider_failed")
+            .map(|event| serde_json::from_str(event.message.as_deref().unwrap()).unwrap())
+            .collect();
+        assert_eq!(records.len(), 1, "{:?}", details.events);
+        assert_eq!(records[0].provider_id, CLOUD_PROVIDER_ID);
+        assert_eq!(
+            records[0].kind,
+            crate::providers::ProviderFailureKind::RateLimited
+        );
+        assert_eq!(records[0].detail, "429 rate limited");
+
+        // Evidence 2: the derived display trail in job progress.
+        let progress: Vec<String> = details
+            .events
+            .iter()
+            .filter(|event| event.event_type == "progress")
+            .filter_map(|event| event.message.clone())
+            .collect();
+        assert!(
+            progress
+                .iter()
+                .any(|message| message.contains("failed over: cloud.gemini (429 rate limited)")),
+            "{progress:?}"
+        );
+
+        // Evidence 3 — the same-attempt claim itself: inside attempt 1 the
+        // cloud leg started, met the authentic 429, and the fallback leg
+        // then produced VALIDATED output before any attempt boundary.
+        let timeline: Vec<String> = details
+            .events
+            .iter()
+            .filter(|event| event.attempt_count == 1)
+            .map(|event| {
+                format!(
+                    "{}:{}",
+                    event.event_type,
+                    event.message.as_deref().unwrap_or("")
+                )
+            })
+            .collect();
+        let request_started = timeline
+            .iter()
+            .position(|entry| entry.contains("provider request started"))
+            .expect("no provider request start event");
+        let switched_over = timeline
+            .iter()
+            .position(|entry| entry.contains("\"providerId\":\"cloud.gemini\""))
+            .expect("no cloud 429 failure record");
+        let fallback_validated = timeline
+            .iter()
+            .position(|entry| entry.contains("provider output validated"))
+            .expect("fallback leg never produced validated output");
+        assert!(
+            request_started < switched_over && switched_over < fallback_validated,
+            "switchover order broken: {timeline:?}"
+        );
+
+        // Printed evidence timeline for the live validation report.
+        eprintln!("== live 429 failover evidence ==");
+        eprintln!("burner observed an authentic 429: {burner_observed_429}");
+        eprintln!(
+            "switchover + validated fallback output finished in {elapsed:?}, attempt_count=1"
+        );
+        for event in &details.events {
+            eprintln!(
+                "{}ms [{}] {}",
+                event.created_at_ms,
+                event.event_type,
+                event.message.as_deref().unwrap_or("")
+            );
+        }
+
+        // The image quality gate may re-roll the finished fallback output
+        // (documented failure pattern: "cropped ... retrying with a fresh
+        // seed"). That is orthogonal to the switchover, so both outcomes
+        // are accepted — but each must be exactly what it claims to be.
+        match completed.status.as_str() {
+            "completed" => {
+                // The delivered output came from the fallback — provenance
+                // must name it (contract 2 of the failover executor).
+                let provenance_provider: String = project
+                    .db
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT provider_id FROM asset_provenance WHERE generating_job_id=?1",
+                        [&created.job_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(provenance_provider, PROVIDER_ID);
+                let result = get_result(&project, &created.job_id).unwrap();
+                assert_eq!(result.asset_ids.len(), 1);
+                eprintln!("job completed; provenance.provider_id = {provenance_provider}");
+            }
+            "queued" => {
+                // Documented quality-gate reroll — NOT the failover costing
+                // an attempt (asserted above).
+                assert_eq!(
+                    completed.error_code.as_deref(),
+                    Some("IMAGE_PROVIDER_TRANSIENT"),
+                    "{completed:?}"
+                );
+                assert!(
+                    details
+                        .events
+                        .iter()
+                        .any(|event| event.event_type == "auto_retry" && event.attempt_count == 1),
+                    "{:?}",
+                    details.events
+                );
+                eprintln!(
+                    "quality gate re-rolled the output: {}",
+                    completed.error_message.as_deref().unwrap_or("")
+                );
+            }
+            other => panic!("unexpected job status after the switchover: {other} ({completed:?})"),
+        }
+    }
+
+    #[test]
+    fn sd1_checkpoints_generate_at_native_size() {
+        assert!(is_sd1_family(
+            "v1-5-pruned-emaonly.safetensors [6ce0161689]"
+        ));
+        assert!(is_sd1_family("anything-v1-5.safetensors"));
+        assert!(is_sd1_family("My_SD15_Merge"));
+        assert!(!is_sd1_family("sd_xl_base_1.0_pruned"));
+        assert!(!is_sd1_family("flux1-dev.safetensors"));
+        assert!(!is_sd1_family("unknown-checkpoint"));
+        // 768×768 melts SD1.x — shrink onto A1111's 64px grid, keeping ratio.
+        assert_eq!(
+            adapt_size_to_model("v1-5-pruned-emaonly", 768, 768),
+            (512, 512)
+        );
+        assert_eq!(
+            adapt_size_to_model("v1-5-pruned-emaonly", 1024, 768),
+            (512, 384)
+        );
+        assert_eq!(
+            adapt_size_to_model("v1-5-pruned-emaonly", 512, 512),
+            (512, 512)
+        );
+        // Non-SD1 checkpoints keep the requested size.
+        assert_eq!(
+            adapt_size_to_model("sd_xl_base_1.0", 1024, 1024),
+            (1024, 1024)
+        );
+        assert_eq!(
+            adapt_size_to_model("unknown-checkpoint", 768, 768),
+            (768, 768)
+        );
+    }
+
+    #[test]
+    fn checkpoint_name_comes_from_the_options_probe() {
+        let named =
+            serde_json::json!({ "sd_model_checkpoint": "v1-5-pruned-emaonly [6ce0161689]" });
+        assert_eq!(
+            checkpoint_from_options(&named).as_deref(),
+            Some("v1-5-pruned-emaonly [6ce0161689]")
+        );
+        let hash_only =
+            serde_json::json!({ "sd_checkpoint_name": "v1-5-pruned-emaonly.safetensors" });
+        assert_eq!(
+            checkpoint_from_options(&hash_only).as_deref(),
+            Some("v1-5-pruned-emaonly.safetensors")
+        );
+        assert_eq!(checkpoint_from_options(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn sd1_legs_run_with_a_native_sized_request() {
+        let mut source = payload();
+        source.request.width = 768;
+        source.request.height = 768;
+        let chain = FailoverCommandExecutor::for_payload(&source, &[]);
+        let ran = std::cell::RefCell::new(None);
+        let outcome = chain
+            .execute_with_probe(
+                &ImageProviderConfig::default(),
+                |leg, _config| {
+                    *ran.borrow_mut() = Some(leg.request.clone());
+                    Ok(Vec::new())
+                },
+                |_| Some("v1-5-pruned-emaonly".into()),
+            )
+            .unwrap();
+        let ran = ran.into_inner().expect("adapter must run");
+        assert_eq!((ran.width, ran.height), (512, 512));
+        // The outcome carries the adapted request, so the response
+        // dimension check and the recorded provenance settings both see the
+        // size actually generated.
+        assert_eq!(
+            (
+                outcome.payload.request.width,
+                outcome.payload.request.height
+            ),
+            (512, 512)
+        );
+    }
+
+    #[test]
+    fn job_payload_json_never_carries_the_gemini_key() {
+        let payload = cloud_payload();
+        let json = serde_json::to_string(&payload).unwrap();
+        assert!(
+            !json.contains("test-api-key"),
+            "payload JSON leaked the key: {json}"
+        );
+        assert!(
+            !json.contains("geminiApiKey"),
+            "payload JSON leaked the key field: {json}"
+        );
+        // A recovered payload keeps executing: the cloud adapter falls back
+        // to the provider config's key when the payload's is absent.
+        let recovered: ImageJobPayload = serde_json::from_str(&json).unwrap();
+        assert!(recovered.gemini_api_key.is_none());
     }
 
     #[test]
@@ -1591,7 +2889,11 @@ mod tests {
         let bytes = execute_http(&payload(), &config).unwrap();
         assert!(!bytes.is_empty());
         let request = captured.next_request();
-        assert!(request.head().starts_with("POST /sdapi/v1/txt2img HTTP/1.1"));
+        assert!(
+            request
+                .head()
+                .starts_with("POST /sdapi/v1/txt2img HTTP/1.1")
+        );
         let json: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
         assert_eq!(json["batch_size"], 1);
         assert_eq!(json["seed"], 7);
@@ -1612,6 +2914,370 @@ mod tests {
             matches!(redirect, Err(ImageError::Rejected(302))),
             "unexpected redirect result: {redirect:?}"
         );
+    }
+
+    #[test]
+    fn local_checkpoint_pins_the_model_and_its_sampler() {
+        let (base_url, captured) = http_fixture(response(
+            "HTTP/1.1 200 OK",
+            &[("Content-Type", "application/json")],
+            br#"{"images":["abc"],"info":"{}"}"#,
+        ));
+        let config = ImageProviderConfig {
+            enabled: true,
+            base_url,
+            local_checkpoint: Some("Juggernaut-XI-byRunDiffusion-Lightning".into()),
+            ..ImageProviderConfig::default()
+        };
+        execute_http(&payload(), &config).unwrap();
+        let request = captured.next_request();
+        let json: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
+        assert_eq!(
+            json["override_settings"]["sd_model_checkpoint"],
+            "Juggernaut-XI-byRunDiffusion-Lightning"
+        );
+        assert_eq!(json["override_settings_restore_afterwards"], false);
+        assert_eq!(json["sampler_name"], "DPM++ SDE Karras");
+    }
+
+    #[test]
+    fn unconfigured_checkpoint_keeps_a1111_defaults() {
+        let (base_url, captured) = http_fixture(response(
+            "HTTP/1.1 200 OK",
+            &[("Content-Type", "application/json")],
+            br#"{"images":["abc"],"info":"{}"}"#,
+        ));
+        let config = ImageProviderConfig {
+            enabled: true,
+            base_url,
+            ..ImageProviderConfig::default()
+        };
+        execute_http(&payload(), &config).unwrap();
+        let request = captured.next_request();
+        let json: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
+        assert!(json.get("override_settings").is_none());
+        assert_eq!(json["sampler_name"], "Euler a");
+    }
+
+    #[test]
+    fn few_step_checkpoints_get_their_published_recipe() {
+        let mut request = request(1);
+        request.steps = 30;
+        request.guidance = 7.0;
+        adapt_request_to_few_step(&mut request);
+        assert_eq!(request.steps, 8);
+        assert_eq!(request.guidance, 2.0);
+
+        assert!(is_few_step_family("Juggernaut-XI-byRunDiffusion-Lightning"));
+        assert!(is_few_step_family("sdxl_turbo"));
+        assert!(!is_few_step_family("v1-5-pruned-emaonly"));
+        assert_eq!(
+            sampler_for_model(Some("Juggernaut-XI-byRunDiffusion-Lightning")),
+            "DPM++ SDE Karras"
+        );
+        assert_eq!(sampler_for_model(Some("v1-5-pruned-emaonly")), "Euler a");
+        assert_eq!(sampler_for_model(None), "Euler a");
+    }
+
+    #[test]
+    fn provider_config_without_local_checkpoint_stays_compatible() {
+        let config: ImageProviderConfig = serde_json::from_str(
+            r#"{"schemaVersion":1,"enabled":true,"providerId":"local.a1111","baseUrl":"http://127.0.0.1:7860","timeoutSeconds":120}"#,
+        )
+        .unwrap();
+        assert_eq!(config.local_checkpoint, None);
+    }
+
+    #[test]
+    fn sdxl_base_is_the_checkpoint_fallback_when_the_primary_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let config = ImageProviderConfig {
+            enabled: true,
+            local_checkpoint: Some("Juggernaut-XI-byRunDiffusion-Lightning".into()),
+            ..ImageProviderConfig::default()
+        };
+        let calls = AtomicUsize::new(0);
+        let outcome = FailoverCommandExecutor::new(FailoverCommand {
+            label: PROVIDER_ID.into(),
+            payload: payload(),
+        })
+        .execute_with(&config, |command, config| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Primary leg: the Lightning checkpoint is pinned and its
+                // few-step recipe clamp applied (10 steps → 8, CFG 7 → 2).
+                assert_eq!(
+                    config.local_checkpoint.as_deref(),
+                    Some("Juggernaut-XI-byRunDiffusion-Lightning")
+                );
+                assert_eq!(command.request.steps, 8);
+                assert_eq!(command.request.guidance, 2.0);
+                Err(ImageError::Server(500))
+            } else {
+                // Fallback leg: SDXL base pinned and the clamp rebuilt from
+                // the untouched request (the recipe restored).
+                assert_eq!(
+                    config.local_checkpoint.as_deref(),
+                    Some(SDXL_BASE_CHECKPOINT)
+                );
+                assert_eq!(command.request.steps, 10);
+                assert_eq!(command.request.guidance, 7.0);
+                Ok(b"fallback images".to_vec())
+            }
+        })
+        .unwrap();
+        assert_eq!(outcome.bytes, b"fallback images");
+        // The outcome carries the request actually generated — the
+        // provenance settings record the fallback's recipe, not the clamp.
+        assert_eq!(outcome.payload.request.steps, 10);
+        assert_eq!(outcome.payload.request.guidance, 7.0);
+        assert!(
+            outcome.failures.is_empty(),
+            "same-provider checkpoint fallback is not a failover trail"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn rate_limits_never_switch_checkpoints() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // 429 belongs to the provider failover chain: retrying another
+        // checkpoint inside the leg would hide the quota signal.
+        let config = ImageProviderConfig {
+            enabled: true,
+            local_checkpoint: Some("Juggernaut-XI-byRunDiffusion-Lightning".into()),
+            ..ImageProviderConfig::default()
+        };
+        let calls = AtomicUsize::new(0);
+        let error = FailoverCommandExecutor::new(FailoverCommand {
+            label: PROVIDER_ID.into(),
+            payload: payload(),
+        })
+        .execute_with(&config, |_command, _config| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(ImageError::Server(429))
+        })
+        .unwrap_err();
+        assert!(matches!(error, ImageError::Server(429)), "{error:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn checkpoint_fallback_never_re_runs_itself() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let config = ImageProviderConfig {
+            enabled: true,
+            local_checkpoint: Some(SDXL_BASE_CHECKPOINT.into()),
+            ..ImageProviderConfig::default()
+        };
+        let calls = AtomicUsize::new(0);
+        let error = FailoverCommandExecutor::new(FailoverCommand {
+            label: PROVIDER_ID.into(),
+            payload: payload(),
+        })
+        .execute_with(&config, |_command, _config| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(ImageError::Server(500))
+        })
+        .unwrap_err();
+        assert!(matches!(error, ImageError::Server(500)), "{error:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_checkpoint_fallback_preserves_the_primary_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Both legs fail: the caller still sees the primary error class so
+        // the job-level retry classification is unchanged.
+        let config = ImageProviderConfig {
+            enabled: true,
+            local_checkpoint: Some("Juggernaut-XI-byRunDiffusion-Lightning".into()),
+            ..ImageProviderConfig::default()
+        };
+        let calls = AtomicUsize::new(0);
+        let error = FailoverCommandExecutor::new(FailoverCommand {
+            label: PROVIDER_ID.into(),
+            payload: payload(),
+        })
+        .execute_with(&config, |_command, _config| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(ImageError::Server(500))
+        })
+        .unwrap_err();
+        assert!(matches!(error, ImageError::Server(500)), "{error:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn sdxl_base_is_the_known_commercial_safe_checkpoint() {
+        assert!(is_sdxl_base_checkpoint("sd_xl_base_1.0.safetensors"));
+        assert!(is_sdxl_base_checkpoint("SD_XL_Base_1.0"));
+        assert!(is_sdxl_base_checkpoint(
+            "sd_xl_base_1.0.safetensors [31e35c80fc]"
+        ));
+        assert!(!is_sdxl_base_checkpoint(
+            "Juggernaut-XI-byRunDiffusion-Lightning"
+        ));
+        assert!(!is_sdxl_base_checkpoint("sd_xl_base_1.0_refiner"));
+        let info = checkpoint_info_for("sd_xl_base_1.0.safetensors");
+        assert!(info.commercial_safe);
+        assert!(!info.few_step && !info.sd1_family);
+        assert_eq!(info.license, SDXL_BASE_LICENSE);
+        let info = checkpoint_info_for("Juggernaut-XI-byRunDiffusion-Lightning");
+        assert!(!info.commercial_safe, "unlicensed models stay unknown");
+        assert!(info.few_step);
+    }
+
+    #[test]
+    fn list_checkpoints_reads_the_a1111_model_list() {
+        let body = serde_json::json!([
+            {
+                "title": "sd_xl_base_1.0.safetensors [31e35c80fc]",
+                "filename": "C:\\AI\\stable-diffusion-webui\\models\\Stable-diffusion\\sd_xl_base_1.0.safetensors"
+            },
+            {
+                "title": "Juggernaut-XI-byRunDiffusion-Lightning.safetensors",
+                "filename": "C:\\AI\\stable-diffusion-webui\\models\\Stable-diffusion\\Juggernaut-XI-byRunDiffusion-Lightning.safetensors"
+            }
+        ]);
+        let server = MockHttpServer::serve_with(1, move |request_number, request| {
+            assert_eq!(request_number, 0);
+            assert_eq!(request.request_line(), "GET /sdapi/v1/sd-models HTTP/1.1");
+            ok_response(&serde_json::to_vec(&body).unwrap())
+        });
+        let config = ImageProviderConfig {
+            enabled: true,
+            base_url: server.base_url().to_string(),
+            timeout_seconds: 5,
+            ..ImageProviderConfig::default()
+        };
+        let list = list_checkpoints(&config).unwrap();
+        server.join();
+        assert_eq!(list.len(), 2);
+        // Names are the override-safe filenames (basename), not display
+        // titles with hash suffixes.
+        assert_eq!(list[0].name, "sd_xl_base_1.0.safetensors");
+        assert!(list[0].commercial_safe);
+        assert_eq!(list[0].license, SDXL_BASE_LICENSE);
+        assert_eq!(
+            list[1].name,
+            "Juggernaut-XI-byRunDiffusion-Lightning.safetensors"
+        );
+        assert!(!list[1].commercial_safe);
+        assert!(list[1].few_step);
+    }
+
+    /// Synthetic best-of-N candidate: white studio canvas with a dark subject
+    /// rectangle at the given span — `(0, 0, 40, 40)` bleeds to the frame
+    /// edge (fails the gate), `(20, 20, 24, 24)` sits centered (passes).
+    fn gate_candidate(project: &ProjectState, rect: (u32, u32, u32, u32)) -> GeneratedOutput {
+        let mut img = image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255]));
+        for (x, y, pixel) in img.enumerate_pixels_mut() {
+            let (rx, ry, rw, rh) = rect;
+            if x >= rx && x < rx + rw && y >= ry && y < ry + rh {
+                *pixel = image::Rgba([20, 20, 20, 255]);
+            }
+        }
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        let png = cursor.into_inner();
+        let path = project.root.join(format!("variant-{}.png", Uuid::now_v7()));
+        std::fs::write(&path, &png).unwrap();
+        GeneratedOutput {
+            staging_path: dunce::canonicalize(&path).unwrap(),
+            checksum: format!("{:x}", Sha256::digest(&png)),
+            bytes: png,
+            format: ImageFormat::Png,
+            width: 64,
+            height: 64,
+            actual_seed: 7,
+        }
+    }
+
+    #[test]
+    fn result_surfaces_the_gate_passing_variant() {
+        let (_dir, project) = project();
+        let registry = ProviderRegistry::phase6(true).unwrap();
+        let mut registry = registry;
+        registry
+            .set_local_a1111_state(true, crate::providers::HealthState::Healthy, None)
+            .unwrap();
+        let created = crate::jobs::create_image_generation(
+            &project,
+            &registry,
+            &crate::hardware::HardwareSnapshot::unknown(),
+            crate::jobs::CreateImageGenerationJobInput {
+                request: request(1),
+                provider_id: None,
+            },
+        )
+        .unwrap();
+        let job_id = created.job.job_id;
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET status='running',owner_token='worker',attempt_count=1 WHERE job_id=?1",
+                    [&job_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        let result = AdapterResult {
+            outputs: vec![
+                gate_candidate(&project, (0, 0, 40, 40)),
+                gate_candidate(&project, (20, 20, 24, 24)),
+            ],
+            model_identifier: Some("fixture".into()),
+        };
+        assert!(promote(&project, &job_id, "worker", &payload(), &result).unwrap());
+        let generated = get_result(&project, &job_id).unwrap();
+        assert_eq!(generated.asset_ids.len(), 2);
+        // Assets are ordered by creation, so variant A (edge-bleeding, failed
+        // the gate) is first; the surfaced variant is B — the second asset.
+        assert_eq!(
+            generated.selected_asset_id,
+            Some(generated.asset_ids[1].clone())
+        );
+    }
+
+    #[test]
+    fn best_of_n_prefers_clean_then_repaired_candidates() {
+        assert_eq!(
+            select_winning_variant(&[VariantGate::Clean, VariantGate::Failed]),
+            Some(0)
+        );
+        assert_eq!(
+            select_winning_variant(&[VariantGate::Failed, VariantGate::Repaired]),
+            Some(1)
+        );
+        assert_eq!(
+            select_winning_variant(&[VariantGate::Repaired, VariantGate::Clean]),
+            Some(1)
+        );
+        assert_eq!(
+            select_winning_variant(&[VariantGate::Failed, VariantGate::Failed]),
+            None
+        );
+        assert_eq!(select_winning_variant(&[]), None);
+    }
+
+    #[test]
+    fn a_single_bad_variant_never_sinks_the_batch() {
+        assert!(!variants_need_requeue(&[
+            VariantGate::Failed,
+            VariantGate::Clean
+        ]));
+        assert!(!variants_need_requeue(&[
+            VariantGate::Repaired,
+            VariantGate::Failed
+        ]));
+        assert!(!variants_need_requeue(&[]));
+        assert!(variants_need_requeue(&[VariantGate::Failed]));
+        assert!(variants_need_requeue(&[
+            VariantGate::Failed,
+            VariantGate::Failed
+        ]));
     }
 
     #[test]

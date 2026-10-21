@@ -5,10 +5,12 @@ import { getAssetPreview } from "../services/assets";
 import {
   canCancelImageGenerationJob,
   completedAssetIds,
+  initialVariant,
   createImageGenerationJob,
   getImageGenerationResult,
   getImageProviderConfig,
   imageProviderWarnings,
+  listImageCheckpoints,
   listImageGenerationProviders,
   presentImageGenerationError,
   saveImageProviderConfig,
@@ -25,6 +27,7 @@ import { navigateTo, studioRoutes } from "./navigation";
 import { ImageApprovalPage } from "./ImageApprovalPage";
 import { ProjectManagementBar } from "../components/ProjectManagementBar";
 import type {
+  ImageCheckpointInfo,
   ImageGenerationRequest,
   ImageProviderConfig,
   JobInfo,
@@ -43,6 +46,26 @@ const DIMENSION_PRESETS = [
   { label: "Landscape 768 × 512", width: 768, height: 512 },
 ] as const;
 
+// Quick-switch checkpoints: one click pins the model AND its recipe. SDXL
+// base 1.0 (CreativeML OpenRAIL++-M, commercial use allowed) doubles as the
+// backend's automatic fallback checkpoint when the primary one fails.
+const CHECKPOINT_PRESETS = [
+  {
+    checkpoint: "sd_xl_base_1.0.safetensors",
+    label: "SDXL Base 1.0",
+    hint: "commercial-safe",
+    steps: 28,
+    guidance: 7,
+  },
+  {
+    checkpoint: "Juggernaut-XI-byRunDiffusion-Lightning",
+    label: "Juggernaut XI Lightning",
+    hint: "fast few-step",
+    steps: 8,
+    guidance: 2,
+  },
+] as const;
+
 const initialRequest: ImageGenerationRequest = {
   schemaVersion: 1,
   prompt: "",
@@ -52,7 +75,9 @@ const initialRequest: ImageGenerationRequest = {
   seed: null,
   steps: 20,
   guidance: 7,
-  outputCount: 1,
+  // Best-of-N: two candidates per generation; the variant selector surfaces
+  // the one that passes the composition gate.
+  outputCount: 2,
 };
 
 // ─── Runtime status helpers ───────────────────────────────────────────────────
@@ -103,6 +128,7 @@ export function ImageGeneratorPage({ currentProject, onOpenProjectModal }: Image
 function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageGeneratorPageProps) {
   const [config, setConfig]               = useState<ImageProviderConfig | null>(null);
   const [providers, setProviders]         = useState<ProviderView[]>([]);
+  const [checkpoints, setCheckpoints]     = useState<ImageCheckpointInfo[]>([]);
   const [a1111Runtime, setA1111Runtime]   = useState<RuntimeState | null>(null);
   const [request, setRequest]             = useState(initialRequest);
   const [providerId, setProviderId]       = useState("");
@@ -110,6 +136,10 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
   const [job, setJob]                     = useState<JobInfo | null>(null);
   const [compatibility, setCompatibility] = useState<ProviderFit | null>(null);
   const [previews, setPreviews]           = useState<Array<{ assetId: string; source: string }>>([]);
+  // Best-of-N variant selector: which candidate is shown, and which one the
+  // composition gate surfaced (pre-selected).
+  const [selectedVariant, setSelectedVariant] = useState<string | null>(null);
+  const [surfacedVariant, setSurfacedVariant] = useState<string | null>(null);
   const [loading, setLoading]             = useState(true);
   const [saving, setSaving]               = useState(false);
   const [generating, setGenerating]       = useState(false);
@@ -150,11 +180,17 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
       sessionStorage.removeItem("nexora_initial_prompt");
       setRequest((current) => ({ ...current, prompt: initialPrompt }));
     }
-    Promise.all([getImageProviderConfig(), listImageGenerationProviders()])
-      .then(([nextConfig, nextProviders]) => {
+    Promise.all([
+      getImageProviderConfig(),
+      listImageGenerationProviders(),
+      // Engine offline → no live model list; the preset chips still work.
+      listImageCheckpoints().catch(() => [] as ImageCheckpointInfo[]),
+    ])
+      .then(([nextConfig, nextProviders, nextCheckpoints]) => {
         if (!mounted) return;
         setConfig(nextConfig);
         setProviders(nextProviders);
+        setCheckpoints(nextCheckpoints);
         setProviderId(usableImageProviders(nextProviders)[0]?.manifest.providerId ?? "");
       })
       .catch((nextError: unknown) => { if (mounted) setError(presentImageGenerationError(nextError)); })
@@ -218,7 +254,13 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
         );
         if (mounted && version === requestVersion.current) {
           setPreviews(sources);
-          setMessage(`${sources.length} generated ${sources.length === 1 ? "asset is" : "assets are"} available.`);
+          setSurfacedVariant(result.selectedAssetId ?? null);
+          setSelectedVariant(initialVariant(result, assetIds));
+          setMessage(
+            sources.length > 1 && result.selectedAssetId
+              ? `${sources.length} variants generated — the one passing the composition gate is selected.`
+              : `${sources.length} generated ${sources.length === 1 ? "asset is" : "assets are"} available.`,
+          );
         }
       } catch (nextError) {
         if (mounted && version === requestVersion.current) setError(presentImageGenerationError(nextError));
@@ -261,6 +303,26 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
       setError(presentImageGenerationError(nextError));
     } finally {
       setSaving(false);
+    }
+  };
+
+  // Quick checkpoint switch: one click pins the model (and its recipe) and
+  // persists it immediately — no Save & Check round trip.
+  const handleQuickSwitch = async (
+    checkpoint: string,
+    recipe?: { steps: number; guidance: number },
+  ) => {
+    if (!config) return;
+    const next: ImageProviderConfig = { ...config, localCheckpoint: checkpoint };
+    setConfig(next);
+    if (recipe) setRequest((current) => ({ ...current, steps: recipe.steps, guidance: recipe.guidance }));
+    setValidationErrors([]);
+    setError("");
+    try {
+      setConfig(await saveImageProviderConfig(next));
+      setMessage(`Checkpoint switched to ${checkpoint}.`);
+    } catch (nextError) {
+      setError(presentImageGenerationError(nextError));
     }
   };
 
@@ -745,9 +807,31 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
             </ul>
           )}
 
+          {previews.length > 1 && (
+            <div className="variant-selector" role="group" aria-label="Generated variants">
+              {previews.map((preview) => (
+                <button
+                  key={preview.assetId}
+                  type="button"
+                  className={`variant-selector__thumb${selectedVariant === preview.assetId ? " variant-selector__thumb--active" : ""}`}
+                  aria-pressed={selectedVariant === preview.assetId}
+                  onClick={() => setSelectedVariant(preview.assetId)}
+                >
+                  <img src={preview.source} alt={`Variant ${preview.assetId}`} />
+                  {surfacedVariant === preview.assetId && (
+                    <span className="variant-selector__badge">✓ passes gate</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+
           {previews.length > 0 ? (
             <div className="generated-image-grid">
-              {previews.map((preview) => (
+              {(previews.length > 1
+                ? previews.filter((preview) => preview.assetId === selectedVariant)
+                : previews
+              ).map((preview) => (
                 <article key={preview.assetId}>
                   <img
                     src={preview.source}
@@ -874,6 +958,46 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
                 max="300"
                 value={config.timeoutSeconds}
                 onChange={(e) => setConfig({ ...config, timeoutSeconds: e.currentTarget.valueAsNumber })}
+              />
+            </label>
+            <div className="checkpoint-switch">
+              <span className="checkpoint-switch-label">Quick switch</span>
+              <div className="checkpoint-switch-row">
+                {CHECKPOINT_PRESETS.map((preset) => (
+                  <button
+                    key={preset.checkpoint}
+                    type="button"
+                    className={`checkpoint-chip${config.localCheckpoint === preset.checkpoint ? " checkpoint-chip--active" : ""}`}
+                    title={`${preset.label} — ${preset.hint}. Pins ${preset.steps} steps, CFG ${preset.guidance}.`}
+                    onClick={() => void handleQuickSwitch(preset.checkpoint, preset)}
+                  >
+                    {preset.label}
+                    <span className="checkpoint-chip-hint">{preset.hint}</span>
+                  </button>
+                ))}
+                {checkpoints
+                  .filter((entry) => !CHECKPOINT_PRESETS.some((preset) => preset.checkpoint === entry.name))
+                  .map((entry) => (
+                    <button
+                      key={entry.name}
+                      type="button"
+                      className={`checkpoint-chip${config.localCheckpoint === entry.name ? " checkpoint-chip--active" : ""}`}
+                      title={entry.license}
+                      onClick={() => void handleQuickSwitch(entry.name)}
+                    >
+                      {entry.name}
+                      {entry.commercialSafe && <span className="checkpoint-chip-hint">commercial-safe</span>}
+                    </button>
+                  ))}
+              </div>
+            </div>
+            <label>
+              SDXL checkpoint (A1111 model name)
+              <input
+                type="text"
+                value={config.localCheckpoint ?? ""}
+                onChange={(e) => setConfig({ ...config, localCheckpoint: e.currentTarget.value.trim() || undefined })}
+                placeholder="e.g. sd_xl_base_1.0.safetensors"
               />
             </label>
             <button className="btn btn--primary" type="submit" disabled={saving}>

@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { CreateDiagnosticJobInput, JobDetails, JobInfo, JobStatus } from "../types/core";
+import type { CreateDiagnosticJobInput, DeleteJobReport, JobDetails, JobInfo, JobStatus } from "../types/core";
 
 export const createDiagnosticJob = (input: CreateDiagnosticJobInput): Promise<JobInfo> =>
   invoke<JobInfo>("create_diagnostic_job", { input });
@@ -15,6 +15,9 @@ export const requestJobCancellation = (jobId: string): Promise<JobInfo> =>
 
 export const retryJob = (jobId: string): Promise<JobInfo> =>
   invoke<JobInfo>("retry_job", { jobId });
+
+export const deleteJob = (jobId: string): Promise<DeleteJobReport> =>
+  invoke<DeleteJobReport>("delete_job", { jobId });
 
 const statusLabels: Record<JobStatus, string> = {
   queued: "Queued",
@@ -36,6 +39,9 @@ export const canCancelJob = (job: JobInfo): boolean =>
 
 export const canRetryJob = (job: JobInfo): boolean =>
   job.status === "failed" && job.retryable && !job.cancellationRequested && job.maxAttempts < 5;
+
+export const canDeleteJob = (job: JobInfo): boolean =>
+  job.status === "completed" || job.status === "failed" || job.status === "cancelled";
 
 export const presentJobFailure = (job: JobInfo): string | null => {
   if (job.status !== "failed") return null;

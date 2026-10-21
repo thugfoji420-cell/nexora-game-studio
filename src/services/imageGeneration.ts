@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   CreateImageGenerationJobInput,
   CreateImageGenerationJobResult,
+  ImageCheckpointInfo,
   ImageGenerationRequest,
   ImageGenerationResult,
   ImageProviderConfig,
@@ -17,6 +18,12 @@ export const saveImageProviderConfig = (config: ImageProviderConfig): Promise<Im
 
 export const listImageGenerationProviders = (): Promise<ProviderView[]> =>
   invoke<ProviderView[]>("list_image_generation_providers");
+
+/** The checkpoints the local A1111 can load — the Image Generator quick
+ * switch list. Fails when the engine is offline; callers degrade to the
+ * preset chips. */
+export const listImageCheckpoints = (): Promise<ImageCheckpointInfo[]> =>
+  invoke<ImageCheckpointInfo[]>("list_image_checkpoints");
 
 export const createImageGenerationJob = (input: CreateImageGenerationJobInput): Promise<CreateImageGenerationJobResult> =>
   invoke<CreateImageGenerationJobResult>("create_image_generation_job", { input });
@@ -82,6 +89,18 @@ export const shouldPollImageGenerationJob = (job: JobInfo | null): boolean =>
 
 export const completedAssetIds = (result: ImageGenerationResult): string[] =>
   result.status === "completed" ? result.assetIds.filter((assetId) => assetId.trim().length > 0) : [];
+
+/** Best-of-N variant to surface in the selector: the gate-passing one when
+ * the backend named it, else the first candidate. */
+export const initialVariant = (
+  result: ImageGenerationResult,
+  assetIds: string[],
+): string | null => {
+  if (assetIds.length === 0) return null;
+  return result.selectedAssetId && assetIds.includes(result.selectedAssetId)
+    ? result.selectedAssetId
+    : assetIds[0];
+};
 
 export const presentImageGenerationError = (error: unknown): string => {
   if (error instanceof Error) return error.message;

@@ -37,6 +37,7 @@ export function HomePage({
     checkRuntimeHealth("hunyuan3d").then(() => refreshRuntimes()).catch(() => {});
     checkRuntimeHealth("automatic1111").then(() => refreshRuntimes()).catch(() => {});
     checkRuntimeHealth("blender").then(() => refreshRuntimes()).catch(() => {});
+    checkRuntimeHealth("comfyui").then(() => refreshRuntimes()).catch(() => {});
 
     listAssets().then(setAssets).catch(() => {});
 
@@ -136,10 +137,12 @@ export function HomePage({
     (r) => r.config?.runtimeId === "hunyuan3d" || r.config?.runtimeId === "hunyuan"
   );
   const blenderRuntime = runtimes.find((r) => r.config?.runtimeId === "blender");
+  const comfyuiRuntime = runtimes.find((r) => r.config?.runtimeId === "comfyui");
 
   const a1111Status = a1111Runtime?.status ?? "unknown";
   const hunyuanStatus = hunyuanRuntime?.status ?? "unknown";
   const blenderStatus = blenderRuntime?.status ?? "unknown";
+  const comfyuiStatus = comfyuiRuntime?.status ?? "unknown";
 
   const totalAssetsCount = assets.length;
   const model3dCount = assets.filter((a) => a.mediaKind === "model3d").length;
@@ -196,16 +199,16 @@ export function HomePage({
       id: "wan_video",
       name: "Wan 2.1 Video Generator",
       category: "video",
-      runtimeId: "wan_video",
+      runtimeId: "comfyui",
       version: "Wan 2.1 T2V (1.3B Low-VRAM)",
-      status: "ready",
-      endpoint: "Local Pipeline Worker",
+      status: comfyuiStatus,
+      endpoint: comfyuiRuntime?.config?.baseUrl ?? "http://127.0.0.1:8188",
       description: "High-efficiency video generation transforming concept stills into motion sequences.",
       capabilities: ["Text-to-Video", "Motion Sequences", "VRAM Optimized"],
       workspaceRoute: studioRoutes.videoGeneration,
       workspaceLabel: "Open Video Generator",
       icon: "🎬",
-      managed: true,
+      managed: comfyuiRuntime?.startedByNexora ?? false,
     },
   ];
 
@@ -234,6 +237,23 @@ export function HomePage({
         setStatusMessage("3D Engine started.");
       } catch (err) {
         setStatusMessage(`3D Engine could not start: ${String(err)}`);
+      } finally {
+        setActionLoading(null);
+      }
+    }
+
+    // The video runtime is user-startable from the dashboard for the same
+    // reason: a cold ComfyUI boot must not look permanently offline.
+    if (category === "video" && provider.status !== "ready") {
+      setActionLoading("start-comfyui");
+      setStatusMessage("Starting Video Engine...");
+      try {
+        await startRuntime("comfyui");
+        await checkRuntimeHealth("comfyui");
+        await refreshRuntimes();
+        setStatusMessage("Video Engine started.");
+      } catch (err) {
+        setStatusMessage(`Video Engine could not start: ${String(err)}`);
       } finally {
         setActionLoading(null);
       }

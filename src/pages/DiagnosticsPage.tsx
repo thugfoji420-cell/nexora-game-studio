@@ -1,9 +1,370 @@
-export function DiagnosticsPage({ logLocation }: { logLocation: string }) {
+import { useCallback, useEffect, useState } from "react";
+import {
+  exportDiagnosticsLog,
+  getDiagnosticsLog,
+  presentDiagnosticsError,
+  type DiagnosticsEntry,
+  type DiagnosticsFilter,
+} from "../services/diagnostics";
+import { runAutopilot } from "../services/autopilot";
+import type { AutopilotReport, AutopilotSettings, AutopilotTaskStatus } from "../types/autopilot";
+import type { AppSettings } from "../types/core";
+
+const FILTERS: { id: DiagnosticsFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "llm_chat_failed", label: "Chat failures" },
+  { id: "engine_recovery", label: "Engine recovery" },
+  { id: "autopilot", label: "Autopilot" },
+];
+
+const STATUS_LABEL: Record<AutopilotTaskStatus, string> = {
+  healthy: "OK",
+  healed: "HEALED",
+  failed: "FAILED",
+  skipped: "SKIPPED",
+};
+
+const formatTimestamp = (timestampMs: number): string => new Date(timestampMs).toLocaleString();
+
+interface AutopilotCardProps {
+  settings: AppSettings;
+  onSettingsChange: (next: AppSettings) => void;
+  /** Called after a scan so the log list below picks up its `autopilot` lines. */
+  onRan: () => void;
+}
+
+/** Self-maintenance controls: per-task switches, one-click scan, and the
+ *  green/red chips of the last scan run from this page. */
+function AutopilotCard({ settings, onSettingsChange, onRan }: AutopilotCardProps) {
+  const [report, setReport] = useState<AutopilotReport | null>(null);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState("");
+  const autopilot = settings.autopilot;
+
+  const setAutopilot = (patch: Partial<AutopilotSettings>) =>
+    onSettingsChange({ ...settings, autopilot: { ...autopilot, ...patch } });
+
+  const handleRun = async () => {
+    setRunning(true);
+    setError("");
+    try {
+      setReport(await runAutopilot());
+      onRan();
+    } catch (err) {
+      setError(presentDiagnosticsError(err));
+    } finally {
+      setRunning(false);
+    }
+  };
+
   return (
-    <section className="diagnostic-card">
-      <div className="health-line"><span className="status-dot" /><div><strong>Application core available</strong><p>The Phase 1 command boundary initialized successfully.</p></div></div>
-      <div className="path-block"><span>ACTIVE LOG</span><code>{logLocation}</code></div>
-      <p className="muted">Logs use JSON Lines format and remain on this Windows account. Full diagnostic collection is not implemented in Phase 1.</p>
+    <section className="settings-card">
+      <div className="health-line">
+        <span className="status-dot" />
+        <div>
+          <strong>Self-maintenance (Autopilot)</strong>
+          <p>
+            The app maintains itself: it refreshes AI model catalogs from live sources, restarts
+            down engines, retires stuck jobs, and reports every scan here as green/red chips.
+          </p>
+        </div>
+      </div>
+
+      <div className="setting-row">
+        <div>
+          <strong>Autopilot</strong>
+          <p>Run maintenance scans automatically while the dashboard is open.</p>
+        </div>
+        <button
+          type="button"
+          className={autopilot.enabled ? "toggle toggle--on" : "toggle"}
+          onClick={() => setAutopilot({ enabled: !autopilot.enabled })}
+          aria-pressed={autopilot.enabled}
+        >
+          <span />
+        </button>
+      </div>
+      <div className="setting-row">
+        <div>
+          <strong>Model catalog refresh</strong>
+          <p>Discover new provider models (local engine, OpenRouter free tier, Gemini) and merge them into the model lists.</p>
+        </div>
+        <button
+          type="button"
+          className={autopilot.autoModelRefresh ? "toggle toggle--on" : "toggle"}
+          onClick={() => setAutopilot({ autoModelRefresh: !autopilot.autoModelRefresh })}
+          aria-pressed={autopilot.autoModelRefresh}
+        >
+          <span />
+        </button>
+      </div>
+      <div className="setting-row">
+        <div>
+          <strong>Engine self-heal</strong>
+          <p>Restart an auto-start engine that went down and verify its health endpoint.</p>
+        </div>
+        <button
+          type="button"
+          className={autopilot.autoEngineHeal ? "toggle toggle--on" : "toggle"}
+          onClick={() => setAutopilot({ autoEngineHeal: !autopilot.autoEngineHeal })}
+          aria-pressed={autopilot.autoEngineHeal}
+        >
+          <span />
+        </button>
+      </div>
+      <div className="setting-row">
+        <div>
+          <strong>Job recovery</strong>
+          <p>Retire stuck jobs and recover interrupted batches and 3D imports for the open project.</p>
+        </div>
+        <button
+          type="button"
+          className={autopilot.autoJobRecovery ? "toggle toggle--on" : "toggle"}
+          onClick={() => setAutopilot({ autoJobRecovery: !autopilot.autoJobRecovery })}
+          aria-pressed={autopilot.autoJobRecovery}
+        >
+          <span />
+        </button>
+      </div>
+      <div className="setting-row">
+        <div>
+          <strong>Self-fix watch</strong>
+          <p>
+            Watch the last code run's Build/Test/Lint results and start an automatic fix run —
+            git checkpoint first, one-click rollback after — when they are red.
+          </p>
+        </div>
+        <button
+          type="button"
+          className={autopilot.autoSelfFix ? "toggle toggle--on" : "toggle"}
+          onClick={() => setAutopilot({ autoSelfFix: !autopilot.autoSelfFix })}
+          aria-pressed={autopilot.autoSelfFix}
+        >
+          <span />
+        </button>
+      </div>
+      <div className="setting-row">
+        <div>
+          <strong>Engine auto-update</strong>
+          <p>
+            Let the scan git-update managed engines and restart them. Off by default — engine code
+            only changes when you opt in.
+          </p>
+        </div>
+        <button
+          type="button"
+          className={autopilot.autoEngineUpdate ? "toggle toggle--on" : "toggle"}
+          onClick={() => setAutopilot({ autoEngineUpdate: !autopilot.autoEngineUpdate })}
+          aria-pressed={autopilot.autoEngineUpdate}
+        >
+          <span />
+        </button>
+      </div>
+
+      <div className="diag-actions">
+        <button
+          type="button"
+          className="btn btn--primary"
+          onClick={() => void handleRun()}
+          disabled={running}
+        >
+          {running ? "Maintaining…" : "Run maintenance now"}
+        </button>
+      </div>
+
+      {error && <p className="muted">{error}</p>}
+
+      {report && (
+        <div className="autopilot-report">
+          <p
+            className={`autopilot-verdict autopilot-verdict--${
+              report.summary.failed > 0 ? "bad" : report.summary.healed > 0 ? "heal" : "ok"
+            }`}
+          >
+            <strong>{report.summary.verdict}</strong>{" "}
+            <span className="muted">
+              ({report.summary.healthy} healthy · {report.summary.healed} healed ·{" "}
+              {report.summary.failed} failed · {report.summary.skipped} skipped ·{" "}
+              {formatTimestamp(report.startedAtMs)})
+            </span>
+          </p>
+          <div className="diag-list">
+            {report.outcomes.map((outcome, index) => (
+              <article
+                key={`${outcome.taskId}-${index}`}
+                className={`autopilot-outcome autopilot-outcome--${outcome.status}`}
+              >
+                <span className={`autopilot-chip autopilot-chip--${outcome.status}`}>
+                  {STATUS_LABEL[outcome.status]}
+                </span>
+                <strong>{outcome.title}</strong>
+                <span className="muted"> — {outcome.detail}</span>
+              </article>
+            ))}
+          </div>
+        </div>
+      )}
     </section>
+  );
+}
+
+export function DiagnosticsPage({
+  logLocation,
+  settings,
+  onSettingsChange,
+}: {
+  logLocation: string;
+  settings: AppSettings;
+  onSettingsChange: (next: AppSettings) => void;
+}) {
+  const [entries, setEntries] = useState<DiagnosticsEntry[]>([]);
+  const [filter, setFilter] = useState<DiagnosticsFilter>("all");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [exportMessage, setExportMessage] = useState("");
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    try {
+      const next = await getDiagnosticsLog("all");
+      setEntries(next);
+      setError("");
+    } catch (err) {
+      setError(presentDiagnosticsError(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const chatFailures = entries.filter((entry) => entry.event === "llm_chat_failed");
+  const engineRecoveries = entries.filter((entry) => entry.event.startsWith("engine_recovery"));
+  const autopilotRuns = entries.filter((entry) => entry.event.startsWith("autopilot"));
+  const countFor = (id: DiagnosticsFilter): number =>
+    id === "llm_chat_failed"
+      ? chatFailures.length
+      : id === "engine_recovery"
+        ? engineRecoveries.length
+        : id === "autopilot"
+          ? autopilotRuns.length
+          : entries.length;
+  const visible =
+    filter === "llm_chat_failed"
+      ? chatFailures
+      : filter === "engine_recovery"
+        ? engineRecoveries
+        : filter === "autopilot"
+          ? autopilotRuns
+          : entries;
+  // Newest first — the tail of the log is what a support conversation needs.
+  const ordered = [...visible].reverse();
+
+  const handleExport = async () => {
+    setExporting(true);
+    setExportMessage("");
+    try {
+      const destination = await exportDiagnosticsLog(filter);
+      setExportMessage(destination ? `Exported to ${destination}` : "Export cancelled.");
+    } catch (err) {
+      setExportMessage(`Export failed: ${presentDiagnosticsError(err)}`);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  return (
+    <>
+      <AutopilotCard settings={settings} onSettingsChange={onSettingsChange} onRan={() => void refresh()} />
+      <section className="diagnostic-card">
+        <div className="health-line">
+          <span className="status-dot" />
+          <div>
+            <strong>Application core available</strong>
+            <p>Chat failures, engine-recovery and autopilot events from the local application log.</p>
+          </div>
+        </div>
+
+        <div className="diag-toolbar">
+          <div className="diag-filters" role="tablist" aria-label="Diagnostic log filters">
+            {FILTERS.map(({ id, label }) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={filter === id}
+                className={`diag-filter ${filter === id ? "diag-filter--active" : ""}`}
+                onClick={() => setFilter(id)}
+              >
+                {label}
+                <span className="diag-filter-count">{countFor(id)}</span>
+              </button>
+            ))}
+          </div>
+          <div className="diag-actions">
+            <button type="button" className="btn" onClick={() => void refresh()} disabled={loading}>
+              {loading ? "Refreshing…" : "Refresh"}
+            </button>
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={() => void handleExport()}
+              disabled={exporting}
+            >
+              {exporting ? "Exporting…" : "Export"}
+            </button>
+          </div>
+        </div>
+
+        {exportMessage && <p className="diag-export-message">{exportMessage}</p>}
+        {error && <p className="muted">{error}</p>}
+
+        <div className="diag-list">
+          {ordered.length === 0 ? (
+            <p className="muted">
+              {loading
+                ? "Loading diagnostic entries…"
+                : filter === "llm_chat_failed"
+                  ? "No chat failures recorded yet."
+                  : filter === "engine_recovery"
+                    ? "No engine recoveries recorded yet."
+                    : filter === "autopilot"
+                      ? "No autopilot maintenance runs recorded yet."
+                      : "No chat failures, engine recoveries or autopilot runs recorded yet."}
+            </p>
+          ) : (
+            ordered.map((entry, index) => (
+              <article
+                key={`${entry.timestampMs}-${index}`}
+                className={`diag-entry diag-entry--${entry.level.toLowerCase()}`}
+              >
+                <header className="diag-entry-head">
+                  <span className={`diag-badge diag-badge--${entry.level.toLowerCase()}`}>
+                    {entry.level}
+                  </span>
+                  <code className="diag-entry-event">{entry.event}</code>
+                  <time className="diag-entry-time" dateTime={new Date(entry.timestampMs).toISOString()}>
+                    {formatTimestamp(entry.timestampMs)}
+                  </time>
+                </header>
+                <p className="diag-entry-message">{entry.message}</p>
+              </article>
+            ))
+          )}
+        </div>
+
+        <div className="path-block">
+          <span>ACTIVE LOG</span>
+          <code>{logLocation}</code>
+        </div>
+        <p className="muted">
+          Logs use JSON Lines format and remain on this Windows account. Export writes the filtered
+          entries and their metadata to a JSON file you choose.
+        </p>
+      </section>
+    </>
   );
 }

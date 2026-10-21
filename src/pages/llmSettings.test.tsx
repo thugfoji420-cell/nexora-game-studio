@@ -6,10 +6,13 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   ProviderPingRow,
+  TestAllSummary,
   canPingProvider,
+  classifyPing,
   configuredPingTargets,
   pingStatusFromError,
   pingStatusFromResponse,
+  summarizePings,
 } from "./LlmSettingsPage";
 import { createDefaultLlmConfig } from "../services/llm";
 import type { ChatResponse, LlmConfig } from "../types/llm";
@@ -100,5 +103,102 @@ describe("AI Settings test-connection ping", () => {
     expect(err).toContain("llm-ping-row--err");
     expect(err).toContain("FAIL \u2014 401 invalid key \u00b7 88 ms");
     expect(err).toContain('role="status"');
+  });
+});
+
+describe("Test-all summary card (valid keys / quota-limited / wrong base URLs)", () => {
+  const settled = (
+    state: "ok" | "err",
+    message: string,
+    model = "gemini-3.8-flash",
+    ms: number | null = 40,
+  ) => ({ state, ok: state === "ok", message, ms, model });
+
+  it("classifies every failure family the friendly errors speak", () => {
+    expect(classifyPing(settled("ok", "replied: Connection successful"))).toBe("valid");
+    // Quota says "API key accepted" — it must never read as a key problem.
+    expect(
+      classifyPing(
+        settled(
+          "err",
+          "API key accepted, but the free quota for gemini-3.1-pro is exhausted (429, retry in 13h31m).",
+        ),
+      ),
+    ).toBe("quota");
+    expect(classifyPing(settled("err", "rate limited by upstream"))).toBe("quota");
+    expect(
+      classifyPing(settled("err", "API key rejected (401) \u2014 check the key for Google Gemini.")),
+    ).toBe("bad-key");
+    expect(
+      classifyPing(
+        settled(
+          "err",
+          "endpoint returned 404 \u2014 the Base URL path does not exist. For OpenRouter use https://openrouter.ai/api/v1",
+        ),
+      ),
+    ).toBe("bad-url");
+    expect(
+      classifyPing(settled("err", "Request failed: Connection refused (os error 122)")),
+    ).toBe("bad-url");
+    // A slow endpoint is not a wrong URL, and parse noise is just noise.
+    expect(classifyPing(settled("err", "Request timed out after 30 seconds"))).toBe("other");
+    expect(classifyPing(settled("err", "Failed to parse response: unexpected token"))).toBe(
+      "other",
+    );
+  });
+
+  it("groups settled pings in fixed order, omitting empty categories and in-flight rows", () => {
+    const groups = summarizePings({
+      gemini: settled("err", "API key accepted, but the free quota for g is exhausted (429)."),
+      custom: settled("err", "Request failed: Connection refused (os error 122)"),
+      openai: settled("ok", "replied: Connection successful"),
+      anthropic: settled("err", "API key rejected (401)"),
+      local: {
+        state: "testing",
+        ok: false,
+        message: "Pinging\u2026",
+        ms: null,
+        model: "qwen2.5-coder:7b",
+      },
+    });
+    expect(groups.map((g) => g.category)).toEqual([
+      "valid",
+      "quota",
+      "bad-url",
+      "bad-key",
+    ]);
+    expect(groups[0].items[0]).toMatchObject({
+      pid: "openai",
+      label: "OpenAI",
+      model: "gemini-3.8-flash",
+    });
+    expect(groups[1].items[0].pid).toBe("gemini");
+    expect(groups[2].items[0].pid).toBe("custom");
+    expect(groups[3].items[0].pid).toBe("anthropic");
+  });
+
+  it("renders the three requested buckets and hides the card with no results", () => {
+    const hidden = renderToStaticMarkup(<TestAllSummary pings={{}} testing={false} />);
+    expect(hidden).toBe("");
+
+    const card = renderToStaticMarkup(
+      <TestAllSummary
+        pings={{
+          gemini: settled("err", "API key accepted, but the free quota for g is exhausted (429)."),
+          openai: settled("ok", "replied: Connection successful"),
+          custom: settled("err", "endpoint returned 404 \u2014 the Base URL path does not exist."),
+        }}
+        testing={true}
+      />,
+    );
+    expect(card).toContain("Test-all summary");
+    expect(card).toContain("results update live");
+    expect(card).toContain("Keys valid (1)");
+    expect(card).toContain("Quota-limited (key accepted) (1)");
+    expect(card).toContain("Wrong base URL / unreachable (1)");
+    expect(card).toContain("Google Gemini");
+    expect(card).toContain("Custom (OpenAI-compatible)");
+    expect(card).toContain("(429");
+    expect(card).not.toContain("Key rejected");
   });
 });

@@ -73,3 +73,7 @@ venv/
 
 # Tauri generated schemas
 /src-tauri/gen/
+
+# Playwright visual regression output (baselines in tests/**/*-snapshots/ are committed)
+test-results/
+playwright-report/

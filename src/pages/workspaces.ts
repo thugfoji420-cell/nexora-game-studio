@@ -1,5 +1,6 @@
 export const workspaceIds = [
   "studio-chat",
+  "code-studio",
   "projects",
   "assets",
   "jobs",
@@ -42,7 +43,8 @@ export interface WorkspaceDefinition {
 }
 
 export const workspaces: WorkspaceDefinition[] = [
-  { id: "studio-chat", title: "Dashboard", shortLabel: "Dashboard", icon: "sparkles", description: "One dashboard for everything: chat with any model in any language, and run the Image, Video, 3D and Mesh-Pipeline engines from a single prompt — all the way to approval and Unity.", section: "studio", visibleInSidebar: true },
+  { id: "studio-chat", title: "Dashboard", shortLabel: "Dashboard", icon: "sparkles", description: "One prompt for everything: images, videos, 3D assets, and any application — web, Android APK, Flutter, desktop, games — with the Code Studio (files, editor, build & run) docked right inside. Chat in any language; work runs from a single prompt.", section: "studio", visibleInSidebar: true },
+  { id: "code-studio", title: "Code Studio", shortLabel: "Code Studio", icon: "code", description: "Merged into the Dashboard — the same file tree, editor and build/run commands dock inside the Dashboard when you prompt for code. Deep links still open it standalone.", section: "studio", visibleInSidebar: false },
   { id: "hunyuan-generator", title: "Universal 3D Studio", shortLabel: "3D Studio", icon: "cube", description: "One-prompt game-asset production from concept through Hunyuan3D, Blender optimization, approval, and Unity delivery.", section: "create", visibleInSidebar: true },
   { id: "assets", title: "Assets", shortLabel: "Assets", icon: "image", description: "The future library for immutable masters and derived visual assets.", section: "library", visibleInSidebar: true },
   { id: "providers", title: "Providers", shortLabel: "Providers", icon: "server", description: "Inspect hardware and manage local providers by capability, health, compatibility, and license.", section: "system", visibleInSidebar: true },
@@ -54,7 +56,7 @@ export const workspaces: WorkspaceDefinition[] = [
   { id: "model3d-generator", title: "3D Generator", shortLabel: "3D Gen", icon: "box", description: "Create managed GLB assets through an explicitly compatible 3D generation provider.", section: "create", visibleInSidebar: false },
   { id: "model3d-review", title: "3D Approval & Deployment", shortLabel: "3D Review", icon: "check-circle", description: "Review Blender-cleaned 3D assets, approve the final artifact, and deploy to a validated target.", section: "create", visibleInSidebar: false },
   { id: "llm-settings", title: "AI Settings", shortLabel: "AI Settings", icon: "settings", description: "The app's own AI brain — connect Gemini, Nvidia NIM, or any OpenAI-compatible endpoint (LM Studio, Ollama, vLLM) with your API key.", section: "system", visibleInSidebar: true },
-  { id: "diagnostics", title: "Diagnostics", shortLabel: "Diagnostics", icon: "activity", description: "Local application log information and foundation health.", section: "system", visibleInSidebar: false },
+  { id: "diagnostics", title: "Diagnostics", shortLabel: "Diagnostics", icon: "activity", description: "Surface chat-failure and engine-recovery logs from the local application log and export them in one click.", section: "system", visibleInSidebar: true },
 ];
 
 export function isWorkspaceId(value: string): value is WorkspaceId {

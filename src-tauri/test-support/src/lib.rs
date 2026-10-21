@@ -79,7 +79,11 @@ pub fn response(status_line: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec
         bytes.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
     bytes.extend_from_slice(
-        format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes(),
+        format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
     );
     bytes.extend_from_slice(body);
     bytes
@@ -161,7 +165,9 @@ impl MockHttpServer {
 
     /// Block until the server has captured the next request.
     pub fn next_request(&self) -> MockRequest {
-        self.requests.recv().expect("mock server thread ended early")
+        self.requests
+            .recv()
+            .expect("mock server thread ended early")
     }
 
     /// Wait for the server to finish and return every captured request in
@@ -208,10 +214,7 @@ fn read_request(stream: &mut TcpStream) -> Vec<u8> {
         let count = stream.read(&mut buffer).expect("mock request read failed");
         assert!(count > 0, "connection closed before a full request arrived");
         request.extend_from_slice(&buffer[..count]);
-        if let Some(header_end) = request
-            .windows(4)
-            .position(|value| value == b"\r\n\r\n")
-        {
+        if let Some(header_end) = request.windows(4).position(|value| value == b"\r\n\r\n") {
             let content_length = String::from_utf8_lossy(&request[..header_end])
                 .lines()
                 .find_map(|line| {

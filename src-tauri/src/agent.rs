@@ -10,7 +10,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::llm::{self, ChatMessage, ChatRequest, MessageRole};
 
-pub const INTENTS: [&str; 7] = ["image", "video", "model3d", "full_pipeline", "chat", "asset_pack", "code"];
+pub const INTENTS: [&str; 8] = [
+    "image",
+    "video",
+    "model3d",
+    "full_pipeline",
+    "chat",
+    "asset_pack",
+    "full_game",
+    "code",
+];
 pub const QUALITIES: [&str; 3] = ["draft", "standard", "high"];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -57,23 +66,37 @@ Classify the user's request into EXACTLY ONE intent:
 - "model3d": the user explicitly wants a 3D model generated directly (text-to-3D) with no concept stage.
 - "full_pipeline": the user wants a complete, game-ready 3D asset (concept image -> 3D generation -> optimization). This is the default whenever they talk about making an asset/model/car/character/prop for their game.
 - "asset_pack": the user wants a COMPLETE game-ready asset pack produced AUTONOMOUSLY from one subject — e.g. 'make me a full asset pack of this car', 'complete game-ready pack'. The agent will run every step itself: concept image -> approve -> 3D generation -> optimization -> approve -> Unity deploy. Use it when the user asks for the whole thing end-to-end, not just one asset. You may add an optional "steps" array to customize the chain, e.g. ["image","video","model3d"] — valid step intents are image, video, model3d (no chat, max 4 steps).
-- "code": the user wants code written or edited for ANY platform — Unity/C#, desktop apps, web apps, mobile apps (Flutter/Dart, Kotlin, Swift), scripts, tools. Set "subject" to a precise English description of what the code must do, and set "fileName" to a sensible relative path with the RIGHT extension for the language (e.g. "CarController.cs", "src/main.py", "lib/main.dart", "src/app.ts", "index.html"). If the user names an existing file to edit, use that exact path.
+- "full_game": the user wants a COMPLETE, ready-to-play GAME built end-to-end from one prompt — game design + gameplay code + hero assets assembled into their installed game engine. Use for 'full game banao', 'complete ready-to-play game', 'make me a whole AAA game', 'ready to play game just on one prompt'.
+- "code": the user wants code written or edited for ANY kind of application — there is no platform or genre limit: desktop apps, web apps and sites, mobile apps (Flutter/Dart, Kotlin, Swift), games and game tools, CLI tools, APIs and servers, bots, browser extensions, plugins/mods, scripts and automation, databases, embedded/Arduino, machine-learning scripts (Unity/C#, Python, JS/TS, Rust, Go, PHP, Ruby, Lua, ...). Set "subject" to a precise English description of what the code must do, and set "fileName" to a sensible relative path with the RIGHT extension for the language (e.g. "CarController.cs", "src/main.py", "lib/main.dart", "src/app.ts", "index.html"). If the user names an existing file to edit, use that exact path.
 - "chat": a general question, advice, or anything with no asset to create.
 Reply with ONLY a JSON object, no markdown, no commentary:
-{"intent":"image|video|model3d|full_pipeline|asset_pack|code|chat","subject":"<one-line English generation prompt describing the subject, optimized for the target generator>","negativePrompt":"<short comma-separated list or empty string>","quality":"draft|standard|high","count":1,"steps":[],"fileName":null,"summary":"<one short sentence in the USER'S language describing what you will do>"}"#;
+{"intent":"image|video|model3d|full_pipeline|asset_pack|full_game|code|chat","subject":"<one-line English generation prompt describing the subject, optimized for the target generator>","negativePrompt":"<short comma-separated list or empty string>","quality":"draft|standard|high","count":1,"steps":[],"fileName":null,"summary":"<one short sentence in the USER'S language describing what you will do>"}"#;
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
 }
 
+/// Whole-word match (ASCII/alphanumeric word boundaries). Used for short
+/// nouns like "app" or "game" where substring matching would misfire
+/// ("apple pie" must not count as "app").
+fn contains_word(haystack: &str, needles: &[&str]) -> bool {
+    haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| !word.is_empty() && needles.contains(&word))
+}
+
 fn strip_fillers(prompt: &str) -> String {
     let fillers = [
         "please", "sirf", "only", "just", "make", "create", "generate", "bana do", "banado",
-        "banao", "bana", "chahiye", "mujhe", "kar do", "kardo", "ek ", "a ", "an ", "me ", "mujhay",
+        "banao", "bana", "chahiye", "mujhe", "kar do", "kardo", "ek ", "a ", "an ", "me ",
+        "mujhay",
     ];
     let mut cleaned = prompt.trim().to_string();
-    let lower = cleaned.to_lowercase();
     for filler in fillers {
+        // Re-lowercase after every cut: the old stale `lower` kept the
+        // pre-cut text, so "make an calculator" only lost "make " and kept
+        // the broken "an " article ("an calculator").
+        let lower = cleaned.to_lowercase();
         if lower.starts_with(filler) {
             let cut = filler.len();
             if cleaned.len() > cut {
@@ -88,32 +111,175 @@ fn strip_fillers(prompt: &str) -> String {
     }
 }
 
+// ---- Shared planner vocabulary -----------------------------------------
+// Used by both `heuristic_plan` and the plan arbiter so the fallback and the
+// last-line brain check can never disagree about what "build me an app" means.
+
+const CREATE_VERBS: &[&str] = &[
+    "make", "create", "generate", "banao", "banado", "bana do", "chahiye",
+];
+const CODE_EDIT_VERBS: &[&str] = &[
+    "likho",
+    "write",
+    "edit",
+    "fix",
+    "update",
+    "refactor",
+    "theek",
+    "optimize the code",
+    "likh",
+    "solve",
+    "resolve",
+    // REA workflow: understanding another app is a code-agent task.
+    "reverse engineer",
+    "reverse-engineer",
+    "decompile",
+    "disassemble",
+];
+const BUILD_VERBS: &[&str] = &["build", "develop", "design"];
+const QUESTION_STARTS: &[&str] = &["how", "what", "why", "kaise", "kya", "kyun"];
+
+// Concrete application/tool nouns — "make an calculator", "calculator banao",
+// "snake game", "todo app": the user wants a WORKING program, never a picture
+// of one. Word-matched so "apple pie" is not an app.
+const APP_NOUNS: &[&str] = &[
+    "calculator",
+    "calc",
+    "clock",
+    "timer",
+    "stopwatch",
+    "calendar",
+    "todo",
+    "notepad",
+    "quiz",
+    "counter",
+    "converter",
+    "paint",
+    "editor",
+    "dashboard",
+    "chatbot",
+    "browser",
+    "player",
+    "game",
+    "app",
+    "application",
+    "website",
+    "tool",
+    "software",
+    "program",
+];
+// Asset context keeps those prompts in the asset pipeline ("game asset",
+// "3d model", "texture") — and phrases like "game banao" still route to
+// the full_game pipeline because that branch runs first.
+const ASSET_CONTEXT_WORDS: &[&str] = &[
+    "asset",
+    "texture",
+    "sprite",
+    "model",
+    "mesh",
+    "character",
+    "game-ready",
+    "game ready",
+    "concept",
+    "poster",
+];
+
+/// Unambiguous "build me a working application/tool" signal: an app noun
+/// with a build/create/edit verb, not a question and not asset context.
+/// Narrow on purpose — noisy words ("error", "bug") must never override a
+/// planner, only prompts that name the program to build.
+pub fn strong_app_build_signal(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    if !contains_word(&lower, APP_NOUNS) || contains_any(&lower, ASSET_CONTEXT_WORDS) {
+        return false;
+    }
+    (contains_any(&lower, CREATE_VERBS)
+        || contains_any(&lower, CODE_EDIT_VERBS)
+        || contains_any(&lower, BUILD_VERBS))
+        && !QUESTION_STARTS.iter().any(|q| lower.starts_with(q))
+}
+
+/// Plan arbitration — the last-line brain check that runs on top of ANY
+/// model's plan. When the prompt unambiguously asks for a working
+/// application ("make an calculator"), a media plan is a misreading and the
+/// app is built instead of drawn. Every other plan passes through untouched.
+pub fn arbitrate_plan(mut plan: AgentPlan, prompt: &str) -> AgentPlan {
+    if plan.intent != "code" && strong_app_build_signal(prompt) {
+        let judged = heuristic_plan(prompt);
+        plan.intent = "code".to_string();
+        plan.summary = judged.summary;
+        plan.subject = judged.subject;
+        plan.steps.clear();
+    }
+    plan
+}
+
 /// Deterministic fallback planner — no network, no API key required.
 pub fn heuristic_plan(prompt: &str) -> AgentPlan {
     let lower = prompt.to_lowercase();
     let wants_video = contains_any(&lower, &["video", "animation", "animate", "clip", "movie"]);
     let wants_image = contains_any(
         &lower,
-        &["image", "picture", "photo", "concept art", "poster", "texture", "2d"],
+        &[
+            "image",
+            "picture",
+            "photo",
+            "concept art",
+            "poster",
+            "texture",
+            "2d",
+        ],
     );
     // Words that strongly imply a game-ready 3D asset (full-pipeline target).
     let strong_3d = contains_any(
         &lower,
         &[
-            "3d", "model", "mesh", "glb", "asset", "game asset", "character model",
+            "3d",
+            "model",
+            "mesh",
+            "glb",
+            "asset",
+            "game asset",
+            "character model",
         ],
     );
-    let wants_create = contains_any(
-        &lower,
-        &["make", "create", "generate", "banao", "banado", "bana do", "chahiye"],
-    );
+    let wants_create = contains_any(&lower, CREATE_VERBS);
     let only_marker = contains_any(&lower, &["only", "sirf", "just", "solely"]);
     let direct_3d = contains_any(&lower, &["direct 3d", "text to 3d", "text-to-3d"]);
+    // "Full game, one prompt" requests: design + gameplay code + hero asset,
+    // assembled into the installed engine and ready to press Play.
+    let wants_full_game = contains_any(
+        &lower,
+        &[
+            "full game",
+            "complete game",
+            "whole game",
+            "ready to play",
+            "ready-to-play",
+            "game banao",
+            "game banado",
+            "game bana",
+            "poora game",
+            "pura game",
+            "end to end game",
+            "aaa game",
+        ],
+    ) && !contains_any(&lower, &["game-ready", "game ready", "asset pack"]);
     // "Complete game-ready asset pack" style requests: the agent runs every
     // step autonomously (image -> approve -> 3D -> approve -> Unity).
     let wants_pack = contains_any(
         &lower,
-        &["asset pack", "pack", "poora", "pura", "complete", "sab kuch", "full set", "game ready set", "end to end"],
+        &[
+            "asset pack",
+            "pack",
+            "poora",
+            "pura",
+            "complete",
+            "sab kuch",
+            "full set",
+            "game ready set",
+            "end to end",
+        ],
     );
     // Code requests for ANY platform: "car controller script banao",
     // "fix the bug in my project", "mera flutter project theek karo",
@@ -122,20 +288,122 @@ pub fn heuristic_plan(prompt: &str) -> AgentPlan {
     // requests fell through to the asset pipeline).
     let wants_code = contains_any(
         &lower,
-        &["script", "c#", "csharp", "monobehaviour", "update method", "code likho", "code banao", "code likh", "bug", "error", "issue", "warning", "crash", "exception", "app banao", "app bana", "application banao", "application bana", "mobile app", "web app", "website", "web site", "flutter", "kotlin", "swift", "react", "html", "python program", "desktop app", "extension", "plugin", "software", "tool likho", "tool banao"],
-    );
-    let wants_code_edit = contains_any(
+        &[
+            "script",
+            "reverse engineer",
+            "reverse-engineer",
+            "decompile",
+            "disassemble",
+            "c#",
+            "csharp",
+            "monobehaviour",
+            "update method",
+            "code likho",
+            "code banao",
+            "code likh",
+            "bug",
+            "error",
+            "issue",
+            "warning",
+            "crash",
+            "exception",
+            "app banao",
+            "app bana",
+            "application banao",
+            "application bana",
+            "mobile app",
+            "web app",
+            "website",
+            "web site",
+            "flutter",
+            "kotlin",
+            "swift",
+            "react",
+            "html",
+            "python program",
+            "desktop app",
+            "extension",
+            "plugin",
+            "software",
+            "tool likho",
+            "tool banao",
+        ],
+    ) || contains_word(
+        // Whole-word platform / app-type vocabulary — any kind of software:
+        // "build a REST api", "develop a telegram bot", "php website banao",
+        // "make a launcher for minecraft". Word matching keeps short words
+        // like "api" out of "capital".
         &lower,
-        &["likho", "write", "edit", "fix", "update", "refactor", "theek", "optimize the code", "likh", "solve", "resolve"],
+        &[
+            "api",
+            "bot",
+            "cli",
+            "apk",
+            "android",
+            "ios",
+            "server",
+            "backend",
+            "frontend",
+            "php",
+            "ruby",
+            "lua",
+            "zig",
+            "scala",
+            "elixir",
+            "haskell",
+            "vue",
+            "svelte",
+            "angular",
+            "node",
+            "django",
+            "flask",
+            "spring",
+            "laravel",
+            "rails",
+            "electron",
+            "unreal",
+            "godot",
+            "minecraft",
+            "roblox",
+            "arduino",
+            "raspberry",
+            "telegram",
+            "discord",
+            "automation",
+            "scraper",
+            "emulator",
+            "compiler",
+            "interpreter",
+            "launcher",
+            "database",
+        ],
     );
-    let starts_question = ["how", "what", "why", "kaise", "kya", "kyun"]
-        .iter()
-        .any(|q| lower.starts_with(q));
+    // App/tool nouns with the asset-context guard (see APP_NOUNS docs).
+    let wants_app_noun =
+        contains_word(&lower, APP_NOUNS) && !contains_any(&lower, ASSET_CONTEXT_WORDS);
+    // English build verbs the narrow wants_create list never learned:
+    // "build a clock", "develop a dashboard".
+    let wants_build = contains_any(&lower, BUILD_VERBS);
+    let wants_code_edit = contains_any(&lower, CODE_EDIT_VERBS);
+    let starts_question = QUESTION_STARTS.iter().any(|q| lower.starts_with(q));
     // Roman-Urdu question markers anywhere in the sentence ("mujhy yeh batao k...",
     // "... match karti he k ni") — these must win over the "3d" keyword.
     let asks_in_roman_urdu = contains_any(
         &lower,
-        &["batao", "bata do", "bata de", "btao", "batayen", "k ni", "k nahi", "k nai", "hai ya nahi", "mujhe batao", "mujhy batao", "bata sakte"],
+        &[
+            "batao",
+            "bata do",
+            "bata de",
+            "btao",
+            "batayen",
+            "k ni",
+            "k nahi",
+            "k nai",
+            "hai ya nahi",
+            "mujhe batao",
+            "mujhy batao",
+            "bata sakte",
+        ],
     );
     let looks_like_question = (lower.contains('?') && !wants_create)
         || (starts_question && !wants_create)
@@ -145,9 +413,22 @@ pub fn heuristic_plan(prompt: &str) -> AgentPlan {
     // never trigger an asset pipeline — route them to chat.
     let normalized = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric());
     let is_greeting = lower.split_whitespace().count() <= 3
-        && ["hi", "hello", "hey", "yo", "sup", "hola", "salam", "assalam", "asalam", "aoa", "namaste", "greetings"]
-            .iter()
-            .any(|g| normalized == *g || normalized.starts_with(&format!("{g} ")));
+        && [
+            "hi",
+            "hello",
+            "hey",
+            "yo",
+            "sup",
+            "hola",
+            "salam",
+            "assalam",
+            "asalam",
+            "aoa",
+            "namaste",
+            "greetings",
+        ]
+        .iter()
+        .any(|g| normalized == *g || normalized.starts_with(&format!("{g} ")));
 
     // Priority: an explicit "sirf/only" scope wins, then the media type the
     // prompt names, then greetings/questions, then 3D asset work, then — only
@@ -157,15 +438,24 @@ pub fn heuristic_plan(prompt: &str) -> AgentPlan {
         "chat"
     } else if wants_image && only_marker {
         "image"
-    } else if wants_video && only_marker {
-        "video"
-    } else if wants_video && !wants_image {
+    } else if wants_video && (only_marker || !wants_image) {
         "video"
     } else if wants_image {
         "image"
-      // Explicit app/website/software words WIN over asset keywords —
-      // "mobile app banao jis me alarm ho" is code, not a 3D pipeline.
+        // Explicit app/website/software words WIN over asset keywords —
+        // "mobile app banao jis me alarm ho" is code, not a 3D pipeline.
     } else if wants_code && (wants_create || wants_code_edit) {
+        "code"
+    } else if wants_full_game {
+        "full_game"
+    } else if (wants_app_noun || wants_code)
+        && (wants_create || wants_code_edit || wants_build)
+        && !starts_question
+    {
+        // "make an calculator" / "calculator banao" / "build a clock" /
+        // "build a REST api" — build the actual program instead of falling
+        // through to the image pipeline. Real questions ("what is a
+        // calculator?") stay chat.
         "code"
     } else if looks_like_question && !wants_create {
         "chat"
@@ -183,12 +473,24 @@ pub fn heuristic_plan(prompt: &str) -> AgentPlan {
 
     let quality = if contains_any(
         &lower,
-        &["aaa", "best", "highest", "high quality", "game ready", "game-ready", "premium", "top quality"],
+        &[
+            "aaa",
+            "best",
+            "highest",
+            "high quality",
+            "game ready",
+            "game-ready",
+            "premium",
+            "top quality",
+        ],
     ) {
         "high"
-    } else if contains_any(&lower, &["draft", "quick", "fast", "test", "rough", "jaldi"]) {
+    } else if contains_any(
+        &lower,
+        &["draft", "quick", "fast", "test", "rough", "jaldi"],
+    ) {
         "draft"
-    } else if intent == "full_pipeline" || intent == "model3d" {
+    } else if intent == "full_pipeline" || intent == "model3d" || intent == "full_game" {
         "high"
     } else {
         "standard"
@@ -198,7 +500,9 @@ pub fn heuristic_plan(prompt: &str) -> AgentPlan {
     let summary = match intent {
         "image" => format!("I will generate a single image: \"{subject}\" ({quality})."),
         "video" => format!("I will generate a single video: \"{subject}\" ({quality})."),
-        "model3d" => format!("I will generate a direct 3D model (text-to-3D): \"{subject}\" ({quality})."),
+        "model3d" => {
+            format!("I will generate a direct 3D model (text-to-3D): \"{subject}\" ({quality}).")
+        }
         "chat" => "This is a question — I will do my best to answer it.".to_string(),
         "asset_pack" => format!(
             "Complete asset pack, run fully autonomously: concept image → approve → 3D generation → optimization → approve → Unity deploy. Subject: \"{subject}\" ({quality})."
@@ -206,12 +510,15 @@ pub fn heuristic_plan(prompt: &str) -> AgentPlan {
         "code" => format!(
             "I will write complete code for the requested platform (Unity/C#, Flutter/Dart, Kotlin, Swift, web, Python, desktop — whatever the request names): \"{subject}\". It saves into your workspace when you approve."
         ),
+        "full_game" => format!(
+            "Complete game, one prompt: design → gameplay code → hero assets, assembled into your installed engine ready to press Play. Subject: \"{subject}\" ({quality})."
+        ),
         _ => format!(
             "Full pipeline: concept image → 3D generation → optimization, then approve and send to Unity. Subject: \"{subject}\" ({quality})."
         ),
     };
 
-    let steps: Vec<String> = if intent == "asset_pack" {
+    let steps: Vec<String> = if intent == "asset_pack" || intent == "full_game" {
         if wants_video {
             vec!["image".into(), "video".into(), "model3d".into()]
         } else {
@@ -259,7 +566,13 @@ fn parse_plan_json(text: &str) -> Option<AgentPlan> {
         .and_then(|v| v.as_str())
         .map(|q| q.trim().to_lowercase())
         .filter(|q| QUALITIES.contains(&q.as_str()))
-        .unwrap_or_else(|| if intent == "image" || intent == "video" { "standard".into() } else { "high".into() });
+        .unwrap_or_else(|| {
+            if intent == "image" || intent == "video" {
+                "standard".into()
+            } else {
+                "high".into()
+            }
+        });
     let count = value
         .get("count")
         .and_then(|v| v.as_u64())
@@ -286,14 +599,12 @@ fn parse_plan_json(text: &str) -> Option<AgentPlan> {
             arr.iter()
                 .filter_map(|s| s.as_str())
                 .map(|s| s.trim().to_lowercase())
-                .filter(|s| {
-                    matches!(s.as_str(), "image" | "video" | "model3d")
-                })
+                .filter(|s| matches!(s.as_str(), "image" | "video" | "model3d"))
                 .take(4)
                 .collect()
         })
         .unwrap_or_default();
-    if intent == "asset_pack" && steps.is_empty() {
+    if (intent == "asset_pack" || intent == "full_game") && steps.is_empty() {
         steps = vec!["image".to_string(), "model3d".to_string()];
     }
 
@@ -323,7 +634,11 @@ fn parse_plan_json(text: &str) -> Option<AgentPlan> {
 /// Compact a conversation history for LLM context: keep only the most recent
 /// `max_messages` entries and cap each message's length so long sessions stay
 /// within token budgets.
-pub fn trim_history(history: &[ChatMessage], max_messages: usize, max_chars: usize) -> Vec<ChatMessage> {
+pub fn trim_history(
+    history: &[ChatMessage],
+    max_messages: usize,
+    max_chars: usize,
+) -> Vec<ChatMessage> {
     history
         .iter()
         .rev()
@@ -400,8 +715,10 @@ pub async fn llm_plan(
                 m.insert(provider_cfg.provider.clone(), provider_cfg.clone());
                 m
             },
-            // Irrelevant here — the trial already picked its provider.
-            auto_switch_on_quota_hit: false,
+            // Carried through so the quota auto-pick inside llm::chat
+            // honors the user's auto-switch switch per leg. The trial already
+            // picked its provider — nothing walks a chain here.
+            auto_switch_on_quota_hit: config.auto_switch_on_quota_hit,
         };
         let response = match llm::chat(&trial_config, request.clone()).await {
             Ok(resp) => resp,
@@ -435,9 +752,16 @@ pub async fn llm_plan(
 }
 
 /// Full interpret path with fallback. Never fails for non-empty prompts.
-pub async fn interpret(config: &llm::LlmConfig, prompt: &str, history: &[ChatMessage]) -> AgentPlan {
+pub async fn interpret(
+    config: &llm::LlmConfig,
+    prompt: &str,
+    history: &[ChatMessage],
+) -> AgentPlan {
     if let Some(plan) = llm_plan(config, prompt, history).await {
-        return plan;
+        // Plan arbitration: a model that misreads "make an calculator" as an
+        // image plan loses to the deterministic brain check — the app is
+        // always built, never drawn.
+        return arbitrate_plan(plan, prompt);
     }
     heuristic_plan(prompt)
 }
@@ -457,6 +781,32 @@ mod tests {
     fn image_only_prompts_route_to_image() {
         let plan = heuristic_plan("sirf ek picture banao neon car ka concept art");
         assert_eq!(plan.intent, "image");
+    }
+
+    #[test]
+    fn full_game_requests_route_to_the_full_game_intent() {
+        for text in [
+            "full game banao neon racing ki, AAA quality",
+            "make me a complete ready-to-play game about a ninja",
+            "i want a full game just on one prompt",
+        ] {
+            let plan = heuristic_plan(text);
+            assert_eq!(plan.intent, "full_game", "{text:?} must route to full_game");
+            assert_eq!(
+                plan.quality, "high",
+                "{text:?} must default to high quality"
+            );
+            assert_eq!(plan.steps, vec!["image", "model3d"]);
+        }
+    }
+
+    #[test]
+    fn game_asset_prompts_do_not_hijack_the_full_game_intent() {
+        // "game-ready asset" work is still the asset pipeline, not a whole game.
+        let plan = heuristic_plan("make a game ready 3d car asset");
+        assert_eq!(plan.intent, "full_pipeline");
+        let pack = heuristic_plan("make me an asset pack, complete game ready set");
+        assert_eq!(pack.intent, "asset_pack");
     }
 
     #[test]
@@ -480,7 +830,14 @@ mod tests {
 
     #[test]
     fn greetings_route_to_chat_never_pipeline() {
-        for text in ["HI", "hi", "Hello!", "hey there", "assalam o alaikum", "Salam bhai"] {
+        for text in [
+            "HI",
+            "hi",
+            "Hello!",
+            "hey there",
+            "assalam o alaikum",
+            "Salam bhai",
+        ] {
             let plan = heuristic_plan(text);
             assert_eq!(plan.intent, "chat", "greeting {text:?} must route to chat");
         }
@@ -517,7 +874,11 @@ mod tests {
     fn trim_history_keeps_recent_and_caps_length() {
         let history = (0..30)
             .map(|i| ChatMessage {
-                role: if i % 2 == 0 { MessageRole::User } else { MessageRole::Assistant },
+                role: if i % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
                 content: format!("msg {:02} {}", i, "x".repeat(1000)),
             })
             .collect::<Vec<_>>();
@@ -534,6 +895,128 @@ mod tests {
     fn code_requests_route_to_code_intent() {
         let plan = heuristic_plan("car controller script banao with drift");
         assert_eq!(plan.intent, "code");
+    }
+
+    #[test]
+    fn app_noun_requests_route_to_code_not_the_image_pipeline() {
+        // The reported bug: "make an calculator" fell through to the image
+        // pipeline (wants_create with no code keyword). App/tool nouns must
+        // build the actual program.
+        for text in [
+            "make an calculator",
+            "calculator banao",
+            "make a snake game",
+            "todo app banao",
+            "build a clock",
+        ] {
+            let plan = heuristic_plan(text);
+            assert_eq!(plan.intent, "code", "{text:?} must route to code");
+        }
+    }
+
+    #[test]
+    fn reverse_engineering_requests_route_to_code_for_the_rea_workflow() {
+        // REA integration: "understand this app" tasks belong to the code
+        // agent (which drives the `rea` CLI), never to chat or a media job.
+        for text in [
+            "reverse engineer this app and rebuild the feature",
+            "is binary ko decompile karke samjhao",
+            "disassemble the main executable",
+        ] {
+            let plan = heuristic_plan(text);
+            assert_eq!(plan.intent, "code", "{text:?} must route to code");
+        }
+    }
+
+    #[test]
+    fn any_kind_of_software_request_routes_to_code() {
+        // Broadened platform vocabulary — "every type of application":
+        // APIs, bots, game tooling, web backends, any language.
+        for text in [
+            "build a REST api",
+            "develop a telegram bot",
+            "make a launcher for minecraft",
+            "php website banao",
+            "make an android app",
+            "build an ios weather app",
+        ] {
+            let plan = heuristic_plan(text);
+            assert_eq!(plan.intent, "code", "{text:?} must route to code");
+        }
+    }
+
+    #[test]
+    fn arbitration_overrides_media_plans_for_unambiguous_app_requests() {
+        // The regression behind the whole fix: a small local model classified
+        // "make an calculator" as IMAGE and the app drew a picture instead of
+        // building the calculator. Any model misreading now loses to the
+        // deterministic arbiter.
+        let media = parse_plan_json(
+            r#"{"intent":"image","subject":"a glowing calculator concept art","quality":"standard","count":1,"summary":"Image"}"#,
+        )
+        .expect("media plan must parse");
+        let fixed = arbitrate_plan(media, "make an calculator");
+        assert_eq!(fixed.intent, "code");
+        assert_eq!(fixed.subject, "calculator");
+        assert!(fixed.steps.is_empty());
+
+        let video = parse_plan_json(
+            r#"{"intent":"video","subject":"todo app timelapse","quality":"standard","count":1,"summary":"Video"}"#,
+        )
+        .unwrap();
+        assert_eq!(arbitrate_plan(video, "todo app banao").intent, "code");
+    }
+
+    #[test]
+    fn arbitration_keeps_every_other_plan_untouched() {
+        // Narrow on purpose: media requests and noisy words ("error") never
+        // flip a plan, and code plans pass through unchanged.
+        for (prompt, intent) in [
+            ("concept art of a neon sports car", "image"),
+            ("a low-poly sci-fi crate 3D model", "model3d"),
+            ("make a poster showing an error dialog", "image"),
+        ] {
+            let media = parse_plan_json(&format!(
+                r#"{{"intent":"{intent}","subject":"x","quality":"standard","count":1,"summary":"s"}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                arbitrate_plan(media, prompt).intent,
+                intent,
+                "{prompt:?} must stay {intent}"
+            );
+        }
+        let code = parse_plan_json(
+            r#"{"intent":"code","subject":"drift physics","quality":"high","count":1,"fileName":"CarController.cs","summary":"Write"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            arbitrate_plan(code, "write the drift physics car controller script").intent,
+            "code"
+        );
+    }
+
+    #[test]
+    fn short_app_nouns_match_whole_words_only() {
+        // "apple" must not match the "app" noun; "app" must.
+        let pie = heuristic_plan("make an apple pie recipe image");
+        assert_ne!(pie.intent, "code");
+        let app = heuristic_plan("make an app for notes");
+        assert_eq!(app.intent, "code");
+    }
+
+    #[test]
+    fn asset_prompts_with_game_words_stay_in_the_asset_pipeline() {
+        let plan = heuristic_plan("make a game ready 3d game character");
+        assert_eq!(plan.intent, "full_pipeline");
+    }
+
+    #[test]
+    fn strip_fillers_removes_every_leading_article() {
+        // Regression: the stale lowercase pass only stripped "make ", leaving
+        // the broken subject "an calculator" visible in the UI.
+        assert_eq!(strip_fillers("make an calculator"), "calculator");
+        assert_eq!(strip_fillers("banao ek neon car"), "neon car");
     }
 
     #[test]
@@ -566,7 +1049,14 @@ mod tests {
             r#"{"intent":"asset_pack","subject":"rugged sci-fi crate","quality":"high","count":1,"steps":["image","video","model3d"],"summary":"Full pack"}"#,
         )
         .expect("valid asset_pack plan must parse");
-        assert_eq!(plan.steps, vec!["image".to_string(), "video".to_string(), "model3d".to_string()]);
+        assert_eq!(
+            plan.steps,
+            vec![
+                "image".to_string(),
+                "video".to_string(),
+                "model3d".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -594,5 +1084,168 @@ mod tests {
     fn count_is_clamped() {
         let plan = parse_plan_json(r#"{"intent":"image","subject":"x","count":99}"#).unwrap();
         assert_eq!(plan.count, 4);
+    }
+
+    /// Single-provider config pointing at a scripted loopback endpoint
+    /// (auto-switch off so `interpret` makes exactly one LLM call per prompt).
+    fn scripted_config(base_url: String) -> llm::LlmConfig {
+        let mut providers = std::collections::HashMap::new();
+        providers.insert(
+            llm::LlmProvider::Custom,
+            llm::LlmProviderConfig {
+                provider: llm::LlmProvider::Custom,
+                api_key: None,
+                model: "mock-planner".into(),
+                enabled: true,
+                base_url: Some(base_url),
+            },
+        );
+        llm::LlmConfig {
+            active_provider: llm::LlmProvider::Custom,
+            providers,
+            auto_switch_on_quota_hit: false,
+        }
+    }
+
+    /// End-to-end smoke harness for the Studio chat intent planner: real
+    /// `interpret` → `llm_plan` → HTTP POST to a scripted OpenAI-compatible
+    /// endpoint → `parse_plan_json`. One canned planner reply per prompt, in
+    /// order. Also asserts the wire actually carried the planner system
+    /// prompt and each user prompt, so a passing run cannot be a silent
+    /// heuristic fallback.
+    fn scripted_planner(replies: &[&str], prompts: &[&str]) -> Vec<AgentPlan> {
+        let responses: Vec<Vec<u8>> = replies
+            .iter()
+            .map(|reply| {
+                test_support::json_response(
+                    200,
+                    "OK",
+                    &serde_json::json!({
+                        "model": "mock-planner",
+                        "choices": [{
+                            "message": {"role": "assistant", "content": reply},
+                            "finish_reason": "stop"
+                        }]
+                    })
+                    .to_string(),
+                )
+            })
+            .collect();
+        let server = test_support::MockHttpServer::serve(responses);
+        let config = scripted_config(format!("{}/v1", server.base_url()));
+        let plans: Vec<AgentPlan> = prompts
+            .iter()
+            .map(|prompt| tauri::async_runtime::block_on(interpret(&config, prompt, &[])))
+            .collect();
+        let requests = server.requests();
+        assert_eq!(requests.len(), prompts.len(), "one LLM call per prompt");
+        for (request, prompt) in requests.iter().zip(prompts.iter()) {
+            let body = request.body_string();
+            assert!(
+                body.contains(prompt),
+                "request must carry the prompt: {body}"
+            );
+            assert!(
+                body.contains("Nexora Studio agent"),
+                "request must carry the planner system prompt"
+            );
+        }
+        plans
+    }
+
+    /// End-to-end smoke: the four Studio chat plan families — image, video,
+    /// 3D and code — through the full LLM planning path.
+    #[test]
+    fn smoke_interpret_plans_image_video_3d_and_code_via_llm() {
+        let plans = scripted_planner(
+            &[
+                r#"{"intent":"image","subject":"neon sports car concept art","negativePrompt":"blurry","quality":"high","count":2,"summary":"Two concept images"}"#,
+                r#"{"intent":"video","subject":"racing car on a neon highway, cinematic","quality":"standard","count":1,"summary":"A video clip"}"#,
+                r#"{"intent":"model3d","subject":"low-poly sci-fi crate","negativePrompt":"","quality":"high","count":1,"summary":"A 3D model"}"#,
+                r#"{"intent":"code","subject":"drift physics for the car controller","quality":"high","count":1,"fileName":"CarController.cs","summary":"Write the controller"}"#,
+            ],
+            &[
+                "concept art of a neon sports car",
+                "a short video of a racing car on a neon highway",
+                "a low-poly sci-fi crate 3D model",
+                "write the drift physics car controller script",
+            ],
+        );
+        let intents: Vec<&str> = plans.iter().map(|plan| plan.intent.as_str()).collect();
+        assert_eq!(intents, ["image", "video", "model3d", "code"]);
+        for plan in &plans {
+            assert_eq!(plan.source, "llm", "plans must come from the LLM path");
+            assert_eq!(plan.plan_model.as_deref(), Some("mock-planner"));
+            assert!(plan.plan_provider.is_some());
+            assert!(!plan.plan_is_fallback);
+        }
+        assert_eq!(plans[0].count, 2);
+        assert_eq!(plans[0].quality, "high");
+        assert_eq!(plans[0].subject, "neon sports car concept art");
+        assert_eq!(plans[2].negative_prompt, None);
+        assert_eq!(plans[3].file_name.as_deref(), Some("CarController.cs"));
+    }
+
+    /// Chain smoke: the two composite plan families over the LLM path —
+    /// full_pipeline (fixed concept → 3D → optimize chain in the executor,
+    /// so the plan carries no explicit steps) and asset_pack (the explicit
+    /// autonomous `steps` chain: preserved from the LLM reply with
+    /// out-of-vocabulary steps dropped, defaulted to image → model3d when
+    /// the reply omits it).
+    #[test]
+    fn smoke_interpret_plans_full_pipeline_and_asset_pack_chains_via_llm() {
+        let plans = scripted_planner(
+            &[
+                r#"{"intent":"full_pipeline","subject":"armored sci-fi buggy","negativePrompt":"blurry","quality":"high","count":1,"steps":[],"summary":"Full pipeline for the buggy"}"#,
+                r#"{"intent":"asset_pack","subject":"rugged sci-fi crate","quality":"high","count":1,"steps":["image","video","model3d","noise"],"summary":"Full pack"}"#,
+                r#"{"intent":"asset_pack","subject":"neon street lamp","quality":"draft","count":1,"steps":[],"summary":"Minimal pack"}"#,
+            ],
+            &[
+                "make a game-ready armored sci-fi buggy",
+                "complete asset pack for a rugged sci-fi crate with a video",
+                "quick asset pack for a neon street lamp",
+            ],
+        );
+        let intents: Vec<&str> = plans.iter().map(|plan| plan.intent.as_str()).collect();
+        assert_eq!(intents, ["full_pipeline", "asset_pack", "asset_pack"]);
+        for plan in &plans {
+            assert_eq!(plan.source, "llm", "plans must come from the LLM path");
+            assert_eq!(plan.plan_model.as_deref(), Some("mock-planner"));
+            assert!(plan.plan_provider.is_some());
+            assert!(!plan.plan_is_fallback);
+        }
+        // full_pipeline: its chain is fixed in the executor, so the plan
+        // stays chain-free and keeps the LLM's request fields.
+        assert!(plans[0].steps.is_empty());
+        assert_eq!(plans[0].quality, "high");
+        assert_eq!(plans[0].subject, "armored sci-fi buggy");
+        assert_eq!(plans[0].negative_prompt.as_deref(), Some("blurry"));
+        // asset_pack: the LLM's chain survives the LLM path in order, with
+        // anything outside the step vocabulary dropped.
+        assert_eq!(plans[1].steps, ["image", "video", "model3d"]);
+        assert_eq!(plans[1].summary, "Full pack");
+        // asset_pack without a chain falls back to the default one.
+        assert_eq!(plans[2].steps, ["image", "model3d"]);
+        assert_eq!(plans[2].quality, "draft");
+        assert_eq!(plans[2].count, 1);
+    }
+
+    /// The other half of the interpret contract: with every provider
+    /// unreachable it must still return a plan (heuristic), never fail.
+    #[test]
+    fn smoke_interpret_falls_back_to_heuristic_when_the_llm_is_unreachable() {
+        // Zero scripted exchanges: the ephemeral port closes immediately, so
+        // the connection is refused and the LLM path fails fast.
+        let server = test_support::MockHttpServer::serve(vec![]);
+        let config = scripted_config(format!("{}/v1", server.base_url()));
+        let plan = tauri::async_runtime::block_on(interpret(
+            &config,
+            "make a 3d car asset for my game, AAA quality",
+            &[],
+        ));
+        assert_eq!(plan.source, "heuristic");
+        assert_eq!(plan.intent, "full_pipeline");
+        assert!(plan.plan_provider.is_none());
+        server.join();
     }
 }

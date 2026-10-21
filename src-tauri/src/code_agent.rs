@@ -47,7 +47,6 @@ use uuid::Uuid;
 use crate::llm::{self, ChatMessage, ChatRequest, LlmConfig, MessageRole};
 use crate::project::ProjectState;
 
-pub const CODE_AGENT_RUN_TYPE: &str = "code.agent";
 pub const SCHEMA_VERSION: u32 = 1;
 
 // -----------------------------------------------------------------------
@@ -59,14 +58,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_STEPS: u32 = 8;
 
 /// Hard cap on a single file write. Anything larger is almost certainly wrong.
-const MAX_WRITE_BYTES: usize = 512 * 1024;
-
-/// Extensions the agent may read or write. Mirrors the front-end whitelist.
-const CODE_EXTENSIONS: &[&str] = &[
-    "cs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "dart", "kt", "java", "swift", "rs", "go",
-    "c", "cpp", "h", "hpp", "html", "css", "scss", "json", "xml", "yml", "yaml", "toml", "md",
-    "txt", "sql",
-];
+const MAX_WRITE_BYTES: usize = 512 * 1024; // Extensions the agent may read or write: the one canonical whitelist lives
+// in [`crate::workspace_files`] so the write gate, the file listings and the
+// Code Studio can never drift apart.
 
 /// Maximum characters per file the agent is shown as context.
 const MAX_CONTEXT_BYTES_PER_FILE: usize = 16 * 1024;
@@ -80,34 +74,26 @@ const MAX_CONTEXT_FILES: usize = 12;
 
 #[derive(Debug, Error)]
 pub enum CodeAgentError {
-    #[error("no project open")]
-    NoProject,
+    // Per-file write rejections (empty, oversized, bad extension, syntax
+    // errors) are deliberately not variants here: the write_files step loop
+    // feeds them back to the model as step messages so it can self-correct,
+    // and the run result carries them as strings.
     #[error("path validation failed: {0}")]
     BadPath(String),
     #[error("file type not allowed: {0}")]
     BadExtension(String),
-    #[error("refusing to write an empty file: {0}")]
-    EmptyWrite(String),
-    #[error("file too large ({} bytes, max {}): {path}", size, max)]
-    FileTooLarge {
-        path: String,
-        size: usize,
-        max: usize,
-    },
     #[error("io error: {0}")]
     Io(String),
     #[error("database error: {0}")]
     Database(String),
-    #[error("model returned an unparseable response after {steps} steps: {message}")]
-    ModelParse { steps: u32, message: String },
     #[error("model returned an invalid response: {0}")]
     InvalidResponse(String),
-    #[error("agent needs more information to continue: {0}")]
-    NeedsInput(String),
-    #[error("step limit reached ({0}); partial progress saved")]
-    StepLimit(u32),
     #[error("provider unavailable: {0}")]
     ProviderUnavailable(String),
+    /// Per-project self-edit opt-out: a maintenance fix run was refused
+    /// because this repo never self-edits (even with auto-fix on).
+    #[error("{0}")]
+    SelfEditRefused(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -182,6 +168,13 @@ enum AgentStep {
     /// Agent wants to write or overwrite files.
     #[serde(rename = "write_files")]
     WriteFiles { files: Vec<ProposedFile> },
+    /// Agent wants to run one terminal command in the project. Nothing runs
+    /// without the user's blessing (see [`crate::command_exec`]).
+    #[serde(rename = "run_command")]
+    RunCommand {
+        command: String,
+        purpose: Option<String>,
+    },
     /// Agent declares the run done.
     #[serde(rename = "finalize")]
     Finalize {
@@ -204,12 +197,9 @@ struct ProposedFile {
 // -----------------------------------------------------------------------
 
 fn assert_extension_allowed(rel_path: &str) -> Result<(), CodeAgentError> {
-    let ext = Path::new(rel_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !CODE_EXTENSIONS.iter().any(|allowed| *allowed == ext) {
+    // Shared gate: whitelisted code/text extension or a well-known
+    // extension-less build file (Makefile, Dockerfile, …). Binaries stay out.
+    if !crate::workspace_files::is_code_file(Path::new(rel_path)) {
         return Err(CodeAgentError::BadExtension(rel_path.to_string()));
     }
     Ok(())
@@ -256,13 +246,18 @@ You operate exclusively by emitting ONE tool call per turn, then waiting for the
 
 4) {"intent":"ask_user","question":"<one focused question that blocks progress>"}
 
+5) {"intent":"run_command","command":"<one shell command line>","purpose":"<short reason>"} — run ONE terminal command inside the project (build, test, lint, project CLIs). Nothing executes without the user's approval ("Allow this time" / "Always allow" / "Deny"), so propose only commands that genuinely help. Keep commands non-interactive; the result comes back as exit code plus capped stdout/stderr.
+
 Rules:
+UNITY / GAME WORK: for Unity projects (Assets/ + ProjectSettings/), build self-bootstrapping games — a [RuntimeInitializeOnLoadMethod] entry constructs the whole scene at runtime, so no scene-object references or manual wiring are ever needed. Compile-safe against Unity 2021+ LTS built-in render pipeline with Shader.Find fallbacks (so URP survives too). Full-graphics bar: materials built programmatically (HDR color, metallic/smoothness, emission), a real light rig with shadows, fog + skybox atmosphere, and ParticleSystem/TrailRenderer VFX — keep every class self-contained.
+REVERSE ENGINEERING (REA): for tasks that ask how another app, binary or feature works ("reverse engineer", "decompile", "how does X work in this app"), use run_command with the `rea` CLI — analysis runs locally and every command still asks the user first. Start with `rea --help`; static JavaScript/Electron analysis is `rea analyze-javascript-application <absolute-path> --json`; Android APKs, .NET assemblies, Unity IL2CPP metadata, Godot PCK archives, websites and native binaries (the user's Hopper/Ghidra/IDA) follow the same CLI workflows. REA findings come with evidence — cite it, then rebuild the feature in the user's project. If `rea` is missing, suggest `npm install --global rea-agents` (Node.js 22.19+/24.11+/26+). Use REA only to understand and interoperate — never to bypass licensing or copy protected assets.
 - ONE tool call per turn. Reply with ONLY a JSON object representing that call.
 - Never call tools that aren't on this list.
 - Never invent files outside the project.
 - Never write files with non-whitelisted extensions (.png, .glb, etc.).
 - Prefer read_files first to gather context, then write_files, then finalize.
 - If a syntax check fails on a file you wrote, the next turn's prompt will include the exact error; fix it and resubmit the same write_files call with corrected content.
+- Commands run in the project root. A denied, failed or timed-out command is not fatal — read the feedback and adapt instead of retrying the same command.
 - Keep "summary" concise and focused on user-visible effects."#;
 
 fn parse_step(content: &str) -> Result<AgentStep, CodeAgentError> {
@@ -336,10 +331,10 @@ async fn probe_loopback(url: &str) -> bool {
             Ok(c) => c,
             Err(_) => return false,
         };
-        if let Ok(resp) = req.get(&full).send().await {
-            if resp.status().is_success() {
-                return true;
-            }
+        if let Ok(resp) = req.get(&full).send().await
+            && resp.status().is_success()
+        {
+            return true;
         }
     }
     false
@@ -386,6 +381,7 @@ pub fn local_first_llm_config(runtime: DetectedRuntime) -> LlmConfig {
 // Audit persistence
 // -----------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)] // Column-shaped audit writer; parameters mirror the row.
 fn insert_run(
     project: &ProjectState,
     run_id: &str,
@@ -418,6 +414,7 @@ fn insert_run(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // Column-shaped audit writer; parameters mirror the row.
 fn finalize_run(
     project: &ProjectState,
     run_id: &str,
@@ -455,6 +452,7 @@ fn finalize_run(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // Column-shaped audit writer; parameters mirror the row.
 fn record_step(
     project: &ProjectState,
     run_id: &str,
@@ -490,6 +488,7 @@ fn record_step(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // Column-shaped audit writer; parameters mirror the row.
 fn record_file_write(
     project: &ProjectState,
     run_id: &str,
@@ -522,6 +521,51 @@ fn record_file_write(
     Ok(())
 }
 
+/// Policy + user approval for one `run_command` step, then execution.
+/// `Err` carries the model-facing refusal text (policy off / user denied);
+/// `Ok` carries the finished command outcome.
+async fn authorized_run(
+    policy: &crate::command_exec::CommandExecutionSettings,
+    approval: &crate::command_exec::ApprovalPrompt,
+    request_id: &str,
+    command: &str,
+    cwd: &Path,
+) -> Result<crate::command_exec::CommandOutcome, String> {
+    use crate::command_exec::{COMMAND_TIMEOUT, Decision, UserDecision, decide};
+    let allowed = match decide(policy, command) {
+        Decision::Deny => {
+            return Err(
+                match crate::command_exec::restricted_reason(command) {
+                    Some(reason) => format!(
+                        "This command is blocked by the restricted-pattern guard ({reason}) and never runs in any mode. Do not retry it or a destructive variant; finish the task with safe commands only."
+                    ),
+                    None => "The command was refused by the command-execution policy (Settings → Command execution). Do not retry commands; finish the task without running them."
+                        .into(),
+                },
+            )
+        }
+        Decision::Allow => UserDecision::AllowOnce,
+        Decision::Ask => {
+            let request = crate::command_exec::ApprovalRequest {
+                request_id: request_id.to_string(),
+                command: command.to_string(),
+                cwd: cwd.display().to_string(),
+                trust_key: crate::command_exec::trust_key(command).unwrap_or_default(),
+            };
+            approval.request(&request).await
+        }
+    };
+    match allowed {
+        UserDecision::Deny => Err(
+            "The user denied this command. Do not retry it; choose another approach or finalize."
+                .into(),
+        ),
+        UserDecision::AllowOnce | UserDecision::AlwaysAllow => {
+            Ok(crate::command_exec::execute(command, cwd, COMMAND_TIMEOUT).await)
+        }
+    }
+}
+
 // -----------------------------------------------------------------------
 // The agent loop
 // -----------------------------------------------------------------------
@@ -531,6 +575,8 @@ pub async fn run_code_agent(
     config: &LlmConfig,
     request: CodeAgentRequest,
     cancellation: &mut tokio::sync::watch::Receiver<bool>,
+    policy: &crate::command_exec::CommandExecutionSettings,
+    approval: &crate::command_exec::ApprovalPrompt,
 ) -> Result<CodeAgentResult, CodeAgentError> {
     if request.schema_version != SCHEMA_VERSION
         || request.task.trim().is_empty()
@@ -539,6 +585,16 @@ pub async fn run_code_agent(
     {
         return Err(CodeAgentError::InvalidResponse(
             "invalid request version, task or focus-file count".into(),
+        ));
+    }
+    // Per-project opt-out: this repo never self-edits. A maintenance fix run
+    // is the only code-agent run that can start without an explicit user
+    // click, so it is refused here — right at the front door, before any
+    // step runs — instead of burning a run on writes the file gate rejects.
+    if crate::maintenance::is_fix_run_task(&request.task) && !project.self_edit_allowed() {
+        return Err(CodeAgentError::SelfEditRefused(
+            "this project has self-editing turned off — enable it in Settings to let a fix run change files"
+                .into(),
         ));
     }
     for file in &request.focus_files {
@@ -658,7 +714,9 @@ pub async fn run_code_agent(
                     m.insert(provider_cfg.provider.clone(), provider_cfg.clone());
                     m
                 },
-                auto_switch_on_quota_hit: false,
+                // Carried through so the quota auto-pick inside llm::chat
+                // honors the user's auto-switch switch per leg.
+                auto_switch_on_quota_hit: config.auto_switch_on_quota_hit,
             };
             let chat_request = ChatRequest {
                 messages: transcript.clone(),
@@ -719,6 +777,9 @@ pub async fn run_code_agent(
                 }
             };
 
+            // The response names the model that actually answered — the
+            // quota auto-pick may have moved it off the requested one.
+            actual_model = response.model.clone();
             transcript.push(ChatMessage {
                 role: MessageRole::Assistant,
                 content: response.content.clone(),
@@ -871,12 +932,12 @@ pub async fn run_code_agent(
                             }
                         };
                         let syntax = syntax_check(rel_path, content);
-                        if let Some(error) = &syntax {
-                            if !error.is_empty() {
-                                newest_errors.push((rel_path.clone(), error.clone()));
-                                any_failed = true;
-                                continue;
-                            }
+                        if let Some(error) = &syntax
+                            && !error.is_empty()
+                        {
+                            newest_errors.push((rel_path.clone(), error.clone()));
+                            any_failed = true;
+                            continue;
                         }
                         if *cancellation.borrow() || !project.execution_enabled() {
                             final_status = "cancelled";
@@ -959,6 +1020,89 @@ pub async fn run_code_agent(
                     }
                     pending_errors.retain(|(path, _)| path != "write_files");
                 }
+                AgentStep::RunCommand { command, purpose } => {
+                    let step_duration = step_start.elapsed().as_millis() as u64;
+                    let trimmed = command.trim().to_string();
+                    let labeled = purpose
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(|p| format!("{trimmed} ({p})"))
+                        .unwrap_or_else(|| trimmed.clone());
+                    let approval_id = format!("{run_id}:{step_index}");
+                    let outcome =
+                        authorized_run(policy, approval, &approval_id, &trimmed, &canonical_root)
+                            .await;
+                    match outcome {
+                        Ok(result) => {
+                            let summary = if result.timed_out {
+                                format!("Ran {labeled} — timed out")
+                            } else {
+                                format!(
+                                    "Ran {labeled} — exit {} in {}ms",
+                                    result
+                                        .exit_code
+                                        .map(|c| c.to_string())
+                                        .unwrap_or_else(|| "?".into()),
+                                    result.duration_ms
+                                )
+                            };
+                            let step_error = result
+                                .spawn_error
+                                .clone()
+                                .or_else(|| result.timed_out.then(|| "Command timed out".into()));
+                            record_step(
+                                project,
+                                &run_id,
+                                step_index,
+                                "run_command",
+                                &summary,
+                                &[],
+                                step_duration,
+                                step_error.as_deref(),
+                                now_ms(),
+                            )?;
+                            persisted_steps.push(CodeAgentStepDto {
+                                step_index,
+                                intent: "run_command".into(),
+                                summary,
+                                files_involved: Vec::new(),
+                                duration_ms: step_duration,
+                                error_message: step_error,
+                            });
+                            transcript.push(ChatMessage {
+                                role: MessageRole::User,
+                                content: crate::command_exec::render_outcome(&result),
+                            });
+                        }
+                        Err(refusal) => {
+                            let summary = format!("Did not run {labeled}");
+                            record_step(
+                                project,
+                                &run_id,
+                                step_index,
+                                "run_command",
+                                &summary,
+                                &[],
+                                step_duration,
+                                Some(&refusal),
+                                now_ms(),
+                            )?;
+                            persisted_steps.push(CodeAgentStepDto {
+                                step_index,
+                                intent: "run_command".into(),
+                                summary,
+                                files_involved: Vec::new(),
+                                duration_ms: step_duration,
+                                error_message: Some(refusal.clone()),
+                            });
+                            transcript.push(ChatMessage {
+                                role: MessageRole::User,
+                                content: refusal.clone(),
+                            });
+                        }
+                    }
+                }
                 AgentStep::Finalize { summary, caveats } => {
                     if !pending_errors.is_empty() {
                         final_error = Some(format!("Unresolved file errors: {:?}", pending_errors));
@@ -967,11 +1111,11 @@ pub async fn run_code_agent(
                     final_error = None;
                     let step_duration = step_start.elapsed().as_millis() as u64;
                     let mut finalize_text = summary;
-                    if let Some(c) = caveats {
-                        if !c.trim().is_empty() {
-                            finalize_text.push_str("\n\nCaveats: ");
-                            finalize_text.push_str(&c);
-                        }
+                    if let Some(c) = caveats
+                        && !c.trim().is_empty()
+                    {
+                        finalize_text.push_str("\n\nCaveats: ");
+                        finalize_text.push_str(&c);
                     }
                     summary_text = finalize_text.clone();
                     record_step(
@@ -1180,6 +1324,9 @@ pub(crate) fn code_agent_cancel(request_id: String) -> Result<(), String> {
             return Err("Run identity does not match.".into());
         }
         sender.send(true).map_err(|e| e.to_string())?;
+        // Unblock any command approval the run is waiting on (it resolves to
+        // Deny, so an abandoned dialog can never leak into a later run).
+        crate::command_exec::deny_all_pending();
     }
     Ok(())
 }
@@ -1188,6 +1335,7 @@ pub(crate) fn code_agent_cancel(request_id: String) -> Result<(), String> {
 pub(crate) async fn code_agent_run(
     request: CodeAgentRequest,
     state: tauri::State<'_, crate::AppState>,
+    app: tauri::AppHandle,
 ) -> Result<CodeAgentResult, String> {
     let _permit = AGENT_SLOT
         .try_acquire()
@@ -1208,12 +1356,22 @@ pub(crate) async fn code_agent_run(
         return Err("Project changed; reopen the coding task in the intended project.".into());
     }
     let config = state.llm_config.lock().unwrap().clone();
-    let result = run_code_agent(&project, &config, request, &mut cancellation).await;
-    if let Err(error) = &result {
-        if let Ok(db) = project.db.lock() {
-            db.execute("UPDATE code_agent_runs SET status='failed', error_message=?1, finished_at_ms=?2 WHERE run_id=?3 AND status='running'",
+    let policy = state.settings.lock().unwrap().command_execution.clone();
+    let approval = crate::command_exec::ApprovalPrompt::Interactive(app);
+    let result = run_code_agent(
+        &project,
+        &config,
+        request,
+        &mut cancellation,
+        &policy,
+        &approval,
+    )
+    .await;
+    if let Err(error) = &result
+        && let Ok(db) = project.db.lock()
+    {
+        db.execute("UPDATE code_agent_runs SET status='failed', error_message=?1, finished_at_ms=?2 WHERE run_id=?3 AND status='running'",
                 params![error.to_string(), chrono::Utc::now().timestamp_millis(), request_id]).map_err(|e| e.to_string())?;
-        }
     }
     result.map_err(|e| e.to_string())
 }
@@ -1293,6 +1451,15 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// The Unity game contract behind the app's "full game" capability:
+    /// self-bootstrapping scenes and programmatic full graphics.
+    #[test]
+    fn plan_prompt_teaches_self_bootstrapping_full_graphics_unity_games() {
+        assert!(PLAN_SYSTEM_PROMPT.contains("RuntimeInitializeOnLoadMethod"));
+        assert!(PLAN_SYSTEM_PROMPT.contains("Shader.Find"));
+        assert!(PLAN_SYSTEM_PROMPT.contains("ParticleSystem"));
+    }
+
     fn project_root() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("nexora_code_agent_test_{}", Uuid::now_v7()));
         let _ = fs::remove_dir_all(&dir);
@@ -1309,7 +1476,6 @@ mod tests {
         let statuses = vec![200u16; outputs.len()];
         scripted_run_statused(outputs, allow_writes, max_steps, &statuses)
     }
-
     /// Same harness with per-response HTTP status codes, so a regression test
     /// can drive the retry/fallback machinery (rate limits, server errors)
     /// without touching any real provider. When the run stops consuming
@@ -1319,6 +1485,28 @@ mod tests {
         allow_writes: bool,
         max_steps: u32,
         statuses: &[u16],
+    ) -> (CodeAgentResult, tempfile::TempDir, Vec<String>) {
+        scripted_run_full(
+            outputs,
+            allow_writes,
+            max_steps,
+            statuses,
+            crate::command_exec::CommandExecutionSettings::default(),
+            crate::command_exec::ApprovalPrompt::Scripted(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+        )
+    }
+
+    /// Full-control harness: scripted HTTP responses plus the command-
+    /// execution policy and scripted user approvals under test.
+    fn scripted_run_full(
+        outputs: &[&str],
+        allow_writes: bool,
+        max_steps: u32,
+        statuses: &[u16],
+        policy: crate::command_exec::CommandExecutionSettings,
+        approval: crate::command_exec::ApprovalPrompt,
     ) -> (CodeAgentResult, tempfile::TempDir, Vec<String>) {
         // One canned JSON response per scripted output, in order, served by
         // the shared mock endpoint (see the test-support crate): bounded
@@ -1376,6 +1564,8 @@ mod tests {
             &config,
             request,
             &mut receiver,
+            &policy,
+            &approval,
         ))
         .unwrap();
         let inputs = server
@@ -1422,6 +1612,157 @@ mod tests {
         assert!(result.files_written.is_empty());
         assert!(!root.path().join("Project/src/config.json").exists());
         assert!(inputs[1].contains("previous tool call failed"));
+    }
+
+    #[test]
+    fn run_command_executes_after_allow_once_and_reports_output_to_the_model() {
+        let (result, _root, inputs) = scripted_run_full(
+            &[
+                r#"{"intent":"run_command","command":"echo nexora-run-command","purpose":"smoke test"}"#,
+                r#"{"intent":"finalize","summary":"Ran the smoke test"}"#,
+            ],
+            true,
+            3,
+            &[200, 200],
+            crate::command_exec::CommandExecutionSettings::default(),
+            crate::command_exec::ApprovalPrompt::Scripted(std::sync::Mutex::new(
+                std::collections::VecDeque::from([crate::command_exec::UserDecision::AllowOnce]),
+            )),
+        );
+        assert_eq!(result.status, "succeeded");
+        assert_eq!(result.steps[0].intent, "run_command");
+        assert_eq!(result.steps[0].error_message, None);
+        // The command's output is fed back to the model on the next turn.
+        assert!(inputs[1].contains("nexora-run-command"));
+        assert!(inputs[1].contains("exit code 0"), "feedback: {}", inputs[1]);
+    }
+
+    #[test]
+    fn run_command_denied_by_the_user_does_not_fail_the_run() {
+        let (result, _root, inputs) = scripted_run_full(
+            &[
+                r#"{"intent":"run_command","command":"echo should-not-run"}"#,
+                r#"{"intent":"finalize","summary":"Finished without the command"}"#,
+            ],
+            true,
+            3,
+            &[200, 200],
+            crate::command_exec::CommandExecutionSettings::default(),
+            crate::command_exec::ApprovalPrompt::Scripted(std::sync::Mutex::new(
+                std::collections::VecDeque::from([crate::command_exec::UserDecision::Deny]),
+            )),
+        );
+        assert_eq!(result.status, "succeeded");
+        assert!(
+            result.steps[0]
+                .error_message
+                .as_deref()
+                .unwrap()
+                .contains("denied")
+        );
+        assert!(inputs[1].contains("denied"));
+    }
+
+    #[test]
+    fn run_command_is_refused_without_asking_when_the_policy_is_off() {
+        let policy = crate::command_exec::CommandExecutionSettings {
+            mode: crate::command_exec::CommandExecutionMode::Off,
+            trusted_commands: vec![],
+        };
+        let (result, _root, inputs) = scripted_run_full(
+            &[
+                r#"{"intent":"run_command","command":"echo never"}"#,
+                r#"{"intent":"finalize","summary":"Finished without commands"}"#,
+            ],
+            true,
+            3,
+            &[200, 200],
+            policy,
+            crate::command_exec::ApprovalPrompt::Scripted(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+        );
+        assert_eq!(result.status, "succeeded");
+        assert!(
+            result.steps[0]
+                .error_message
+                .as_deref()
+                .unwrap()
+                .contains("policy")
+        );
+        assert!(inputs[1].contains("policy"));
+    }
+
+    #[test]
+    fn run_command_refuses_destructive_patterns_even_in_always_allow_mode() {
+        let policy = crate::command_exec::CommandExecutionSettings {
+            mode: crate::command_exec::CommandExecutionMode::Always,
+            trusted_commands: vec!["rm".into()],
+        };
+        let (result, _root, inputs) = scripted_run_full(
+            &[
+                // A harmless relative target: if the guard ever regressed,
+                // the test would still not delete anything real.
+                r#"{"intent":"run_command","command":"rm -rf nexora-guard-probe","purpose":"cleanup"}"#,
+                r#"{"intent":"finalize","summary":"Finished without destructive commands"}"#,
+            ],
+            true,
+            3,
+            &[200, 200],
+            policy,
+            crate::command_exec::ApprovalPrompt::Scripted(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+        );
+        assert_eq!(result.status, "succeeded");
+        assert!(
+            result.steps[0]
+                .error_message
+                .as_deref()
+                .unwrap()
+                .contains("restricted-pattern guard")
+        );
+        assert!(
+            inputs[1].contains("restricted-pattern guard"),
+            "feedback: {}",
+            inputs[1]
+        );
+    }
+
+    /// Per-project opt-out: a fix run in a repo that never self-edits is
+    /// refused at the front door — no steps, no writes, no run row, even
+    /// with the global auto-fix switch on.
+    #[test]
+    fn self_edit_opt_out_refuses_fix_runs_before_anything_runs() {
+        let root = project_root();
+        let project =
+            crate::project::ProjectState::create(&root.join("Project"), "Opt-out test").unwrap();
+        project.set_self_edit_allowed(false).unwrap();
+        let request = CodeAgentRequest {
+            schema_version: 1,
+            task: "Maintenance self-fix (attempt 1): turn every red check green".into(),
+            max_steps: Some(2),
+            focus_files: vec![],
+            allow_writes: true,
+            request_id: Some(Uuid::now_v7().to_string()),
+            expected_project_id: Some(project.manifest.project_id.clone()),
+        };
+        let (_tx, mut cancellation) = tokio::sync::watch::channel(false);
+        let error = tauri::async_runtime::block_on(run_code_agent(
+            &project,
+            &crate::llm::LlmConfig::default(),
+            request,
+            &mut cancellation,
+            &crate::command_exec::CommandExecutionSettings::default(),
+            &crate::command_exec::ApprovalPrompt::Scripted(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+        ))
+        .expect_err("a fix run must be refused in an opted-out project");
+        assert!(
+            error.to_string().contains("self-editing turned off"),
+            "unexpected error: {error}"
+        );
     }
 
     /// Regression (agent fallback): a transient upstream rate limit must
@@ -1502,6 +1843,10 @@ mod tests {
             &config,
             request,
             &mut receiver,
+            &crate::command_exec::CommandExecutionSettings::default(),
+            &crate::command_exec::ApprovalPrompt::Scripted(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
         ))
         .unwrap();
         assert_eq!(result.status, "cancelled");
@@ -1564,6 +1909,20 @@ mod tests {
         let step = parse_step(r#"{"intent":"finalize","summary":"done"}"#).unwrap();
         match step {
             AgentStep::Finalize { .. } => {}
+            other => panic!("unexpected step: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_step_accepts_run_command() {
+        let step =
+            parse_step(r#"{"intent":"run_command","command":"npm test","purpose":"verify"}"#)
+                .unwrap();
+        match step {
+            AgentStep::RunCommand { command, purpose } => {
+                assert_eq!(command, "npm test");
+                assert_eq!(purpose.as_deref(), Some("verify"));
+            }
             other => panic!("unexpected step: {other:?}"),
         }
     }
@@ -1638,12 +1997,26 @@ mod tests {
 
     #[test]
     fn code_extensions_contains_common_languages() {
-        for ext in ["cs", "ts", "tsx", "py", "dart", "rs", "go", "swift", "kt"] {
+        for ext in [
+            "cs", "ts", "tsx", "py", "dart", "rs", "go", "swift", "kt", "php", "rb", "lua", "sh",
+            "vue", "svelte", "csproj", "gd", "zig",
+        ] {
             assert!(
-                CODE_EXTENSIONS.contains(&ext),
+                crate::workspace_files::CODE_EXTENSIONS.contains(&ext),
                 "{ext} should be a known code extension"
             );
         }
+    }
+
+    #[test]
+    fn extension_less_build_files_are_allowed_but_binaries_are_not() {
+        // Any kind of project can be shipped: the agent writes its Makefile
+        // or Dockerfile like any source file.
+        assert!(assert_extension_allowed("Makefile").is_ok());
+        assert!(assert_extension_allowed("Dockerfile").is_ok());
+        assert!(assert_extension_allowed("tools/justfile").is_ok());
+        assert!(assert_extension_allowed("app.exe").is_err());
+        assert!(assert_extension_allowed("archive.zip").is_err());
     }
 
     #[test]

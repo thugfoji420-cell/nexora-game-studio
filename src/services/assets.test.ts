@@ -4,7 +4,19 @@ const { invoke, open } = vi.hoisted(() => ({ invoke: vi.fn(), open: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open }));
 
-import { formatFileSize, formatTimestamp, importAsset, isDuplicateError, pickAssetFile, deleteAsset, deleteAssets } from "./assets";
+import {
+  assetTabCounts,
+  ASSET_TABS,
+  assetsForTab,
+  deleteAsset,
+  deleteAssets,
+  formatFileSize,
+  formatTimestamp,
+  importAsset,
+  isDuplicateError,
+  pickAssetFile,
+} from "./assets";
+import type { AssetInfo } from "../types/core";
 
 describe("Asset Service Layer", () => {
   beforeEach(() => {
@@ -93,5 +105,34 @@ describe("Asset Service Layer", () => {
       const result = formatTimestamp(0);
       expect(typeof result).toBe("string");
     });
+  });
+});
+
+describe("asset library tabs", () => {
+  const assets = [
+    { assetId: "a", mediaKind: "image" },
+    { assetId: "b", mediaKind: "video" },
+    { assetId: "c", mediaKind: "model3d" },
+    { assetId: "d", mediaKind: "image" },
+  ] as AssetInfo[];
+
+  it("shows each media kind under its own tab", () => {
+    expect(assetsForTab(assets, "all")).toHaveLength(4);
+    expect(assetsForTab(assets, "image").map((asset) => asset.assetId)).toEqual(["a", "d"]);
+    expect(assetsForTab(assets, "video").map((asset) => asset.assetId)).toEqual(["b"]);
+    expect(assetsForTab(assets, "model3d").map((asset) => asset.assetId)).toEqual(["c"]);
+    expect(assetsForTab([], "video")).toEqual([]);
+  });
+
+  it("counts every tab for the tab-bar badges", () => {
+    expect(assetTabCounts(assets)).toEqual({ all: 4, image: 2, video: 1, model3d: 1 });
+  });
+
+  it("has one tab per media kind plus the All overview", () => {
+    expect(new Set(ASSET_TABS.map((tab) => tab.id))).toEqual(
+      new Set(["all", "image", "video", "model3d"]),
+    );
+    expect(ASSET_TABS.find((tab) => tab.id === "all")?.label).toBe("All");
+    expect(ASSET_TABS.find((tab) => tab.id === "model3d")?.label).toBe("3D Assets");
   });
 });

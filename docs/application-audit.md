@@ -80,20 +80,22 @@ The isolated worktree started at `80d159b`, while the user's current main projec
 | Check | Result |
 |---|---|
 | `npm run typecheck` | Passed |
-| `npm test` | 108 tests passed in 16 files |
+| `npm test` | 117 tests passed in 16 files |
 | `npm run build` | Passed; a deferred 586 KB Three.js viewer chunk still produces a size warning |
 | `npm audit` | Zero known vulnerabilities |
 | `cargo check --manifest-path src-tauri/Cargo.toml` | Passed; existing dead-code/unused-field warnings remain |
 | `cargo test --manifest-path src-tauri/Cargo.toml --test workspace_boundary` | Eight tests executed and passed on Windows: four filesystem tests including real junction creation/rejection, and four protocol parser regressions |
 | `cargo test --manifest-path src-tauri/Cargo.toml --lib` | Compiles, but executable fails before tests start with `0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND`; full Rust tests are **not passed** (superseded by the wrapper rows below) |
-| `npm run test:rust` (`scripts/fix_test_manifest.py --run -- --lib`) | Harness exes patched with mt.exe before every run; 255 unit tests passed, 0 failed, exit 0. Wired into `npm test` and `npm run ci`, so bare `cargo test` is never invoked by automation |
-| `npm run test:rust:all` | Same wrapper with full `cargo test`: 255 unit + 8 integration (`workspace_boundary`) tests passed, 0 failed, exit 0 |
+| `npm run test:rust` (`scripts/fix_test_manifest.py --run -- --lib`) | Harness exes patched with mt.exe before every run; 264 unit tests passed, 2 ignored, 0 failed, exit 0. Wired into `npm test` and `npm run ci`, so bare `cargo test` is never invoked by automation |
+| `npm run test:rust:all` | Same wrapper with full `cargo test`: 264 unit (2 ignored) + 8 integration (`workspace_boundary`) tests passed, 0 failed, exit 0 |
 | Migration 14 scratch SQLite | Schema version and foreign-key rejection verified |
 | Browser preview | Startup entry, dashboard, settings navigation, read-only disabled without desktop/project, browser-only errors, preserved input, sidebar labels, 1280×800 layout and 720×520 scroll fallback verified |
 | Fresh dashboard browser console | No application errors after preview startup repair |
 | Native app + real models/asset runtimes | Not executed; requires desktop test and configured local/cloud providers |
 
-New backend tests include the real agent loop against a local scripted OpenAI-compatible HTTP server: create file, initial task with focus files, invalid JSON, read-only denial, step exhaustion and pre-cancellation. These tests **compile but have not executed**, because they are in the blocked full library harness. They have not been ignored or bypassed. The independent workspace test target executes production filesystem and protocol-parser code without loading the UI library harness. During final review, a changed parser assertion was restored to the original malformed-prefix input, and the parser itself was repaired rather than weakening the assertion.
+New backend tests include the real agent loop against a local scripted OpenAI-compatible HTTP server: create file, initial task with focus files, invalid JSON, read-only denial, step exhaustion and pre-cancellation. These tests **compiled but had not executed as of this audit (2026-10-12)**, because they were in the blocked full library harness. They were not ignored or bypassed. The independent workspace test target executes production filesystem and protocol-parser code without loading the UI library harness. During final review, a changed parser assertion was restored to the original malformed-prefix input, and the parser itself was repaired rather than weakening the assertion.
+
+> **Supersession note (2026-10-14).** The compile-only status above is stale: those agent-loop tests have since executed and passed. The library-harness blocker was diagnosed and fixed, not bypassed — `tauri_build` embeds the application manifest only into app binaries, so test-harness exes link with no manifest and Windows resolves `comctl32` to the System32 v5 copy, which lacks `TaskDialogIndirect` (imported statically by `tao`); the loader then kills the process with `STATUS_ENTRYPOINT_NOT_FOUND (0xc0000139)` before `main`. [scripts/fix_test_manifest.py](../scripts/fix_test_manifest.py) now embeds `scripts/test-harness.manifest` into every discovered test-harness exe via `mt.exe` before each run, and the suite runs through `npm run test:rust` (lib) / `npm run test:rust:all` (everything), both wired into `npm test` and `npm run ci`, so bare `cargo test` is never invoked by automation. Verified on this tree on 2026-10-14: `npm run test:rust:all` passed 270 unit + 8 (`workspace_boundary`) + 1 (`respan_export`) tests with 0 failures (exit 0), and the full `npm run ci` passed — including the agent-loop tests quoted above, which are now executed coverage rather than compile-only. This also completes the harness-diagnosis and full-backend-suite portions of milestone 1 below; the native create-project → code prompt → inspect files → Stop workflow remains open there.
 
 ## Measured efficiency
 
@@ -137,4 +139,5 @@ Initial JS is approximately 68% smaller (64% smaller compressed). This is a bund
 
 ## Changelog
 
+- **2026-10-14 — Supersession: backend tests are no longer compile-only.** The Verification section's claim that the new agent-loop tests "compile but have not executed" is superseded. The `0xc0000139` library-harness loader failure was diagnosed (test-harness exes link without an SxS manifest, so `comctl32` v5 lacks `tao`'s `TaskDialogIndirect`) and repaired by `scripts/fix_test_manifest.py` embedding `scripts/test-harness.manifest` via `mt.exe`; the full Rust suite now executes green via `npm run test:rust` / `npm run test:rust:all` inside `npm test` and `npm run ci`. See the supersession note under Verification.
 - **2026-10-14 — Rate-limit backoff fix (image jobs).** A provider 429 no longer burns retries back-to-back: failed attempts back off (`2s × attempt`) before re-queueing, and an exhausted failover chain backs off the same way ([jobs.rs](../src-tauri/src/jobs.rs) `finish_image_error`). As part of the same rate-limit handling, a `cloud.gemini` 429 now fails over to the offline `local.a1111` provider within the same attempt, with promotion recording the provider that actually generated the output ([image_generation.rs](../src-tauri/src/image_generation.rs) `FailoverCommandExecutor`).

@@ -80,10 +80,11 @@ fn park_a1111(ctx: &GpuGuardContext) {
         // Ready flag for a live process.
         let _ = manager.stop_runtime(A1111_RUNTIME_ID).await;
     });
-    if A1111_WAS_RUNNING.load(Ordering::SeqCst) && a1111_listening() {
-        if let Some(pid) = kill_port_owner(A1111_PORT) {
-            println!("[gpu-guard] parked external A1111 (pid {pid}) for generation");
-        }
+    if A1111_WAS_RUNNING.load(Ordering::SeqCst)
+        && a1111_listening()
+        && let Some(pid) = kill_port_owner(A1111_PORT)
+    {
+        println!("[gpu-guard] parked external A1111 (pid {pid}) for generation");
     }
 }
 
