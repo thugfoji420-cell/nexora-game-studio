@@ -1,0 +1,7 @@
+{
+  "name": "rea-fixture-app",
+  "version": "1.0.0",
+  "private": true,
+  "main": "main.js",
+  "description": "Tiny checked-in fixture app for the REA end-to-end test (src-tauri/src/rea_integration.rs)."
+}

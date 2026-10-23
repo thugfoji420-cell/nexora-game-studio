@@ -53,37 +53,102 @@ pub fn parse_version_output(stdout: &str) -> Option<String> {
     })
 }
 
+/// Executable names worth trying for a tool CLI on this platform. Windows
+/// PATH lookup needs the suffix — npm installs ship `name.cmd`, which plain
+/// `Command::new(name)` cannot spawn (this hid a real REA install behind a
+/// "not installed" status). Unix keeps the bare name.
+fn tool_candidate_names(executable: &str) -> Vec<String> {
+    if cfg!(windows) {
+        [".exe", ".cmd", ".bat", ".com"]
+            .iter()
+            .map(|ext| format!("{executable}{ext}"))
+            .chain(std::iter::once(executable.to_string()))
+            .collect()
+    } else {
+        vec![executable.to_string()]
+    }
+}
+
+/// Run `executable args` with a hard deadline and drained output. Returns
+/// `None` when no candidate name can be spawned (CLI missing) or the run
+/// exceeds the deadline (killed). Stdout/stderr are drained while the
+/// process runs, so an analysis report larger than a pipe buffer can never
+/// deadlock the poll loop.
+fn run_tool(
+    executable: &str,
+    args: &[&str],
+    capture_stderr: bool,
+    deadline: Duration,
+) -> Option<std::process::Output> {
+    for candidate in tool_candidate_names(executable) {
+        let mut command = Command::new(&candidate);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(if capture_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW: tool probes must never flash a console.
+            command.creation_flags(0x0800_0000);
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            // Not this candidate name — try the next PATHEXT shape.
+            Err(_) => continue,
+        };
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_reader = stdout_pipe.map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut buffer);
+                buffer
+            })
+        });
+        let stderr_reader = stderr_pipe.map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut buffer);
+                buffer
+            })
+        });
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if started.elapsed() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        };
+        return Some(std::process::Output {
+            status,
+            stdout: stdout_reader
+                .and_then(|reader| reader.join().ok())
+                .unwrap_or_default(),
+            stderr: stderr_reader
+                .and_then(|reader| reader.join().ok())
+                .unwrap_or_default(),
+        });
+    }
+    None
+}
+
 /// Run `executable args` with a hard deadline and bounded output; returns the
 /// parsed version or None (missing, crashed, or timed out).
 fn probe_version(executable: &str, args: &[&str]) -> Option<String> {
-    let mut command = Command::new(executable);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: version probes must never flash a console.
-        command.creation_flags(0x0800_0000);
-    }
-    let mut child = command.spawn().ok()?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < PROBE_TIMEOUT => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let output = child.wait_with_output().ok()?;
+    let output = run_tool(executable, args, false, PROBE_TIMEOUT)?;
     if !output.status.success() {
         return None;
     }
@@ -150,5 +215,72 @@ mod tests {
         assert_eq!(json["nodeAvailable"], true);
         assert_eq!(json["npmAvailable"], true);
         assert_eq!(json["installHint"], "");
+    }
+
+    /// End-to-end REA smoke: drive the REAL `rea` CLI against a tiny
+    /// checked-in fixture app exactly the way the code agent documents it
+    /// (`rea analyze-javascript-application <abs-path> --json`) and assert
+    /// the evidence report really analyzed our fixture. Skips (with a
+    /// message) when the CLI is not installed — REA is an optional tool, so
+    /// the suite stays green either way. This is the only test that proves
+    /// the documented workflow works on the machine running the suite.
+    #[test]
+    fn rea_e2e_analyzes_the_fixture_app_when_the_cli_is_present() {
+        let status = detect();
+        if !status.available {
+            eprintln!(
+                "SKIPPED rea e2e smoke: rea CLI not installed — {}",
+                status.install_hint
+            );
+            return;
+        }
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("rea-fixture-app");
+        assert!(
+            fixture.is_dir(),
+            "fixture app must exist: {}",
+            fixture.display()
+        );
+        // REA requires absolute paths (the code agent prompt says so too);
+        // dunce keeps the Windows path free of UNC `\\?\` noise.
+        let fixture = dunce::canonicalize(&fixture).expect("fixture path canonicalizes");
+        assert!(fixture.is_absolute(), "REA requires absolute paths");
+
+        // Hard deadline so a hung external tool can never wedge the suite.
+        let output = run_tool(
+            "rea",
+            &[
+                "analyze-javascript-application",
+                fixture.to_str().expect("fixture path is UTF-8"),
+                "--json",
+            ],
+            true,
+            Duration::from_secs(120),
+        )
+        .expect("rea CLI must spawn and finish (detect() reported it installed)");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "rea analysis must succeed — stdout: {stdout} stderr: {stderr}"
+        );
+        // The evidence report must be the documented JSON shape, and it must
+        // prove REA actually analyzed OUR fixture: the right operation, the
+        // fixture itself, and its source symbols.
+        let preview: String = stdout.chars().take(300).collect();
+        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|error| {
+            panic!("rea --json must return a JSON evidence report ({error}): {preview}")
+        });
+        assert_eq!(report["operation"], "analyze_javascript_application");
+        assert!(
+            stdout.contains("rea-fixture-app") && stdout.contains("main.js"),
+            "the analysis must reference the fixture app, got: {preview}"
+        );
+        assert!(
+            stdout.contains("nexoraFixtureGreet") && stdout.contains("nexoraFixtureTotal"),
+            "the analysis must contain the fixture's symbols, got: {preview}"
+        );
     }
 }
