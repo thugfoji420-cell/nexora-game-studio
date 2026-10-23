@@ -1,0 +1,41 @@
+[
+  {
+    "name": "Q: 'image kaise generate karein?' routes to chat",
+    "ok": false,
+    "detail": "TimeoutError: page.waitForFunction: Timeout 20000ms exceeded."
+  },
+  {
+    "name": "Q: 'mujhy help chahiye' stays conversation",
+    "ok": false,
+    "detail": "TimeoutError: page.waitForFunction: Timeout 20000ms exceeded."
+  },
+  {
+    "name": "Greeting answered conversationally",
+    "ok": false,
+    "detail": "TimeoutError: page.waitForFunction: Timeout 20000ms exceeded."
+  },
+  {
+    "name": "Work order routes to a media pipeline",
+    "ok": false,
+    "detail": "TimeoutError: page.waitForFunction: Timeout 20000ms exceeded."
+  },
+  {
+    "name": "In-app get_rea_status probe",
+    "ok": true,
+    "detail": "{\"available\":true,\"version\":\"6.7.0\",\"nodeAvailable\":true,\"npmAvailable\":true,\"installHint\":\"\"}"
+  },
+  {
+    "name": "Project created at parent\\name",
+    "ok": true,
+    "detail": "root=C:\\Users\\Mak Tech\\nexora-e2e\\E2E Test Game"
+  },
+  {
+    "name": "Project has .nexora metadata",
+    "ok": false
+  },
+  {
+    "name": "Code request routed to code agent",
+    "ok": false,
+    "detail": "TimeoutError: page.waitForFunction: Timeout 20000ms exceeded."
+  }
+]

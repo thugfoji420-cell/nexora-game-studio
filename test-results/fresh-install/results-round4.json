@@ -1,0 +1,41 @@
+[
+  {
+    "name": "Q: 'image kaise generate karein?' -> chat, no pipeline",
+    "ok": true,
+    "detail": "\"\\nwrite a PlayerController.cs script that moves the player with WASD in Unity\\n12:06 AM\\nWorking…\\n▾\\n✅\\nUnderstanding your request — Code / App (any language)\\n📄\\nCode agent: planning\\nco\""
+  },
+  {
+    "name": "Q: 'mujhy help chahiye' -> conversation",
+    "ok": true,
+    "detail": "\"\\nmujhy aap ki help chahiye\\n12:12 AM\\nWorked for 37s\\n▾\\nI apologize, but I need more context or a specific request to help you. Could you please provide more details or specify what y\""
+  },
+  {
+    "name": "Q: 'kya tum video bana sakte ho?' -> chat",
+    "ok": true,
+    "detail": "\"\\nkya tum video bana sakte ho?\\n12:12 AM\\nWorked for 47s\\n▾\\nI apologize, but I need more context or a specific request to help you. Could you please provide more details or specify wha\""
+  },
+  {
+    "name": "Work order -> media pipeline (real image job)",
+    "ok": false,
+    "detail": "\"\\nmake a neon sports car concept art only\\n12:13 AM\\nWorked for 2m 27s\\n▾\\n☑\\nTo-dos 2/2\\nImage ready ✓ — approve it, or turn this concept into a 3D asset.\\nReady\\nneon sports car concept art only\\n01a1650a-d41e…\\n✅ Approve\\n🧊 Make\""
+  },
+  {
+    "name": "Providers: REA badge Installed",
+    "ok": true,
+    "detail": "REATE 3D Studio LIBRARY Assets SYSTEM Providers Settings AI Settings Diagnostics Local-first workspace Skip to workspace NEXORA / Providers Projects J"
+  },
+  {
+    "name": "Milestone: project open",
+    "ok": true
+  },
+  {
+    "name": "Milestone: code agent wrote PlayerController.cs",
+    "ok": false,
+    "detail": "\"\\nwrite a PlayerController.cs script that moves the player with WASD in Unity\\n12:16 AM\\nWorked for 31s\\n▾\\n☑\\nTo-dos 6/6\\nRun failed model returned an invalid response: could not parse a\""
+  },
+  {
+    "name": "Milestone: file has real WASD code",
+    "ok": false,
+    "detail": "0 bytes"
+  }
+]

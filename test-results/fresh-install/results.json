@@ -1,0 +1,64 @@
+[
+  {
+    "name": "App boots to the Dashboard with sidebar + composer",
+    "ok": true,
+    "detail": "Nexora Game Studio"
+  },
+  {
+    "name": "Question routes to chat (no pipeline started)",
+    "ok": false,
+    "detail": "pipeline was started for a question"
+  },
+  {
+    "name": "Greeting answered conversationally",
+    "ok": false,
+    "detail": "TimeoutError: locator.click: Timeout 20000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[aria-label=\"Send\"]')\u001b[22m\n\u001b[2m    - locator resolved to <button disabled title=\"Send\" aria-label=\"Send\" c"
+  },
+  {
+    "name": "Work order routes to the pipeline (Understood card)",
+    "ok": false,
+    "detail": "TimeoutError: locator.click: Timeout 20000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[aria-label=\"Send\"]')\u001b[22m\n\u001b[2m    - locator resolved to <button disabled title=\"Send\" aria-label=\"Send\" c"
+  },
+  {
+    "name": "Providers page shows REA status",
+    "ok": true,
+    "detail": "REA badge: not installed"
+  },
+  {
+    "name": "Page loads: #projects",
+    "ok": true
+  },
+  {
+    "name": "Page loads: #assets",
+    "ok": true
+  },
+  {
+    "name": "Page loads: #diagnostics",
+    "ok": true
+  },
+  {
+    "name": "Page loads: #image-generator",
+    "ok": true
+  },
+  {
+    "name": "Page loads: #video-generator",
+    "ok": true
+  },
+  {
+    "name": "Page loads: #hunyuan-generator",
+    "ok": true
+  },
+  {
+    "name": "Project created on disk",
+    "ok": false,
+    "detail": "root=C:\\Users\\Mak Tech\\nexora-e2e\\E2E Test Game"
+  },
+  {
+    "name": "Project appears in the app",
+    "ok": true
+  },
+  {
+    "name": "Code request routed to code agent",
+    "ok": true
+  }
+]

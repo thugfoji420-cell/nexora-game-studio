@@ -11,6 +11,8 @@
     "test": "vitest run --configLoader runner && npm run test:rust",
     "test:js": "vitest run --configLoader runner",
     "test:visual": "playwright test",
+    "test:e2e": "node scripts/e2e/run.mjs",
+    "test:e2e:fast": "node scripts/e2e/run.mjs --fast",
     "test:rust": "python scripts/fix_test_manifest.py --run -- --lib",
     "test:rust:all": "python scripts/fix_test_manifest.py --run",
     "ci": "npm run secrets:check && npm run typecheck && npm test && npm run build && cargo check --manifest-path src-tauri/Cargo.toml && npm run lint:rust && npm run fmt:check",

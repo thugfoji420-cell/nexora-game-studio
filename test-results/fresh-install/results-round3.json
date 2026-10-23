@@ -1,0 +1,40 @@
+[
+  {
+    "name": "Q: 'image kaise generate karein?' -> chat, no pipeline",
+    "ok": false,
+    "detail": "TimeoutError: page.waitForFunction: Timeout 120000ms exceeded."
+  },
+  {
+    "name": "Q: 'mujhy help chahiye' -> conversation",
+    "ok": false,
+    "detail": "TimeoutError: page.waitForFunction: Timeout 120000ms exceeded."
+  },
+  {
+    "name": "Q: 'kya tum video bana sakte ho?' -> chat",
+    "ok": false,
+    "detail": "TimeoutError: page.waitForFunction: Timeout 120000ms exceeded."
+  },
+  {
+    "name": "Work order 'make a neon sports car' -> media pipeline",
+    "ok": false,
+    "detail": "TimeoutError: page.waitForFunction: Timeout 120000ms exceeded."
+  },
+  {
+    "name": "Providers page: REA badge Installed",
+    "ok": true,
+    "detail": "REATE 3D Studio LIBRARY Assets SYSTEM Providers Settings AI Settings Diagnostics Local-first workspace Skip to workspace NE"
+  },
+  {
+    "name": "Project open in the app",
+    "ok": true
+  },
+  {
+    "name": "Project metadata on disk",
+    "ok": true
+  },
+  {
+    "name": "Code agent ran for PlayerController.cs",
+    "ok": false,
+    "detail": "TimeoutError: locator.click: Timeout 20000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[aria-label=\"Send\"]')\u001b[22m\n\u001b[2m    - locator resolved to <button t"
+  }
+]
