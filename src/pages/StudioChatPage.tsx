@@ -69,7 +69,7 @@ import {
   updateChatHistory,
   clearChatHistory,
 } from "../services/chatHistory";
-import { formatJobProgress, getJobDetails, presentJobFailure, retryJob } from "../services/jobs";
+import { formatJobProgress, getJobDetails, jobWaitLabel, presentJobFailure, retryJob } from "../services/jobs";
 import {
   autopilotChatNotice,
   autopilotChipLine,
@@ -250,6 +250,9 @@ interface ResultCard {
   jobStatus?: string;
   jobProgress?: number;
   queuePosition?: number | null;
+  /** Provider reset time while the job waits on a quota window. */
+  notBeforeMs?: number | null;
+  jobErrorCode?: string | null;
   processingJobId?: string;
   previewUrl?: string;
   unityRoot?: string;
@@ -462,8 +465,18 @@ export async function saveConfigWithRetry(
 /** Honest one-liner for a card, read from the job row: a queued job says where
  *  it stands in the queue instead of pretending to run, a running one shows its
  *  percent, and a finished one its terminal status. */
-export function cardJobLine(job: { status: string; progress?: number; queuePosition?: number | null }): string {
+export function cardJobLine(job: {
+  status: string;
+  progress?: number;
+  queuePosition?: number | null;
+  notBeforeMs?: number | null;
+  errorCode?: string | null;
+}): string {
   if (job.status === "queued") {
+    // A job parked behind a provider's quota is queued with a known resume
+    // time: say when instead of "next in line", which reads as stuck.
+    const wait = jobWaitLabel(job);
+    if (wait) return `queued — ${wait}`;
     const ahead = job.queuePosition ?? 0;
     return ahead > 0
       ? `queued — ${ahead} job${ahead === 1 ? "" : "s"} ahead`
@@ -479,11 +492,16 @@ function jobRunCommand(
   label: string,
   jobId: string,
   progress: number | null | undefined,
-  job?: { status: string; queuePosition?: number | null },
+  job?: { status: string; queuePosition?: number | null; notBeforeMs?: number | null; errorCode?: string | null },
 ): string {
   const head = `${label} ${jobId.slice(0, 8)}…`;
   if (job?.status === "queued") {
-    return `${head} — ${cardJobLine({ status: "queued", queuePosition: job.queuePosition })}`;
+    return `${head} — ${cardJobLine({
+      status: "queued",
+      queuePosition: job.queuePosition,
+      notBeforeMs: job.notBeforeMs,
+      errorCode: job.errorCode,
+    })}`;
   }
   return typeof progress === "number" && Number.isFinite(progress) && progress > 0
     ? `${head} — ${formatJobProgress(progress)}`
@@ -497,7 +515,7 @@ export function videoJobCommand(jobId: string, progress: number | null | undefin
 export function imageJobCommand(
   jobId: string,
   progress: number | null | undefined,
-  job?: { status: string; queuePosition?: number | null },
+  job?: { status: string; queuePosition?: number | null; notBeforeMs?: number | null; errorCode?: string | null },
 ): string {
   return jobRunCommand("image job", jobId, progress, job);
 }
@@ -1928,6 +1946,8 @@ export function StudioChatPage({
       jobStatus: jobRow.status,
       jobProgress: jobRow.progress,
       queuePosition: jobRow.queuePosition,
+      notBeforeMs: jobRow.notBeforeMs,
+      jobErrorCode: jobRow.errorCode,
     });
     setStepCommand(msgId, stepId, imageJobCommand(jobId, jobRow.progress, jobRow));
     const result = await pollJob(
@@ -1946,6 +1966,8 @@ export function StudioChatPage({
             jobStatus: job.status,
             jobProgress: job.progress,
             queuePosition: job.queuePosition,
+            notBeforeMs: job.notBeforeMs,
+            jobErrorCode: job.errorCode,
           });
         }
       },
@@ -3553,7 +3575,13 @@ ${graphicsReport}`,
               states keep their own badge. */}
           {card.status === "working" && card.jobStatus ? (
             <span className={`studio-chat-card__badge studio-chat-card__badge--${card.jobStatus}`}>
-              {cardJobLine({ status: card.jobStatus, progress: card.jobProgress, queuePosition: card.queuePosition })}
+              {cardJobLine({
+                status: card.jobStatus,
+                progress: card.jobProgress,
+                queuePosition: card.queuePosition,
+                notBeforeMs: card.notBeforeMs,
+                errorCode: card.jobErrorCode,
+              })}
             </span>
           ) : (
             card.status !== "working" && (

@@ -187,6 +187,11 @@ pub struct JobInfo {
     /// next in line). `None` for anything that is not queued, so a caller can
     /// never read a queue position off a running or finished job.
     pub queue_position: Option<u32>,
+    /// When a quota-parked job may be claimed again — the provider's own reset
+    /// time, so a waiting job can say when it will be tried instead of looking
+    /// stuck at 0%. `None` for anything not waiting on a window: `claim` and
+    /// `retry` both clear it, so only a parked queued row carries one.
+    pub not_before_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1020,13 +1025,14 @@ fn row_to_info(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobInfo> {
         queue_position: row
             .get::<_, Option<i64>>(15)?
             .map(|ahead| ahead.clamp(0, u32::MAX as i64) as u32),
+        not_before_ms: row.get(16)?,
     })
 }
 
 /// `queue_position` is computed, never stored: the queue is whatever the jobs
 /// table says it is at read time. Only a queued row has one — the count is the
 /// jobs that must finish first (the running job plus any older queued row).
-const INFO_COLUMNS: &str = "job_id, job_type, status, created_at_ms, updated_at_ms, started_at_ms, completed_at_ms, progress, attempt_count, max_attempts, error_code, error_message, cancellation_requested, payload_version, retryable, CASE WHEN status='queued' THEN (SELECT COUNT(*) FROM jobs ahead WHERE ahead.job_id <> jobs.job_id AND (ahead.status='running' OR (ahead.status='queued' AND (ahead.created_at_ms < jobs.created_at_ms OR (ahead.created_at_ms = jobs.created_at_ms AND ahead.job_id < jobs.job_id))))) END AS queue_position";
+const INFO_COLUMNS: &str = "job_id, job_type, status, created_at_ms, updated_at_ms, started_at_ms, completed_at_ms, progress, attempt_count, max_attempts, error_code, error_message, cancellation_requested, payload_version, retryable, CASE WHEN status='queued' THEN (SELECT COUNT(*) FROM jobs ahead WHERE ahead.job_id <> jobs.job_id AND (ahead.status='running' OR (ahead.status='queued' AND (ahead.created_at_ms < jobs.created_at_ms OR (ahead.created_at_ms = jobs.created_at_ms AND ahead.job_id < jobs.job_id))))) END AS queue_position, not_before_ms";
 
 pub fn list(project: &ProjectState) -> Result<Vec<JobInfo>, JobError> {
     let db = project.db.lock().unwrap();
@@ -5087,6 +5093,13 @@ mod tests {
         assert!(
             (38_447_000 - 5_000..=38_447_000 + 5_000).contains(&wait_ms),
             "the job must wait the provider's window, got {wait_ms}ms"
+        );
+        // The gate is only useful to a user if the row exposes it: the UI reads
+        // `not_before_ms` to say when the job resumes instead of "queued 0%".
+        assert_eq!(
+            waiting.not_before_ms,
+            Some(gate),
+            "the job row must expose the provider's reset time, not only store it"
         );
 
         // Waiting for a daily window is not a failed generation: even on the

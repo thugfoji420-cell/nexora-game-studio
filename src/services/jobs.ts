@@ -34,6 +34,24 @@ export const formatJobProgress = (progress: number): string => {
   return `${Math.round(bounded)}%`;
 };
 
+/**
+ * Why a queued job is waiting, when the row knows. A job parked behind a
+ * provider's quota carries the reset time in `notBeforeMs`, so the UI can say
+ * when it will be tried again instead of an unexplained "queued" — the row is
+ * already scheduled to resume on its own, so silence here read as stuck.
+ */
+export const jobWaitLabel = (job: {
+  notBeforeMs?: number | null;
+  errorCode?: string | null;
+}): string | null => {
+  if (!job.notBeforeMs) return null;
+  const reset = new Date(job.notBeforeMs);
+  const clock = `${String(reset.getHours()).padStart(2, "0")}:${String(reset.getMinutes()).padStart(2, "0")}`;
+  return job.errorCode === "IMAGE_QUOTA_WAITING"
+    ? `quota resets at ${clock}`
+    : `retries at ${clock}`;
+};
+
 export const canCancelJob = (job: JobInfo): boolean =>
   (job.status === "queued" || job.status === "running") && !job.cancellationRequested;
 

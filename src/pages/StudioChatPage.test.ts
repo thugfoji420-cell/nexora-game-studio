@@ -971,6 +971,21 @@ describe("cardJobLine (the chat card mirrors the job row)", () => {
     expect(cardJobLine({ status: "queued", progress: 0 })).toBe("queued — next in line");
   });
 
+  it("says when a quota-parked job resumes instead of leaving it unexplained", () => {
+    const reset = new Date(2026, 10, 16, 14, 5).getTime();
+    expect(
+      cardJobLine({ status: "queued", progress: 0, notBeforeMs: reset, errorCode: "IMAGE_QUOTA_WAITING" }),
+    ).toBe("queued — quota resets at 14:05");
+    // A gate from any other wait keeps the honest, generic wording.
+    expect(cardJobLine({ status: "queued", notBeforeMs: reset })).toBe("queued — retries at 14:05");
+    // Once running, the reset time is spent state and must not appear.
+    expect(cardJobLine({ status: "running", progress: 10, notBeforeMs: reset })).toBe("running — 10%");
+    const id = "01a1e4d4-0000-7000-8000-000000000000";
+    expect(
+      imageJobCommand(id, 0, { status: "queued", notBeforeMs: reset, errorCode: "IMAGE_QUOTA_WAITING" }),
+    ).toBe("image job 01a1e4d4… — queued — quota resets at 14:05");
+  });
+
   it("reports running progress and terminal states from the row", () => {
     expect(cardJobLine({ status: "running", progress: 42 })).toBe("running — 42%");
     expect(cardJobLine({ status: "running", progress: 0 })).toBe("running — starting");

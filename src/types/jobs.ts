@@ -29,6 +29,9 @@ export interface JobInfo {
   /** Jobs that must finish before this queued job is claimed (0 = next in
    *  line); null for anything not queued. Computed from the jobs table. */
   queuePosition?: number | null;
+  /** Provider reset time for a quota-parked queued job; null when the row is
+   *  not waiting on a window (claim and retry both clear it). */
+  notBeforeMs?: number | null;
 }
 
 export interface JobEvent {

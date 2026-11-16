@@ -19,7 +19,7 @@ import {
   validateImageGenerationRequest,
   validateImageProviderConfig,
 } from "../services/imageGeneration";
-import { formatJobProgress, getJobDetails, renderJobStatus, requestJobCancellation } from "../services/jobs";
+import { formatJobProgress, getJobDetails, jobWaitLabel, renderJobStatus, requestJobCancellation } from "../services/jobs";
 import { presentFitReason, presentHealth, getRuntime } from "../services/providers";
 import { refreshProviderHealth } from "../services/providers";
 import { approveImageAsset } from "../services/model3dProcessing";
@@ -777,6 +777,9 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
                   {job.cancellationRequested && isPolling ? "Cancelling" : renderJobStatus(job.status)}
                 </span>
                 <code>{job.jobId}</code>
+                {job.status === "queued" && jobWaitLabel(job) && (
+                  <small className="job-wait">{jobWaitLabel(job)}</small>
+                )}
               </div>
               <div className="job-progress">
                 <span style={{ width: formatJobProgress(job.progress) }} />
