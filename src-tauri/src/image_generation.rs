@@ -56,6 +56,18 @@ struct GeminiApiErrorEnvelope {
 #[derive(Deserialize)]
 struct GeminiApiError {
     message: Option<String>,
+    /// A quota rejection carries `google.rpc.RetryInfo` here, whose
+    /// `retryDelay` is the provider's own answer to "when can I try again?".
+    #[serde(default)]
+    details: Vec<GeminiErrorDetail>,
+}
+
+#[derive(Deserialize)]
+struct GeminiErrorDetail {
+    #[serde(default, rename = "@type")]
+    kind: String,
+    #[serde(default, rename = "retryDelay")]
+    retry_delay: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -332,6 +344,15 @@ pub enum ImageError {
     Rejected(u16),
     #[error("Gemini image provider rejected request (HTTP {status}): {message}")]
     CloudRejected { status: u16, message: String },
+    /// The Gemini image API refused the request because this key's quota is
+    /// exhausted (HTTP 429). `retry_after_seconds` is the provider's own hint
+    /// (`RetryInfo.retryDelay`, else `Retry-After`), so the scheduler can wait
+    /// for the quota window instead of burning every attempt inside a second.
+    #[error("{message}")]
+    QuotaExhausted {
+        retry_after_seconds: Option<u64>,
+        message: String,
+    },
     #[error("malformed local image provider output: {0}")]
     Malformed(String),
     #[error("io error: {0}")]
@@ -343,12 +364,34 @@ pub enum ImageError {
 }
 
 impl ImageError {
+    /// This attempt was refused for rate/quota reasons: the provider asked for
+    /// time, not for a different request. A limited provider is worth stepping
+    /// past in a failover chain, and the scheduler waits out its window instead
+    /// of retrying into a wall.
+    pub fn rate_limited(&self) -> bool {
+        matches!(self, Self::Server(429) | Self::QuotaExhausted { .. })
+    }
+
+    /// The wait the provider named for itself, when it named one.
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        match self {
+            Self::QuotaExhausted {
+                retry_after_seconds,
+                ..
+            } => *retry_after_seconds,
+            _ => None,
+        }
+    }
+
     pub fn retryable(&self) -> bool {
         matches!(
             self,
             Self::Unavailable(_)
                 | Self::Timeout
                 | Self::Server(_)
+                // A quota window resets on its own; the scheduler honors the
+                // provider's delay before trying again.
+                | Self::QuotaExhausted { .. }
                 | Self::CroppedComposition
                 // A failover chain is only entered through a transient 429;
                 // a later attempt may find cloud quota restored or the
@@ -932,10 +975,14 @@ impl FailoverCommandExecutor {
                         failures,
                     });
                 }
-                Err(error) if !last && matches!(error, ImageError::Server(429)) => {
-                    failures.push(
-                        current.failure(ProviderFailureKind::RateLimited, "429 rate limited"),
-                    );
+                Err(error) if !last && error.rate_limited() => {
+                    // The trail keeps the honest reason: a cloud quota rejection
+                    // carries the provider's own reset hint, a local 429 does not.
+                    let detail = match &error {
+                        ImageError::Server(_) => "429 rate limited".to_string(),
+                        other => other.to_string(),
+                    };
+                    failures.push(current.failure(ProviderFailureKind::RateLimited, &detail));
                     current = commands.next().expect("chain length pre-checked");
                     healed_leg = false;
                 }
@@ -1140,10 +1187,25 @@ fn classify_cloud_status(response: &mut reqwest::blocking::Response) -> Result<(
     if status.is_success() {
         return Ok(());
     }
-    if status.is_server_error()
-        || status == StatusCode::REQUEST_TIMEOUT
-        || status == StatusCode::TOO_MANY_REQUESTS
-    {
+    // A 429 is a quota statement, not a transient hiccup: Google states when
+    // the key may try again, and dropping that hint is what made five attempts
+    // burn in ~130 ms on a quota window 10 hours wide.
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        const MAX_QUOTA_BYTES: u64 = 16 * 1024;
+        let mut bytes = Vec::new();
+        let _ = response
+            .by_ref()
+            .take(MAX_QUOTA_BYTES + 1)
+            .read_to_end(&mut bytes);
+        let body = (bytes.len() as u64 <= MAX_QUOTA_BYTES).then_some(bytes.as_slice());
+        return Err(quota_rejection(body, retry_after.as_deref()));
+    }
+    if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
         return classify_status(status);
     }
 
@@ -1169,6 +1231,63 @@ fn classify_cloud_status(response: &mut reqwest::blocking::Response) -> Result<(
         status: status.as_u16(),
         message,
     })
+}
+
+/// The honest reading of a Gemini 429: quota exhausted, and when it resets.
+///
+/// Pure so the parsing is testable without an HTTP round trip. The hint comes
+/// from `error.details[].retryDelay` (a Google duration string such as
+/// `"38447s"`), falling back to the `Retry-After` header.
+fn quota_rejection(body: Option<&[u8]>, retry_after_header: Option<&str>) -> ImageError {
+    let parsed = body
+        .and_then(|bytes| serde_json::from_slice::<GeminiApiErrorEnvelope>(bytes).ok())
+        .and_then(|envelope| envelope.error);
+    let detail_hint = parsed.as_ref().and_then(|error| {
+        error
+            .details
+            .iter()
+            .find(|detail| detail.kind.ends_with("RetryInfo"))
+            .and_then(|detail| detail.retry_delay.as_deref())
+            .and_then(parse_retry_delay)
+    });
+    let retry_after_seconds =
+        detail_hint.or_else(|| retry_after_header.and_then(parse_retry_delay));
+    let detail = parsed
+        .and_then(|error| error.message)
+        .map(|message| message.trim().chars().take(500).collect::<String>())
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| "this API key's quota is exhausted".into());
+    let wait = match retry_after_seconds {
+        Some(seconds) => format!(
+            " The provider asked to wait {} ({}s) before the next attempt.",
+            human_retry_delay(seconds),
+            seconds
+        ),
+        None => " The provider did not say when the quota resets.".to_string(),
+    };
+    ImageError::QuotaExhausted {
+        retry_after_seconds,
+        message: format!(
+            "Gemini image quota exhausted (HTTP 429 for this API key): {detail}.{wait}"
+        ),
+    }
+}
+
+/// A Google duration string (`"38447s"`, `"1.5s"`, or a bare `Retry-After`
+/// number) as whole seconds, rounded up so a hint is never under-waited.
+fn parse_retry_delay(value: &str) -> Option<u64> {
+    let seconds: f64 = value.trim().trim_end_matches('s').parse().ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then(|| seconds.ceil() as u64)
+}
+
+fn human_retry_delay(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h {}m", seconds / 3600, (seconds % 3600) / 60)
+    }
 }
 
 fn classify_body_io(error: std::io::Error) -> ImageError {
@@ -1954,6 +2073,52 @@ mod tests {
             resolve_cloud_image_model(&models, CLOUD_DEFAULT_MODEL).unwrap(),
             "gemini-3-pro-image"
         );
+    }
+
+    #[test]
+    fn quota_rejection_reads_the_retry_info_delay_and_names_the_quota() {
+        // The live body shape: RESOURCE_EXHAUSTED with a RetryInfo detail. The
+        // delay is the only actionable fact in it, and it used to be dropped.
+        let body = br#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generate_content_free_tier_requests"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"38447s"}]}}"#;
+        let error = quota_rejection(Some(body), None);
+        match &error {
+            ImageError::QuotaExhausted {
+                retry_after_seconds,
+                message,
+            } => {
+                assert_eq!(*retry_after_seconds, Some(38_447));
+                assert!(message.contains("quota exhausted"), "{message}");
+                assert!(
+                    message.contains("exceeded your current quota"),
+                    "the provider's own reason must survive: {message}"
+                );
+                assert!(message.contains("10h 40m"), "{message}");
+            }
+            other => panic!("expected a quota rejection, got {other:?}"),
+        }
+        assert!(error.retryable());
+        assert!(!error.to_string().contains("error sending request"));
+
+        // Retry-After is the fallback when the body carries no RetryInfo.
+        assert!(matches!(
+            quota_rejection(Some(b"{\"error\":{\"message\":\"quota\"}}"), Some("120")),
+            ImageError::QuotaExhausted {
+                retry_after_seconds: Some(120),
+                ..
+            }
+        ));
+        // An unreadable body still reports the quota state honestly.
+        assert!(matches!(
+            quota_rejection(None, None),
+            ImageError::QuotaExhausted {
+                retry_after_seconds: None,
+                ..
+            }
+        ));
+        assert_eq!(parse_retry_delay("1.5s"), Some(2));
+        assert_eq!(parse_retry_delay("38447s"), Some(38_447));
+        assert_eq!(parse_retry_delay("120"), Some(120));
+        assert_eq!(parse_retry_delay("soon"), None);
     }
 
     #[test]

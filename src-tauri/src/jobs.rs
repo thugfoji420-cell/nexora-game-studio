@@ -1123,8 +1123,10 @@ pub fn retry(project: &ProjectState, job_id: &str) -> Result<JobInfo, JobError> 
     if status != "failed" || !retryable || cancelled || max_attempts >= MAX_ATTEMPTS {
         return Err(JobError::RetryNotAllowed);
     }
+    // A manual retry is the user overriding the wait: drop any quota gate the
+    // job was parked behind.
     tx.execute(
-        "UPDATE jobs SET max_attempts=max_attempts+1, progress=0, started_at_ms=NULL, cancellation_requested=0 WHERE job_id=?1",
+        "UPDATE jobs SET max_attempts=max_attempts+1, progress=0, started_at_ms=NULL, cancellation_requested=0, not_before_ms=NULL WHERE job_id=?1",
         [job_id],
     )?;
     transition(
@@ -1151,8 +1153,12 @@ fn claim(
         return Ok(None);
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let timestamp = now_ms();
+    // Nothing due yet is not the same as nothing to do: a job parked until a
+    // provider's quota reset simply fails this claim, and the next tick after
+    // its window reopens takes it.
     let candidate: Option<String> = tx
-        .query_row("SELECT job_id FROM jobs WHERE status='queued' AND cancellation_requested=0 ORDER BY created_at_ms, job_id LIMIT 1", [], |row| row.get(0))
+        .query_row("SELECT job_id FROM jobs WHERE status='queued' AND cancellation_requested=0 AND (not_before_ms IS NULL OR not_before_ms <= ?1) ORDER BY created_at_ms, job_id LIMIT 1", [timestamp], |row| row.get(0))
         .optional()?;
     let Some(job_id) = candidate else {
         tx.commit()?;
@@ -1164,8 +1170,7 @@ fn claim(
             to: "running".into(),
         });
     }
-    let timestamp = now_ms();
-    let changed = tx.execute("UPDATE jobs SET status='running', owner_token=?1, attempt_count=attempt_count+1, started_at_ms=?2, updated_at_ms=?2, completed_at_ms=NULL, progress=0, error_code=NULL, error_message=NULL, retryable=0 WHERE job_id=?3 AND status='queued' AND cancellation_requested=0", params![owner, timestamp, job_id])?;
+    let changed = tx.execute("UPDATE jobs SET status='running', owner_token=?1, attempt_count=attempt_count+1, started_at_ms=?2, updated_at_ms=?2, completed_at_ms=NULL, progress=0, error_code=NULL, error_message=NULL, retryable=0, not_before_ms=NULL WHERE job_id=?3 AND status='queued' AND cancellation_requested=0", params![owner, timestamp, job_id])?;
     if changed != 1 {
         tx.commit()?;
         return Ok(None);
@@ -1317,6 +1322,28 @@ pub fn tick_with_config(
             ..Default::default()
         },
     )
+}
+
+/// Cheap, DB-only "is there anything to do?" probe for the job worker's loop.
+///
+/// The worker calls this BEFORE taking any provider-config or registry lock:
+/// claiming a queued job must depend on the jobs table alone, so a chat
+/// request holding one of those mutexes while it probes providers (or builds a
+/// failover chain) can never keep a queued job from being claimed on time.
+///
+/// True when a job is queued, or when this owner still holds a `running` job
+/// that needs resuming in-process.
+pub fn has_work(project: &ProjectState, owner: &str) -> Result<bool, JobError> {
+    let db = project.db.lock().unwrap();
+    db.query_row(
+        // A job parked until a provider window reopens is not work yet: keeping
+        // it out of this probe keeps the worker idle and its "unclaimed" warning
+        // quiet while the gate holds.
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE (status='queued' AND cancellation_requested=0 AND (not_before_ms IS NULL OR not_before_ms <= ?2)) OR (status='running' AND owner_token=?1))",
+        params![owner, now_ms()],
+        |row| row.get(0),
+    )
+    .map_err(JobError::from)
 }
 
 pub fn tick_with_configs(
@@ -2393,27 +2420,70 @@ fn finish_image_registration_error(
     Ok(())
 }
 
+/// Longest quota reset the worker waits out in-line before giving up.
+///
+/// The wait happens while the row is `running`, and no progress write renews its
+/// lease meanwhile, so this must stay well under [`LEASE_TTL_MS`]. A hint longer
+/// than this is not "retried in a moment": the job is parked `queued` behind its
+/// own reset time (see [`claim`]) instead of failing a generation whose quota
+/// comes back hours later.
+const MAX_HONORED_QUOTA_WAIT_SECONDS: u64 = 300;
+
+/// How long one more attempt should let the provider's window pass before it is
+/// worth making.
+///
+/// A provider that states its reset is taken at its word. One that only says
+/// "later" — a 429 with no readable hint, or a chain that ran out of providers
+/// it could reach — steps back geometrically, so the window has a chance to
+/// reopen instead of burning every attempt in milliseconds. Anything else (a
+/// timeout, a dead provider) is retried at once: nothing asked us to wait.
+fn provider_wait(error: &image_generation::ImageError, attempts: u32) -> Option<Duration> {
+    use image_generation::ImageError;
+    if let Some(seconds) = error.retry_after_seconds() {
+        return Some(Duration::from_secs(seconds));
+    }
+    // No hint, but the provider is out of patience for now: a bare 429, or a
+    // chain that ran out of providers it could reach.
+    (error.rate_limited() || matches!(error, ImageError::FailoverExhausted { .. }))
+        .then(|| Duration::from_secs(2 * u64::from(attempts)))
+}
+
 fn finish_image_error(
     project: &ProjectState,
     job: &ClaimedJob,
     error: &image_generation::ImageError,
 ) -> Result<(), JobError> {
-    // A 429 (rate limit) means the provider is out of quota for now:
-    // instant re-queue just burns attempts back-to-back (observed live:
-    // five retries within a second, all 429). Back off before the next
-    // try so the quota window gets a chance to reset.
-    // An exhausted failover chain was entered through a 429 as well, so it
-    // needs the same backoff before the next attempt.
-    if matches!(
-        error,
-        image_generation::ImageError::Server(429)
-            | image_generation::ImageError::FailoverExhausted { .. }
-    ) {
-        // Sleep outside the DB lock so no other tick sees a stuck mutex.
-        thread::sleep(Duration::from_secs(2 * u64::from(job.attempt_count)));
+    // Wait for the quota window before the next attempt instead of re-queueing
+    // instantly: the provider's own hint is authoritative, so retrying earlier
+    // cannot succeed. Observed live: a Gemini 429 with a 38,447s RetryInfo delay
+    // burned all five attempts inside ~130 ms and surfaced as a bare network
+    // error.
+    let quota_wait = error.retry_after_seconds();
+    // A reset hours away is reported, not waited out: sitting on the worker that
+    // long would stall every queue behind it and outlive the job's lease. Such a
+    // job is parked behind its own reset instead (see the transition below).
+    let park = quota_wait.filter(|seconds| *seconds > MAX_HONORED_QUOTA_WAIT_SECONDS);
+    let message = error.to_string();
+    let cancelled = {
+        let db = project.db.lock().unwrap();
+        db.query_row(
+            "SELECT cancellation_requested FROM jobs WHERE job_id=?1",
+            [&job.job_id],
+            |row| row.get::<_, bool>(0),
+        )?
+    };
+    // Waiting is pointless for a cancelled job or one that is about to be parked,
+    // and no wait may happen while the database lock is held.
+    if !cancelled
+        && park.is_none()
+        && let Some(backoff) = provider_wait(error, job.attempt_count)
+    {
+        thread::sleep(backoff);
     }
     let mut db = project.db.lock().unwrap();
     let tx = db.transaction()?;
+    // Re-read: the user may have cancelled during the wait above, and a cancel
+    // must win over the retry/failure this attempt was about to report.
     let cancelled: bool = tx.query_row(
         "SELECT cancellation_requested FROM jobs WHERE job_id=?1",
         [&job.job_id],
@@ -2436,7 +2506,30 @@ fn finish_image_error(
             None,
             None,
         )?;
-    } else if error.retryable() && job.attempt_count < job.max_attempts {
+    } else if let Some(seconds) = park.filter(|_| job.attempt_count < job.max_attempts) {
+        // Far enough that no thread may wait it out, near enough that the
+        // generation is worth keeping: park the job until the provider's own
+        // reset time. It stays queued carrying the quota message, and `claim`
+        // refuses it until the window reopens, so the retry is a real request
+        // against a restored quota instead of a failure the user must re-run.
+        let resume_at = now_ms() + seconds as i64 * 1000;
+        transition(
+            &tx,
+            &job.job_id,
+            "running",
+            "queued",
+            "auto_retry",
+            Some(&message),
+            Some(("IMAGE_QUOTA_WAITING", &message, true)),
+            Some(0),
+        )?;
+        tx.execute(
+            "UPDATE jobs SET not_before_ms=?1 WHERE job_id=?2",
+            params![resume_at, &job.job_id],
+        )?;
+    // A parked job whose attempts ran out must fail, not requeue: re-queueing it
+    // ungated would retry instantly into the same closed window.
+    } else if error.retryable() && park.is_none() && job.attempt_count < job.max_attempts {
         // A cropped generation must not repeat: the seed is baked into the
         // stored payload, so re-queueing unchanged would reproduce the exact
         // same framing. Crop rejections get a fresh seed AND an escalated CFG
@@ -2467,15 +2560,18 @@ fn finish_image_error(
             "running",
             "queued",
             "auto_retry",
-            Some(&error.to_string()),
-            Some(("IMAGE_PROVIDER_TRANSIENT", &error.to_string(), true)),
+            Some(&message),
+            Some(("IMAGE_PROVIDER_TRANSIENT", &message, true)),
             Some(0),
         )?;
     } else {
-        let code = if error.retryable() {
-            "IMAGE_RETRY_EXHAUSTED"
-        } else {
-            "IMAGE_PERMANENT"
+        // A quota rejection is not attempt exhaustion: the key's window is shut,
+        // and the job stopped for that reason whatever the attempt count says.
+        // `IMAGE_RETRY_EXHAUSTED` would blame retries that never happened.
+        let code = match error {
+            image_generation::ImageError::QuotaExhausted { .. } => "IMAGE_QUOTA_EXHAUSTED",
+            _ if error.retryable() => "IMAGE_RETRY_EXHAUSTED",
+            _ => "IMAGE_PERMANENT",
         };
         transition(
             &tx,
@@ -2483,8 +2579,8 @@ fn finish_image_error(
             "running",
             "failed",
             "failed",
-            Some(&error.to_string()),
-            Some((code, &error.to_string(), error.retryable())),
+            Some(&message),
+            Some((code, &message, error.retryable())),
             None,
         )?;
     }
@@ -4829,6 +4925,194 @@ mod tests {
             "non-429 retriable error must not sleep: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn quota_rejection_honors_the_provider_delay_instead_of_burning_attempts() {
+        // Live failure this pins: a Gemini 429 whose RetryInfo asked for 38,447s
+        // burned all five attempts inside ~130 ms and surfaced as a network
+        // error. A hint the worker can wait out is waited out exactly; a reset
+        // hours away parks the job behind that reset instead of failing it.
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        let claimed = claimed_image_job(&project, &job);
+        let started = Instant::now();
+        finish_image_error(
+            &project,
+            &claimed,
+            &image_generation::ImageError::QuotaExhausted {
+                retry_after_seconds: Some(1),
+                message: "Gemini image quota exhausted (HTTP 429 for this API key)".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "the provider's 1s delay was not respected: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(get(&project, &job.job_id).unwrap().status, "queued");
+
+        let far = image_job(&project);
+        let claimed = claimed_image_job(&project, &far);
+        let started = Instant::now();
+        finish_image_error(&project, &claimed, &far_quota_error()).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a 10-hour quota reset must not be slept through: {:?}",
+            started.elapsed()
+        );
+        let waiting = get(&project, &far.job_id).unwrap();
+        assert_eq!(
+            waiting.status, "queued",
+            "a 10-hour reset must park the job, not fail a generation whose quota returns"
+        );
+        assert_eq!(waiting.error_code.as_deref(), Some("IMAGE_QUOTA_WAITING"));
+        let message = waiting.error_message.clone().unwrap_or_default();
+        assert!(message.contains("quota exhausted"), "{message}");
+        let gate: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT not_before_ms FROM jobs WHERE job_id=?1",
+                    [&far.job_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        // Exactly the provider's window, allowing for the few ms between the
+        // park and this read.
+        let wait_ms = gate - now_ms();
+        assert!(
+            (38_447_000 - 5_000..=38_447_000 + 5_000).contains(&wait_ms),
+            "the job must wait the provider's window, got {wait_ms}ms"
+        );
+
+        // The job is still bounded: on its last attempt a far reset is honest
+        // failure rather than an endless park.
+        let exhausted = image_job(&project);
+        let claimed = claimed_image_job(&project, &exhausted);
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET attempt_count=max_attempts WHERE job_id=?1",
+                    [&exhausted.job_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        let claimed = ClaimedJob {
+            attempt_count: claimed.max_attempts,
+            ..claimed
+        };
+        finish_image_error(&project, &claimed, &far_quota_error()).unwrap();
+        let failed = get(&project, &exhausted.job_id).unwrap();
+        assert_eq!(failed.status, "failed");
+        // Stopped for the key's window, not for lack of retries: the code must
+        // not claim retries were exhausted.
+        assert_eq!(failed.error_code.as_deref(), Some("IMAGE_QUOTA_EXHAUSTED"));
+        let message = failed.error_message.unwrap_or_default();
+        assert!(message.contains("quota exhausted"), "{message}");
+        assert!(
+            message.contains("38447s"),
+            "the honest reset time must survive to the UI: {message}"
+        );
+    }
+
+    /// The wait each failure shape earns. A 429 whose body carried no reset hint
+    /// used to fall through with no wait at all, which is how five attempts once
+    /// burned in ~130 ms; it now steps back like any other "later".
+    #[test]
+    fn provider_wait_takes_the_hint_and_steps_back_without_one() {
+        let hintless = image_generation::ImageError::QuotaExhausted {
+            retry_after_seconds: None,
+            message: "quota".into(),
+        };
+        assert_eq!(provider_wait(&hintless, 3), Some(Duration::from_secs(6)));
+        assert_eq!(
+            provider_wait(&image_generation::ImageError::Server(429), 2),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(
+            provider_wait(&far_quota_error(), 3),
+            Some(Duration::from_secs(38_447)),
+            "a stated hint is used verbatim"
+        );
+        assert_eq!(
+            provider_wait(
+                &image_generation::ImageError::FailoverExhausted { failures: vec![] },
+                2
+            ),
+            Some(Duration::from_secs(4)),
+            "a chain that ran out of providers still lets the window reopen"
+        );
+        // Nothing asked us to wait: retry at once.
+        assert_eq!(
+            provider_wait(&image_generation::ImageError::Timeout, 2),
+            None
+        );
+        assert_eq!(
+            provider_wait(&image_generation::ImageError::Server(500), 2),
+            None
+        );
+    }
+
+    #[test]
+    fn a_job_parked_for_quota_is_claimable_only_after_its_reset() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        let job_id = job.job_id.clone();
+        let resume_at = now_ms() + 3_600_000;
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET not_before_ms=?1 WHERE job_id=?2",
+                    rusqlite::params![resume_at, &job_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+
+        // Not work yet: the worker neither claims it nor reports work to do.
+        assert!(!has_work(&project, "worker").unwrap());
+        {
+            let mut db = project.db.lock().unwrap();
+            assert!(claim(&project, &mut db, "worker").unwrap().is_none());
+        }
+
+        // The window reopens: the next claim takes it and clears the gate.
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET not_before_ms=?1 WHERE job_id=?2",
+                    rusqlite::params![now_ms() - 1, &job_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        assert!(has_work(&project, "worker").unwrap());
+        let mut db = project.db.lock().unwrap();
+        let claimed = claim(&project, &mut db, "worker")
+            .unwrap()
+            .expect("a job whose window reopened must be claimed");
+        assert_eq!(claimed.job_id, job_id);
+        let gate: Option<i64> = db
+            .query_row(
+                "SELECT not_before_ms FROM jobs WHERE job_id=?1",
+                [&job_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(gate.is_none(), "claiming a job must clear its wait gate");
+    }
+
+    /// A quota rejection shaped exactly as `quota_rejection` builds it for the
+    /// live 38,447s `RetryInfo` hint, so the strings asserted here are the ones
+    /// the UI renders (`<code>: <message>`).
+    fn far_quota_error() -> image_generation::ImageError {
+        image_generation::ImageError::QuotaExhausted {
+            retry_after_seconds: Some(38_447),
+            message: "Gemini image quota exhausted (HTTP 429 for this API key): You exceeded your current quota, please check your plan and billing details. The provider asked to wait 10h 40m (38447s) before the next attempt.".into(),
+        }
     }
 
     fn claimed_image_job(project: &ProjectState, job: &JobInfo) -> ClaimedJob {
