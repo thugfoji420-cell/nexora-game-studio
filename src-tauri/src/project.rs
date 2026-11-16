@@ -502,6 +502,20 @@ impl ProjectState {
             migration?;
         }
 
+        // Migration 18: allow the 'repair' step intent (unparseable model
+        // turns are retried with a repair nudge and audited as 'repair'
+        // steps; the migration-16 CHECK rejects that intent).
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 18 {
+            let migration = db.execute_batch(include_str!(
+                "../migrations/018_code_agent_repair_intent.sql"
+            ));
+            db.pragma_update(None, "foreign_keys", true)?;
+            migration?;
+        }
+
         // Migration 19: a queued job can be parked until the provider's own
         // quota reset time instead of failing a generation whose window
         // reopens hours later.

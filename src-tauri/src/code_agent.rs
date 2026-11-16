@@ -153,6 +153,11 @@ pub struct CodeAgentResult {
     pub steps: Vec<CodeAgentStepDto>,
     pub summary: String,
     pub error_message: Option<String>,
+    /// Set when this result IS the agent's own retry after a run failed on
+    /// unreadable model replies: the run that was retried. The failed attempt
+    /// keeps its own audit row, so the history shows both.
+    #[serde(default)]
+    pub retried_from_run_id: Option<String>,
 }
 
 // -----------------------------------------------------------------------
@@ -179,11 +184,34 @@ enum AgentStep {
     #[serde(rename = "finalize")]
     Finalize {
         summary: String,
+        #[serde(default, deserialize_with = "deserialize_caveats")]
         caveats: Option<String>,
     },
     /// Agent is missing critical info from the user.
     #[serde(rename = "ask_user")]
     AskUser { question: String },
+}
+
+/// The protocol documents `caveats` as one string, but models routinely send a
+/// list instead (`"caveats":["Assign a Camera transform","Cursor is locked"]`).
+/// Rejecting that shape discarded a complete, valid `finalize` — the model had
+/// already done the work — so both shapes are accepted.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Caveats {
+    Text(String),
+    List(Vec<String>),
+}
+
+fn deserialize_caveats<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Caveats>::deserialize(deserializer)?;
+    Ok(value.map(|caveats| match caveats {
+        Caveats::Text(text) => text,
+        Caveats::List(items) => items.join("\n"),
+    }))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -262,6 +290,90 @@ REVERSE ENGINEERING (REA): for tasks that ask how another app, binary or feature
 
 fn parse_step(content: &str) -> Result<AgentStep, CodeAgentError> {
     crate::code_agent_protocol::parse_tool(content).map_err(CodeAgentError::InvalidResponse)
+}
+
+/// How many repair retries one step gets when the model's reply is not a
+/// usable tool call. A single unparseable generation must not fail an
+/// otherwise healthy run — the model is nudged and the SAME step retries.
+const MAX_PARSE_REPAIRS: u32 = 2;
+
+/// Total repair nudges one run may spend, across every step it takes. The
+/// per-step bound alone lets a chronically broken model walk the whole ladder
+/// (two nudges × every step of `max_steps`) before anything fails; this budget
+/// sits above a healthy run's occasional bad generation but low enough that a
+/// model which cannot produce a tool call fails fast.
+const MAX_RUN_PARSE_REPAIRS: u32 = 4;
+
+/// Output budget for one tool-call turn.
+const TURN_MAX_TOKENS: u32 = 2_000;
+
+/// Ceiling the budget may escalate to. A reply that ran out of budget contains
+/// nothing usable to parse, so retrying it at the same size asks the model to
+/// fail the same way again; every truncation retry raises the budget instead.
+const TURN_MAX_TOKENS_CEILING: u32 = 8_000;
+
+/// Model-facing repair prompt sent after an unparseable tool-call reply.
+fn repair_nudge(parse_error: &str) -> String {
+    format!(
+        "Your last reply could not be used: {parse_error}. Reply again with exactly ONE JSON tool-call object from the system protocol and nothing else — no prose around it and no extra JSON objects."
+    )
+}
+
+/// Is an unreadable reply an attempt to wrap up rather than more work?
+/// A closing turn is prose, or a near-miss `finalize` call — it names
+/// `finalize`, or carries no JSON object at all. Anything that still looks like
+/// a tool call is treated as work that failed, so a broken write is never
+/// reported as a finished run.
+fn looks_like_closing_reply(content: &str) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.contains("\"finalize\"") || !trimmed.contains('{')
+}
+
+/// True when the provider stopped because the reply ran out of output room.
+/// Each provider spells it differently — OpenAI-compatible `length`, Anthropic
+/// `max_tokens`, Gemini `MAX_TOKENS` — and a truncation retry is only useful if
+/// it recognises all of them.
+fn is_output_truncated(finish_reason: Option<&str>) -> bool {
+    matches!(
+        finish_reason
+            .map(|reason| reason.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("length") | Some("max_tokens")
+    )
+}
+
+/// Bounded description of an unusable reply: the parser's reason plus what the
+/// model actually sent. The bare parser error hides three very different
+/// failures — a prose answer, a genuinely empty reply, and a reply cut off by
+/// the output budget — so the repair nudge (model-facing) and the step audit
+/// (user-facing) both need the excerpt to say anything actionable.
+fn describe_bad_reply(parse_error: &str, content: &str, finish_reason: Option<&str>) -> String {
+    const EXCERPT_CHARS: usize = 160;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return if is_output_truncated(finish_reason) {
+            format!(
+                "{parse_error} (the reply was empty: the output budget ran out before any tool call)"
+            )
+        } else {
+            format!("{parse_error} (the model returned an empty reply)")
+        };
+    }
+    let mut excerpt: String = trimmed.chars().take(EXCERPT_CHARS).collect();
+    if trimmed.chars().count() > EXCERPT_CHARS {
+        excerpt.push('…');
+    }
+    let excerpt = excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if is_output_truncated(finish_reason) {
+        format!(
+            "{parse_error} (the reply was cut off at the output limit and began: \"{excerpt}\")"
+        )
+    } else {
+        format!("{parse_error} (the reply began: \"{excerpt}\")")
+    }
 }
 
 // -----------------------------------------------------------------------
@@ -665,6 +777,10 @@ pub async fn run_code_agent(
     let mut summary_text = String::new();
     let mut final_error: Option<String> = None;
     let mut final_status = "failed";
+    // Repair nudges spent by the whole run, not just this step: the budget is
+    // run-wide so a model that never produces a usable tool call fails fast
+    // instead of collecting a fresh allowance at every step.
+    let mut run_parse_repairs: u32 = 0;
 
     'outer: for provider_cfg in chain {
         while step_index < max_steps {
@@ -718,99 +834,222 @@ pub async fn run_code_agent(
                 // honors the user's auto-switch switch per leg.
                 auto_switch_on_quota_hit: config.auto_switch_on_quota_hit,
             };
-            let chat_request = ChatRequest {
-                messages: transcript.clone(),
-                max_tokens: Some(2_000),
-                temperature: Some(0.2),
-            };
             let step_start = Instant::now();
-            let response = tokio::select! {
-                biased;
-                _ = cancellation.changed() => {
-                    final_status = "cancelled";
-                    final_error = Some("Stopped. Previously saved changes remain.".into());
-                    break 'outer;
-                }
-                response = tokio::time::timeout(Duration::from_secs(120).min(Duration::from_secs(300).saturating_sub(run_started.elapsed())), llm::chat(&trial_config, chat_request)) => {
-                    match response {
-                        Ok(result) => result,
-                        Err(_) => {
-                            final_error = Some("Model response timed out after 120 seconds.".into());
-                            break 'outer;
+            let mut parse_repairs: u32 = 0;
+            // Room for this step's reply. Raised by each truncation retry.
+            let mut turn_max_tokens = TURN_MAX_TOKENS;
+            // One model turn must yield one usable tool call. An unparseable
+            // reply gets a repair nudge and the SAME step is retried (bounded
+            // by MAX_PARSE_REPAIRS) instead of failing an otherwise healthy
+            // run — a flaky generation is not a fatal error.
+            let parsed = 'turn: loop {
+                let chat_request = ChatRequest {
+                    messages: transcript.clone(),
+                    max_tokens: Some(turn_max_tokens),
+                    temperature: Some(0.2),
+                };
+                let attempt_start = Instant::now();
+                let response = tokio::select! {
+                    biased;
+                    _ = cancellation.changed() => {
+                        final_status = "cancelled";
+                        final_error = Some("Stopped. Previously saved changes remain.".into());
+                        break 'outer;
+                    }
+                    response = tokio::time::timeout(Duration::from_secs(120).min(Duration::from_secs(300).saturating_sub(run_started.elapsed())), llm::chat(&trial_config, chat_request)) => {
+                        match response {
+                            Ok(result) => result,
+                            Err(_) => {
+                                final_error = Some("Model response timed out after 120 seconds.".into());
+                                break 'outer;
+                            }
                         }
                     }
-                }
-            };
-            let response = match response {
-                Ok(r) => r,
-                Err(err) => {
-                    let step_duration = step_start.elapsed().as_millis() as u64;
-                    let msg = format!(
-                        "provider {} error_type={} message={}",
-                        provider_cfg.provider, err.error_type, err.message
-                    );
-                    record_step(
-                        project,
-                        &run_id,
-                        step_index,
-                        "fail",
-                        &msg,
-                        &[],
-                        step_duration,
-                        Some(&msg),
-                        now_ms(),
-                    )?;
-                    persisted_steps.push(CodeAgentStepDto {
-                        step_index,
-                        intent: "fail".into(),
-                        summary: msg.clone(),
-                        files_involved: vec![],
-                        duration_ms: step_duration,
-                        error_message: Some(msg.clone()),
-                    });
-                    final_error = Some(msg.clone());
-                    if is_transient(&err.error_type) {
-                        // Try the next provider in the chain.
-                        continue 'outer;
+                };
+                let response = match response {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let step_duration = step_start.elapsed().as_millis() as u64;
+                        let msg = format!(
+                            "provider {} error_type={} message={}",
+                            provider_cfg.provider, err.error_type, err.message
+                        );
+                        record_step(
+                            project,
+                            &run_id,
+                            step_index,
+                            "fail",
+                            &msg,
+                            &[],
+                            step_duration,
+                            Some(&msg),
+                            now_ms(),
+                        )?;
+                        persisted_steps.push(CodeAgentStepDto {
+                            step_index,
+                            intent: "fail".into(),
+                            summary: msg.clone(),
+                            files_involved: vec![],
+                            duration_ms: step_duration,
+                            error_message: Some(msg.clone()),
+                        });
+                        final_error = Some(msg.clone());
+                        if is_transient(&err.error_type) {
+                            // Try the next provider in the chain.
+                            continue 'outer;
+                        }
+                        break 'outer;
                     }
-                    break 'outer;
-                }
-            };
+                };
 
-            // The response names the model that actually answered — the
-            // quota auto-pick may have moved it off the requested one.
-            actual_model = response.model.clone();
-            transcript.push(ChatMessage {
-                role: MessageRole::Assistant,
-                content: response.content.clone(),
-            });
+                // The response names the model that actually answered — the
+                // quota auto-pick may have moved it off the requested one.
+                actual_model = response.model.clone();
+                transcript.push(ChatMessage {
+                    role: MessageRole::Assistant,
+                    content: response.content.clone(),
+                });
 
-            let parsed = match parse_step(&response.content) {
-                Ok(s) => s,
-                Err(e) => {
-                    let step_duration = step_start.elapsed().as_millis() as u64;
-                    let msg = format!("{e}");
-                    record_step(
-                        project,
-                        &run_id,
-                        step_index,
-                        "fail",
-                        &msg,
-                        &[],
-                        step_duration,
-                        Some(&msg),
-                        now_ms(),
-                    )?;
-                    persisted_steps.push(CodeAgentStepDto {
-                        step_index,
-                        intent: "fail".into(),
-                        summary: msg.clone(),
-                        files_involved: vec![],
-                        duration_ms: step_duration,
-                        error_message: Some(msg.clone()),
-                    });
-                    final_error = Some(msg);
-                    break 'outer;
+                match parse_step(&response.content) {
+                    Ok(step) => break 'turn step,
+                    Err(error) => {
+                        let msg = describe_bad_reply(
+                            &format!("{error}"),
+                            &response.content,
+                            response.finish_reason.as_deref(),
+                        );
+                        let run_budget_left = run_parse_repairs < MAX_RUN_PARSE_REPAIRS;
+                        let can_repair = parse_repairs < MAX_PARSE_REPAIRS
+                            && run_budget_left
+                            && !*cancellation.borrow()
+                            && run_started.elapsed() < Duration::from_secs(300);
+                        if can_repair {
+                            parse_repairs += 1;
+                            run_parse_repairs += 1;
+                            let attempt_duration = attempt_start.elapsed().as_millis() as u64;
+                            // A truncated reply was not a bad answer, it was a
+                            // short one: give the retry more room. Only a reply
+                            // that failed on its merits keeps the same budget.
+                            let summary = if is_output_truncated(response.finish_reason.as_deref())
+                                && turn_max_tokens < TURN_MAX_TOKENS_CEILING
+                            {
+                                let next = (turn_max_tokens * 2).min(TURN_MAX_TOKENS_CEILING);
+                                let summary = format!(
+                                    "Reply hit the {turn_max_tokens}-token output limit — retrying with {next}"
+                                );
+                                turn_max_tokens = next;
+                                summary
+                            } else {
+                                format!(
+                                    "Unparseable model reply — repair retry {parse_repairs}/{MAX_PARSE_REPAIRS}"
+                                )
+                            };
+                            record_step(
+                                project,
+                                &run_id,
+                                step_index,
+                                "repair",
+                                &summary,
+                                &[],
+                                attempt_duration,
+                                Some(&msg),
+                                now_ms(),
+                            )?;
+                            persisted_steps.push(CodeAgentStepDto {
+                                step_index,
+                                intent: "repair".into(),
+                                summary: summary.clone(),
+                                files_involved: vec![],
+                                duration_ms: attempt_duration,
+                                error_message: Some(msg.clone()),
+                            });
+                            transcript.push(ChatMessage {
+                                role: MessageRole::User,
+                                content: repair_nudge(&msg),
+                            });
+                            continue 'turn;
+                        }
+                        // The closing message is not the work. When every file
+                        // already landed and nothing is broken, an unreadable
+                        // *closing* reply must not report a failed run — close it
+                        // as completed and name what was written and why the
+                        // closing text is missing.
+                        if pending_errors.is_empty()
+                            && !file_results.is_empty()
+                            && looks_like_closing_reply(&response.content)
+                        {
+                            let step_duration = step_start.elapsed().as_millis() as u64;
+                            let written: Vec<String> = file_results
+                                .iter()
+                                .map(|file| file.rel_path.clone())
+                                .collect();
+                            let noun = if written.len() == 1 { "file" } else { "files" };
+                            let summary = format!(
+                                "Finished — wrote {} {noun}: {}\n\nCaveats: the model's closing summary could not be read ({msg}); review the saved files before relying on them.",
+                                written.len(),
+                                written.join(", ")
+                            );
+                            // No error on the closing step itself: the reply
+                            // that was unreadable is already audited by the
+                            // repair steps above it, and the UI flags any step
+                            // that carries an error message as failed.
+                            record_step(
+                                project,
+                                &run_id,
+                                step_index,
+                                "finalize",
+                                &summary,
+                                &written,
+                                step_duration,
+                                None,
+                                now_ms(),
+                            )?;
+                            persisted_steps.push(CodeAgentStepDto {
+                                step_index,
+                                intent: "finalize".into(),
+                                summary: summary.clone(),
+                                files_involved: written,
+                                duration_ms: step_duration,
+                                error_message: None,
+                            });
+                            summary_text = summary;
+                            final_error = None;
+                            final_status = "succeeded";
+                            break 'outer;
+                        }
+                        let step_duration = step_start.elapsed().as_millis() as u64;
+                        // Name the exhausted run budget in the terminal failure —
+                        // otherwise a run that stopped early looks like the same
+                        // per-step limit it already reported.
+                        let fail_msg = if run_budget_left {
+                            msg.clone()
+                        } else {
+                            format!(
+                                "{msg} (repair retries exhausted: {run_parse_repairs} unusable replies this run, limit {MAX_RUN_PARSE_REPAIRS})"
+                            )
+                        };
+                        record_step(
+                            project,
+                            &run_id,
+                            step_index,
+                            "fail",
+                            &fail_msg,
+                            &[],
+                            step_duration,
+                            Some(&fail_msg),
+                            now_ms(),
+                        )?;
+                        persisted_steps.push(CodeAgentStepDto {
+                            step_index,
+                            intent: "fail".into(),
+                            summary: fail_msg.clone(),
+                            files_involved: vec![],
+                            duration_ms: step_duration,
+                            error_message: Some(fail_msg.clone()),
+                        });
+                        final_error = Some(fail_msg);
+                        break 'outer;
+                    }
                 }
             };
 
@@ -1241,7 +1480,71 @@ pub async fn run_code_agent(
             summary_text
         },
         error_message: final_error,
+        retried_from_run_id: None,
     })
+}
+
+/// Would this failed run be worth one fresh attempt purely because the model's
+/// output was unreadable? Deliberately narrow: a timeout, a provider error, an
+/// exhausted step budget or a cancelled run all walk into the same wall again,
+/// so only a parse failure qualifies — and never after the user stopped it.
+fn should_retry_parse_failure(result: &CodeAgentResult, cancelled: bool) -> bool {
+    !cancelled
+        && result.status == "failed"
+        && result
+            .error_message
+            .as_deref()
+            .is_some_and(crate::code_agent_protocol::is_parse_failure)
+}
+
+/// One code-agent run, with a single retry when the model — not the work —
+/// was the problem.
+///
+/// The step loop already re-asks a model whose reply was unreadable, and a run
+/// that finished its work but answered in prose closes as succeeded. This is
+/// the last resort above those: a run that still failed on unreadable replies
+/// gets ONE fresh attempt with a clean transcript, because the same task often
+/// succeeds once the accumulated near-miss replies are gone.
+///
+/// The retry is its own audited run (the failed one keeps its row and error),
+/// gets a fresh `request_id` so both rows stay distinguishable, and reuses the
+/// caller's cancellation channel — the UI's Stop still stops it. A retry that
+/// errors itself is returned as that error; the first failure is never masked.
+pub async fn run_code_agent_with_retry(
+    project: &ProjectState,
+    config: &LlmConfig,
+    request: CodeAgentRequest,
+    cancellation: &mut tokio::sync::watch::Receiver<bool>,
+    policy: &crate::command_exec::CommandExecutionSettings,
+    approval: &crate::command_exec::ApprovalPrompt,
+) -> Result<CodeAgentResult, CodeAgentError> {
+    let first = run_code_agent(
+        project,
+        config,
+        request.clone(),
+        cancellation,
+        policy,
+        approval,
+    )
+    .await?;
+    if !should_retry_parse_failure(&first, *cancellation.borrow()) {
+        return Ok(first);
+    }
+    let retry_request = CodeAgentRequest {
+        request_id: Some(Uuid::now_v7().to_string()),
+        ..request
+    };
+    let mut retried = run_code_agent(
+        project,
+        config,
+        retry_request,
+        cancellation,
+        policy,
+        approval,
+    )
+    .await?;
+    retried.retried_from_run_id = Some(first.run_id);
+    Ok(retried)
 }
 
 fn is_transient(error_type: &str) -> bool {
@@ -1358,7 +1661,9 @@ pub(crate) async fn code_agent_run(
     let config = state.llm_config.lock().unwrap().clone();
     let policy = state.settings.lock().unwrap().command_execution.clone();
     let approval = crate::command_exec::ApprovalPrompt::Interactive(app);
-    let result = run_code_agent(
+    // One automatic parse-failure retry lives inside the agent itself, so
+    // every caller (chat, Autopilot self-fix) gets the same resilience.
+    let result = run_code_agent_with_retry(
         &project,
         &config,
         request,
@@ -1416,6 +1721,83 @@ pub(crate) fn code_agent_list_runs(
         out.push(r.map_err(|e| e.to_string())?);
     }
     Ok(out)
+}
+
+/// Repair-retry history of the open project's code-agent runs: how often the
+/// model had to be nudged, and whether those runs still finished.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeAgentRepairStats {
+    /// Every run recorded for this project.
+    pub runs: u64,
+    /// Runs that needed at least one repair nudge.
+    pub runs_with_repairs: u64,
+    /// Repair nudges spent in total across those runs.
+    pub repairs: u64,
+    /// Runs that were nudged and still finished successfully.
+    pub recovered_runs: u64,
+    /// Share of nudged runs that recovered, 0-100 (0 when nothing was nudged).
+    pub recovery_rate: u32,
+}
+
+impl CodeAgentRepairStats {
+    /// Percent of repaired runs that recovered — the number the Diagnostics
+    /// page reports. A run that needed no repair is not part of the ratio.
+    fn with_rate(mut self) -> Self {
+        // `(recovered × 100 + half) / nudged` rounds to the nearest percent;
+        // `checked_div` covers the no-repairs case (0) instead of a guard.
+        self.recovery_rate = (self.recovered_runs * 100 + self.runs_with_repairs / 2)
+            .checked_div(self.runs_with_repairs)
+            .unwrap_or(0) as u32;
+        self
+    }
+}
+
+/// Count the repair nudges for one project database. Kept separate from the
+/// command so the SQL is testable against an in-memory database.
+fn repair_stats(db: &rusqlite::Connection) -> Result<CodeAgentRepairStats, rusqlite::Error> {
+    let runs: u64 = db.query_row("SELECT COUNT(*) FROM code_agent_runs", [], |row| {
+        row.get::<_, i64>(0)
+    })? as u64;
+    let runs_with_repairs: u64 = db.query_row(
+        "SELECT COUNT(DISTINCT run_id) FROM code_agent_steps WHERE intent = 'repair'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )? as u64;
+    let repairs: u64 = db.query_row(
+        "SELECT COUNT(*) FROM code_agent_steps WHERE intent = 'repair'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )? as u64;
+    let recovered_runs: u64 = db.query_row(
+        "SELECT COUNT(DISTINCT s.run_id)
+           FROM code_agent_steps s
+           JOIN code_agent_runs r ON r.run_id = s.run_id
+          WHERE s.intent = 'repair' AND r.status = 'succeeded'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )? as u64;
+    Ok(CodeAgentRepairStats {
+        runs,
+        runs_with_repairs,
+        repairs,
+        recovered_runs,
+        recovery_rate: 0,
+    }
+    .with_rate())
+}
+
+/// Repair-retry stats for the Diagnostics page, from the open project's audit
+/// trail. Nothing is counted from memory — every nudge the agent spent is a
+/// persisted `repair` step.
+#[tauri::command]
+pub(crate) fn code_agent_repair_stats(
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<CodeAgentRepairStats, String> {
+    let guard = state.current_project.lock().unwrap();
+    let project = guard.as_ref().ok_or("no project open")?;
+    let db = project.db.lock().map_err(|e| e.to_string())?;
+    repair_stats(&db).map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1508,6 +1890,29 @@ mod tests {
         policy: crate::command_exec::CommandExecutionSettings,
         approval: crate::command_exec::ApprovalPrompt,
     ) -> (CodeAgentResult, tempfile::TempDir, Vec<String>) {
+        scripted_run_cued(
+            outputs,
+            allow_writes,
+            max_steps,
+            statuses,
+            &[],
+            policy,
+            approval,
+        )
+    }
+
+    /// Same harness with a per-response `finish_reason`, so a test can drive
+    /// the replies a provider truncates at the output limit. A missing entry
+    /// means the response finished normally (`"stop"`).
+    fn scripted_run_cued(
+        outputs: &[&str],
+        allow_writes: bool,
+        max_steps: u32,
+        statuses: &[u16],
+        finish_reasons: &[&str],
+        policy: crate::command_exec::CommandExecutionSettings,
+        approval: crate::command_exec::ApprovalPrompt,
+    ) -> (CodeAgentResult, tempfile::TempDir, Vec<String>) {
         // One canned JSON response per scripted output, in order, served by
         // the shared mock endpoint (see the test-support crate): bounded
         // accepts plus an accept deadline, so a run that never reaches the
@@ -1517,9 +1922,10 @@ mod tests {
             .enumerate()
             .map(|(i, output)| {
                 let status = statuses.get(i).copied().unwrap_or(200);
+                let finish_reason = finish_reasons.get(i).copied().unwrap_or("stop");
                 let (body, reason) = if status == 200 {
                     (
-                        serde_json::json!({"model":"mock-coder", "choices":[{"message":{"role":"assistant","content":output}, "finish_reason":"stop"}]}).to_string(),
+                        serde_json::json!({"model":"mock-coder", "choices":[{"message":{"role":"assistant","content":output}, "finish_reason": finish_reason}]}).to_string(),
                         "OK",
                     )
                 } else if status == 429 {
@@ -1904,6 +2310,405 @@ mod tests {
         assert!(assert_extension_allowed("Script.CS").is_ok());
     }
 
+    /// Regression: one unparseable generation must not fail an otherwise
+    /// healthy run — the agent sends a repair nudge and retries the step.
+    #[test]
+    fn one_unparseable_reply_recovers_with_a_repair_retry() {
+        let (result, _tmp, _requests) = scripted_run(
+            &[
+                "Sure thing! I have written the file for you. Let me know if you need anything else.",
+                r#"{"intent":"finalize","summary":"created the file"}"#,
+            ],
+            true,
+            3,
+        );
+        assert_eq!(result.status, "succeeded");
+        assert_eq!(result.error_message, None);
+        assert!(
+            result.steps.iter().any(|s| s.intent == "repair"),
+            "the repair attempt should be visible in the step audit: {:?}",
+            result.steps
+        );
+    }
+
+    /// The repair bound is two nudges per step — three bad generations in a
+    /// row still surface as a failed run, never an endless retry loop.
+    #[test]
+    fn two_unparseable_replies_still_recover_within_the_repair_bound() {
+        let (result, _tmp, _requests) = scripted_run(
+            &[
+                "let me write some prose instead of a tool call",
+                "hmm, `{ this` is not a tool call either",
+                r#"{"intent":"finalize","summary":"done after repairs"}"#,
+            ],
+            true,
+            3,
+        );
+        assert_eq!(result.status, "succeeded");
+    }
+
+    #[test]
+    fn endless_unparseable_replies_fail_the_run_after_the_repair_bound() {
+        let (result, _tmp, _requests) =
+            scripted_run(&["garbage one", "garbage two", "garbage three"], true, 3);
+        assert_eq!(result.status, "failed");
+        let error = result.error_message.unwrap_or_default();
+        assert!(
+            error.contains("could not parse"),
+            "the parse failure must surface once repairs are exhausted"
+        );
+        assert!(
+            error.contains("garbage three"),
+            "the failure must quote what the model actually replied: {error}"
+        );
+        // The per-step bound is what stopped this run — the run-wide budget is
+        // intact, so the failure must not claim the whole budget is gone.
+        assert!(
+            !error.contains("repair retries exhausted"),
+            "a per-step stop must not blame the run budget: {error}"
+        );
+    }
+
+    /// A model that keeps breaking recovers a couple of times, then burns its
+    /// run-wide repair budget. The next unreadable reply fails immediately
+    /// instead of collecting a fresh per-step allowance.
+    #[test]
+    fn a_chronically_broken_model_exhausts_the_run_repair_budget_and_fails_fast() {
+        let (result, _tmp, _requests) = scripted_run(
+            &[
+                "{ garbage one",
+                "{ garbage two",
+                r#"{"intent":"write_files","files":[{"rel_path":"src/config.json","content":"{\"speed\":10}"}]}"#,
+                "{ garbage three",
+                "{ garbage four",
+                r#"{"intent":"read_files","files":["src/config.json"]}"#,
+                "{ garbage five",
+            ],
+            true,
+            5,
+        );
+        assert_eq!(result.status, "failed");
+        assert_eq!(
+            result.steps.iter().filter(|s| s.intent == "repair").count(),
+            4,
+            "the run must spend exactly its repair budget: {:?}",
+            result.steps
+        );
+        let error = result.error_message.unwrap_or_default();
+        assert!(
+            error.contains("repair retries exhausted: 4 unusable replies this run, limit 4"),
+            "the terminal failure must name the exhausted run budget: {error}"
+        );
+    }
+
+    /// The run-wide budget sits above a healthy run: a few bad generations
+    /// spread across steps still let the work finish.
+    #[test]
+    fn a_healthy_run_with_occasional_bad_replies_stays_under_the_budget() {
+        let (result, _tmp, _requests) = scripted_run(
+            &[
+                "{ garbage one",
+                r#"{"intent":"write_files","files":[{"rel_path":"src/config.json","content":"{\"speed\":10}"}]}"#,
+                "{ garbage two",
+                r#"{"intent":"finalize","summary":"created config after two repairs"}"#,
+            ],
+            true,
+            4,
+        );
+        assert_eq!(result.status, "succeeded");
+        assert_eq!(
+            result.steps.iter().filter(|s| s.intent == "repair").count(),
+            2
+        );
+    }
+
+    /// Regression for the live failure this repo hit with a reasoning model:
+    /// the file was written, then the next turn answered in prose instead of a
+    /// tool call and the whole run reported failure. The write must be kept and
+    /// one repair nudge must let the run close cleanly.
+    #[test]
+    fn prose_after_a_successful_write_recovers_with_a_repair_retry() {
+        let (result, root, _inputs) = scripted_run(
+            &[
+                r#"{"intent":"write_files","files":[{"rel_path":"Assets/Scripts/PlayerController.cs","content":"// wasd"}]}"#,
+                "I've created Assets/Scripts/PlayerController.cs with WASD movement. Let me know if you need anything else!",
+                r#"{"intent":"finalize","summary":"created PlayerController.cs"}"#,
+            ],
+            true,
+            4,
+        );
+        assert_eq!(result.status, "succeeded");
+        assert_eq!(result.error_message, None);
+        assert_eq!(result.files_written.len(), 1);
+        assert!(
+            root.path()
+                .join("Project/Assets/Scripts/PlayerController.cs")
+                .exists(),
+            "the write that already succeeded must survive the repair retry"
+        );
+        let repair = result
+            .steps
+            .iter()
+            .find(|s| s.intent == "repair")
+            .expect("a repair step must be recorded");
+        assert!(
+            repair
+                .error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("WASD movement"),
+            "the repair step must quote the prose reply: {repair:?}"
+        );
+    }
+
+    /// Regression for a live run: the model answered with a complete
+    /// `finalize` whose `caveats` was a JSON list (the prompt documents a
+    /// string), and the run was reported as failed once the repair budget was
+    /// spent — after the work was already done. Both shapes must be accepted.
+    #[test]
+    fn finalize_with_a_caveat_list_finishes_the_run() {
+        let (result, _root, _inputs) = scripted_run(
+            &[
+                r#"{"intent":"finalize","summary":"PlayerController.cs is complete","caveats":["Assign a Camera transform for mouse look","Cursor is locked on Awake"]}"#,
+            ],
+            false,
+            2,
+        );
+        assert_eq!(result.status, "succeeded");
+        assert_eq!(result.error_message, None);
+        assert!(result.summary.contains("PlayerController.cs is complete"));
+        assert!(
+            result
+                .summary
+                .contains("Assign a Camera transform for mouse look")
+                && result.summary.contains("Cursor is locked on Awake"),
+            "the caveat list must reach the summary: {}",
+            result.summary
+        );
+    }
+
+    /// The closing message is not the work: when the files already landed and
+    /// the model then answers three times with unreadable prose, the run must be
+    /// reported as finished — naming the written files and the missing summary —
+    /// instead of failing a task that actually did what was asked.
+    #[test]
+    fn unreadable_closing_summary_finishes_a_run_that_wrote_files() {
+        let (result, root, _requests) = scripted_run(
+            &[
+                r#"{"intent":"write_files","files":[{"rel_path":"Assets/Scripts/PlayerController.cs","content":"// wasd"}]}"#,
+                "Done! PlayerController.cs now supports WASD movement.",
+                "All set — the controller is wired up and ready.",
+                "Everything is ready to go.",
+            ],
+            true,
+            3,
+        );
+        assert_eq!(result.status, "succeeded", "{:?}", result.error_message);
+        assert_eq!(result.error_message, None);
+        assert_eq!(result.files_written.len(), 1);
+        assert!(
+            result
+                .summary
+                .contains("Assets/Scripts/PlayerController.cs"),
+            "the completion must name the written file: {}",
+            result.summary
+        );
+        assert!(result.summary.contains("Caveats:"));
+        assert!(
+            root.path()
+                .join("Project/Assets/Scripts/PlayerController.cs")
+                .exists(),
+            "the write must survive the degraded close"
+        );
+        let final_step = result.steps.last().expect("a closing step exists");
+        assert_eq!(final_step.intent, "finalize");
+        assert!(
+            final_step.error_message.is_none(),
+            "the synthetic close itself is not a failed step: {final_step:?}"
+        );
+        assert!(
+            result
+                .steps
+                .iter()
+                .any(|step| step.intent == "repair" && step.error_message.is_some()),
+            "the unreadable replies must stay in the audit: {:?}",
+            result.steps
+        );
+    }
+
+    /// …but an unusable *write* attempt after a successful write is still a
+    /// failure. The run may only be closed as completed when the model was
+    /// wrapping up, never when it was still trying to do work.
+    #[test]
+    fn unreadable_write_attempt_after_a_write_still_fails_the_run() {
+        let broken = r#"Let me write the scene next: {"intent":"write_files","files":["#;
+        let (result, _root, _requests) = scripted_run(
+            &[
+                r#"{"intent":"write_files","files":[{"rel_path":"src/a.json","content":"{}"}]}"#,
+                broken,
+                broken,
+                broken,
+            ],
+            true,
+            3,
+        );
+        assert_eq!(
+            result.status, "failed",
+            "an interrupted write attempt is not a finished run: {}",
+            result.summary
+        );
+        assert!(
+            result
+                .error_message
+                .unwrap_or_default()
+                .contains("invalid response")
+        );
+    }
+
+    /// The output budget a scripted request actually asked for.
+    fn budget_of(body: &str) -> u64 {
+        serde_json::from_str::<serde_json::Value>(body).unwrap()["max_tokens"]
+            .as_u64()
+            .expect("every agent request carries max_tokens")
+    }
+
+    /// A reply cut off at the output limit was not a bad answer, it was a short
+    /// one — the retry must ask for more room instead of repeating the budget
+    /// that already proved too small and getting the same truncation back.
+    #[test]
+    fn truncated_reply_retries_with_a_larger_output_budget() {
+        let (result, _root, requests) = scripted_run_cued(
+            &[
+                r#"{"intent":"finalize","summary":"The PlayerController.cs script is complete and now includes"#,
+                r#"{"intent":"finalize","summary":"created PlayerController.cs"}"#,
+            ],
+            false,
+            2,
+            &[200, 200],
+            &["length", "stop"],
+            crate::command_exec::CommandExecutionSettings::default(),
+            crate::command_exec::ApprovalPrompt::Scripted(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+        );
+        assert_eq!(result.status, "succeeded");
+        assert_eq!(budget_of(&requests[0]), u64::from(TURN_MAX_TOKENS));
+        assert_eq!(
+            budget_of(&requests[1]),
+            u64::from(TURN_MAX_TOKENS * 2),
+            "the truncation retry must raise the budget: {requests:?}"
+        );
+        let repair = result
+            .steps
+            .iter()
+            .find(|s| s.intent == "repair")
+            .expect("the truncation retry is audited as a repair step");
+        assert!(
+            repair.summary.contains("output limit") && repair.summary.contains("4000"),
+            "the step must name the truncation and the new budget: {repair:?}"
+        );
+    }
+
+    /// Truncation is reported with a different word per provider — Anthropic
+    /// says `max_tokens`, Gemini `MAX_TOKENS` — and all of them must escalate,
+    /// not just the OpenAI-compatible `length`.
+    #[test]
+    fn truncation_is_recognised_for_every_provider_spelling() {
+        for reason in ["length", "Length", "max_tokens", "MAX_TOKENS"] {
+            assert!(
+                is_output_truncated(Some(reason)),
+                "{reason} means the reply ran out of output room"
+            );
+        }
+        for finish in ["stop", "end_turn", "STOP", ""] {
+            assert!(
+                !is_output_truncated(Some(finish)),
+                "{finish} is not truncation"
+            );
+        }
+        assert!(!is_output_truncated(None));
+        assert!(
+            describe_bad_reply("could not parse", "{\"intent\":", Some("MAX_TOKENS"))
+                .contains("cut off at the output limit")
+        );
+    }
+
+    /// The same escalation must fire on a Gemini/Anthropic-style finish reason,
+    /// not only on the OpenAI one.
+    #[test]
+    fn vendor_truncation_spellings_also_raise_the_budget() {
+        let (result, _root, requests) = scripted_run_cued(
+            &[
+                r#"{"intent":"finalize","summary":"The PlayerController.cs script is complete and now includes"#,
+                r#"{"intent":"finalize","summary":"created PlayerController.cs"}"#,
+            ],
+            false,
+            2,
+            &[200, 200],
+            &["MAX_TOKENS", "STOP"],
+            crate::command_exec::CommandExecutionSettings::default(),
+            crate::command_exec::ApprovalPrompt::Scripted(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+        );
+        assert_eq!(result.status, "succeeded");
+        assert_eq!(budget_of(&requests[1]), u64::from(TURN_MAX_TOKENS * 2));
+    }
+
+    /// Escalation is bounded: a provider that keeps truncating gets three
+    /// attempts (2000 → 4000 → 8000) and then the run fails — never a loop.
+    #[test]
+    fn truncation_retries_stop_escalating_at_the_ceiling() {
+        let cut = r#"{"intent":"finalize","summary":"The PlayerController.cs script is complete and now includes"#;
+        let (result, _root, requests) = scripted_run_cued(
+            &[cut, cut, cut],
+            false,
+            2,
+            &[200, 200, 200],
+            &["length", "length", "length"],
+            crate::command_exec::CommandExecutionSettings::default(),
+            crate::command_exec::ApprovalPrompt::Scripted(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+        );
+        assert_eq!(result.status, "failed");
+        let budgets: Vec<u64> = requests.iter().map(|body| budget_of(body)).collect();
+        assert_eq!(
+            budgets,
+            vec![
+                u64::from(TURN_MAX_TOKENS),
+                u64::from(TURN_MAX_TOKENS * 2),
+                u64::from(TURN_MAX_TOKENS_CEILING)
+            ],
+            "the budget must climb to the ceiling and stop there"
+        );
+        let error = result.error_message.unwrap_or_default();
+        assert!(
+            error.contains("cut off at the output limit"),
+            "the failure must say why: {error}"
+        );
+    }
+
+    #[test]
+    fn describe_bad_reply_names_the_failure_shape() {
+        let err = "could not parse a tool-call JSON object";
+        assert!(describe_bad_reply(err, "", Some("stop")).contains("empty reply"));
+        assert!(describe_bad_reply(err, " \n\t ", Some("stop")).contains("empty reply"));
+        assert!(describe_bad_reply(err, "", Some("length")).contains("output budget ran out"));
+        let prose = describe_bad_reply(err, "Sure thing!\nI wrote the file.", Some("stop"));
+        assert!(
+            prose.contains("Sure thing! I wrote the file."),
+            "the excerpt must be readable on one line: {prose}"
+        );
+        assert!(prose.starts_with(err));
+        let long = describe_bad_reply(err, &"x".repeat(400), Some("length"));
+        assert!(long.contains("cut off at the output limit"));
+        assert!(
+            long.chars().count() < 400,
+            "the excerpt must be bounded: {long}"
+        );
+    }
+
     #[test]
     fn parse_step_accepts_direct_object() {
         let step = parse_step(r#"{"intent":"finalize","summary":"done"}"#).unwrap();
@@ -1957,6 +2762,134 @@ mod tests {
     fn parse_step_rejects_unparseable_garbage() {
         assert!(parse_step("just words, no JSON anywhere here").is_err());
         assert!(parse_step("").is_err());
+    }
+
+    fn failed_result(error: Option<&str>) -> CodeAgentResult {
+        CodeAgentResult {
+            run_id: "run-1".into(),
+            status: "failed".into(),
+            provider_id: "mock".into(),
+            model: "mock-coder".into(),
+            is_fallback: false,
+            started_at_ms: 0,
+            finished_at_ms: 0,
+            steps_used: 1,
+            files_written: vec![],
+            steps: vec![],
+            summary: "run ended".into(),
+            error_message: error.map(str::to_string),
+            retried_from_run_id: None,
+        }
+    }
+
+    /// The run-level retry is deliberately narrow: only a run that died on
+    /// unreadable model replies, and never one the user stopped.
+    #[test]
+    fn only_parse_failures_are_worth_a_second_run() {
+        assert!(should_retry_parse_failure(
+            &failed_result(Some(
+                "could not parse a tool-call JSON object (the reply began: \"sure!\")"
+            )),
+            false
+        ));
+        assert!(!should_retry_parse_failure(
+            &failed_result(Some("could not parse a tool-call JSON object")),
+            true
+        ));
+        assert!(!should_retry_parse_failure(
+            &failed_result(Some("Model response timed out after 120 seconds.")),
+            false
+        ));
+        assert!(!should_retry_parse_failure(
+            &failed_result(Some("step limit reached (12); partial progress saved")),
+            false
+        ));
+        assert!(!should_retry_parse_failure(&failed_result(None), false));
+        let mut succeeded = failed_result(None);
+        succeeded.status = "succeeded".into();
+        assert!(!should_retry_parse_failure(&succeeded, false));
+    }
+
+    /// A run whose replies were all unreadable gets one fresh attempt; the
+    /// retry finishes the work, and the failed attempt stays in the audit.
+    #[test]
+    fn a_parse_failure_run_is_retried_once_and_the_failed_attempt_is_audited() {
+        // Three unusable replies spend the per-step repair bound and fail the
+        // first run; the retry's first reply is a clean finalize.
+        let responses: Vec<Vec<u8>> = [
+            "garbage one",
+            "garbage two",
+            "garbage three",
+            r#"{"intent":"finalize","summary":"created the config after a retry"}"#,
+        ]
+        .iter()
+        .map(|output| {
+            let body = serde_json::json!({
+                "model": "mock-coder",
+                "choices": [{"message": {"role": "assistant", "content": output}, "finish_reason": "stop"}]
+            })
+            .to_string();
+            test_support::json_response(200, "OK", &body)
+        })
+        .collect();
+        let server = test_support::MockHttpServer::serve(responses);
+        let url = format!("{}/v1", server.base_url());
+        let root = tempfile::tempdir().unwrap();
+        let project =
+            crate::project::ProjectState::create(&root.path().join("Project"), "Retry test")
+                .unwrap();
+        let config = local_first_llm_config(DetectedRuntime {
+            id: "mock".into(),
+            display_name: "Mock".into(),
+            base_url: url,
+            is_reachable: true,
+        });
+        let request = CodeAgentRequest {
+            schema_version: 1,
+            task: "Create config for the game".into(),
+            max_steps: Some(4),
+            focus_files: vec![],
+            allow_writes: true,
+            request_id: Some(Uuid::now_v7().to_string()),
+            expected_project_id: Some(project.manifest.project_id.clone()),
+        };
+        let (_sender, mut receiver) = tokio::sync::watch::channel(false);
+        let result = tauri::async_runtime::block_on(run_code_agent_with_retry(
+            &project,
+            &config,
+            request,
+            &mut receiver,
+            &crate::command_exec::CommandExecutionSettings::default(),
+            &crate::command_exec::ApprovalPrompt::Scripted(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+        ))
+        .unwrap();
+
+        assert_eq!(
+            result.status, "succeeded",
+            "the retry must finish the run: {result:?}"
+        );
+        assert_eq!(result.error_message, None);
+        let first_run_id = result
+            .retried_from_run_id
+            .clone()
+            .expect("the retry must name the run it replaced");
+        assert_ne!(first_run_id, result.run_id, "the retry is its own run");
+
+        let db = project.db.lock().unwrap();
+        let first_status: String = db
+            .query_row(
+                "SELECT status FROM code_agent_runs WHERE run_id = ?1",
+                params![first_run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(first_status, "failed", "the failed attempt keeps its row");
+        let total: i64 = db
+            .query_row("SELECT COUNT(*) FROM code_agent_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 2, "both attempts are audited, not just the retry");
     }
 
     #[test]
@@ -2092,5 +3025,82 @@ mod tests {
         drop(db);
         drop(project);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Diagnostics counts repairs from the audit trail only: a repair step is the
+    /// sole record that a nudge was spent, so the numbers must come from it.
+    #[test]
+    fn repair_stats_count_nudges_and_recovered_runs() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE code_agent_runs (run_id TEXT PRIMARY KEY, status TEXT NOT NULL);
+             CREATE TABLE code_agent_steps (
+                 step_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 run_id TEXT NOT NULL,
+                 intent TEXT NOT NULL
+             );
+             INSERT INTO code_agent_runs (run_id, status) VALUES
+                 ('a', 'succeeded'), ('b', 'failed'), ('c', 'succeeded');
+             INSERT INTO code_agent_steps (run_id, intent) VALUES
+                 ('a', 'write_files'), ('a', 'repair'), ('a', 'repair'),
+                 ('b', 'repair'),
+                 ('c', 'read_files'), ('c', 'finalize');",
+        )
+        .unwrap();
+
+        let stats = repair_stats(&db).unwrap();
+        // Three runs, two of them nudged, three nudges in total.
+        assert_eq!(stats.runs, 3);
+        assert_eq!(stats.runs_with_repairs, 2);
+        assert_eq!(stats.repairs, 3);
+        // Only run 'a' was nudged AND succeeded.
+        assert_eq!(stats.recovered_runs, 1);
+        assert_eq!(stats.recovery_rate, 50);
+    }
+
+    #[test]
+    fn repair_stats_of_an_untouched_project_are_all_zero() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE code_agent_runs (run_id TEXT PRIMARY KEY, status TEXT NOT NULL);
+             CREATE TABLE code_agent_steps (
+                 step_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 run_id TEXT NOT NULL,
+                 intent TEXT NOT NULL
+             );
+             INSERT INTO code_agent_runs (run_id, status) VALUES ('a', 'succeeded');",
+        )
+        .unwrap();
+
+        let stats = repair_stats(&db).unwrap();
+        assert_eq!(
+            stats,
+            CodeAgentRepairStats {
+                runs: 1,
+                runs_with_repairs: 0,
+                repairs: 0,
+                recovered_runs: 0,
+                recovery_rate: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn repair_recovery_rate_rounds_to_the_nearest_percent() {
+        let stats = CodeAgentRepairStats {
+            runs_with_repairs: 3,
+            recovered_runs: 2,
+            ..Default::default()
+        }
+        .with_rate();
+        assert_eq!(stats.recovery_rate, 67);
+        // One recovered run out of three is 33%, not 0.
+        let low = CodeAgentRepairStats {
+            runs_with_repairs: 3,
+            recovered_runs: 1,
+            ..Default::default()
+        }
+        .with_rate();
+        assert_eq!(low.recovery_rate, 33);
     }
 }

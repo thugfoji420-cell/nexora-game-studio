@@ -7,6 +7,11 @@ import {
   type DiagnosticsFilter,
 } from "../services/diagnostics";
 import { runAutopilot } from "../services/autopilot";
+import {
+  describeRepairStats,
+  getCodeAgentRepairStats,
+  type CodeAgentRepairStats,
+} from "../services/codeAgent";
 import type { AutopilotReport, AutopilotSettings, AutopilotTaskStatus } from "../types/autopilot";
 import type { AppSettings } from "../types/core";
 
@@ -208,6 +213,66 @@ function AutopilotCard({ settings, onSettingsChange, onRan }: AutopilotCardProps
   );
 }
 
+/** Repair-retry history of this project's code agent: how many nudges the
+ *  model cost, and how many of the affected runs still finished. */
+export function RepairStatsCard({
+  stats,
+  message,
+}: {
+  stats: CodeAgentRepairStats | null;
+  message: string;
+}) {
+  const summary = stats ? describeRepairStats(stats) : null;
+  return (
+    <section className="settings-card">
+      <div className="health-line">
+        <span className="status-dot" />
+        <div>
+          <strong>Code agent repairs</strong>
+          <p>
+            When the model's reply is not a usable tool call the agent nudges it and retries the same
+            step. This counts those nudges from the open project's run audit — and how many of the
+            runs that needed one still finished.
+          </p>
+        </div>
+      </div>
+
+      {stats && summary ? (
+        <>
+          <dl className="repair-stats">
+            <div>
+              <dt>Repairs attempted</dt>
+              <dd>{stats.repairs}</dd>
+            </div>
+            <div>
+              <dt>Runs that needed one</dt>
+              <dd>
+                {stats.runsWithRepairs} <span>of {stats.runs}</span>
+              </dd>
+            </div>
+            {/* A project that never needed a nudge has no recovery rate to
+                report — a 0% tile would read like the agent is failing. */}
+            {stats.runsWithRepairs > 0 && (
+              <div>
+                <dt>Recovered</dt>
+                <dd>
+                  {stats.recoveredRuns} <span>({stats.recoveryRate}%)</span>
+                </dd>
+              </div>
+            )}
+          </dl>
+          <p className="muted">{summary}</p>
+        </>
+      ) : (
+        <p className="muted">
+          {message ||
+            (stats ? "No code agent runs recorded in this project yet." : "Loading repair stats…")}
+        </p>
+      )}
+    </section>
+  );
+}
+
 export function DiagnosticsPage({
   logLocation,
   settings,
@@ -223,18 +288,35 @@ export function DiagnosticsPage({
   const [error, setError] = useState("");
   const [exporting, setExporting] = useState(false);
   const [exportMessage, setExportMessage] = useState("");
+  const [repairStats, setRepairStats] = useState<CodeAgentRepairStats | null>(null);
+  const [repairMessage, setRepairMessage] = useState("");
 
   const refresh = useCallback(async () => {
     setLoading(true);
-    try {
-      const next = await getDiagnosticsLog("all");
-      setEntries(next);
+    // The log and the repair counts are independent: a closed project must not
+    // blank the log list, and a missing log must not hide the stats.
+    const [logResult, statsResult] = await Promise.allSettled([
+      getDiagnosticsLog("all"),
+      getCodeAgentRepairStats(),
+    ]);
+    if (logResult.status === "fulfilled") {
+      setEntries(logResult.value);
       setError("");
-    } catch (err) {
-      setError(presentDiagnosticsError(err));
-    } finally {
-      setLoading(false);
+    } else {
+      setError(presentDiagnosticsError(logResult.reason));
     }
+    if (statsResult.status === "fulfilled") {
+      setRepairStats(statsResult.value);
+      setRepairMessage("");
+    } else {
+      setRepairStats(null);
+      setRepairMessage(
+        String(statsResult.reason) === "no project open"
+          ? "Open a project to see its code agent repair history."
+          : `Repair stats unavailable: ${presentDiagnosticsError(statsResult.reason)}`,
+      );
+    }
+    setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -279,6 +361,7 @@ export function DiagnosticsPage({
   return (
     <>
       <AutopilotCard settings={settings} onSettingsChange={onSettingsChange} onRan={() => void refresh()} />
+      <RepairStatsCard stats={repairStats} message={repairMessage} />
       <section className="diagnostic-card">
         <div className="health-line">
           <span className="status-dot" />

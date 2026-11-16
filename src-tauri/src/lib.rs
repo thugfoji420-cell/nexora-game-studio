@@ -5351,6 +5351,7 @@ pub fn run() {
             code_agent::code_agent_run,
             code_agent::code_agent_cancel,
             code_agent::code_agent_list_runs,
+            code_agent::code_agent_repair_stats,
             code_agent::detect_local_runtimes_cmd,
             command_approval_resolve,
             unity_scripts::unity_list_scripts,

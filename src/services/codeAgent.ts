@@ -40,6 +40,21 @@ export interface CodeAgentResult {
   steps: CodeAgentStep[];
   summary: string;
   errorMessage: string | null;
+  /** The run this result replaced, when the agent retried itself after the
+   *  model's replies could not be read. The failed attempt keeps its own audit
+   *  row, so the history shows both. */
+  retriedFromRunId?: string | null;
+}
+
+/** One line for the chat when this result came from the agent's own
+ *  parse-failure retry, or "" for an ordinary run. The retry is silent in the
+ *  audit trail, so the chat has to say it happened. */
+export function parseRetryNote(
+  result: Pick<CodeAgentResult, "retriedFromRunId">,
+): string {
+  const firstRunId = result.retriedFromRunId;
+  if (!firstRunId) return "";
+  return `The first attempt's model replies were unreadable — the agent retried once (failed run ${firstRunId.slice(0, 8)}…, kept in the run history).`;
 }
 
 export interface CodeAgentRequest {
@@ -89,6 +104,42 @@ export function listCodeAgentRuns(limit = 20): Promise<CodeAgentRunSummary[]> {
   return invoke<CodeAgentRunSummary[]>("code_agent_list_runs", { limit });
 }
 
+/** Repair-retry history of the open project's code-agent runs, from its audit
+ *  trail (every nudge is a persisted `repair` step). */
+export interface CodeAgentRepairStats {
+  runs: number;
+  runsWithRepairs: number;
+  repairs: number;
+  recoveredRuns: number;
+  /** Share of nudged runs that still finished, 0-100. */
+  recoveryRate: number;
+}
+
+/** Statistics for the Diagnostics page. Throws `"no project open"` when no
+ *  project is open — the caller shows an open-a-project hint, not an error. */
+export function getCodeAgentRepairStats(): Promise<CodeAgentRepairStats> {
+  return invoke<CodeAgentRepairStats>("code_agent_repair_stats");
+}
+
+const plural = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? "" : "s"}`;
+
+/**
+ * One honest sentence for the Diagnostics repair card, or null when the project
+ * has no runs yet. A clean run is not part of the recovery ratio, so a project
+ * that never needed a nudge says so instead of reporting a meaningless 0%.
+ */
+export function describeRepairStats(stats: CodeAgentRepairStats): string | null {
+  if (stats.runs === 0) return null;
+  if (stats.runsWithRepairs === 0) {
+    return `No repairs needed yet — all ${plural(stats.runs, "run")} produced a usable tool call.`;
+  }
+  return (
+    `${plural(stats.repairs, "repair nudge")} across ` +
+    `${stats.runsWithRepairs} of ${plural(stats.runs, "run")} — ` +
+    `${stats.recoveredRuns} recovered (${stats.recoveryRate}%).`
+  );
+}
+
 /** Probe Ollama / LM Studio / llama.cpp on loopback so the UI can offer a
  *  one-click switch when a local model is running. ALWAYS loopback only. */
 export function detectLocalRuntimes(): Promise<DetectedLocalRuntime[]> {
@@ -109,6 +160,8 @@ export function stepIntentLabel(intent: string): string {
       return "Read existing files";
     case "write_files":
       return "Wrote files";
+    case "repair":
+      return "Repairing model output";
     case "finalize":
       return "Finalized";
     case "fail":
@@ -118,6 +171,40 @@ export function stepIntentLabel(intent: string): string {
     default:
       return intent;
   }
+}
+
+/**
+ * Why an intent is not obvious from its summary line, or null when the step
+ * speaks for itself. A `repair` step looks like a failure in the run history
+ * (the model's reply had no readable tool call) but it is the agent recovering
+ * — the row label says so, and this is the hover text that explains it.
+ */
+export function stepIntentTooltip(intent: string): string | null {
+  if (intent === "repair") {
+    return (
+      "The model's reply wasn't a readable tool call (malformed JSON, or cut off " +
+      "at the output limit), so the agent re-asked it with the error and carried " +
+      "on instead of failing the run. Nothing written before this step was lost."
+    );
+  }
+  return null;
+}
+
+/**
+ * One row of the code-agent run history: the friendly label for intents whose
+ * summary reads like a failure (`repair`), plus the hover text. Every other
+ * intent keeps its own summary as the label, exactly as audited.
+ */
+export function codeAgentStepRow(
+  step: Pick<CodeAgentStep, "intent" | "summary" | "durationMs">
+): { label: string; title?: string } {
+  const duration = `${step.durationMs} ms`;
+  const tooltip = stepIntentTooltip(step.intent);
+  if (!tooltip) return { label: `${step.summary} (${duration})` };
+  return {
+    label: `${stepIntentLabel(step.intent)} (${duration})`,
+    title: `${tooltip}\n\nThis step: ${step.summary}`,
+  };
 }
 
 /** Steps a useful keyboard hint to display in the input area. */

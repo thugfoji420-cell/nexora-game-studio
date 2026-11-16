@@ -11,6 +11,10 @@ pub fn parse_tool<T: DeserializeOwned>(content: &str) -> Result<T, String> {
     let mut escaped = false;
     let mut candidates = 0usize;
     let mut parsed = None;
+    // Why the last balanced object failed to deserialize. Without it a
+    // structurally-wrong-but-valid JSON call reports the same opaque message
+    // as prose, so neither the repair nudge nor the audit can say what to fix.
+    let mut last_error: Option<String> = None;
     for (index, byte) in content.bytes().enumerate() {
         if start.is_none() {
             if byte == b'{' {
@@ -43,11 +47,14 @@ pub fn parse_tool<T: DeserializeOwned>(content: &str) -> Result<T, String> {
                         return Err("too many JSON objects in tool response".into());
                     }
                     // Braces are ASCII, so these byte indices are UTF-8 boundaries.
-                    if let Ok(tool) = serde_json::from_str::<T>(&content[lo..=index]) {
-                        if parsed.is_some() {
-                            return Err("ambiguous response: emit exactly one tool call".into());
+                    match serde_json::from_str::<T>(&content[lo..=index]) {
+                        Ok(tool) => {
+                            if parsed.is_some() {
+                                return Err("ambiguous response: emit exactly one tool call".into());
+                            }
+                            parsed = Some(tool);
                         }
-                        parsed = Some(tool);
+                        Err(error) => last_error = Some(error.to_string()),
                     }
                 }
             }
@@ -57,7 +64,30 @@ pub fn parse_tool<T: DeserializeOwned>(content: &str) -> Result<T, String> {
     if start.is_some() {
         return Err("unterminated JSON object in tool response".into());
     }
-    parsed.ok_or_else(|| "could not parse a tool-call JSON object".into())
+    parsed.ok_or_else(|| match last_error {
+        Some(reason) => format!("could not parse a tool-call JSON object ({reason})"),
+        None => "could not parse a tool-call JSON object".into(),
+    })
+}
+
+/// Every way [`parse_tool`] says "this reply is not a tool call". A run that
+/// dies with one of these failed because the MODEL's output was unreadable,
+/// not because the work was impossible — the one distinction the run-level
+/// parse retry keys on, so an unrelated failure is never retried as a bad
+/// reply (and never silently spends a second run).
+pub const PARSE_FAILURE_MARKERS: [&str; 5] = [
+    "could not parse a tool-call JSON object",
+    "unterminated JSON object in tool response",
+    "ambiguous response: emit exactly one tool call",
+    "too many JSON objects in tool response",
+    "tool response exceeds the 2 MB limit",
+];
+
+/// True when a failure message names an unusable model reply.
+pub fn is_parse_failure(message: &str) -> bool {
+    PARSE_FAILURE_MARKERS
+        .iter()
+        .any(|marker| message.contains(marker))
 }
 
 #[cfg(test)]
@@ -110,6 +140,53 @@ mod tests {
         assert!(parse_tool::<Tool>(&format!("{call} {call}")).is_err());
         assert!(parse_tool::<Tool>(&format!("{call} {{unfinished")).is_err());
         assert!(parse_tool::<Tool>("just words").is_err());
+    }
+
+    #[test]
+    fn reports_why_a_balanced_object_is_not_a_valid_call() {
+        let error = parse_tool::<Tool>(r#"{"intent":"finalize","summary":["a","b"]}"#).unwrap_err();
+        assert!(
+            error.starts_with("could not parse a tool-call JSON object"),
+            "{error}"
+        );
+        assert!(
+            error.contains("invalid type") && error.contains("expected a string"),
+            "the parser must name the field's type problem: {error}"
+        );
+    }
+
+    #[test]
+    fn recognises_every_unreadable_reply_phrasing() {
+        assert!(is_parse_failure(
+            "could not parse a tool-call JSON object (expected value at line 1)"
+        ));
+        assert!(is_parse_failure(
+            "unterminated JSON object in tool response"
+        ));
+        assert!(is_parse_failure(
+            "ambiguous response: emit exactly one tool call"
+        ));
+        assert!(is_parse_failure("too many JSON objects in tool response"));
+        assert!(is_parse_failure("tool response exceeds the 2 MB limit"));
+        // The run-level retry sees the wrapped form the step loop records.
+        assert!(is_parse_failure(
+            "could not parse a tool-call JSON object (the reply began: \"sure!\") (repair retries exhausted: 4 unusable replies this run, limit 4)"
+        ));
+    }
+
+    #[test]
+    fn leaves_other_failures_alone() {
+        assert!(!is_parse_failure(
+            "Model response timed out after 120 seconds."
+        ));
+        assert!(!is_parse_failure(
+            "step limit reached (12); partial progress saved"
+        ));
+        assert!(!is_parse_failure(
+            "provider openai error_type=rate_limit message=quota exceeded"
+        ));
+        assert!(!is_parse_failure("The user denied this command."));
+        assert!(!is_parse_failure(""));
     }
 
     #[test]

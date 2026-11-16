@@ -76,6 +76,22 @@ pub type ActiveBatch = Arc<Mutex<Option<Arc<Mutex<BatchManifest>>>>>;
 
 static RUNNING_BATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Id of the batch whose runner thread is alive in THIS process (`None` when no
+/// runner is up). Recovery reads it: a manifest marked `running` is only dead
+/// work when nothing in this process owns it, so an hourly scan can never pause
+/// the batch that is currently generating.
+static LIVE_BATCH: Mutex<Option<String>> = Mutex::new(None);
+
+fn live_batch_id() -> Option<String> {
+    LIVE_BATCH.lock().ok().and_then(|id| id.clone())
+}
+
+fn set_live_batch(id: Option<String>) {
+    if let Ok(mut live) = LIVE_BATCH.lock() {
+        *live = id;
+    }
+}
+
 fn now_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -128,10 +144,20 @@ fn persist(project: &ProjectState, manifest: &BatchManifest) -> Result<(), Strin
     std::fs::write(path, json).map_err(|e| e.to_string())
 }
 
-/// On app start / project open: any manifest still marked `running` belongs to
-/// a runner thread that died with the previous process. Mark it paused so the
-/// UI offers one-click resume from the cursor.
+/// On app start / project open: a manifest still marked `running` whose runner
+/// is NOT alive in this process belongs to a thread that died with the previous
+/// process. Mark it paused so the UI offers one-click resume from the cursor.
+///
+/// Liveness matters because autopilot calls this on its hourly scan too: pausing
+/// unconditionally would stop a live batch after its current item and reset its
+/// in-flight item to `pending`, while the runner thread carried on writing.
 pub fn recover_interrupted(project: &ProjectState) -> Vec<String> {
+    recover_interrupted_except(project, live_batch_id().as_deref())
+}
+
+/// [`recover_interrupted`] with the live runner supplied (tests, and any caller
+/// that already knows which batch is running).
+fn recover_interrupted_except(project: &ProjectState, live: Option<&str>) -> Vec<String> {
     let dir = batch_dir(project);
     let mut recovered = Vec::new();
     let entries = match std::fs::read_dir(&dir) {
@@ -150,6 +176,11 @@ pub fn recover_interrupted(project: &ProjectState) -> Vec<String> {
             continue;
         };
         if manifest.status == BatchStatus::Running {
+            // A live runner owns the manifest: nothing died, so nothing to
+            // recover. Only an orphaned `running` mark is retired.
+            if live == Some(manifest.batch_id.as_str()) {
+                continue;
+            }
             manifest.status = BatchStatus::Paused;
             manifest.note =
                 Some("App restarted while the batch was running — resume to continue.".into());
@@ -253,17 +284,21 @@ pub fn spawn_runner(
         return Err("failed to persist batch manifest".into());
     }
     let runner_manifest = shared.clone();
+    let live_id = shared.lock().unwrap().batch_id.clone();
     let spawn_result = std::thread::Builder::new()
         .name("batch-queue-runner".into())
         .spawn(move || {
             let _gpu = crate::gpu_guard::GenerationGuard::acquire();
             run_loop(&project, &registry, &snapshot, &runner_manifest);
+            set_live_batch(None);
             RUNNING_BATCH.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     if spawn_result.is_err() {
         RUNNING_BATCH.store(false, std::sync::atomic::Ordering::SeqCst);
         return Err("failed to spawn batch runner thread".into());
     }
+    // Only after the thread exists: until then the manifest must look dead.
+    set_live_batch(Some(live_id));
     Ok(())
 }
 
@@ -472,6 +507,77 @@ pub fn summarize(manifest: &BatchManifest) -> (usize, usize, usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Autopilot calls recovery on its hourly scan while a batch may be
+    /// generating. A live runner owns its manifest, so the scan must leave it
+    /// exactly as it found it — no pause, no in-flight item reset.
+    #[test]
+    fn an_hourly_scan_never_pauses_a_live_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(&dir.path().join("project"), "Batches").unwrap();
+        let id = "01a1e4d4-0000-7000-8000-00000000abcd".to_string();
+        let manifest = BatchManifest {
+            schema_version: 1,
+            batch_id: id.clone(),
+            quality: "standard".into(),
+            items: vec![
+                BatchItem {
+                    prompt: "done already".into(),
+                    status: BatchItemStatus::Completed,
+                    job_id: None,
+                    error: None,
+                },
+                BatchItem {
+                    prompt: "generating right now".into(),
+                    status: BatchItemStatus::Running,
+                    job_id: Some("live-job".into()),
+                    error: None,
+                },
+                BatchItem {
+                    prompt: "next up".into(),
+                    status: BatchItemStatus::Pending,
+                    job_id: None,
+                    error: None,
+                },
+            ],
+            status: BatchStatus::Running,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            note: None,
+        };
+        persist(&project, &manifest).unwrap();
+        let read = |id: &str| -> BatchManifest {
+            let text = std::fs::read_to_string(manifest_path(&project, id)).unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+
+        // The runner is alive in this process: the scan skips it entirely.
+        set_live_batch(Some(id.clone()));
+        assert!(
+            recover_interrupted(&project).is_empty(),
+            "a live batch must survive the hourly scan"
+        );
+        let live = read(&id);
+        assert_eq!(live.status, BatchStatus::Running);
+        assert_eq!(
+            live.items[1].status,
+            BatchItemStatus::Running,
+            "the in-flight item must not be reset to pending"
+        );
+        assert!(live.note.is_none());
+
+        // Nothing owns it any more (the previous process died): pause it.
+        set_live_batch(None);
+        assert_eq!(recover_interrupted(&project), vec![id.clone()]);
+        let paused = read(&id);
+        assert_eq!(paused.status, BatchStatus::Paused);
+        assert!(
+            paused
+                .items
+                .iter()
+                .all(|item| item.status != BatchItemStatus::Running)
+        );
+    }
 
     fn item(status: BatchItemStatus) -> BatchItem {
         BatchItem {
