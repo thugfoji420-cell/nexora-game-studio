@@ -1444,7 +1444,7 @@ pub fn tick_with_configs(
                         break None;
                     }
                     if last_heartbeat.elapsed() >= Duration::from_secs(5) {
-                        heartbeat_image_job(project, &job.job_id, owner)?;
+                        heartbeat_job(project, &job.job_id, owner)?;
                         last_heartbeat = Instant::now();
                     }
                 }
@@ -2186,10 +2186,33 @@ pub fn tick_with_configs(
     }
 }
 
-fn heartbeat_image_job(project: &ProjectState, job_id: &str, owner: &str) -> Result<(), JobError> {
+/// Renew the calling worker's lease on a job it is still working on.
+///
+/// `updated_at_ms` is the lease timestamp recovery checks (see
+/// [`LEASE_TTL_MS`]). The image leg calls this every 5 s because one provider
+/// request can be silent for minutes, and the Blender processing leg calls it
+/// from its wait loop because a single pass writes no progress of its own.
+/// Scoped by `owner_token`, so a worker that lost the job (cancelled, retired)
+/// cannot extend someone else's lease.
+pub(crate) fn heartbeat_job(
+    project: &ProjectState,
+    job_id: &str,
+    owner: &str,
+) -> Result<(), JobError> {
+    heartbeat_job_at(project, job_id, owner, now_ms())
+}
+
+/// [`heartbeat_job`] with an injectable clock, so a lease can be renewed at a
+/// simulated time in tests.
+fn heartbeat_job_at(
+    project: &ProjectState,
+    job_id: &str,
+    owner: &str,
+    at: i64,
+) -> Result<(), JobError> {
     project.db.lock().unwrap().execute(
         "UPDATE jobs SET updated_at_ms=?1 WHERE job_id=?2 AND status='running' AND owner_token=?3",
-        params![now_ms(), job_id, owner],
+        params![at, job_id, owner],
     )?;
     Ok(())
 }
@@ -2590,23 +2613,111 @@ fn finish_model3d_error(
     Ok(())
 }
 
+/// The rows a recovery pass may retire.
+///
+/// `?1` is the lease cutoff: `NULL` retires every `running` row (the process
+/// that owned them is gone), a timestamp retires only rows that stopped
+/// renewing their lease. Only [`claim`] ever writes `running`, and it stamps
+/// `owner_token` and `updated_at_ms` in that same UPDATE, so every running row
+/// has a lease to compare against.
+const RECOVERABLE_JOBS_SQL: &str = "SELECT job_id, job_type, cancellation_requested, attempt_count, max_attempts, payload_json, payload_version FROM jobs WHERE status='running' AND (?1 IS NULL OR updated_at_ms <= ?1)";
+
+/// How long a running job's lease may go unrenewed before a *periodic* scan may
+/// retire it.
+///
+/// The lease is `jobs.updated_at_ms` scoped by the `owner_token` that
+/// [`claim`] writes: claiming stamps it, [`heartbeat_job`] renews it every 5 s
+/// for the image leg and every 60 s while a Blender pass runs, and every
+/// progress write renews it too (the shared progress update, the Hunyuan
+/// progress bridge, the video drain). 15 minutes sits far past the slowest
+/// cadence the app ships — Hunyuan3D on a 4 GB card reports every couple of
+/// minutes and a cold model load is silent for minutes — while still bounding
+/// how long a genuinely dead worker's row can sit in `running`.
+pub const LEASE_TTL_MS: i64 = 15 * 60_000;
+
+/// Retire every job a dead process left `running`.
+///
+/// Only for the paths that provably own the project's workers (startup, project
+/// close, project retire), where waiting out a lease would stall the app for
+/// minutes on every launch. A scan that runs while the app is working must call
+/// [`recover_expired`] instead: this pass has no liveness check by design and
+/// would retire a job that is still in flight.
 pub fn recover(project: &ProjectState) -> Result<usize, JobError> {
+    recover_with(project, None)
+}
+
+/// Retire only the running jobs whose worker lease has actually expired.
+///
+/// Safe to call while the app is working: a live worker keeps renewing its
+/// lease, so a scan cannot retire a job mid-flight. This is what autopilot uses.
+pub fn recover_expired(project: &ProjectState) -> Result<usize, JobError> {
+    recover_expired_at(project, now_ms())
+}
+
+/// [`recover_expired`] with an injectable clock, so the lease boundary is
+/// testable without waiting out a real TTL.
+fn recover_expired_at(project: &ProjectState, now: i64) -> Result<usize, JobError> {
+    recover_with(project, Some(now - LEASE_TTL_MS))
+}
+
+/// Payloads whose *interruption* deserves another attempt.
+///
+/// The diagnostic delay is an explicit retryable-failure fixture. The two 3D
+/// generation legs are here because being interrupted says nothing about the
+/// work: Hunyuan3D keeps rendering server-side after our worker dies, the
+/// server job's uid and any downloaded mesh are persisted in the job's staging
+/// directory, and the next attempt adopts whichever of them exists (see
+/// `hunyuan_generation::run_hunyuan_generation`). Retrying therefore costs
+/// seconds, while retiring the row throws away a generation that already ran
+/// for most of an hour.
+fn interruption_is_resumable(payload: &Result<JobPayload, String>) -> bool {
+    match payload {
+        Ok(JobPayload::Delay(value)) => value.failure_mode == FailureMode::Retryable,
+        Ok(JobPayload::Model3d(_)) | Ok(JobPayload::Hunyuan(_)) => true,
+        _ => false,
+    }
+}
+
+/// 3D generations stage their work on disk (the server's job uid and any
+/// downloaded mesh), so their retry adopts what is already there instead of
+/// starting over.
+fn keeps_3d_staging(payload: &Result<JobPayload, String>) -> bool {
+    matches!(
+        payload,
+        Ok(JobPayload::Model3d(_)) | Ok(JobPayload::Hunyuan(_))
+    )
+}
+
+/// The one recovery implementation. `lease_cutoff` decides which `running` rows
+/// are retirable; everything after selection (staging purge, cancellation
+/// completion, retryable requeue, transition + event) is shared.
+fn recover_with(project: &ProjectState, lease_cutoff: Option<i64>) -> Result<usize, JobError> {
     let mut db = project.db.lock().unwrap();
+    // Selection is the whole safety property: a startup pass (no cutoff) takes
+    // every running row, a live scan only rows that stopped renewing their
+    // lease.
     let running = {
-        let mut statement = db.prepare("SELECT job_id, job_type, cancellation_requested, attempt_count, max_attempts, payload_json, payload_version FROM jobs WHERE status='running'")?;
-        statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, u32>(3)?,
-                    row.get::<_, u32>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, u32>(6)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
+        let mut statement = db.prepare(RECOVERABLE_JOBS_SQL)?;
+        let mut rows = statement.query(params![lease_cutoff])?;
+        let mut collected = Vec::new();
+        while let Some(row) = rows.next()? {
+            collected.push((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, u32>(3)?,
+                row.get::<_, u32>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, u32>(6)?,
+            ));
+        }
+        collected
+    };
+    // A scan says why it retired a row; a startup recovery keeps the historical
+    // wording its logs and callers already read.
+    let interrupted = match lease_cutoff {
+        Some(_) => "job interrupted (worker lease expired)",
+        None => "job interrupted",
     };
     let mut recovered = 0;
     for (job_id, job_type, cancellation, attempts, max_attempts, payload_json, payload_version) in
@@ -2630,15 +2741,25 @@ pub fn recover(project: &ProjectState) -> Result<usize, JobError> {
             continue;
         }
         let payload = parse_payload(&job_type, payload_version, &payload_json);
-        cleanup_uncommitted(&project.root, &job_id)?;
-        if job_type == IMAGE_GENERATION_JOB_TYPE {
-            image_generation::purge_staging(project, &job_id);
-        }
-        if job_type == VIDEO_GENERATION_JOB_TYPE {
-            video_generation::purge_staging(project, &job_id);
-        }
-        if job_type == MODEL3D_GENERATION_JOB_TYPE {
-            model3d_generation::purge_staging(project, &job_id);
+        // Decide before cleaning: a 3D attempt that goes back to `queued` keeps
+        // the staging its retry resumes from or adopts, so an hour of GPU work
+        // is not thrown away with the row. Every other payload still has its
+        // work dir cleared, because a stale artifact there must never be
+        // mistaken for the retry's own output.
+        let requeue =
+            !cancellation && attempts < max_attempts && interruption_is_resumable(&payload);
+        let keeps_staging = requeue && keeps_3d_staging(&payload);
+        if !keeps_staging {
+            cleanup_uncommitted(&project.root, &job_id)?;
+            if job_type == IMAGE_GENERATION_JOB_TYPE {
+                image_generation::purge_staging(project, &job_id);
+            }
+            if job_type == VIDEO_GENERATION_JOB_TYPE {
+                video_generation::purge_staging(project, &job_id);
+            }
+            if job_type == MODEL3D_GENERATION_JOB_TYPE {
+                model3d_generation::purge_staging(project, &job_id);
+            }
         }
         let tx = db.transaction()?;
         if cancellation {
@@ -2652,16 +2773,19 @@ pub fn recover(project: &ProjectState) -> Result<usize, JobError> {
                 None,
                 None,
             )?;
-        } else if matches!(&payload, Ok(JobPayload::Delay(value)) if value.failure_mode == FailureMode::Retryable)
-            && attempts < max_attempts
-        {
+        } else if requeue {
+            let message = if keeps_3d_staging(&payload) {
+                "interrupted 3D generation requeued (staged output kept)"
+            } else {
+                "interrupted retryable job requeued"
+            };
             transition(
                 &tx,
                 &job_id,
                 "running",
                 "queued",
                 "recovered_requeued",
-                Some("interrupted retryable job requeued"),
+                Some(message),
                 Some(("JOB_INTERRUPTED", "job interrupted", true)),
                 Some(0),
             )?;
@@ -2677,16 +2801,18 @@ pub fn recover(project: &ProjectState) -> Result<usize, JobError> {
                 None,
             )?;
         } else {
-            let retryable = matches!(payload, Ok(JobPayload::Delay(ref value)) if value.failure_mode == FailureMode::Retryable)
-                || matches!(payload, Ok(JobPayload::Video(_)));
+            // Retryable so the UI can offer Retry: the attempts are spent, but
+            // `retry()` raises `max_attempts` and the staging is still there.
+            let retryable =
+                interruption_is_resumable(&payload) || matches!(payload, Ok(JobPayload::Video(_)));
             transition(
                 &tx,
                 &job_id,
                 "running",
                 "failed",
                 "recovered_failed",
-                Some("job interrupted"),
-                Some(("JOB_INTERRUPTED", "job interrupted", retryable)),
+                Some(interrupted),
+                Some(("JOB_INTERRUPTED", interrupted, retryable)),
                 None,
             )?;
         }
@@ -5195,6 +5321,105 @@ mod tests {
             get(&project, &cancellation.job_id).unwrap().status,
             "cancelled"
         );
+    }
+
+    /// The regression this whole rule exists for: autopilot ran the startup
+    /// recovery on a 60-minute timer, so a live 54-minute Hunyuan job was
+    /// retired at 85% because its row was simply still `running`.
+    #[test]
+    fn periodic_recovery_never_retires_a_live_lease() {
+        let (_dir, project) = project();
+        let job = create(&project, input(1_000, FailureMode::None, 2)).unwrap();
+        let mut db = project.db.lock().unwrap();
+        claim(&project, &mut db, "live-worker").unwrap().unwrap();
+        drop(db);
+
+        // Claim stamped the lease, so a scan now — and one right up to the end
+        // of the lease window — must leave the job running.
+        assert_eq!(recover_expired_at(&project, now_ms()).unwrap(), 0);
+        assert_eq!(get(&project, &job.job_id).unwrap().status, "running");
+        assert_eq!(
+            recover_expired_at(&project, now_ms() + LEASE_TTL_MS - 60_000).unwrap(),
+            0
+        );
+        assert_eq!(get(&project, &job.job_id).unwrap().status, "running");
+
+        // A worker that stopped renewing is an orphan: that scan retires it.
+        assert_eq!(
+            recover_expired_at(&project, now_ms() + LEASE_TTL_MS + 60_000).unwrap(),
+            1
+        );
+        let retired = get(&project, &job.job_id).unwrap();
+        assert_eq!(retired.status, "failed");
+        assert_eq!(retired.error_code.as_deref(), Some("JOB_INTERRUPTED"));
+        assert!(
+            retired
+                .error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("lease expired"),
+            "a scan must say why it retired the row: {:?}",
+            retired.error_message
+        );
+        // Idempotent: the row is no longer running, so the next scan is a no-op.
+        assert_eq!(
+            recover_expired_at(&project, now_ms() + LEASE_TTL_MS * 2).unwrap(),
+            0
+        );
+    }
+
+    /// A job that keeps renewing its lease outlives any number of scans. This
+    /// is the shape of every long leg: the image worker heartbeats every 5 s,
+    /// Hunyuan/Blender renew through their progress writes.
+    #[test]
+    fn heartbeats_keep_a_long_job_alive_across_scans() {
+        let (_dir, project) = project();
+        let job = create(&project, input(1_000, FailureMode::None, 3)).unwrap();
+        let mut db = project.db.lock().unwrap();
+        claim(&project, &mut db, "long-worker").unwrap().unwrap();
+        drop(db);
+
+        for hour in 1..=3 {
+            // The worker heartbeats a minute before each hourly scan lands.
+            heartbeat_job_at(
+                &project,
+                &job.job_id,
+                "long-worker",
+                now_ms() + hour * 3_600_000 - 60_000,
+            )
+            .unwrap();
+            assert_eq!(
+                recover_expired_at(&project, now_ms() + hour * 3_600_000).unwrap(),
+                0,
+                "scan at hour {hour} retired a heartbeating job"
+            );
+        }
+        assert_eq!(get(&project, &job.job_id).unwrap().status, "running");
+
+        // The heartbeats stop: the next scan past the TTL retires it.
+        assert_eq!(
+            recover_expired_at(&project, now_ms() + 4 * 3_600_000 + LEASE_TTL_MS).unwrap(),
+            1
+        );
+        assert_eq!(get(&project, &job.job_id).unwrap().status, "failed");
+    }
+
+    /// Startup recovery keeps its old meaning: the process that owned these
+    /// rows is gone, so even a just-stamped lease is an orphan.
+    #[test]
+    fn startup_recovery_still_retires_a_fresh_lease() {
+        let (_dir, project) = project();
+        let job = create(&project, input(1_000, FailureMode::None, 2)).unwrap();
+        let mut db = project.db.lock().unwrap();
+        claim(&project, &mut db, "dead-process-worker")
+            .unwrap()
+            .unwrap();
+        drop(db);
+        assert_eq!(recover(&project).unwrap(), 1);
+        let retired = get(&project, &job.job_id).unwrap();
+        assert_eq!(retired.status, "failed");
+        assert_eq!(retired.error_code.as_deref(), Some("JOB_INTERRUPTED"));
+        assert_eq!(retired.error_message.as_deref(), Some("job interrupted"));
     }
 
     #[test]

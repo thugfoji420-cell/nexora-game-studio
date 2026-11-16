@@ -1244,7 +1244,9 @@ fn import_model_asset(
     };
     let asset_id = uuid::Uuid::now_v7().to_string();
     let paths = model3d_import::prepare(project, &asset_id)?;
-    let staging = paths.staging;
+    // Cloned, not moved: holding `paths` for the whole import is what keeps the
+    // staging marked live (its Drop releases the liveness guard).
+    let staging = paths.staging.clone();
     let result = (|| -> Result<AssetInfo, String> {
         let mut bytes = Vec::with_capacity(source_meta.len() as usize);
         fs::File::open(&source)
@@ -1275,7 +1277,7 @@ fn import_model_asset(
             return Err("duplicate asset detected".into());
         }
         let validated = model3d_validation::validate(&bytes, format).map_err(|e| e.to_string())?;
-        let masters = paths.masters;
+        let masters = paths.masters.clone();
         let ext = extension.as_deref().unwrap();
         let master = masters.join(format!("{asset_id}.{ext}"));
         let temporary = masters.join(format!(".{asset_id}.{ext}.tmp"));
@@ -3280,16 +3282,44 @@ async fn autopilot_heal_engines(state: &AppState) -> Vec<autopilot::AutopilotOut
     outcomes
 }
 
-/// Job-recovery task: retire stuck jobs, recover interrupted batches and
-/// half-done 3D imports for the open project (same recovery as startup).
+/// Job-recovery task: retire *expired* jobs, recover interrupted batches and
+/// half-done 3D imports for the open project.
+///
+/// This scan runs while the app is working (hourly by default), so it uses the
+/// lease-aware pass: a job whose worker is still renewing its lease keeps
+/// running. The blanket startup recovery is for process-death paths only —
+/// using it here retired live jobs mid-flight (a 54-minute Hunyuan generation
+/// was failed at 85% with JOB_INTERRUPTED).
 fn autopilot_recover_jobs(state: &AppState) -> autopilot::AutopilotOutcome {
     let project = state.current_project.lock().unwrap().clone();
     let Some(project) = project else {
         return autopilot::skipped_outcome("jobs", "Job recovery", "no project open");
     };
-    let retired = jobs::recover(&project).unwrap_or(0);
+    // A recovery error is reported as a failed chip, not as "0 retired":
+    // swallowing it would show a healthy scan while stuck rows stayed stuck.
+    let retired = match jobs::recover_expired(&project) {
+        Ok(count) => count,
+        Err(error) => {
+            return autopilot::AutopilotOutcome {
+                task_id: "jobs".into(),
+                title: "Job recovery".into(),
+                status: autopilot::TaskStatus::Failed,
+                detail: format!("job recovery failed: {error}"),
+            };
+        }
+    };
     let batches = batch_queue::recover_interrupted(&project).len();
-    let imports = model3d_import::recover(&project).unwrap_or(0);
+    let imports = match model3d_import::recover(&project) {
+        Ok(count) => count,
+        Err(error) => {
+            return autopilot::AutopilotOutcome {
+                task_id: "jobs".into(),
+                title: "Job recovery".into(),
+                status: autopilot::TaskStatus::Failed,
+                detail: format!("3D import recovery failed: {error}"),
+            };
+        }
+    };
     let total = retired + batches + imports;
     autopilot::AutopilotOutcome {
         task_id: "jobs".into(),

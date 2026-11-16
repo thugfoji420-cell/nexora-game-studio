@@ -1,10 +1,48 @@
 use crate::project::ProjectState;
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, sync::Mutex};
 use uuid::Uuid;
+
+/// Asset ids whose import is running in THIS process. Recovery refuses to clean
+/// their staging: autopilot runs it on an hourly scan, and deleting a live
+/// import's staged file would fail an import that is perfectly healthy.
+static LIVE_IMPORTS: Mutex<Vec<Uuid>> = Mutex::new(Vec::new());
+
+fn live_import_ids() -> Vec<Uuid> {
+    LIVE_IMPORTS
+        .lock()
+        .map(|live| live.clone())
+        .unwrap_or_default()
+}
+
+/// Holds one import's liveness for as long as the returned paths are held.
+/// Dropped on success, on error and on unwind, so a finished or crashed import
+/// becomes collectable again while a running one stays protected.
+struct LiveImport {
+    asset_id: Uuid,
+}
+
+impl LiveImport {
+    fn register(asset_id: Uuid) -> Self {
+        if let Ok(mut live) = LIVE_IMPORTS.lock() {
+            live.push(asset_id);
+        }
+        Self { asset_id }
+    }
+}
+
+impl Drop for LiveImport {
+    fn drop(&mut self) {
+        if let Ok(mut live) = LIVE_IMPORTS.lock() {
+            live.retain(|id| *id != self.asset_id);
+        }
+    }
+}
 
 pub struct ModelImportPaths {
     pub staging: PathBuf,
     pub masters: PathBuf,
+    /// Liveness guard: the import is live while these paths are alive.
+    _live: LiveImport,
 }
 
 pub fn prepare(project: &ProjectState, asset_id: &str) -> Result<ModelImportPaths, String> {
@@ -24,7 +62,11 @@ pub fn prepare(project: &ProjectState, asset_id: &str) -> Result<ModelImportPath
     let staging_path = staging_root.join(id.to_string());
     fs::create_dir_all(&staging_path).map_err(|error| error.to_string())?;
     let staging = direct_child(&staging_root, &staging_path, "model staging")?;
-    Ok(ModelImportPaths { staging, masters })
+    Ok(ModelImportPaths {
+        staging,
+        masters,
+        _live: LiveImport::register(id),
+    })
 }
 
 pub fn recover(project: &ProjectState) -> Result<usize, String> {
@@ -44,6 +86,7 @@ pub fn recover(project: &ProjectState) -> Result<usize, String> {
         return Ok(0);
     }
     let masters = direct_child(&assets, &masters_path, "masters")?;
+    let live = live_import_ids();
     let mut recovered = 0;
     for entry in fs::read_dir(&staging_root).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
@@ -59,6 +102,10 @@ pub fn recover(project: &ProjectState) -> Result<usize, String> {
                 .map_err(|error| error.to_string())?
                 .is_dir()
         {
+            continue;
+        }
+        // A live import owns its staging directory: leave it and its files alone.
+        if live.contains(&id) {
             continue;
         }
         let staging = match safe_existing_child(&staging_root, &entry.path()) {
@@ -146,6 +193,8 @@ mod tests {
         let unrelated = project.root.join("assets").join("staging").join("notes");
         fs::create_dir_all(&unrelated).unwrap();
         fs::write(unrelated.join("keep.txt"), b"keep").unwrap();
+        // The import is over (its guard drops), so its staging is dead work now.
+        drop(paths);
         drop(project);
 
         let reopened = ProjectState::open(&dir.path().join("project")).unwrap();
@@ -169,11 +218,43 @@ mod tests {
         let temporary = paths.masters.join(format!(".{id}.gltf.tmp"));
         fs::write(&master, b"orphan").unwrap();
         fs::write(&temporary, b"temporary").unwrap();
+        drop(paths);
         drop(project);
 
         let _reopened = ProjectState::open(&dir.path().join("project")).unwrap();
         assert!(!master.exists());
         assert!(!temporary.exists());
+    }
+
+    /// Autopilot runs this recovery on its hourly scan while imports may be in
+    /// flight: a live import keeps its staging and its files, and only becomes
+    /// collectable once the import is over.
+    #[test]
+    fn an_hourly_scan_never_cleans_a_live_import() {
+        let (_dir, project) = project();
+        let id = Uuid::now_v7().to_string();
+        let paths = prepare(&project, &id).unwrap();
+        let staging = paths.staging.clone();
+        let master = paths.masters.join(format!("{id}.glb"));
+        fs::write(staging.join("source.glb"), b"staged").unwrap();
+        fs::write(&master, b"orphan").unwrap();
+
+        assert_eq!(
+            recover(&project).unwrap(),
+            0,
+            "a live import must not be recovered mid-flight"
+        );
+        assert!(
+            staging.join("source.glb").exists(),
+            "the staged source must survive the scan"
+        );
+        assert!(master.exists(), "its master must survive the scan");
+
+        // The import finished (or died): now the leftovers are collectable.
+        drop(paths);
+        assert_eq!(recover(&project).unwrap(), 1);
+        assert!(!staging.exists());
+        assert!(!master.exists());
     }
 
     #[test]
@@ -187,6 +268,7 @@ mod tests {
         fs::write(&temporary, b"temporary").unwrap();
         fs::write(paths.staging.join("source.gltf"), b"staged").unwrap();
         project.with_db(|db| db.execute("INSERT INTO assets (asset_id,project_id,original_filename,managed_master_path,file_size,checksum,imported_at_ms,status,media_kind) VALUES (?1,?2,'model.gltf',?3,9,'checksum',1,'ready','model3d')", rusqlite::params![id, project.manifest.project_id, master.to_string_lossy()]).map(|_| ())).unwrap();
+        drop(paths);
         drop(project);
 
         let reopened = ProjectState::open(&dir.path().join("project")).unwrap();
