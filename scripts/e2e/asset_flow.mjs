@@ -76,8 +76,9 @@ try {
   // ---------- 1) standalone image approval --------------------------------
   try {
     await approveCard.locator('button:has-text("Approve")').click();
-    // UI signal: the ready-state buttons leave the card (the approved image
-    // card has no follow-up actions in the current UI).
+    // UI signal: the ready-state buttons leave the card — Approve goes and
+    // "Make a 3D asset from this" returns as "Continue to 3D" on the approved
+    // card, so the old label alone is the reliable post-approve marker.
     await page
       .waitForFunction(
         (id) => {
