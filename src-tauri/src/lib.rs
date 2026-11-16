@@ -1866,7 +1866,8 @@ fn refresh_provider_health(
         .map_err(|error| command_error(&state, "provider_health_refresh_failed", error))?;
     if refresh_local {
         let config = state.image_provider_config.lock().unwrap().clone();
-        let result = image_generation::health(&config);
+        // A mirrored cloud key must not make the A1111 row report cloud health.
+        let result = image_generation::health_for(&config, image_generation::PROVIDER_ID);
         let item = registry
             .set_local_a1111_state(
                 config.enabled,
@@ -2080,22 +2081,40 @@ async fn create_image_generation_job(
     input: jobs::CreateImageGenerationJobInput,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateImageGenerationJobResult, String> {
+    // The provider is a user setting, not a side effect of owning a chat key:
+    // a Gemini key on file used to hijack every image job to cloud.gemini and
+    // ignore the local engine the user had selected and enabled.
+    let requested = input.provider_id.clone();
     let config = state.image_provider_config.lock().unwrap().clone();
-    let mut health = image_generation::health(&config);
-    if health.is_err() && config.enabled {
+    // A disabled engine cannot run the job, so its fallback is decided here; a
+    // switched-on engine gets its probe (and, when it is worth waiting for, the
+    // readiness wait) before falling back.
+    let cloud_available = cloud_image_key(&state).is_some();
+    if should_use_cloud(requested.as_deref(), config.enabled, cloud_available) {
+        return create_cloud_image_job(&state, input).await;
+    }
+    let mut health = image_generation::health_for(&config, image_generation::PROVIDER_ID);
+    if health.is_err()
+        && config.enabled
+        && cold_engine_wait_is_worth_it(requested.as_deref(), cloud_available)
+    {
         // Cold or mid-restart engine: kick the runtime and wait for the health
         // probe instead of failing the generation outright ("kabhi image nahi
         // banti" was a cold Automatic1111 losing the race at request time).
+        // Skipped when nothing was selected and cloud can take the job: that
+        // fallback is already decided, and the wait would only delay it.
         let probe_config = config.clone();
         let ready = wait_for_provider_ready(
             &state,
             "automatic1111",
-            &move || image_generation::health(&probe_config).is_ok(),
+            &move || {
+                image_generation::health_for(&probe_config, image_generation::PROVIDER_ID).is_ok()
+            },
             ENGINE_READY_MAX_WAIT,
         )
         .await;
         if ready {
-            health = image_generation::health(&config);
+            health = image_generation::health_for(&config, image_generation::PROVIDER_ID);
         }
     }
     state
@@ -2112,38 +2131,23 @@ async fn create_image_generation_job(
             health.as_ref().err().map(ToString::to_string),
         )
         .map_err(|error| error.to_string())?;
-    let cloud_key = active_gemini_key(&state);
-    if let Some(key) = cloud_key {
-        // Cloud Gemini (Nano Banana): mirror the chat key; skip the loopback
-        // a1111 health gate entirely — the cloud provider has its own key check.
-        // The key also lands in the provider config because the job payload
-        // never persists it — the worker's recovered payload reads it from
-        // there (mirror_gemini_key).
-        state.image_provider_config.lock().unwrap().gemini_api_key = Some(key.clone());
-        state
-            .provider_registry
-            .lock()
-            .unwrap()
-            .set_cloud_gemini_state(true, providers::HealthState::Healthy, None)
-            .map_err(|error| error.to_string())?;
-        let snapshot = current_hardware_snapshot(&state);
-        let registry = state.provider_registry.lock().unwrap().clone();
-        let project = ensure_project_for_jobs(&state)?;
-        let mut cloud_input = input;
-        cloud_input.provider_id = Some(image_generation::CLOUD_PROVIDER_ID.into());
-        // The create pipeline validates against the provider over blocking
-        // HTTP — run it off the async runtime so its clients never drop here
-        // (drop-in-async panics used to kill this command and hang the job
-        // card at "creating").
-        return tauri::async_runtime::spawn_blocking(move || {
-            jobs::create_image_generation_with_key(&project, &registry, &snapshot, cloud_input, key)
-        })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| command_error(&state, "image_generation_job_create_failed", error));
+    // Nothing was chosen and the local engine cannot run the job: the
+    // configured cloud key is the fallback. An explicitly chosen provider is
+    // never silently replaced.
+    if should_use_cloud(requested.as_deref(), health.is_ok(), cloud_available) {
+        return create_cloud_image_job(&state, input).await;
     }
-    health
-        .map_err(|error| command_error(&state, "image_generation_provider_unavailable", error))?;
+    // The loopback probe only gates the local engine; a job aimed at another
+    // provider is validated by the registry below (with its own name in any
+    // error).
+    if requested
+        .as_deref()
+        .is_none_or(|provider_id| provider_id == image_generation::PROVIDER_ID)
+    {
+        health.map_err(|error| {
+            command_error(&state, "image_generation_provider_unavailable", error)
+        })?;
+    }
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
@@ -2155,6 +2159,87 @@ async fn create_image_generation_job(
     .await
     .map_err(|error| error.to_string())?
     .map_err(|error| command_error(&state, "image_generation_job_create_failed", error))
+}
+
+/// Whether a create request runs on cloud.gemini instead of the local engine.
+///
+/// The chat Gemini key is a capability, not a directive: cloud is used only
+/// when the request names cloud.gemini, or when it names nothing, the local
+/// engine cannot run the job, and a key exists. Any explicit choice is honored
+/// — a key on file must never silently replace the engine the user selected
+/// and enabled.
+fn should_use_cloud(
+    requested: Option<&str>,
+    local_can_run: bool,
+    cloud_key_available: bool,
+) -> bool {
+    requested == Some(image_generation::CLOUD_PROVIDER_ID)
+        || (requested.is_none() && !local_can_run && cloud_key_available)
+}
+
+/// Whether a cold local engine is worth `ENGINE_READY_MAX_WAIT` at job creation.
+///
+/// Asked of the worst case — "if the engine cannot run at all, would this
+/// request still go local?" — so this decision and [`should_use_cloud`] cannot
+/// drift apart. Waiting is worth it for an engine the user named (a cold start
+/// must not read as a failure) and for one that is the only option (no cloud
+/// key); it is not worth it when nothing was named and cloud can take the job,
+/// because that fallback is already decided and the wait would only delay it.
+fn cold_engine_wait_is_worth_it(requested: Option<&str>, cloud_key_available: bool) -> bool {
+    !should_use_cloud(requested, false, cloud_key_available)
+}
+
+/// The AI Studio key an image job can use: the chat provider's, else the image
+/// provider config's own copy.
+fn cloud_image_key(state: &AppState) -> Option<String> {
+    active_gemini_key(state).or_else(|| {
+        state
+            .image_provider_config
+            .lock()
+            .unwrap()
+            .gemini_api_key
+            .clone()
+            .filter(|key| !key.trim().is_empty())
+    })
+}
+
+/// Enqueue an image job on cloud.gemini with the configured key.
+///
+/// Only for a job that chose cloud.gemini, or one that chose nothing while the
+/// local engine cannot run it — never to override an explicit local selection.
+async fn create_cloud_image_job(
+    state: &State<'_, AppState>,
+    mut input: jobs::CreateImageGenerationJobInput,
+) -> Result<jobs::CreateImageGenerationJobResult, String> {
+    let Some(key) = cloud_image_key(state) else {
+        return Err(command_error(
+            state,
+            "image_generation_provider_unavailable",
+            "cloud.gemini needs a Gemini API key; add one in AI Settings, or select the local engine",
+        ));
+    };
+    // Mirror the key into the provider config: the job payload never persists
+    // it, so a payload recovered from the database reads it from there.
+    state.image_provider_config.lock().unwrap().gemini_api_key = Some(key.clone());
+    state
+        .provider_registry
+        .lock()
+        .unwrap()
+        .set_cloud_gemini_state(true, providers::HealthState::Healthy, None)
+        .map_err(|error| error.to_string())?;
+    input.provider_id = Some(image_generation::CLOUD_PROVIDER_ID.into());
+    let snapshot = current_hardware_snapshot(state);
+    let registry = state.provider_registry.lock().unwrap().clone();
+    let project = ensure_project_for_jobs(state)?;
+    // The create pipeline validates against the provider over blocking HTTP —
+    // run it off the async runtime so its clients never drop here (drop-in-async
+    // panics used to kill this command and hang the job card at "creating").
+    tauri::async_runtime::spawn_blocking(move || {
+        jobs::create_image_generation_with_key(&project, &registry, &snapshot, input, key)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| command_error(state, "image_generation_job_create_failed", error))
 }
 
 #[tauri::command]
@@ -3725,6 +3810,58 @@ fn deploy_model3d_to_unity(
         checksum: deployment.checksum,
         category: format!("{:?}", cat),
     })
+}
+
+#[cfg(test)]
+mod image_provider_choice_tests {
+    use super::*;
+
+    #[test]
+    fn a_cloud_key_never_overrides_the_selected_provider() {
+        // Live bug this pins: any chat Gemini key sent every image job to
+        // cloud.gemini, so an enabled local A1111 that the user had selected
+        // never ran a single generation.
+        assert!(!should_use_cloud(
+            Some(image_generation::PROVIDER_ID),
+            true,
+            true
+        ));
+        // An explicit local choice is honored even when the engine cannot run:
+        // the failure must name the provider that was chosen.
+        assert!(!should_use_cloud(
+            Some(image_generation::PROVIDER_ID),
+            false,
+            true
+        ));
+        // Cloud runs when it is chosen, whatever the local engine is doing.
+        assert!(should_use_cloud(
+            Some(image_generation::CLOUD_PROVIDER_ID),
+            true,
+            true
+        ));
+        // Nothing chosen: local while it can run, cloud only when it cannot and
+        // a key is on file.
+        assert!(!should_use_cloud(None, true, true));
+        assert!(should_use_cloud(None, false, true));
+        // Without a cloud key there is nothing to fall back to; the local path
+        // reports its own problem.
+        assert!(!should_use_cloud(None, false, false));
+    }
+
+    #[test]
+    fn an_unselected_cold_engine_does_not_earn_the_readiness_wait() {
+        // Nothing named, cloud key on file: the cloud fallback is already the
+        // decided outcome, so waiting out ENGINE_READY_MAX_WAIT only delays it.
+        assert!(!cold_engine_wait_is_worth_it(None, true));
+        // Nothing named and no key: waiting is the job's only chance to run.
+        assert!(cold_engine_wait_is_worth_it(None, false));
+        // A named engine is awaited whatever else is configured: the user asked
+        // for it, and a cold start is not the same as an unusable engine.
+        assert!(cold_engine_wait_is_worth_it(
+            Some(image_generation::PROVIDER_ID),
+            true
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -430,24 +430,33 @@ fn endpoint(config: &ImageProviderConfig, path: &str) -> Result<Url, ImageError>
 /// panics when created or dropped inside an async runtime ("Cannot drop a
 /// runtime in a context where blocking is not allowed"). This used to kill
 /// the async create command mid-flight and hang the job card at "creating".
-pub fn health(config: &ImageProviderConfig) -> Result<(), ImageError> {
+/// Probe one provider by id and ignore every other configured provider.
+///
+/// Callers that are about a specific provider must ask for it: the local
+/// engine's readiness and the registry's A1111 state used to come from `health`,
+/// which switches to the cloud as soon as a Gemini key is mirrored into the
+/// config — so the local path was gated on cloud health and never ran.
+pub fn health_for(config: &ImageProviderConfig, provider_id: &str) -> Result<(), ImageError> {
     let config = config.clone();
-    std::thread::spawn(move || health_blocking(&config))
+    let provider_id = provider_id.to_string();
+    std::thread::spawn(move || health_blocking(&config, &provider_id))
         .join()
         .unwrap_or_else(|_| Err(ImageError::Unavailable("health probe panicked".into())))
 }
 
-fn health_blocking(config: &ImageProviderConfig) -> Result<(), ImageError> {
-    if config
-        .gemini_api_key
-        .as_deref()
-        .is_some_and(|key| !key.trim().is_empty())
-    {
-        // Cloud Gemini: the key itself is the only requirement. A cheap
-        // models.list call proves the key actually works.
-        if !config.enabled {
-            return Err(ImageError::Unavailable(
-                "provider is not configured or enabled".into(),
+fn health_blocking(config: &ImageProviderConfig, provider_id: &str) -> Result<(), ImageError> {
+    if provider_id == CLOUD_PROVIDER_ID {
+        // Cloud Gemini: the key itself is the only requirement (the local
+        // engine toggle does not gate it). A cheap models.list call proves the
+        // key actually works.
+        if config
+            .gemini_api_key
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|key| key.is_empty())
+        {
+            return Err(ImageError::InvalidConfig(
+                "geminiApiKey missing for cloud.gemini health check".into(),
             ));
         }
         let url = format!("{}/v1/models", crate::image_generation::CLOUD_BASE_URL);
@@ -1804,11 +1813,39 @@ mod tests {
             ..Default::default()
         };
         let verdict = tauri::async_runtime::block_on(async move {
-            tauri::async_runtime::spawn(async move { health(&config) })
+            tauri::async_runtime::spawn(async move { health_for(&config, PROVIDER_ID) })
                 .await
                 .expect("health probe must not panic the async runtime")
         });
         assert!(verdict.is_err(), "dead engine must be a plain error");
+    }
+
+    #[test]
+    fn local_health_probe_ignores_a_configured_cloud_key() {
+        // A mirrored Gemini key used to redirect the A1111 probe to the cloud,
+        // so the registry reported cloud health as local health and the local
+        // engine was never gated, waited for or selected.
+        let (base_url, captured) = http_fixture(response("HTTP/1.1 200 OK", &[], &[]));
+        let config = ImageProviderConfig {
+            enabled: true,
+            base_url,
+            gemini_api_key: Some("test-api-key".into()),
+            ..ImageProviderConfig::default()
+        };
+        health_for(&config, PROVIDER_ID).expect("the local probe must reach the local engine");
+        let request = captured.next_request();
+        assert!(
+            request.head().starts_with("GET /sdapi/v1/options HTTP/1.1"),
+            "unexpected probe: {}",
+            request.head()
+        );
+        assert!(
+            !request
+                .head()
+                .to_ascii_lowercase()
+                .contains("x-goog-api-key"),
+            "a local probe must not carry the cloud key"
+        );
     }
 
     #[test]
@@ -2702,7 +2739,7 @@ mod tests {
             timeout_seconds: 300,
             ..ImageProviderConfig::default()
         };
-        health(&config).expect("A1111 health validation failed");
+        health_for(&config, PROVIDER_ID).expect("A1111 health validation failed");
         eprintln!("[live] local A1111 healthy at {}", config.base_url);
 
         let project =

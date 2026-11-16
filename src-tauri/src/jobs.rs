@@ -463,7 +463,9 @@ pub fn create_image_generation(
     let provider = registry
         .validate_image_generation(provider_id, snapshot)
         .map_err(|_| {
-            JobError::ProviderUnavailable("enabled, healthy local.a1111 is required".into())
+            JobError::ProviderUnavailable(format!(
+                "image provider {provider_id} is not enabled, healthy and compatible"
+            ))
         })?;
     let request = input
         .request
@@ -4221,7 +4223,8 @@ mod tests {
             timeout_seconds: 300,
             ..image_generation::ImageProviderConfig::default()
         };
-        image_generation::health(&config).expect("A1111 health validation failed");
+        image_generation::health_for(&config, image_generation::PROVIDER_ID)
+            .expect("A1111 health validation failed");
 
         let project = ProjectState::create(&project_root, "Phase 6 Real Provider Evidence")
             .expect("evidence project creation failed");
