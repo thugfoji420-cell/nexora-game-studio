@@ -136,43 +136,25 @@ const PROCESSING_DEADLINE_MS = 90 * 60_000;
 const pipelineAckRe =
   /Understood — \*\*(Image|Video|3D|Full pipeline|Asset pack|Full game|Write)/i;
 
+/** The concept prompt both stages send, so the two paths cannot drift apart. */
+const CONCEPT_PROMPT = "make a neon sports car concept art only";
+
+/** Concept cards whose asset still exists: Make-3D only renders for those. */
+const readyConceptCards = (page) =>
+  page
+    .locator(".studio-chat-card")
+    .filter({ has: page.locator('button:has-text("Make a 3D asset from this")') });
+
 /**
- * An approved, un-delivered IMAGE asset whose chat card the restored history
- * actually shows.
- *
- * The stale-card stage needs one to delete, and it must not borrow whatever the
- * asset-flow stage happens to leave behind: `--only "stale card"` runs against a
- * project whose image assets may all be gone (the fixture ships model3d assets
- * only), and the candidate query alone then returns nothing before any UI step.
- * When no candidate exists this creates and approves a concept itself, waiting
- * on the job queue rather than on the reply text.
+ * Send the concept prompt and wait for its image job — the queue, not the reply
+ * text. `onSettle` receives the send result so a stage that asserts a backend
+ * artifact can record a settle timeout instead of losing to it.
  */
-async function approvedImageCardForDeletion(page) {
-  const shownApproved = async () => {
-    await page.evaluate(() => (window.location.hash = "studio-chat"));
-    await logIdle(page, 60_000).catch(() => {});
-    await sleepFor(2000);
-    // Cards render the asset id's first 13 characters, so read those from the
-    // DOM and match them to the approved assets.
-    const shownPrefixes = await page.locator(".studio-chat-card code").allInnerTexts();
-    const shown = new Set(shownPrefixes.map((text) => text.replace(/…$/, "")));
-    const approved = await projectDb(
-      "SELECT a.asset_id FROM assets a JOIN asset_approvals ap ON ap.asset_id = a.asset_id " +
-        "WHERE ap.status = 'approved' AND a.media_kind = 'image' " +
-        "AND NOT EXISTS (SELECT 1 FROM unity_deliveries u WHERE u.asset_id = a.asset_id) " +
-        "ORDER BY ap.approved_at_ms DESC",
-    );
-    const target = approved.find((row) => shown.has(row.asset_id.slice(0, 13)));
-    return target ? { ok: true, target } : { ok: false, shownPrefixes };
-  };
-
-  const existing = await shownApproved();
-  if (existing.ok) return existing;
-
-  // Nothing to delete yet: make a concept the way the chat does.
+async function generateConceptImage(page, onSettle) {
   const since = Date.now();
-  await sendAndWait(page, "make a neon sports car concept art only", { idleTimeout: 300_000 });
-  const imageJob = await waitForJobProgress({
+  const chat = await sendAndSettle(page, CONCEPT_PROMPT, { idleTimeout: 300_000 });
+  onSettle?.(chat);
+  const job = await waitForJobProgress({
     read: () =>
       projectDb(
         `SELECT job_id, status, progress FROM jobs
@@ -180,43 +162,44 @@ async function approvedImageCardForDeletion(page) {
           ORDER BY created_at_ms DESC LIMIT 1`,
         [since],
       ).then((rows) => rows[0] ?? null),
-    isDone: (job) => ["completed", "failed", "cancelled"].includes(job.status),
+    isDone: (row) => ["completed", "failed", "cancelled"].includes(row.status),
     onProgress: ({ progress }) => console.log(`  image.generate … ${progress ?? 0}%`),
     intervalMs: 5_000,
     deadlineMs: 10 * 60_000,
   });
-  if (imageJob.timedOut || imageJob.state?.status !== "completed") {
+  if (job.timedOut || job.state?.status !== "completed") {
     return {
       ok: false,
-      detail: `could not create the stage's own concept image (${imageJob.state?.status ?? "no job"}${imageJob.timedOut ? `, timed out at ${imageJob.progress ?? 0}%` : ""})`,
+      detail: `no concept image was generated (${job.state?.status ?? "no job"}${job.timedOut ? `, timed out at ${job.progress ?? 0}%` : ""})`,
     };
   }
+  return { ok: true };
+}
 
-  // Resolve the card's truncated id to the full asset id, then approve it —
-  // approving removes the Make-3D action, so the id is resolved first.
-  const readyCards = page
-    .locator(".studio-chat-card")
-    .filter({ has: page.locator('button:has-text("Make a 3D asset from this")') });
-  await readyCards.first().waitFor({ state: "visible", timeout: 60_000 }).catch(() => {});
-  const cardCount = await readyCards.count();
-  let assetId = null;
-  let card = null;
-  for (let i = 0; i < cardCount && !assetId; i += 1) {
-    const id = (await readyCards.nth(i).locator("code").first().innerText())
-      .replace(/[…\.]/g, "")
-      .trim();
+/**
+ * The first rendered ready card whose 13-character id resolves to an asset.
+ * Resolving first is what makes the card addressable after the approval drops
+ * its Make-3D action; a card whose asset was deleted is skipped.
+ */
+async function resolveReadyCard(page) {
+  const cards = readyConceptCards(page);
+  await cards.first().waitFor({ state: "visible", timeout: 60_000 }).catch(() => {});
+  for (let i = 0, count = await cards.count(); i < count; i += 1) {
+    const card = cards.nth(i);
+    const id = (await card.locator("code").first().innerText()).replace(/[…\.]/g, "").trim();
     const [row] = await projectDb("SELECT asset_id FROM assets WHERE asset_id LIKE ?", [`${id}%`]);
     if (row) {
-      assetId = row.asset_id;
-      card = page.locator(".studio-chat-card").filter({ hasText: id }).first();
+      return {
+        card: page.locator(".studio-chat-card").filter({ hasText: id }).first(),
+        assetId: row.asset_id,
+      };
     }
   }
-  if (!assetId) {
-    return {
-      ok: false,
-      detail: `the stage's own concept image has no ready card (${cardCount} ready card(s))`,
-    };
-  }
+  return null;
+}
+
+/** Approve the concept and wait for the row: the row is the proof, not the badge. */
+async function approveConcept(page, card, assetId) {
   await card.locator('button:has-text("✅ Approve")').first().click({ timeout: 60_000 });
   const approval = await waitForJobProgress({
     read: () =>
@@ -227,18 +210,47 @@ async function approvedImageCardForDeletion(page) {
     intervalMs: 1_000,
     deadlineMs: 45_000,
   });
-  if (approval.timedOut) {
+  return !approval.timedOut;
+}
+
+/**
+ * An approved, un-delivered IMAGE asset whose chat card the restored history
+ * actually shows — the asset the stale-card stage deletes.
+ *
+ * The stage must not borrow whatever the asset-flow stage left behind:
+ * `--only "stale card"` runs against a project whose image assets may all be
+ * gone, so when no approved candidate is on screen this makes and approves one
+ * through the queue before the stage touches the UI.
+ */
+async function approvedImageCardForDeletion(page) {
+  await page.evaluate(() => (window.location.hash = "studio-chat"));
+  await logIdle(page, 60_000).catch(() => {});
+  await sleepFor(2000);
+  const shown = new Set(
+    (await page.locator(".studio-chat-card code").allInnerTexts()).map((text) =>
+      text.replace(/…$/, ""),
+    ),
+  );
+  const approved = await projectDb(
+    "SELECT a.asset_id FROM assets a JOIN asset_approvals ap ON ap.asset_id = a.asset_id " +
+      "WHERE ap.status = 'approved' AND a.media_kind = 'image' " +
+      "AND NOT EXISTS (SELECT 1 FROM unity_deliveries u WHERE u.asset_id = a.asset_id) " +
+      "ORDER BY ap.approved_at_ms DESC",
+  );
+  const existing = approved.find((row) => shown.has(row.asset_id.slice(0, 13)));
+  if (existing) return { ok: true, assetId: existing.asset_id };
+
+  const generated = await generateConceptImage(page);
+  if (!generated.ok) return generated;
+  const resolved = await resolveReadyCard(page);
+  if (!resolved) return { ok: false, detail: "the stage's own concept image has no ready card" };
+  if (!(await approveConcept(page, resolved.card, resolved.assetId))) {
     return {
       ok: false,
-      detail: `approving the stage's own concept ${assetId.slice(0, 13)}… never persisted`,
+      detail: `approving the stage's own concept ${resolved.assetId.slice(0, 13)}… never persisted`,
     };
   }
-
-  const approved = await shownApproved();
-  if (approved.ok) return approved;
-  // Approved in the database, but the card is not in this DOM pass: hand the id
-  // back and let the stage's own card wait report the honest failure.
-  return { ok: true, target: { asset_id: assetId } };
+  return { ok: true, assetId: resolved.assetId };
 }
 
 const stages = [
@@ -475,74 +487,28 @@ const stages = [
       await page.evaluate(() => (window.location.hash = "studio-chat"));
       await logIdle(page, 60_000).catch(() => {});
 
-      // A ready concept card. The Make-3D action only renders while its asset
-      // still exists, so cards for deleted assets are skipped by construction.
-      const readyCards = page
-        .locator(".studio-chat-card")
-        .filter({ has: page.locator('button:has-text("Make a 3D asset from this")') });
-      if ((await readyCards.count()) === 0) {
-        // No ready concept in this history — make one, waiting on the image
-        // job rather than on the chat text.
-        const since = Date.now();
-        // A settle timeout is its own check here rather than an abort, so the
-        // job/asset checks below still run and report what the backend did.
-        const chat = await sendAndSettle(page, "make a neon sports car concept art only", {
-          idleTimeout: 300_000,
-        });
-        check("concept prompt settled", chat.settled, chat.settled ? "" : unsettledMessage(chat));
-        const imageJob = await waitForJobProgress({
-          read: () =>
-            projectDb(
-              `SELECT job_id, status, progress FROM jobs
-                WHERE job_type LIKE 'image.generate%' AND created_at_ms >= ?
-                ORDER BY created_at_ms DESC LIMIT 1`,
-              [since],
-            ).then((rows) => rows[0] ?? null),
-          isDone: (job) => ["completed", "failed", "cancelled"].includes(job.status),
-          onProgress: ({ progress }) => console.log(`  image.generate … ${progress ?? 0}%`),
-          intervalMs: 5_000,
-          deadlineMs: 10 * 60_000,
-        });
-        if (imageJob.timedOut || imageJob.state?.status !== "completed") {
-          return {
-            ok: false,
-            detail: `no concept image was generated (${imageJob.state?.status ?? "no job"}${imageJob.timedOut ? `, timed out at ${imageJob.progress ?? 0}%` : ""})`,
-          };
-        }
-        await readyCards.first().waitFor({ state: "visible", timeout: 60_000 }).catch(() => {});
+      // A ready concept card (Make-3D renders only while its asset exists).
+      // When this history has none, make one through the queue; a settle
+      // timeout is then its own check rather than an abort, so the artifact
+      // checks below still run and report what the backend did.
+      let resolved = await resolveReadyCard(page);
+      if (!resolved) {
+        const generated = await generateConceptImage(page, (chat) =>
+          check("concept prompt settled", chat.settled, chat.settled ? "" : unsettledMessage(chat)),
+        );
+        if (!generated.ok) return generated;
+        resolved = await resolveReadyCard(page);
       }
-
-      // Cards show a truncated id, so resolve the full one against `assets`
-      // (and skip a card whose asset was deleted — its actions are hidden, but
-      // a project opened after mount can still show one). Anchor every later
-      // step to that id: approving the concept removes the Make-3D action, and
-      // a locator filtered on the action would drift to the NEXT ready card.
-      let concept = null;
-      let imageId = null;
-      const cardCount = await readyCards.count();
-      for (let i = 0; i < cardCount && !concept; i += 1) {
-        const id = (await readyCards.nth(i).locator("code").first().innerText())
-          .replace(/[…\.]/g, "")
-          .trim();
-        const [row] = await projectDb("SELECT asset_id FROM assets WHERE asset_id LIKE ?", [`${id}%`]);
-        if (row) {
-          imageId = row.asset_id;
-          concept = page.locator(".studio-chat-card").filter({ hasText: id }).first();
-        }
+      if (!resolved) {
+        return { ok: false, detail: `no ready concept card points at an asset in ${PROJECT_DB}` };
       }
-      if (!concept) {
-        return { ok: false, detail: `none of the ${cardCount} ready concept card(s) point at an asset in ${PROJECT_DB}` };
-      }
+      // Anchor every later step to this card: approving it removes the Make-3D
+      // action, and a locator filtered on the action would drift to the NEXT
+      // ready card.
+      const { card: concept, assetId: imageId } = resolved;
 
       // 1) Approve the concept — the row is the proof, not the badge.
-      await concept.locator('button:has-text("✅ Approve")').first().click({ timeout: 60_000 });
-      const approval = await waitForJobProgress({
-        read: () => projectDb("SELECT status FROM asset_approvals WHERE asset_id = ?", [imageId]).then((rows) => rows[0] ?? null),
-        isDone: (row) => row.status === "approved",
-        intervalMs: 1_000,
-        deadlineMs: 45_000,
-      });
-      check("image approval persisted", !approval.timedOut, approval.state?.status ?? "no approval row within 45s");
+      check("image approval persisted", await approveConcept(page, concept, imageId), "no approval row within 45s");
 
       // 2) Make the 3D asset. Approving an image turns "Make a 3D asset from
       //    this" into "Continue to 3D", so accept either caption: this stage is
@@ -765,16 +731,9 @@ const stages = [
       // why `--only "stale card"` failed before touching the UI on a project
       // whose assets are all model3d.
       const candidate = await approvedImageCardForDeletion(page);
-      if (!candidate.ok) {
-        return {
-          ok: false,
-          detail:
-            candidate.detail ??
-            `no approved image asset has a restored chat card (cards shown: ${candidate.shownPrefixes?.length ?? 0})`,
-        };
-      }
-      const target = candidate.target;
-      const shortId = target.asset_id.slice(0, 13);
+      if (!candidate.ok) return { ok: false, detail: candidate.detail };
+      const assetId = candidate.assetId;
+      const shortId = assetId.slice(0, 13);
 
       // 1) The card exists in chat before the delete, so the later assertion
       //    is about a real card.
@@ -798,17 +757,18 @@ const stages = [
         .waitFor({ state: "visible", timeout: 30_000 })
         .catch(() => {});
       await page.waitForTimeout(1500);
-      let dialogSeen = null;
-      page.once("dialog", (dialog) => {
-        dialogSeen = dialog.message();
-        void dialog.accept();
+      // Deleting asks `window.confirm`, which WebView2 does not surface to CDP as
+      // a dialog, so accept it in-page — otherwise the click returns false and
+      // the stage measures the dialog instead of the delete.
+      await page.evaluate(() => {
+        window.confirm = () => true;
       });
       // The list selects an asset by its filename; the detail pane owns the
       // single Delete button for the SELECTED asset — so wait for the selection
       // to render (its heading is this asset's filename) before clicking. A
       // click that lands while the list is still re-rendering clears the
       // selection again, and the Delete button then belongs to nothing.
-      const [named] = await projectDb("SELECT original_filename FROM assets WHERE asset_id = ?", [target.asset_id]);
+      const [named] = await projectDb("SELECT original_filename FROM assets WHERE asset_id = ?", [assetId]);
       const label = named?.original_filename ?? shortId;
       const rowFound = await page
         .locator(".asset-list-item")
@@ -839,7 +799,7 @@ const stages = [
       const deadline = Date.now() + 30_000;
       let rowRemains = true;
       while (rowRemains && Date.now() < deadline) {
-        const rows = await projectDb("SELECT asset_id FROM assets WHERE asset_id = ?", [target.asset_id]);
+        const rows = await projectDb("SELECT asset_id FROM assets WHERE asset_id = ?", [assetId]);
         rowRemains = rows.length > 0;
         if (rowRemains) await sleepFor(1_000);
       }
@@ -848,7 +808,7 @@ const stages = [
         const deleteBtn = await page.locator(".asset-detail__delete").count();
         return {
           ok: false,
-          detail: `asset ${shortId}… still exists after delete (dialog: ${dialogSeen ?? "none"}, delete button: ${deleteBtn}, app error: ${banner.join(" | ") || "none"})`,
+          detail: `asset ${shortId}… still exists after delete (delete button: ${deleteBtn}, app error: ${banner.join(" | ") || "none"})`,
         };
       }
 
