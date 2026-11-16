@@ -233,7 +233,10 @@ pub async fn resolve_auto_plan(
         local_3d: true,
     };
     let catalog = crate::autopilot::load_catalog(&crate::autopilot::catalog_path());
-    let discovered: Vec<String> = catalog.providers.get("custom").cloned().unwrap_or_default();
+    // Endpoint-scoped: only what the configured Custom endpoint serves is a
+    // valid pick here (an OpenRouter `:free` id is nonsense on NVIDIA NIM).
+    let custom_base = crate::llm::custom_base_url(&llm);
+    let discovered = crate::autopilot::discovered_for_custom(&catalog, custom_base.as_deref());
     Ok(AutoPlan {
         task: format!("{task:?}").to_ascii_lowercase(),
         online,

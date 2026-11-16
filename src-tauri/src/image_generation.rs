@@ -1082,7 +1082,7 @@ fn execute_cloud_at(
         .get(&models_url)
         .header("x-goog-api-key", key)
         .send()
-        .map_err(classify_transport)?;
+        .map_err(|error| classify_cloud_transport(error, base_url))?;
     classify_cloud_status(&mut models_response)?;
     let mut models_bytes = Vec::new();
     models_response
@@ -1130,7 +1130,7 @@ fn execute_cloud_at(
             .header("x-goog-api-key", key)
             .json(&body)
             .send()
-            .map_err(classify_transport)?;
+            .map_err(|error| classify_cloud_transport(error, base_url))?;
         classify_cloud_status(&mut response)?;
         let mut bytes = Vec::new();
         response
@@ -1316,6 +1316,29 @@ fn classify_transport(error: reqwest::Error) -> ImageError {
     } else {
         ImageError::Unavailable(error.to_string())
     }
+}
+
+/// Cloud transport failure, named honestly.
+///
+/// reqwest's own text ("error sending request for url (https://…)") names no
+/// provider and no cause, so a transport failure in the middle of a quota
+/// incident reads like a verdict on the request. This says which endpoint was
+/// unreachable and what kind of failure it was; the 429 path above is what
+/// reports quota state when the API actually answers.
+fn classify_cloud_transport(error: reqwest::Error, base_url: &str) -> ImageError {
+    if error.is_timeout() {
+        return ImageError::Timeout;
+    }
+    let kind = if error.is_connect() {
+        "the connection could not be established"
+    } else if error.is_body() || error.is_decode() {
+        "the response could not be read"
+    } else {
+        "the request was cut off before the API answered"
+    };
+    ImageError::Unavailable(format!(
+        "could not reach the Gemini image API at {base_url} ({kind})"
+    ))
 }
 
 fn classify_status(status: StatusCode) -> Result<(), ImageError> {

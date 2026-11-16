@@ -78,9 +78,12 @@ export const llmChat = (
     temperature: temperature ?? 0.7,
   });
 
-/** List all available LLM providers */
-export const listLlmProviders = (): Promise<LlmProviderInfo[]> =>
-  invoke<LlmProviderInfo[]>("llm_list_providers");
+/** List all available LLM providers. `baseUrl` previews the model list for a
+ *  Custom endpoint being edited — its catalog is endpoint-scoped (an
+ *  OpenRouter `:free` id is nonsense on NVIDIA NIM), so the dropdown must
+ *  follow the Base URL field. Omit it to use the saved endpoint. */
+export const listLlmProviders = (baseUrl?: string): Promise<LlmProviderInfo[]> =>
+  invoke<LlmProviderInfo[]>("llm_list_providers", { baseUrl: baseUrl ?? null });
 
 /** Test connection to a specific provider. `baseUrl` is the custom endpoint's
  *  Base URL — without it the test would hit the provider default, not the
@@ -113,9 +116,25 @@ export const PROVIDER_MODELS: Record<string, string[]> = {
   local: [],
 };
 
-/** Fetch the latest provider list (models included) from the backend. */
-export const refreshLlmModelLists = (): Promise<LlmProviderInfo[]> =>
-  invoke<LlmProviderInfo[]>("llm_refresh_model_lists");
+/** Per-source result of one live catalog refresh (mirrors Rust
+ *  `ModelRefreshOutcome`): how many models each source served and added, plus
+ *  any source-specific failure. */
+export interface ModelRefreshOutcome {
+  discovered: Record<string, number>;
+  added: Record<string, number>;
+  errors: string[];
+}
+
+/** What `llm_refresh_model_lists` returns: the fresh slate + what it found. */
+export interface LlmModelRefresh {
+  providers: LlmProviderInfo[];
+  outcome: ModelRefreshOutcome;
+}
+
+/** Re-read the model catalogs from every live source (local engine, the
+ *  configured Custom endpoint, Gemini) and return the refreshed slate. */
+export const refreshLlmModelLists = (): Promise<LlmModelRefresh> =>
+  invoke<LlmModelRefresh>("llm_refresh_model_lists");
 
 /** Create a default LLM config */
 export function createDefaultLlmConfig(): LlmConfig {

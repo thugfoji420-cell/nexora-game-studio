@@ -15,10 +15,12 @@ import {
   localAiStart,
   localAiSetup,
   localAiDownloadModel,
+  refreshLlmModelLists,
 } from "../services/llm";
 
 import type { LocalAiStatus } from "../types/llm";
 import type { ModelDownloadProgress } from "../services/llm";
+import type { ModelRefreshOutcome } from "../services/llm";
 import type { SetupStage } from "../services/llm";
 import type { ChatResponse, LlmConfig, LlmProviderInfo, LlmProviderConfig, LlmProviderId } from "../types/llm";
 import { CUSTOM_PRESETS } from "../services/llm";
@@ -79,6 +81,74 @@ export function pingStatusFromError(e: unknown, ms: number, model: string): Ping
 export function canPingProvider(pid: LlmProviderId, cfg: LlmProviderConfig | undefined): boolean {
   if (!cfg) return false;
   return Boolean(cfg.apiKey?.trim()) || (pid === "custom" && Boolean(cfg.baseUrl?.trim()));
+}
+
+/**
+ * Does this Custom endpoint list its own models without an API key?
+ * Mirrors the backend discovery rule (autopilot.rs): a key is required unless
+ * the endpoint is OpenRouter's public catalog or a loopback server.
+ * `null` = the Base URL cannot be read, so nothing can be claimed about it.
+ */
+function customEndpointListsWithoutKey(baseUrl: string): boolean | null {
+  let url: URL;
+  try {
+    url = new URL((baseUrl || "https://integrate.api.nvidia.com/v1").trim());
+  } catch {
+    return null;
+  }
+  const host = url.hostname.toLowerCase();
+  const loopback =
+    url.protocol === "http:" &&
+    (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]");
+  const openrouter = host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+  return loopback || openrouter;
+}
+
+/**
+ * One line describing a manual catalog refresh: what each live source served,
+ * what was new, and which source failed. Pure so it can be tested without the
+ * desktop backend.
+ */
+export function describeModelRefresh(outcome: ModelRefreshOutcome | undefined): string {
+  const discovered = Object.entries(outcome?.discovered ?? {}).filter(([, n]) => n > 0);
+  const added = Object.entries(outcome?.added ?? {}).filter(([, n]) => n > 0);
+  const errors = outcome?.errors ?? [];
+  const seen = discovered.map(([source, n]) => `${source} ${n}`).join(", ");
+  const failure = errors.length ? errors.join("; ") : "";
+
+  if (added.length) {
+    const total = added.reduce((sum, [, n]) => sum + n, 0);
+    const fresh = added.map(([source, n]) => `${source} +${n}`).join(", ");
+    return (
+      `Added ${total} model${total === 1 ? "" : "s"} — ${fresh}` +
+      (seen ? ` (served: ${seen})` : "") +
+      (failure ? `. ${failure}` : "")
+    );
+  }
+  if (!discovered.length) {
+    return failure
+      ? `No model source answered — ${failure}`
+      : "No model source answered.";
+  }
+  return (
+    `No new models — catalog up to date (served: ${seen})` + (failure ? `. ${failure}` : "")
+  );
+}
+
+/**
+ * Why the Custom provider's dropdown shows only built-in models, or null when
+ * there is nothing to explain. The live list is discovered from `<baseUrl>/models`,
+ * which the backend skips for a remote endpoint with no key — so the curated
+ * slate is all the dropdown can offer until one is added.
+ */
+export function customModelListHint(baseUrl: string, apiKey: string): string | null {
+  if ((apiKey ?? "").trim()) return null;
+  // Only a known remote endpoint can be blamed on the missing key.
+  if (customEndpointListsWithoutKey(baseUrl) !== false) return null;
+  return (
+    "Only the built-in model list is shown: this endpoint's own models can't be listed " +
+    "without an API key. Add one above and save to load every model it serves."
+  );
 }
 
 /** Provider ids worth pinging for "Test all": enabled AND reachable-looking. */
@@ -278,6 +348,8 @@ export default function LlmSettingsPage() {
   const [localBusy, setLocalBusy] = useState(false);
   const [dlProgress, setDlProgress] = useState<ModelDownloadProgress | null>(null);
   const [dlBusy, setDlBusy] = useState(false);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [refreshNote, setRefreshNote] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
@@ -303,6 +375,23 @@ export default function LlmSettingsPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // The Custom provider's model list is endpoint-scoped (an OpenRouter `:free`
+  // id is nonsense on NVIDIA NIM), so the Model dropdown must follow the Base
+  // URL field as it is edited — previewed live, before the settings are saved.
+  const customBaseUrl = config.providers.custom?.baseUrl ?? "";
+  useEffect(() => {
+    if (loading) return; // initial list comes from load()
+    let cancelled = false;
+    listLlmProviders(customBaseUrl)
+      .then((provs) => {
+        if (!cancelled) setProviders(provs);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [customBaseUrl, loading]);
 
   // Read-write mirror for event callbacks that must persist the latest config
   // without re-binding listeners on every keystroke.
@@ -512,6 +601,24 @@ export default function LlmSettingsPage() {
     for (const pid of pingTargets) void handleTest(pid);
   };
 
+  /** Re-read every live model source (the saved Custom endpoint, Gemini, the
+   *  local engine) and say what each one served — so a curated-only dropdown
+   *  can be explained and fixed without saving and reopening the page. */
+  const handleRefreshModels = async () => {
+    if (refreshingModels) return;
+    setRefreshingModels(true);
+    setRefreshNote(null);
+    try {
+      const report = await refreshLlmModelLists();
+      setProviders(report.providers);
+      setRefreshNote(describeModelRefresh(report.outcome));
+    } catch (e) {
+      setRefreshNote(`Could not refresh the model list: ${extractInvokeErrorMessage(e)}`);
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
+
   if (loading) {
     return (
       <section className="llm-settings-page">
@@ -534,11 +641,25 @@ export default function LlmSettingsPage() {
           >
             {anyPingTesting ? "Pinging…" : `Test all (${pingTargets.length})`}
           </button>
+          <button
+            type="button"
+            className="btn btn--sm btn--secondary"
+            onClick={() => void handleRefreshModels()}
+            disabled={refreshingModels}
+            title="Re-read the saved Custom endpoint, Gemini and the local engine, and list what each served"
+          >
+            {refreshingModels ? "Refreshing…" : "🔄 Refresh models"}
+          </button>
         </div>
         <p>
           Configure AI providers for game development assistance. Add your API
           keys and select the active provider.
         </p>
+        {refreshNote && (
+          <p className="llm-refresh-note" role="status">
+            {refreshNote}
+          </p>
+        )}
       </header>
 
       {/* Test-all summary: the whole slate at a glance — valid keys,
@@ -656,6 +777,11 @@ export default function LlmSettingsPage() {
           // list — inject it so the select shows the persisted value correctly.
           if (pcfg.model && !models.includes(pcfg.model)) models.push(pcfg.model);
           const ping = pings[prov.id];
+          // Custom only: say why the dropdown is curated instead of live.
+          const customHint =
+            prov.id === "custom"
+              ? customModelListHint(pcfg.baseUrl ?? "", pcfg.apiKey)
+              : null;
 
           return (
             <div
@@ -750,6 +876,11 @@ export default function LlmSettingsPage() {
                       </option>
                     ))}
                   </select>
+                  {customHint && (
+                    <p className="llm-provider-hint" role="note">
+                      💡 {customHint}
+                    </p>
+                  )}
                 </div>
               </div>
 

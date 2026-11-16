@@ -3513,7 +3513,8 @@ async fn autopilot_run(state: State<'_, AppState>) -> Result<autopilot::Autopilo
     // 1. Model catalogs — discover live model lists and merge them in.
     if settings.autopilot.auto_model_refresh {
         let gemini_key = active_gemini_key(&state);
-        let chip = autopilot::refresh_model_catalog(gemini_key)
+        let custom = llm::custom_endpoint(&state.llm_config.lock().unwrap());
+        let chip = autopilot::refresh_model_catalog(custom, gemini_key)
             .await
             .into_outcome();
         log_autopilot_outcome(&state, &chip);

@@ -342,7 +342,7 @@ pub fn friendly_api_error(provider: &str, model: &str, status: u16, body: &str) 
     }
 }
 
-fn is_loopback_endpoint(url: &str) -> bool {
+pub(crate) fn is_loopback_endpoint(url: &str) -> bool {
     reqwest::Url::parse(url).ok().is_some_and(|u| {
         u.scheme() == "http"
             && u.username().is_empty()
@@ -496,6 +496,67 @@ pub fn parse_openai_model_list(json: &str) -> Vec<String> {
     ids.sort();
     ids.dedup();
     ids
+}
+
+/// True when a discovered model id can answer a chat prompt.
+///
+/// An OpenAI-compatible `/models` endpoint lists everything the server hosts —
+/// embeddings, rerankers, speech — and those ids are useless in the chat model
+/// dropdown (picking one fails at chat time). Only the unambiguous non-chat
+/// families are dropped; an unknown id stays selectable, so a genuinely new
+/// chat model is never hidden by a guess.
+pub fn is_chat_model(id: &str) -> bool {
+    let id = id.trim().to_ascii_lowercase();
+    if id.is_empty() {
+        return false;
+    }
+    const NON_CHAT_MARKERS: &[&str] = &[
+        "embed",   // text-embedding-3-small, nv-embed-v1, nomic-embed-text
+        "rerank",  // cohere/rerank-4-pro, bge-reranker
+        "re-rank", // vendor spellings of the same capability
+        "bge-",    // BAAI bge embedding families
+        "gte-",    // Alibaba gte embeddings
+        "e5-",     // intfloat multilingual-e5
+    ];
+    !NON_CHAT_MARKERS.iter().any(|marker| id.contains(marker))
+}
+
+#[cfg(test)]
+mod chat_model_filter_tests {
+    use super::is_chat_model;
+
+    #[test]
+    fn drops_embedding_and_reranker_ids() {
+        for id in [
+            "text-embedding-3-small",
+            "nvidia/nv-embed-v1",
+            "nvidia/llama-3.2-nv-embedqa-1b-v2",
+            "cohere/rerank-4-pro",
+            "BAAI/bge-reranker-v2-m3",
+            "BAAI/bge-m3",
+            "nomic-embed-text:latest",
+            "Alibaba-NLP/gte-large",
+            "intfloat/multilingual-e5-large",
+        ] {
+            assert!(!is_chat_model(id), "{id} cannot answer a chat prompt");
+        }
+    }
+
+    #[test]
+    fn keeps_chat_ids_and_unknown_families() {
+        for id in [
+            "openai/gpt-oss-20b",
+            "nvidia/llama-3.3-nemotron-super-49b-v1",
+            "meta-llama/llama-3.1-8b-instruct",
+            "gemini-3.5-flash",
+            "qwen2.5-coder:7b",
+            "deepseek-ai/deepseek-v4",
+            "some-future-model-v9", // unknown → never hidden by a guess
+        ] {
+            assert!(is_chat_model(id), "{id} must stay selectable");
+        }
+        assert!(!is_chat_model("   "), "a blank id is never a model");
+    }
 }
 
 /// Model-list URLs to try on a local runtime, most specific first. Works for
@@ -1831,28 +1892,104 @@ pub fn provider_models(provider: &LlmProvider) -> Vec<String> {
 }
 
 /// Catalog key per provider — the same ids the UI dropdowns use. Discovered
-/// models land under these keys in `autopilot::ModelCatalog`.
-fn catalog_key_for(provider: &LlmProvider) -> &'static str {
+/// models land under these keys in `autopilot::ModelCatalog`. Custom is
+/// endpoint-scoped: discoveries are only valid for the endpoint that served
+/// them (an OpenRouter `:free` id is meaningless on NVIDIA NIM), so its key
+/// embeds the configured base URL.
+fn catalog_key_for(provider: &LlmProvider, custom_base: Option<&str>) -> String {
     match provider {
-        LlmProvider::OpenAI => "openai",
-        LlmProvider::Anthropic => "anthropic",
-        LlmProvider::Gemini => "gemini",
-        LlmProvider::Custom => "custom",
-        LlmProvider::Local => "local",
+        LlmProvider::OpenAI => "openai".into(),
+        LlmProvider::Anthropic => "anthropic".into(),
+        LlmProvider::Gemini => "gemini".into(),
+        LlmProvider::Custom => crate::autopilot::custom_catalog_key(custom_base),
+        LlmProvider::Local => "local".into(),
     }
 }
 
-#[tauri::command]
-pub fn llm_list_providers() -> Vec<LlmProviderInfo> {
+/// The Custom provider's configured base URL, if set (blank = provider
+/// default). Used to scope its model catalog to the endpoint in use.
+pub fn custom_base_url(config: &LlmConfig) -> Option<String> {
+    config
+        .providers
+        .get(&LlmProvider::Custom)
+        .and_then(|entry| entry.base_url.as_deref())
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+}
+
+/// The Custom provider's configured endpoint for model-catalog discovery.
+/// `None` only when the config has no Custom entry at all.
+pub fn custom_endpoint(config: &LlmConfig) -> Option<crate::autopilot::CustomEndpoint> {
+    let entry = config.providers.get(&LlmProvider::Custom)?;
+    Some(crate::autopilot::CustomEndpoint {
+        base_url: custom_base_url(config)
+            .unwrap_or_else(|| LlmProvider::Custom.default_base_url().to_string()),
+        api_key: entry.api_key.clone(),
+    })
+}
+
+/// The provider slate: curated defaults first, then anything the catalog
+/// discovered live for that provider (local engine installs, new cloud
+/// models) — for Custom, only from its own configured endpoint.
+fn provider_infos(custom_base: Option<&str>) -> Vec<LlmProviderInfo> {
     LlmProvider::all()
         .iter()
         .map(|p| {
-            // Curated slate first, then anything the autopilot catalog has
-            // discovered live (local engine installs, new cloud models).
-            let models = crate::autopilot::merged_models(catalog_key_for(p), &provider_models(p));
-            LlmProviderInfo::from_provider(p, models)
+            let key = catalog_key_for(p, custom_base);
+            let models = crate::autopilot::merged_models(&key, &provider_models(p));
+            let mut info = LlmProviderInfo::from_provider(p, models);
+            if matches!(p, LlmProvider::Custom) {
+                // Report the endpoint this list was built for, not the
+                // provider default — the list and URL must agree.
+                info.api_base_url = custom_base
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| p.default_base_url().to_string());
+            }
+            info
         })
         .collect()
+}
+
+/// `base_url` previews the model list for a Custom endpoint being edited
+/// (blank/`None` = the saved endpoint) so the settings dropdown can follow
+/// the Base URL field before it is saved.
+#[tauri::command]
+pub(crate) fn llm_list_providers(
+    state: tauri::State<'_, crate::AppState>,
+    base_url: Option<String>,
+) -> Vec<LlmProviderInfo> {
+    let custom_base = base_url.or_else(|| custom_base_url(&state.llm_config.lock().unwrap()));
+    provider_infos(custom_base.as_deref())
+}
+
+#[cfg(test)]
+mod endpoint_catalog_tests {
+    use super::*;
+
+    /// The Custom provider's catalog key is scoped to its configured
+    /// endpoint — the fix that stops OpenRouter `:free` ids mixing into
+    /// NVIDIA NIM dropdowns.
+    #[test]
+    fn custom_catalog_key_follows_the_endpoint_not_the_provider_default() {
+        // Same endpoint, trailing-slash variant → same key.
+        assert_eq!(
+            catalog_key_for(&LlmProvider::Custom, Some("https://openrouter.ai/api/v1")),
+            catalog_key_for(&LlmProvider::Custom, Some("https://openrouter.ai/api/v1/"))
+        );
+        // Different endpoint → different bucket than the NIM default.
+        assert_ne!(
+            catalog_key_for(&LlmProvider::Custom, Some("https://openrouter.ai/api/v1")),
+            catalog_key_for(&LlmProvider::Custom, None)
+        );
+        // Fixed-endpoint providers ignore the override entirely.
+        assert_eq!(
+            catalog_key_for(&LlmProvider::Gemini, Some("https://example.com/v1")),
+            "gemini"
+        );
+    }
 }
 
 /// Ranked fallback order for auto-selection when the active model's limit is
@@ -2079,22 +2216,60 @@ where
     }
 }
 
+/// What one manual refresh produced: the merged slate to put straight into the
+/// dropdowns, plus per-source counts so the UI can say what was discovered.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRefreshReport {
+    pub providers: Vec<LlmProviderInfo>,
+    pub outcome: crate::autopilot::ModelRefreshOutcome,
+}
+
 /// Refresh the model catalogs from the live sources (local Ollama engine,
-/// OpenRouter free catalog, Gemini API), persist what was discovered, and
-/// return the merged provider slate. Curated lists stay the base — discovered
-/// models are appended, so a source being offline never shrinks a dropdown.
+/// the configured Custom endpoint, Gemini API), persist what was discovered,
+/// and return the merged provider slate. Curated lists stay the base —
+/// discovered models are appended, so a source being offline never shrinks a
+/// dropdown.
 #[tauri::command]
 pub(crate) async fn llm_refresh_model_lists(
     state: tauri::State<'_, crate::AppState>,
-) -> Result<Vec<LlmProviderInfo>, String> {
+) -> Result<ModelRefreshReport, String> {
     let gemini_key = crate::active_gemini_key(&state);
-    let outcome = crate::autopilot::refresh_model_catalog(gemini_key).await;
-    let chip = outcome.into_outcome();
+    let custom = custom_endpoint(&state.llm_config.lock().unwrap());
+    let outcome = crate::autopilot::refresh_model_catalog(custom, gemini_key).await;
+    let chip = outcome.clone().into_outcome();
     state.logger.info(
         "autopilot",
         &format!("model catalog refresh: {}", chip.detail),
     );
-    Ok(llm_list_providers())
+    Ok(ModelRefreshReport {
+        providers: provider_infos(custom_base_url(&state.llm_config.lock().unwrap()).as_deref()),
+        outcome,
+    })
+}
+
+#[cfg(test)]
+mod model_refresh_report_tests {
+    use super::*;
+
+    /// The AI Settings "Refresh models" button reads these counts, so the
+    /// payload shape is part of the frontend contract.
+    #[test]
+    fn report_serializes_the_per_source_counts_for_the_ui() {
+        let mut outcome = crate::autopilot::ModelRefreshOutcome::default();
+        outcome.discovered.insert("custom".into(), 85);
+        outcome.added.insert("custom".into(), 3);
+        outcome.errors.push("local: engine offline".into());
+        let report = ModelRefreshReport {
+            providers: Vec::new(),
+            outcome,
+        };
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["providers"], serde_json::json!([]));
+        assert_eq!(json["outcome"]["discovered"]["custom"], 85);
+        assert_eq!(json["outcome"]["added"]["custom"], 3);
+        assert_eq!(json["outcome"]["errors"][0], "local: engine offline");
+    }
 }
 
 #[tauri::command]

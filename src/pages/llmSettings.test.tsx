@@ -10,6 +10,8 @@ import {
   canPingProvider,
   classifyPing,
   configuredPingTargets,
+  customModelListHint,
+  describeModelRefresh,
   pingStatusFromError,
   pingStatusFromResponse,
   summarizePings,
@@ -200,5 +202,80 @@ describe("Test-all summary card (valid keys / quota-limited / wrong base URLs)",
     expect(card).toContain("Custom (OpenAI-compatible)");
     expect(card).toContain("(429");
     expect(card).not.toContain("Key rejected");
+  });
+});
+
+describe("Refresh models note (AI Settings)", () => {
+  it("reports what each source served and what was added", () => {
+    const note = describeModelRefresh({
+      discovered: { local: 2, custom: 85, gemini: 34 },
+      added: { custom: 3 },
+      errors: [],
+    });
+    expect(note).toContain("Added 3 models");
+    expect(note).toContain("custom +3");
+    expect(note).toContain("custom 85");
+    expect(note).toContain("local 2");
+  });
+
+  it("singularises a single new model", () => {
+    expect(
+      describeModelRefresh({ discovered: { custom: 10 }, added: { custom: 1 }, errors: [] }),
+    ).toMatch(/^Added 1 model — custom \+1/);
+  });
+
+  it("says the catalog is current when nothing is new", () => {
+    const note = describeModelRefresh({ discovered: { gemini: 34 }, added: {}, errors: [] });
+    expect(note).toContain("catalog up to date");
+    expect(note).toContain("gemini 34");
+  });
+
+  it("surfaces a failed source instead of pretending it was empty", () => {
+    const note = describeModelRefresh({
+      discovered: { custom: 85 },
+      added: {},
+      errors: ["local: engine offline"],
+    });
+    expect(note).toContain("catalog up to date");
+    expect(note).toContain("local: engine offline");
+    expect(
+      describeModelRefresh({ discovered: {}, added: {}, errors: ["custom: 401 Unauthorized"] }),
+    ).toBe("No model source answered — custom: 401 Unauthorized");
+  });
+
+  it("never renders a missing payload as a success", () => {
+    expect(describeModelRefresh(undefined)).toBe("No model source answered.");
+  });
+});
+
+describe("Custom endpoint model-list hint (curated-only dropdown)", () => {
+  it("explains why a remote endpoint with no API key lists only built-in models", () => {
+    const hint = customModelListHint("https://api.groq.com/openai/v1", "");
+    expect(hint).toBeTruthy();
+    expect(hint).toMatch(/built-in model list/i);
+    expect(hint).toMatch(/without an API key/i);
+  });
+
+  it("says nothing once a key is configured", () => {
+    expect(customModelListHint("https://api.groq.com/openai/v1", " gsk-123 ")).toBeNull();
+  });
+
+  it("says nothing for endpoints whose catalog needs no key", () => {
+    // Loopback servers (LM Studio, Ollama, vLLM) and OpenRouter's public list.
+    expect(customModelListHint("http://localhost:1234/v1", "")).toBeNull();
+    expect(customModelListHint("http://127.0.0.1:8000/v1", "")).toBeNull();
+    expect(customModelListHint("https://openrouter.ai/api/v1", "")).toBeNull();
+  });
+
+  it("treats a blank Base URL as the remote default, which needs a key", () => {
+    expect(customModelListHint("", "")).toBeTruthy();
+  });
+
+  it("does not claim an unparseable Base URL needs a key", () => {
+    expect(customModelListHint("not a url", "")).toBeNull();
+  });
+
+  it("does not mistake a remote http host for a loopback server", () => {
+    expect(customModelListHint("http://example.com/v1", "")).toBeTruthy();
   });
 });
