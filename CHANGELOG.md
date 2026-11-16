@@ -13,6 +13,8 @@ Detailed narrative notes for a release live alongside it as
 
 <!-- New changes accumulate here until a release is cut. -->
 
+## [0.2.12]
+
 ## [0.2.11] - 2026-10-21
 
 The self-coding studio. Seeded from

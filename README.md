@@ -197,7 +197,7 @@ Maturity labels (Stable / Functional / Beta / Comprehensive) follow the rubric i
 | Blender Processor | Python 3.10+ | Functional |
 | Unity Delivery | File-system + manifest | Functional |
 
-**Version**: 0.2.11 (pre-1.0, active development)
+**Version**: 0.2.12 (pre-1.0, active development)
 
 ## Changelog
 
