@@ -615,11 +615,13 @@ pub fn create_model3d_generation(
     model3d_generation::validate_payload(&payload)
         .map_err(|error| JobError::InvalidInput(error.to_string()))?;
     let compatibility = provider.fit;
+    // Two attempts: an interruption (process death, lease expiry) is not a
+    // verdict on the work — see `interruption_is_resumable`.
     let job = insert_job(
         project,
         MODEL3D_GENERATION_JOB_TYPE,
         serde_json::to_string(&payload)?,
-        1,
+        2,
     )?;
     Ok(CreateModel3dGenerationJobResult { job, compatibility })
 }
@@ -693,11 +695,14 @@ pub fn create_hunyuan_generation(
         request,
     };
     let compatibility = provider.fit;
+    // Two attempts: a 3D generation costs tens of minutes of GPU time and its
+    // interrupted attempt is resumable (the server job's uid and any
+    // downloaded mesh survive in the job's staging directory).
     let job = insert_job(
         project,
         HUNYUAN_JOB_TYPE,
         serde_json::to_string(&payload)?,
-        1,
+        2,
     )?;
     Ok(CreateHunyuanGenerationJobResult { job, compatibility })
 }
@@ -3499,6 +3504,64 @@ mod tests {
             "SELECT (SELECT COUNT(*) FROM assets WHERE asset_id=?1),(SELECT COUNT(*) FROM asset_provenance WHERE generating_job_id=?1),(SELECT actual_seed FROM asset_provenance WHERE generating_job_id=?1)",
             [&job.job_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))).unwrap();
         assert_eq!((assets, provenance, seed), (1, 1, 0));
+    }
+
+    #[test]
+    fn interrupted_3d_generation_requeues_with_its_staged_output() {
+        let (_dir, project) = project();
+        // Created the way production creates 3D jobs (two attempts).
+        let payload = Model3dJobPayload {
+            provider_id: "test.fixture.model3d".into(),
+            provider_version: "1".into(),
+            request: model_request(),
+        };
+        let job = insert_job(
+            &project,
+            MODEL3D_GENERATION_JOB_TYPE,
+            serde_json::to_string(&payload).unwrap(),
+            2,
+        )
+        .unwrap();
+        let mut db = project.db.lock().unwrap();
+        claim(&project, &mut db, "gpu-owner").unwrap().unwrap();
+        drop(db);
+        let staged = model3d_generation::stage_bytes(
+            &project,
+            &job.job_id,
+            &model3d_generation::fixture_output(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            recover_expired_at(&project, now_ms() + LEASE_TTL_MS + 1).unwrap(),
+            1
+        );
+        let recovered = get(&project, &job.job_id).unwrap();
+        assert_eq!(recovered.status, "queued");
+        assert!(recovered.retryable);
+        assert_eq!(recovered.attempt_count, 1);
+        assert!(
+            staged.path.exists(),
+            "a requeued attempt keeps the mesh its retry adopts"
+        );
+
+        // The retry is interrupted too, and the attempts are now spent: the job
+        // is really over, so its staging goes with it.
+        let mut db = project.db.lock().unwrap();
+        claim(&project, &mut db, "gpu-owner-retry")
+            .unwrap()
+            .unwrap();
+        drop(db);
+        assert_eq!(
+            recover_expired_at(&project, now_ms() + LEASE_TTL_MS + 1).unwrap(),
+            1
+        );
+        let exhausted = get(&project, &job.job_id).unwrap();
+        assert_eq!(exhausted.status, "failed");
+        assert_eq!(exhausted.attempt_count, 2);
+        assert!(exhausted.retryable);
+        assert_eq!(exhausted.error_code.as_deref(), Some("JOB_INTERRUPTED"));
+        assert!(!staged.path.exists());
     }
 
     #[test]

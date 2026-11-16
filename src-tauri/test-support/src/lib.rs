@@ -147,7 +147,12 @@ impl MockHttpServer {
                 // Capture is best-effort: dropping the server must not stop
                 // the remaining canned responses from being served.
                 let _ = sender.send(request);
-                stream.write_all(&response).unwrap();
+                // A client whose own timeout/budget fired closes the connection
+                // before the reply lands; that is the behaviour under test in
+                // timeout cases, so a failed write is not a server failure.
+                if stream.write_all(&response).is_err() {
+                    continue;
+                }
             }
         });
         Self {

@@ -1,15 +1,62 @@
+use crate::model3d_validation::ModelFormat;
 use crate::project::ProjectState;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use reqwest::blocking::Client;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json;
 use sha2::{Digest, Sha256};
-use std::{fs, io::Read, path::PathBuf};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
 use thiserror::Error;
 use uuid::Uuid;
 
 pub const HUNYUAN_JOB_TYPE: &str = "hunyuan.generate";
 pub const HUNYUAN_PROFILE_ID: &str = "foundation.hunyuan.v1";
+
+const HUNYUAN_BASE_URL: &str = "http://127.0.0.1:8081";
+
+/// Where the local server listens. Tests point this at a loopback mock so the
+/// resume path can be driven without a GPU.
+fn base_url() -> String {
+    #[cfg(test)]
+    {
+        if let Some(url) = TEST_BASE_URL.with(|slot| slot.borrow().clone()) {
+            return url;
+        }
+    }
+    HUNYUAN_BASE_URL.to_string()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by the test on its own thread; never read outside `cfg(test)`.
+    static TEST_BASE_URL: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// How long the poll loop waits between status checks. Tests shrink it so a
+/// resumed server job can be driven to completion without a 5 s stall each
+/// round.
+fn poll_interval() -> std::time::Duration {
+    if cfg!(test) {
+        std::time::Duration::from_millis(20)
+    } else {
+        std::time::Duration::from_secs(5)
+    }
+}
+
+/// Staged mesh: the downloaded result of an attempt, written before the database
+/// commit so a retry can adopt the exact bytes instead of regenerating them.
+const STAGED_MODEL: &str = "output.glb";
+
+/// Server-side generation id, persisted as soon as `/send` returns it. Hunyuan3D
+/// keeps rendering after our worker dies, so a retry polls this uid instead of
+/// starting a second multi-minute job.
+const PENDING_UID: &str = "pending.json";
 
 const MAX_PROMPT_CHARS: usize = 2000;
 const MAX_SOURCE_BYTES: u64 = 40 * 1024 * 1024;
@@ -231,9 +278,6 @@ pub fn run_hunyuan_generation(
     owner: &str,
     payload: &HunyuanJobPayload,
 ) -> Result<HunyuanGenerationResult, HunyuanError> {
-    // Park A1111 for the duration (the guard nests inside batch-level guards
-    // and relaunches A1111 when the last generation finishes).
-    let _gpu_guard = crate::gpu_guard::GenerationGuard::acquire();
     // Resolve source image if needed
     if let HunyuanMode::ImageTo3d = payload.request.mode {
         resolve_source(project, &payload.request)?;
@@ -247,6 +291,18 @@ pub fn run_hunyuan_generation(
         .join(job_id)
         .join("hunyuan_generation");
     fs::create_dir_all(&job_output_dir)?;
+
+    // Resume or adopt before spending anything: an interrupted attempt may
+    // already have committed its asset, may have downloaded the mesh without
+    // committing it, or may have left a server job that is still rendering.
+    if let Some(result) = adopt_finished_attempt(project, job_id, payload, &job_output_dir)? {
+        return Ok(result);
+    }
+
+    // Park A1111 for the duration (the guard nests inside batch-level guards
+    // and relaunches A1111 when the last generation finishes). Only a run that
+    // actually generates parks it: resume and adoption stay invisible.
+    let _gpu_guard = crate::gpu_guard::GenerationGuard::acquire();
 
     // Get the source asset path for ImageTo3d
     let input_path = if let HunyuanMode::ImageTo3d = payload.request.mode {
@@ -282,55 +338,10 @@ pub fn run_hunyuan_generation(
         .timeout(std::time::Duration::from_secs(30 * 60))
         .build()
         .map_err(|e| HunyuanError::InvalidRequest(format!("http client: {e}")))?;
-    let mut request_json = serde_json::json!({
-        "text": payload.request.prompt,
-    });
-    // Hunyuan3DPaintPipeline projects the concept image onto the mesh when
-    // texture generation is enabled server-side (--enable_tex) and requested
-    // here. Falls back to painted output; explicit false = geometry-only.
-    if payload.request.generate_texture != Some(false) {
-        request_json["texture"] = serde_json::Value::Bool(true);
-    }
-    if let Some(seed) = payload.request.seed {
-        request_json["seed"] = serde_json::Value::Number(seed.into());
-    }
-    // Quality presets flow straight into the server's shape pipeline. Without
-    // them the server falls back to 128 octree / 5 steps, which is the root
-    // cause of unusable blobby geometry.
-    let (octree_resolution, num_inference_steps, guidance_scale, face_count) =
-        quality_params(&payload.request.quality);
-    request_json["octree_resolution"] = serde_json::json!(octree_resolution);
-    request_json["num_inference_steps"] = serde_json::json!(num_inference_steps);
-    request_json["guidance_scale"] = serde_json::json!(guidance_scale);
-    request_json["face_count"] = serde_json::json!(face_count);
-
-    if let Some(path) = input_path_buf {
-        let image_bytes = fs::read(&path)?;
-        // Normalize before sending: Hunyuan3D reconstructs whatever it is given,
-        // so scene details (streets, grass, neon haze) become garbage geometry.
-        // Isolate the subject onto a clean white square; on any failure the
-        // original bytes flow through unchanged.
-        let normalized = crate::source_normalization::normalize_source_image(&image_bytes);
-        let b64 = BASE64_STANDARD.encode(&normalized);
-        request_json["image"] = serde_json::Value::String(b64);
-    }
-
-    let response = client
-        .post("http://127.0.0.1:8081/send")
-        .json(&request_json)
-        .send()?;
-
-    if !response.status().is_success() {
-        return Err(HunyuanError::Unavailable(format!(
-            "Hunyuan API error: {}",
-            response.status()
-        )));
-    }
-
-    let response_json: serde_json::Value = response.json()?;
-    let uid = response_json["uid"]
-        .as_str()
-        .ok_or_else(|| HunyuanError::InvalidRequest("No UID in response".into()))?;
+    let base_url = base_url();
+    // Reuse the server job a previous attempt started while it is still alive;
+    // only ask the GPU to start over when the server has forgotten it.
+    let uid = start_or_resume(&client, &base_url, payload, &job_output_dir, input_path_buf)?;
 
     // Poll for completion
     let mut status = String::from("pending");
@@ -378,12 +389,12 @@ pub fn run_hunyuan_generation(
             return Err(HunyuanError::InvalidRequest("Job cancelled".into()));
         }
 
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        std::thread::sleep(poll_interval());
         // The status poll is best-effort: a transient failure (server busy,
         // brief crash-restart) must not kill the job, but a persistently dead
         // server should. Timeouts on the client bound each attempt.
         let status_json: serde_json::Value = match client
-            .get(format!("http://127.0.0.1:8081/status/{}", uid))
+            .get(format!("{base_url}/status/{}", uid))
             .send()
             .and_then(|r| r.error_for_status())
             .and_then(|r| r.json())
@@ -417,22 +428,85 @@ pub fn run_hunyuan_generation(
                 .as_str()
                 .ok_or_else(|| HunyuanError::InvalidRequest("No model in response".into()))?;
             let model_bytes = BASE64_STANDARD.decode(model_b64)?;
+            asset_ids.push(commit_generated_model(
+                project,
+                job_id,
+                payload,
+                &model_bytes,
+                &job_output_dir,
+            )?);
+        } else if status == "failed" {
+            error_message = status_json["error"].as_str().map(|s| s.to_string());
+            break;
+        }
+    }
 
-            // Save the model
-            let asset_id = Uuid::now_v7().to_string();
-            let masters = project.root.join("assets").join("masters");
-            fs::create_dir_all(&masters)?;
-            let master_path = masters.join(format!("{}.glb", asset_id));
-            let temp_path = masters.join(format!(".{}.glb.tmp", asset_id));
-            fs::write(&temp_path, &model_bytes)?;
-            fs::rename(&temp_path, &master_path)?;
+    if status == "failed" {
+        return Err(HunyuanError::Unavailable(
+            error_message.unwrap_or_else(|| "Hunyuan generation failed".into()),
+        ));
+    }
 
-            // Save to database
-            let now = now_ms();
-            let checksum = format!("{:x}", Sha256::digest(&model_bytes));
-            let mut db = project.db.lock().unwrap();
-            let tx = db.transaction()?;
-            tx.execute(
+    Ok(HunyuanGenerationResult {
+        job_id: job_id.to_string(),
+        status: "completed".to_string(),
+        asset_ids,
+        error_message: None,
+    })
+}
+
+/// Persist a finished generation as a project asset, exactly once.
+///
+/// The mesh is staged in the job directory *before* the database commit, so an
+/// interruption inside the commit leaves bytes the next attempt adopts (see
+/// [`adopt_finished_attempt`]) instead of a lost generation.
+///
+/// The job row is deliberately untouched: completing or failing a job belongs to
+/// the worker that owns it (`jobs::tick`), so exactly one transition reports the
+/// row done.
+fn commit_generated_model(
+    project: &ProjectState,
+    job_id: &str,
+    payload: &HunyuanJobPayload,
+    model_bytes: &[u8],
+    job_output_dir: &Path,
+) -> Result<String, HunyuanError> {
+    let staged = job_output_dir.join(STAGED_MODEL);
+    let staged_temporary = job_output_dir.join("output.glb.tmp");
+    fs::write(&staged_temporary, model_bytes)?;
+    fs::rename(&staged_temporary, &staged)?;
+    // Once a master exists neither the staged copy nor the server pointer has
+    // anything left to say — whether this attempt committed or lost the race.
+    let clear_staging = || {
+        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(job_output_dir.join(PENDING_UID));
+    };
+
+    let mut db = project.db.lock().unwrap();
+    // Immediate, not deferred: the "already committed?" read and the insert are
+    // one write-locked step. Two attempts of one job can genuinely overlap — a
+    // worker whose lease expired while `/send` hung keeps running after
+    // autopilot requeues the job — and under a deferred transaction both could
+    // pass the check and mint two masters for one generation.
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(asset_id) = committed_asset_id(&tx, job_id)? {
+        // The other attempt won the race: keep its master, drop ours.
+        clear_staging();
+        return Ok(asset_id);
+    }
+
+    let asset_id = Uuid::now_v7().to_string();
+    let masters = project.root.join("assets").join("masters");
+    fs::create_dir_all(&masters)?;
+    let master_path = masters.join(format!("{asset_id}.glb"));
+    let temp_path = masters.join(format!(".{asset_id}.glb.tmp"));
+    fs::copy(&staged, &temp_path)?;
+    fs::rename(&temp_path, &master_path)?;
+
+    // Save to database
+    let now = now_ms();
+    let checksum = format!("{:x}", Sha256::digest(model_bytes));
+    tx.execute(
                 "INSERT INTO assets (asset_id, project_id, original_filename, managed_master_path, file_size, checksum, imported_at_ms, status, source_type, media_kind, media_container, media_format, validation_level, model_metadata_schema_version, model_metadata_json) VALUES (?1,?2,'generated-model.glb',?3,?4,?5,?6,'ready','generated','model3d','GLB','glTF 2.0',?7,1,?8)",
                 rusqlite::params![
                     asset_id,
@@ -445,7 +519,7 @@ pub fn run_hunyuan_generation(
                     "{}"
                 ],
             )?;
-            tx.execute(
+    tx.execute(
                 "INSERT INTO asset_provenance (asset_id, parent_asset_id, source_type, provider_id, provider_version, model_identifier, provider_license_state, provider_license_ref, model_license_state, model_license_ref, commercial_use_allowed, prompt, negative_prompt, actual_seed, generation_settings_version, generation_settings_json, generating_job_id, generated_at_ms) VALUES (?1,?2,'generated',?3,?4,?5,'unknown',NULL,'unknown',NULL,NULL,?6,?7,?8,1,?9,?10,?11)",
                 rusqlite::params![
                     asset_id,
@@ -468,35 +542,169 @@ pub fn run_hunyuan_generation(
                     now
                 ],
             )?;
-            tx.execute(
-                "UPDATE jobs SET status='completed',updated_at_ms=?1,completed_at_ms=?1,progress=100,owner_token=NULL WHERE job_id=?2 AND status='running' AND owner_token=?3 AND cancellation_requested=0",
-                rusqlite::params![now, job_id, owner],
-            )?;
-            tx.execute(
-                "INSERT INTO job_events (job_id,event_type,from_status,to_status,attempt_count,created_at_ms) SELECT job_id,'completed','running','completed',attempt_count,?1 FROM jobs WHERE job_id=?2",
-                rusqlite::params![now, job_id],
-            )?;
-            tx.commit()?;
+    tx.commit()?;
 
-            asset_ids.push(asset_id);
-        } else if status == "failed" {
-            error_message = status_json["error"].as_str().map(|s| s.to_string());
-            break;
-        }
-    }
+    // The master is the record now; staging and the server pointer can go.
+    clear_staging();
+    Ok(asset_id)
+}
 
-    if status == "failed" {
-        return Err(HunyuanError::Unavailable(
-            error_message.unwrap_or_else(|| "Hunyuan generation failed".into()),
-        ));
-    }
+/// The asset a previous attempt of this job already committed, if any.
+///
+/// One asset per generation: [`commit_generated_model`] admits exactly one, so a
+/// job's provenance can name at most one master.
+fn committed_asset_id(
+    db: &rusqlite::Connection,
+    job_id: &str,
+) -> Result<Option<String>, HunyuanError> {
+    db.query_row(
+        "SELECT asset_id FROM asset_provenance WHERE generating_job_id=?1 ORDER BY asset_id LIMIT 1",
+        [job_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(HunyuanError::Database)
+}
 
-    Ok(HunyuanGenerationResult {
+/// Finish the job from whatever an interrupted attempt already produced.
+///
+/// Two things survive a dead worker: the committed asset (the attempt finished
+/// but the row never reported it) and a staged mesh (the download landed but
+/// the commit was cut short). Either one is a completed generation, so neither
+/// may be thrown away and paid for again.
+fn adopt_finished_attempt(
+    project: &ProjectState,
+    job_id: &str,
+    payload: &HunyuanJobPayload,
+    job_output_dir: &Path,
+) -> Result<Option<HunyuanGenerationResult>, HunyuanError> {
+    let completed = |asset_ids: Vec<String>| HunyuanGenerationResult {
         job_id: job_id.to_string(),
         status: "completed".to_string(),
         asset_ids,
         error_message: None,
-    })
+    };
+    let committed = {
+        let db = project.db.lock().unwrap();
+        committed_asset_id(&db, job_id)?
+    };
+    if let Some(asset_id) = committed {
+        return Ok(Some(completed(vec![asset_id])));
+    }
+    let staged = job_output_dir.join(STAGED_MODEL);
+    if !staged.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&staged)?;
+    if crate::model3d_validation::validate(&bytes, ModelFormat::Glb).is_err() {
+        // A truncated leftover must not block the regeneration it needs.
+        let _ = fs::remove_file(&staged);
+        return Ok(None);
+    }
+    let asset_id = commit_generated_model(project, job_id, payload, &bytes, job_output_dir)?;
+    Ok(Some(completed(vec![asset_id])))
+}
+
+/// The uid of a server job a previous attempt started, if it is still alive.
+///
+/// Hunyuan3D keeps rendering after the client goes away, so a crash late in a
+/// 54-minute run resumes in seconds by polling the original uid. A server job
+/// that failed or is unknown is forgotten: only a fresh run can fix those.
+fn live_server_job(client: &Client, base_url: &str, job_output_dir: &Path) -> Option<String> {
+    let pointer = job_output_dir.join(PENDING_UID);
+    let uid = fs::read_to_string(&pointer).ok()?.trim().to_string();
+    // Probe with a short timeout: this runs before the poll loop's progress
+    // writes, so a hung server must not hold the job's lease open for the
+    // client-wide 30 minutes.
+    let alive = !uid.is_empty()
+        && client
+            .get(format!("{base_url}/status/{uid}"))
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .and_then(|response| response.error_for_status())
+            .and_then(|response| response.json::<serde_json::Value>())
+            .ok()
+            .and_then(|value| value["status"].as_str().map(str::to_string))
+            .is_some_and(|status| {
+                matches!(status.as_str(), "pending" | "processing" | "completed")
+            });
+    if alive {
+        Some(uid)
+    } else {
+        let _ = fs::remove_file(&pointer);
+        None
+    }
+}
+
+/// Submit the generation, or resume the one a previous attempt submitted.
+fn start_or_resume(
+    client: &Client,
+    base_url: &str,
+    payload: &HunyuanJobPayload,
+    job_output_dir: &Path,
+    input_path: Option<PathBuf>,
+) -> Result<String, HunyuanError> {
+    if let Some(uid) = live_server_job(client, base_url, job_output_dir) {
+        eprintln!("[hunyuan] resuming server job {uid}");
+        return Ok(uid);
+    }
+    let mut request_json = serde_json::json!({
+        "text": payload.request.prompt,
+    });
+    // Hunyuan3DPaintPipeline projects the concept image onto the mesh when
+    // texture generation is enabled server-side (--enable_tex) and requested
+    // here. Falls back to painted output; explicit false = geometry-only.
+    if payload.request.generate_texture != Some(false) {
+        request_json["texture"] = serde_json::Value::Bool(true);
+    }
+    if let Some(seed) = payload.request.seed {
+        request_json["seed"] = serde_json::Value::Number(seed.into());
+    }
+    // Quality presets flow straight into the server's shape pipeline. Without
+    // them the server falls back to 128 octree / 5 steps, which is the root
+    // cause of unusable blobby geometry.
+    let (octree_resolution, num_inference_steps, guidance_scale, face_count) =
+        quality_params(&payload.request.quality);
+    request_json["octree_resolution"] = serde_json::json!(octree_resolution);
+    request_json["num_inference_steps"] = serde_json::json!(num_inference_steps);
+    request_json["guidance_scale"] = serde_json::json!(guidance_scale);
+    request_json["face_count"] = serde_json::json!(face_count);
+
+    if let Some(path) = input_path {
+        let image_bytes = fs::read(&path)?;
+        // Normalize before sending: Hunyuan3D reconstructs whatever it is given,
+        // so scene details (streets, grass, neon haze) become garbage geometry.
+        // Isolate the subject onto a clean white square; on any failure the
+        // original bytes flow through unchanged.
+        let normalized = crate::source_normalization::normalize_source_image(&image_bytes);
+        let b64 = BASE64_STANDARD.encode(&normalized);
+        request_json["image"] = serde_json::Value::String(b64);
+    }
+
+    let response = client
+        .post(format!("{base_url}/send"))
+        .json(&request_json)
+        .send()?;
+
+    if !response.status().is_success() {
+        return Err(HunyuanError::Unavailable(format!(
+            "Hunyuan API error: {}",
+            response.status()
+        )));
+    }
+
+    let response_json: serde_json::Value = response.json()?;
+    let uid = response_json["uid"]
+        .as_str()
+        .ok_or_else(|| HunyuanError::InvalidRequest("No UID in response".into()))?
+        .to_string();
+    // Remember the server job before polling it: a crash during the next hour
+    // must find it again instead of paying for a second generation.
+    let pointer = job_output_dir.join(PENDING_UID);
+    let temporary = job_output_dir.join("pending.json.tmp");
+    fs::write(&temporary, &uid)?;
+    fs::rename(&temporary, &pointer)?;
+    Ok(uid)
 }
 
 #[derive(Debug, Error)]
@@ -542,6 +750,70 @@ mod tests {
             output_format: "glb".into(),
             generate_texture: None,
         }
+    }
+
+    #[test]
+    fn staged_mesh_is_adopted_without_calling_the_gpu() {
+        let dir = tempdir().unwrap();
+        let project = ProjectState::create(&dir.path().join("project"), "Models").unwrap();
+        let job_id = Uuid::now_v7().to_string();
+        let payload = HunyuanJobPayload {
+            provider_id: "local.hunyuan".into(),
+            provider_version: "1.0.0".into(),
+            request: request(None).normalize().unwrap(),
+        };
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts,owner_token) VALUES (?1,'hunyuan.generate','running',?2,1,1,1,2,'worker')",
+                    rusqlite::params![&job_id, &serde_json::to_string(&payload).unwrap()],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        let staging = project
+            .root
+            .join(".nexora")
+            .join("jobs")
+            .join(&job_id)
+            .join("hunyuan_generation");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(
+            staging.join(STAGED_MODEL),
+            crate::model3d_generation::fixture_output(),
+        )
+        .unwrap();
+
+        // No server runs during tests, so reaching the Hunyuan API would fail:
+        // completing proves the staged mesh was adopted, not regenerated.
+        let result = run_hunyuan_generation(&project, &job_id, "worker", &payload).unwrap();
+        assert_eq!(result.status, "completed");
+        assert_eq!(result.asset_ids.len(), 1);
+        assert_eq!(
+            project
+                .with_db(|db| db.query_row(
+                    "SELECT status FROM jobs WHERE job_id=?1",
+                    [&job_id],
+                    |row| row.get::<_, String>(0)
+                ))
+                .unwrap(),
+            // The generation commits the asset; completing the row is the
+            // worker's transition, so a crash between the two never costs a
+            // second generation.
+            "running"
+        );
+        let master = project
+            .root
+            .join("assets")
+            .join("masters")
+            .join(format!("{}.glb", result.asset_ids[0]));
+        assert!(master.exists());
+        assert!(!staging.join(STAGED_MODEL).exists());
+
+        // Re-running the same job (a manual retry, a double scan) adopts the
+        // committed asset instead of minting a second one.
+        let again = run_hunyuan_generation(&project, &job_id, "worker", &payload).unwrap();
+        assert_eq!(again.asset_ids, result.asset_ids);
     }
 
     #[test]
@@ -636,5 +908,319 @@ mod tests {
         assert!(
             error.to_string().contains("megapixel") || error.to_string().contains("dimensions")
         );
+    }
+
+    // ---- uid resume over a loopback mock ----------------------------------
+    // Contract: a worker that dies mid-generation leaves `pending.json` naming
+    // the server job, and Hunyuan3D keeps rendering without us. The retry must
+    // finish from that job whenever the server still knows it, and only pay for
+    // a new generation when the server forgot it (404) or it failed.
+
+    /// A running job row plus the staging directory an interrupted attempt
+    /// leaves: `pending.json` naming the uid the server accepted.
+    fn resumable_job(
+        root: &Path,
+        server_uid: &str,
+    ) -> (ProjectState, String, HunyuanJobPayload, PathBuf) {
+        let project = ProjectState::create(&root.join("project"), "Models").unwrap();
+        let job_id = Uuid::now_v7().to_string();
+        let payload = HunyuanJobPayload {
+            provider_id: "local.hunyuan".into(),
+            provider_version: "1.0.0".into(),
+            request: request(None).normalize().unwrap(),
+        };
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts,owner_token) VALUES (?1,'hunyuan.generate','running',?2,1,1,1,2,'worker')",
+                    rusqlite::params![&job_id, &serde_json::to_string(&payload).unwrap()],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        let staging = project
+            .root
+            .join(".nexora")
+            .join("jobs")
+            .join(&job_id)
+            .join("hunyuan_generation");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join(PENDING_UID), server_uid).unwrap();
+        (project, job_id, payload, staging)
+    }
+
+    fn loopback_client() -> Client {
+        Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap()
+    }
+
+    /// Every status a live server job can be in is worth resuming. Choosing a
+    /// new generation here would throw away a running 45-minute render.
+    #[test]
+    fn every_live_server_status_is_resumed_without_a_new_send() {
+        for status in ["pending", "processing", "completed"] {
+            let dir = tempdir().unwrap();
+            let (_project, _job_id, payload, staging) = resumable_job(dir.path(), "server-uid-1");
+            let server = test_support::MockHttpServer::serve_with(1, move |_, request| {
+                assert_eq!(request.request_line(), "GET /status/server-uid-1 HTTP/1.1");
+                test_support::json_response(200, "OK", &format!(r#"{{"status":"{status}"}}"#))
+            });
+            let uid = start_or_resume(
+                &loopback_client(),
+                server.base_url(),
+                &payload,
+                &staging,
+                None,
+            )
+            .unwrap();
+            assert_eq!(uid, "server-uid-1", "a {status} server job must be resumed");
+            assert_eq!(
+                fs::read_to_string(staging.join(PENDING_UID)).unwrap(),
+                "server-uid-1",
+                "a resumed uid must stay on disk for the next interruption"
+            );
+            let requests = server.requests();
+            assert_eq!(requests.len(), 1, "a {status} uid must not trigger /send");
+        }
+    }
+
+    /// The whole point of `pending.json`: poll the surviving uid to completion
+    /// and commit the mesh the server produced, without a second generation.
+    #[test]
+    fn a_resumed_uid_is_polled_to_completion_from_the_server_job() {
+        let dir = tempdir().unwrap();
+        let (project, job_id, payload, staging) = resumable_job(dir.path(), "server-uid-2");
+        let expected = crate::model3d_generation::fixture_output();
+        let model = BASE64_STANDARD.encode(&expected);
+        let server = test_support::MockHttpServer::serve_with(2, move |index, request| {
+            assert_eq!(
+                request.request_line(),
+                "GET /status/server-uid-2 HTTP/1.1",
+                "the resumed job must be polled, never resubmitted"
+            );
+            if index == 0 {
+                // The liveness probe: still rendering, so resume it.
+                test_support::ok_response(br#"{"status":"processing"}"#)
+            } else {
+                test_support::ok_response(
+                    format!(r#"{{"status":"completed","model_base64":"{model}"}}"#).as_bytes(),
+                )
+            }
+        });
+        TEST_BASE_URL.with(|slot| *slot.borrow_mut() = Some(server.base_url().to_string()));
+        let result = run_hunyuan_generation(&project, &job_id, "worker", &payload);
+        TEST_BASE_URL.with(|slot| *slot.borrow_mut() = None);
+        let result = result.unwrap();
+
+        assert_eq!(result.status, "completed");
+        assert_eq!(result.asset_ids.len(), 1);
+        assert_eq!(
+            project
+                .with_db(|db| db.query_row(
+                    "SELECT status FROM jobs WHERE job_id=?1",
+                    [&job_id],
+                    |row| row.get::<_, String>(0)
+                ))
+                .unwrap(),
+            // The generation commits the asset; completing the row is the
+            // worker's transition, so a crash between the two never costs a
+            // second generation.
+            "running"
+        );
+        // The committed master is the server's mesh, byte for byte.
+        let master = project
+            .root
+            .join("assets")
+            .join("masters")
+            .join(format!("{}.glb", result.asset_ids[0]));
+        assert_eq!(fs::read(&master).unwrap(), expected);
+        assert!(
+            !staging.join(PENDING_UID).exists(),
+            "a finished generation must drop its server pointer"
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "expected the probe and one status poll");
+    }
+
+    /// A uid the server has forgotten (404) or reports as failed cannot be
+    /// resumed; the retry starts a fresh generation and remembers the new uid.
+    #[test]
+    fn an_unknown_or_failed_uid_falls_through_to_a_fresh_send() {
+        for (label, probe) in [
+            (
+                "unknown",
+                test_support::json_response(404, "Not Found", r#"{"error":"no such job"}"#),
+            ),
+            (
+                "failed",
+                test_support::json_response(200, "OK", r#"{"status":"failed","error":"cuda oom"}"#),
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            let staging = dir.path().join("staging");
+            fs::create_dir_all(&staging).unwrap();
+            fs::write(staging.join(PENDING_UID), "dead-uid").unwrap();
+            let payload = HunyuanJobPayload {
+                provider_id: "local.hunyuan".into(),
+                provider_version: "1.0.0".into(),
+                request: request(None).normalize().unwrap(),
+            };
+            let server = test_support::MockHttpServer::serve_with(2, move |index, request| {
+                if index == 0 {
+                    assert_eq!(request.request_line(), "GET /status/dead-uid HTTP/1.1");
+                    probe.clone()
+                } else {
+                    assert_eq!(request.request_line(), "POST /send HTTP/1.1");
+                    test_support::json_response(200, "OK", r#"{"uid":"fresh-uid"}"#)
+                }
+            });
+            let uid = start_or_resume(
+                &loopback_client(),
+                server.base_url(),
+                &payload,
+                &staging,
+                None,
+            )
+            .unwrap();
+            assert_eq!(uid, "fresh-uid", "a {label} uid must not be resumed");
+            assert_eq!(
+                fs::read_to_string(staging.join(PENDING_UID)).unwrap(),
+                "fresh-uid",
+                "the fresh uid must replace the dead one on disk"
+            );
+            let requests = server.requests();
+            assert_eq!(requests.len(), 2, "{label}: expected a probe then /send");
+            assert!(
+                requests[0]
+                    .request_line()
+                    .starts_with("GET /status/dead-uid ")
+            );
+            assert!(requests[1].request_line().starts_with("POST /send "));
+        }
+    }
+
+    /// Two attempts of one job reach commit time — a stale worker whose lease
+    /// expired while `/send` hung, and the retry autopilot started meanwhile.
+    /// Only one may mint a master; the other adopts it instead of doubling the
+    /// asset.
+    #[test]
+    fn a_second_commit_adopts_the_first_asset_instead_of_minting_another() {
+        let dir = tempdir().unwrap();
+        let (project, job_id, payload, staging) = resumable_job(dir.path(), "server-uid-4");
+        let expected = crate::model3d_generation::fixture_output();
+        let first =
+            commit_generated_model(&project, &job_id, &payload, &expected, &staging).unwrap();
+
+        // The losing attempt brings different bytes; they must not become a
+        // second master, and must not overwrite the winner's.
+        let second =
+            commit_generated_model(&project, &job_id, &payload, b"stale attempt", &staging)
+                .unwrap();
+        assert_eq!(
+            first, second,
+            "the second commit must adopt the first asset"
+        );
+
+        let (masters, provenance): (i64, i64) = project
+            .with_db(|db| {
+                Ok::<_, rusqlite::Error>((
+                    db.query_row(
+                        "SELECT COUNT(*) FROM assets WHERE asset_id=?1",
+                        [&first],
+                        |row| row.get(0),
+                    )?,
+                    db.query_row(
+                        "SELECT COUNT(*) FROM asset_provenance WHERE generating_job_id=?1",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(masters, 1);
+        assert_eq!(
+            provenance, 1,
+            "one generation must record one provenance row"
+        );
+        let master = project
+            .root
+            .join("assets")
+            .join("masters")
+            .join(format!("{first}.glb"));
+        assert_eq!(fs::read(&master).unwrap(), expected);
+        assert!(
+            !staging.join(STAGED_MODEL).exists(),
+            "a committed generation must not leave staged bytes behind"
+        );
+    }
+
+    /// End to end through the worker: a resumed generation commits its asset and
+    /// the worker reports the row done. The generation must not complete the row
+    /// itself — the worker's transition is guarded on `status='running'`, so a
+    /// double completion would surface as a tick error after every success.
+    #[test]
+    fn the_worker_completes_a_resumed_generation_exactly_once() {
+        let dir = tempdir().unwrap();
+        let (project, job_id, _payload, staging) = resumable_job(dir.path(), "server-uid-5");
+        // What recovery leaves behind: the interrupted job queued for its retry.
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET status='queued', owner_token=NULL, attempt_count=0 WHERE job_id=?1",
+                    [&job_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        let model = BASE64_STANDARD.encode(crate::model3d_generation::fixture_output());
+        let server = test_support::MockHttpServer::serve_with(2, move |index, request| {
+            assert_eq!(
+                request.request_line(),
+                "GET /status/server-uid-5 HTTP/1.1",
+                "the queued retry must resume the surviving server job"
+            );
+            if index == 0 {
+                test_support::ok_response(br#"{"status":"processing"}"#)
+            } else {
+                test_support::ok_response(
+                    format!(r#"{{"status":"completed","model_base64":"{model}"}}"#).as_bytes(),
+                )
+            }
+        });
+        TEST_BASE_URL.with(|slot| *slot.borrow_mut() = Some(server.base_url().to_string()));
+        let ran = crate::jobs::tick(&project, "worker");
+        TEST_BASE_URL.with(|slot| *slot.borrow_mut() = None);
+        assert!(
+            ran.expect("the worker must not error after a successful generation"),
+            "the queued job must be claimed and run"
+        );
+
+        let (status, completions, assets): (String, i64, i64) =
+            project
+                .with_db(|db| {
+                    Ok::<_, rusqlite::Error>((
+                    db.query_row("SELECT status FROM jobs WHERE job_id=?1", [&job_id], |row| {
+                        row.get(0)
+                    })?,
+                    db.query_row(
+                        "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                    db.query_row(
+                        "SELECT COUNT(*) FROM asset_provenance WHERE generating_job_id=?1",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                ))
+                })
+                .unwrap();
+        assert_eq!(status, "completed");
+        assert_eq!(completions, 1, "the row may be reported completed once");
+        assert_eq!(assets, 1, "one generation makes one master");
+        assert!(!staging.join(PENDING_UID).exists());
+        server.join();
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "nexora-game-studio"
-version = "0.2.11"
+version = "0.2.12"
 description = "Local-first visual production studio foundation"
 authors = ["Nexora"]
 license = "Apache-2.0"
