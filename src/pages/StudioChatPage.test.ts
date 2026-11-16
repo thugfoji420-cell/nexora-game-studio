@@ -14,6 +14,12 @@ import {
   chatScrollThumb,
   composerBoxFor,
   composerHistoryStep,
+  busyStageLine,
+  cardJobLine,
+  CLASSIFY_STAGE,
+  dequeueChatPrompt,
+  enqueueChatPrompt,
+  PLAN_ETA_SECONDS,
   COMPOSER_MAX_HEIGHT_PX,
   blenderJobCommand,
   composeImagePrompt,
@@ -26,9 +32,7 @@ import {
   isLocalEngineTransportError,
   isTypingTarget,
   model3dJobCommand,
-  isRestorableModeModel,
   parseGeneratedFiles,
-  parseModeModels,
   checksBadgeLine,
   checkDetail,
   codeFailureHint,
@@ -46,13 +50,9 @@ import {
   overallStepProgress,
   workDoneCount,
   presentImageJobFailure,
-  readModeModels,
   stripFileCitations,
   videoJobCommand,
-  withModeModel,
-  writeModeModel,
 } from "./StudioChatPage";
-import type { ModeModelMap } from "./StudioChatPage";
 import type { JobInfo } from "../types/core";
 
 describe("composeImagePrompt (short raw requests need a full-frame tail)", () => {
@@ -517,86 +517,6 @@ describe("file citations", () => {
   });
 });
 
-describe("per-mode model memory", () => {
-  it("parses a valid stored map and drops malformed entries", () => {
-    const map = parseModeModels(
-      JSON.stringify({
-        agent: { provider: "gemini", model: "gemini-3.8-flash" },
-        codex: { provider: "nope", model: "x" }, // unknown provider
-        midjourney: { provider: "openai", model: "  " }, // blank model
-      }),
-    );
-    expect(map).toEqual({ agent: { provider: "gemini", model: "gemini-3.8-flash" } });
-  });
-
-  it("returns an empty map for null, invalid JSON, and non-objects", () => {
-    expect(parseModeModels(null)).toEqual({});
-    expect(parseModeModels("{oops")).toEqual({});
-    expect(parseModeModels('"str"')).toEqual({});
-    expect(parseModeModels("42")).toEqual({});
-  });
-
-  it("merges one mode's selection without mutating the input", () => {
-    const base: ModeModelMap = { agent: { provider: "gemini", model: "a" } };
-    const next = withModeModel(base, "midjourney", { provider: "custom", model: "b" });
-    expect(Object.keys(next)).toHaveLength(2);
-    expect(next.midjourney).toEqual({ provider: "custom", model: "b" });
-    expect(base.midjourney).toBeUndefined();
-    const updated = withModeModel(next, "agent", { provider: "openai", model: "c" });
-    expect(updated.agent).toEqual({ provider: "openai", model: "c" });
-    expect(Object.keys(updated)).toHaveLength(2); // overwrite, not duplicate
-  });
-
-  it("storage accessors no-op safely when window.localStorage is unavailable", () => {
-    expect(readModeModels()).toEqual({});
-    expect(() => writeModeModel("agent", { provider: "gemini", model: "m" })).not.toThrow();
-  });
-});
-
-describe("isRestorableModeModel (curated-list validation)", () => {
-  const lists: Record<string, string[]> = {
-    local: ["qwen2.5-coder:7b", "qwen2.5-coder:14b"],
-    gemini: ["gemini-3.8-flash"],
-  };
-
-  it("allows a remembered model that is in the provider's curated list", () => {
-    expect(isRestorableModeModel({ provider: "local", model: "qwen2.5-coder:7b" }, lists)).toBe(true);
-  });
-
-  it("ignores a remembered model outside the provider's curated list (stale invalid tag)", () => {
-    expect(isRestorableModeModel({ provider: "local", model: "deepseek-coder-v2:16b-lite" }, lists)).toBe(false);
-    expect(isRestorableModeModel({ provider: "gemini", model: "gemini-9.9-fake" }, lists)).toBe(false);
-  });
-
-  it("still allows the provider's saved custom model even though it is unlisted", () => {
-    expect(
-      isRestorableModeModel(
-        { provider: "local", model: "my-custom-coder:latest" },
-        lists,
-        { local: "my-custom-coder:latest" },
-      ),
-    ).toBe(true);
-  });
-
-  it("rejects an unlisted model that does not match the saved custom model", () => {
-    expect(
-      isRestorableModeModel(
-        { provider: "local", model: "my-custom-coder:latest" },
-        lists,
-        { local: "qwen2.5-coder:7b" },
-      ),
-    ).toBe(false);
-  });
-
-  it("allows restore before the curated list loads (graceful degradation)", () => {
-    expect(isRestorableModeModel({ provider: "local", model: "anything" }, null)).toBe(true);
-  });
-
-  it("rejects when the provider has no curated list at all", () => {
-    expect(isRestorableModeModel({ provider: "local", model: "qwen2.5-coder:7b" }, { gemini: ["gemini-3.8-flash"] })).toBe(false);
-  });
-});
-
 describe("composerBoxFor (composer auto-sizes to its content, capped)", () => {
   it("keeps the exact height and hidden overflow while below the cap", () => {
     expect(composerBoxFor(84)).toEqual({ heightPx: 84, overflowY: "hidden" });
@@ -1001,5 +921,68 @@ describe("invokeChatGuarded offline-engine recovery", () => {
     invoke.mockRejectedValueOnce(new Error("boom upstream"));
     await expect(invokeChatGuarded([], 100, 0.5)).rejects.toThrow("boom upstream");
     expect(invoke.mock.calls.map(([command]) => command)).toEqual(["llm_chat_command"]);
+  });
+});
+
+describe("chat composer queue (a second message while a turn runs)", () => {
+  it("keeps prompts in order and never drops one", () => {
+    let queue: string[] = [];
+    queue = enqueueChatPrompt(queue, "first");
+    queue = enqueueChatPrompt(queue, "  second  ");
+    expect(queue).toEqual(["first", "second"]);
+    const first = dequeueChatPrompt(queue);
+    expect(first).toEqual({ prompt: "first", rest: ["second"] });
+    const last = dequeueChatPrompt(first.rest);
+    expect(last).toEqual({ prompt: "second", rest: [] });
+    // An empty queue hands back nothing — the turn simply ends.
+    expect(dequeueChatPrompt(last.rest)).toEqual({ prompt: null, rest: [] });
+  });
+
+  it("ignores blank submissions instead of queueing empty work", () => {
+    expect(enqueueChatPrompt(["kept"], "   ")).toEqual(["kept"]);
+    expect(enqueueChatPrompt([], "")).toEqual([]);
+  });
+
+  it("shows elapsed time and the honest switch-over at the classification budget", () => {
+    expect(busyStageLine(CLASSIFY_STAGE, 0)).toBe("Understanding your request…");
+    expect(busyStageLine(CLASSIFY_STAGE, 7)).toBe("Understanding your request… 7s");
+    expect(busyStageLine(CLASSIFY_STAGE, PLAN_ETA_SECONDS - 1)).not.toContain("switching");
+    expect(busyStageLine(CLASSIFY_STAGE, PLAN_ETA_SECONDS)).toContain(
+      "switching to built-in understanding",
+    );
+    // A reply leg is not "slow classification" — it never promises a switch
+    // the backend is not going to make.
+    expect(busyStageLine("Writing the reply", 40)).toBe("Writing the reply… 40s");
+  });
+});
+
+describe("cardJobLine (the chat card mirrors the job row)", () => {
+  it("never calls a queued job running", () => {
+    expect(cardJobLine({ status: "queued", progress: 0, queuePosition: 0 })).toBe(
+      "queued — next in line",
+    );
+    expect(cardJobLine({ status: "queued", progress: 0, queuePosition: 1 })).toBe(
+      "queued — 1 job ahead",
+    );
+    expect(cardJobLine({ status: "queued", progress: 0, queuePosition: 3 })).toBe(
+      "queued — 3 jobs ahead",
+    );
+    // No position reported: still queued, never "running".
+    expect(cardJobLine({ status: "queued", progress: 0 })).toBe("queued — next in line");
+  });
+
+  it("reports running progress and terminal states from the row", () => {
+    expect(cardJobLine({ status: "running", progress: 42 })).toBe("running — 42%");
+    expect(cardJobLine({ status: "running", progress: 0 })).toBe("running — starting");
+    expect(cardJobLine({ status: "failed" })).toBe("failed");
+    expect(cardJobLine({ status: "completed", progress: 100 })).toBe("completed");
+  });
+
+  it("puts the queue state into the step command instead of 'running'", () => {
+    const id = "01a1e4d4-0000-7000-8000-000000000000";
+    expect(imageJobCommand(id, 0, { status: "queued", queuePosition: 3 })).toBe(
+      "image job 01a1e4d4… — queued — 3 jobs ahead",
+    );
+    expect(imageJobCommand(id, 50)).toBe("image job 01a1e4d4… — 50%");
   });
 });

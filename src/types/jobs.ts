@@ -26,6 +26,9 @@ export interface JobInfo {
   cancellationRequested: boolean;
   payloadVersion: number;
   retryable: boolean;
+  /** Jobs that must finish before this queued job is claimed (0 = next in
+   *  line); null for anything not queued. Computed from the jobs table. */
+  queuePosition?: number | null;
 }
 
 export interface JobEvent {

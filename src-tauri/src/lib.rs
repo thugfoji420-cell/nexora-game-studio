@@ -1,6 +1,7 @@
 mod agent;
 mod asset_delete;
 mod asset_delivery;
+mod asset_index;
 mod autopilot;
 mod batch_queue;
 mod blender;
@@ -339,41 +340,78 @@ impl JobWorker {
                 })
             };
             let mut last_job_log_sweep: Option<std::time::Instant> = None;
+            // Queued-but-unclaimable tracking: a job the worker cannot claim
+            // (e.g. execution disabled on the project) must say so in the log
+            // instead of sitting silently at 0% with no claim event.
+            let mut unclaimed_since: Option<std::time::Instant> = None;
             while !thread_stop.load(Ordering::Relaxed) {
                 let project = current_project.lock().ok().and_then(|guard| guard.clone());
                 if let Some(project) = project {
-                    let config = image_config.lock().ok().map(|value| value.clone());
-                    let video = video_config.lock().ok().map(|value| value.clone());
-                    // Manifest snapshots for the failover chains (image and
-                    // video): chain membership and order are driven by the
-                    // provider manifests (see
-                    // ProviderRegistry::failover_candidates).
-                    let image_failover = provider_registry
-                        .lock()
-                        .map(|registry| registry.failover_candidates(Capability::TextToImage))
-                        .ok();
-                    let video_failover = provider_registry
-                        .lock()
-                        .map(|registry| registry.failover_candidates(Capability::TextToVideo))
-                        .ok();
-                    // A panic inside tick must not kill the worker thread —
-                    // that silently halts every future job until restart.
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        jobs::tick_with_configs(
-                            &project,
-                            &owner,
-                            jobs::TickInputs {
-                                image_config: config.as_ref(),
-                                image_failover: image_failover.as_deref(),
-                                video_config: video.as_ref(),
-                                video_failover: video_failover.as_deref(),
-                                stop: Some(&thread_stop),
-                                engine_healer: Some(&engine_healer),
-                            },
-                        )
-                    }));
-                    if result.is_err() {
-                        eprintln!("[job-worker] tick panicked; continuing");
+                    // Cheap DB-only probe FIRST: claiming must depend on the
+                    // jobs table alone, never on the provider-config or
+                    // registry locks below. A chat request probing providers
+                    // (or building a failover chain) can hold one of those, and
+                    // a queued job must still be claimed on time.
+                    let has_work = jobs::has_work(&project, &owner).unwrap_or_else(|error| {
+                        eprintln!("[job-worker] queue probe failed: {error}");
+                        true
+                    });
+                    if !has_work {
+                        unclaimed_since = None;
+                    } else {
+                        let config = image_config.lock().ok().map(|value| value.clone());
+                        let video = video_config.lock().ok().map(|value| value.clone());
+                        // Manifest snapshots for the failover chains (image and
+                        // video): chain membership and order are driven by the
+                        // provider manifests (see
+                        // ProviderRegistry::failover_candidates).
+                        let image_failover = provider_registry
+                            .lock()
+                            .map(|registry| registry.failover_candidates(Capability::TextToImage))
+                            .ok();
+                        let video_failover = provider_registry
+                            .lock()
+                            .map(|registry| registry.failover_candidates(Capability::TextToVideo))
+                            .ok();
+                        // A panic inside tick must not kill the worker thread —
+                        // that silently halts every future job until restart.
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            jobs::tick_with_configs(
+                                &project,
+                                &owner,
+                                jobs::TickInputs {
+                                    image_config: config.as_ref(),
+                                    image_failover: image_failover.as_deref(),
+                                    video_config: video.as_ref(),
+                                    video_failover: video_failover.as_deref(),
+                                    stop: Some(&thread_stop),
+                                    engine_healer: Some(&engine_healer),
+                                },
+                            )
+                        }));
+                        match &result {
+                            Ok(Ok(true)) => unclaimed_since = None,
+                            Ok(Ok(false)) => {
+                                let since =
+                                    *unclaimed_since.get_or_insert_with(std::time::Instant::now);
+                                if since.elapsed() >= Duration::from_secs(60) {
+                                    eprintln!(
+                                        "[job-worker] queued jobs still unclaimed for {}s (execution_enabled={})",
+                                        since.elapsed().as_secs(),
+                                        project.execution_enabled()
+                                    );
+                                    unclaimed_since = None;
+                                }
+                            }
+                            Ok(Err(error)) => {
+                                eprintln!("[job-worker] tick failed: {error}");
+                                unclaimed_since = None;
+                            }
+                            Err(_) => {
+                                eprintln!("[job-worker] tick panicked; continuing");
+                                unclaimed_since = None;
+                            }
+                        }
                     }
                     // Job-log retention sweep: finished job records (and
                     // their event logs) older than 24h are deleted at most
@@ -2634,8 +2672,22 @@ async fn agent_interpret_prompt(
     }
     let config = state.llm_config.lock().unwrap().clone();
     let history = history.unwrap_or_default();
-    // Online + research-shaped prompt → plan from fresh web findings.
-    let prompt = research::augmented_prompt(&prompt).await;
+    // Online + research-shaped prompt → plan from fresh web findings. The
+    // research pass must never gate the classification (it is several HTTP
+    // fetches); a short budget is enough for the common case, and past it the
+    // raw prompt is classified so the message is answered in seconds.
+    let prompt = match tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        research::augmented_prompt(&prompt),
+    )
+    .await
+    {
+        Ok(augmented) => augmented,
+        Err(_) => {
+            tracing::warn!("research augmentation timed out; classifying the raw prompt");
+            prompt
+        }
+    };
     Ok(agent::interpret(&config, &prompt, &history).await)
 }
 
@@ -5249,6 +5301,7 @@ pub fn run() {
             search_assets,
             delete_asset,
             delete_assets,
+            asset_index::assets_existing,
             get_asset_preview,
             create_diagnostic_job,
             create_provider_diagnostic_job,

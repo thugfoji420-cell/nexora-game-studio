@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { FixEscalationCard, RecheckSummaryCard } from "./StudioChatPage";
-import type { SelfFixCheck } from "./StudioChatPage";
+import { FixEscalationCard, RecheckSummaryCard, WorkStepRow } from "./StudioChatPage";
+import type { SelfFixCheck, WorkStep } from "./StudioChatPage";
+import { codeAgentStepRow } from "../services/codeAgent";
 
 describe("RecheckSummaryCard (green/red re-check summary in chat)", () => {
   const allGreen: SelfFixCheck[] = [
@@ -78,5 +79,33 @@ describe("FixEscalationCard (budget ran out: latest evidence + next steps)", () 
     expect(html).not.toContain("Fix with code agent");
     expect(html).toContain("allow self-editing in Settings");
     expect(html).not.toContain("Roll back"); // no checkpoint passed
+  });
+});
+
+describe("WorkStepRow (code-agent run history)", () => {
+  const stepFor = (
+    intent: string,
+    summary: string,
+    durationMs: number,
+    status: WorkStep["status"] = "done",
+  ): WorkStep => ({ id: "step-1", icon: "read", ...codeAgentStepRow({ intent, summary, durationMs }), status });
+
+  it("renders a repair step with the friendly label and an explanatory tooltip", () => {
+    const html = renderToStaticMarkup(
+      <WorkStepRow step={stepFor("repair", "Unparseable model reply — repair retry 1/2", 1450)} />,
+    );
+    expect(html).toContain("Repairing model output (1450 ms)");
+    expect(html).not.toContain("Unparseable model reply — repair retry 1/2 (1450 ms)");
+    expect(html).toContain('title="');
+    expect(html).toContain("readable tool call");
+    expect(html).toContain("re-asked");
+  });
+
+  it("leaves a normal step on its audited summary and gives it no tooltip", () => {
+    const html = renderToStaticMarkup(
+      <WorkStepRow step={stepFor("write_files", "Wrote CarController.cs", 320)} />,
+    );
+    expect(html).toContain("Wrote CarController.cs (320 ms)");
+    expect(html).not.toContain("title=");
   });
 });

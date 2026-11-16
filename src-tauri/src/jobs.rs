@@ -183,6 +183,10 @@ pub struct JobInfo {
     pub cancellation_requested: bool,
     pub payload_version: u32,
     pub retryable: bool,
+    /// How many jobs must finish before this queued job can be claimed (0 =
+    /// next in line). `None` for anything that is not queued, so a caller can
+    /// never read a queue position off a running or finished job.
+    pub queue_position: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1013,10 +1017,16 @@ fn row_to_info(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobInfo> {
         cancellation_requested: row.get::<_, i64>(12)? != 0,
         payload_version: row.get(13)?,
         retryable: row.get::<_, i64>(14)? != 0,
+        queue_position: row
+            .get::<_, Option<i64>>(15)?
+            .map(|ahead| ahead.clamp(0, u32::MAX as i64) as u32),
     })
 }
 
-const INFO_COLUMNS: &str = "job_id, job_type, status, created_at_ms, updated_at_ms, started_at_ms, completed_at_ms, progress, attempt_count, max_attempts, error_code, error_message, cancellation_requested, payload_version, retryable";
+/// `queue_position` is computed, never stored: the queue is whatever the jobs
+/// table says it is at read time. Only a queued row has one — the count is the
+/// jobs that must finish first (the running job plus any older queued row).
+const INFO_COLUMNS: &str = "job_id, job_type, status, created_at_ms, updated_at_ms, started_at_ms, completed_at_ms, progress, attempt_count, max_attempts, error_code, error_message, cancellation_requested, payload_version, retryable, CASE WHEN status='queued' THEN (SELECT COUNT(*) FROM jobs ahead WHERE ahead.job_id <> jobs.job_id AND (ahead.status='running' OR (ahead.status='queued' AND (ahead.created_at_ms < jobs.created_at_ms OR (ahead.created_at_ms = jobs.created_at_ms AND ahead.job_id < jobs.job_id))))) END AS queue_position";
 
 pub fn list(project: &ProjectState) -> Result<Vec<JobInfo>, JobError> {
     let db = project.db.lock().unwrap();
@@ -3548,6 +3558,69 @@ mod tests {
                 .asset_ids
                 .len(),
             1
+        );
+    }
+
+    /// The chat card mirrors a queued job's real place in the queue, so it can
+    /// never read "running" while the row still says `queued`.
+    #[test]
+    fn a_queued_job_reports_how_many_jobs_are_ahead_of_it() {
+        let (_dir, project) = project();
+        let first = insert_job(&project, "diagnostic.delay", "{}".into(), 1).unwrap();
+        let second = insert_job(&project, "diagnostic.delay", "{}".into(), 1).unwrap();
+        let third = insert_job(&project, "diagnostic.delay", "{}".into(), 1).unwrap();
+        assert_eq!(
+            first.queue_position,
+            Some(0),
+            "the oldest queued job is next"
+        );
+        assert_eq!(second.queue_position, Some(1));
+        assert_eq!(third.queue_position, Some(2));
+
+        // Claiming the head puts a running job in front of the others.
+        {
+            let mut db = project.db.lock().unwrap();
+            let claimed = claim(&project, &mut db, "queue-owner").unwrap().unwrap();
+            assert_eq!(claimed.job_id, first.job_id);
+        }
+        assert_eq!(
+            get(&project, &first.job_id).unwrap().queue_position,
+            None,
+            "a running job has no queue position"
+        );
+        assert_eq!(
+            get(&project, &second.job_id).unwrap().queue_position,
+            Some(1)
+        );
+        assert_eq!(
+            get(&project, &third.job_id).unwrap().queue_position,
+            Some(2)
+        );
+    }
+
+    /// The worker's queue probe is DB-only: it needs no provider-config lock,
+    /// so nothing the chat request holds can hide a queued job from the claim
+    /// loop.
+    #[test]
+    fn the_queue_probe_sees_queued_work_without_any_provider_lock() {
+        let (_dir, project) = project();
+        assert!(!has_work(&project, "probe-owner").unwrap());
+        insert_job(&project, "diagnostic.delay", "{}".into(), 1).unwrap();
+        assert!(
+            has_work(&project, "probe-owner").unwrap(),
+            "a queued job must be visible to the worker"
+        );
+        {
+            let mut db = project.db.lock().unwrap();
+            claim(&project, &mut db, "probe-owner").unwrap().unwrap();
+        }
+        assert!(
+            has_work(&project, "probe-owner").unwrap(),
+            "this owner's running job is work too"
+        );
+        assert!(
+            !has_work(&project, "another-owner").unwrap(),
+            "a foreign running job is not this worker's work"
         );
     }
 

@@ -30,8 +30,9 @@ import {
   discoverUnityProject,
   getModel3dProcessingResult,
 } from "../services/model3dProcessing";
-import { getAssetPreview } from "../services/assets";import { parseInline, parseMarkdown } from "../services/markdown";
-import { runCodeAgent, cancelCodeAgent, formatBytes } from "../services/codeAgent";
+import { getAssetPreview, splitExistingAssets } from "../services/assets";
+import { parseInline, parseMarkdown } from "../services/markdown";
+import { runCodeAgent, cancelCodeAgent, formatBytes, codeAgentStepRow, parseRetryNote } from "../services/codeAgent";
 import {
   detectProjectType,
   enableUnityUrp,
@@ -243,6 +244,12 @@ interface ResultCard {
   label: string;
   assetId?: string;
   jobId?: string;
+  /** The job row this card mirrors: status, progress and queue position come
+   *  from the database, never from what the turn hopes is happening, so the
+   *  card cannot report a state the row does not have. */
+  jobStatus?: string;
+  jobProgress?: number;
+  queuePosition?: number | null;
   processingJobId?: string;
   previewUrl?: string;
   unityRoot?: string;
@@ -267,7 +274,7 @@ interface ResultCard {
 
 export type WorkStepStatus = "running" | "done" | "error" | "queued";
 type WorkStepIcon = "think" | "read" | "search" | "write" | "run" | "check";
-interface WorkStep {
+export interface WorkStep {
   id: string;
   icon: WorkStepIcon;
   label: string;
@@ -277,6 +284,9 @@ interface WorkStep {
   result?: string;
   /** Live percent (0-100) driving the subtle bar behind the step row. */
   progress?: number;
+  /** Hover explanation for a step whose label needs one (e.g. a `repair` step
+   *  in the code-agent run history — it is a recovery, not a failure). */
+  title?: string;
   status: WorkStepStatus;
 }
 
@@ -311,12 +321,44 @@ export function overallStepProgress(steps: Pick<WorkStep, "status" | "progress">
 export function workDoneCount(steps: Pick<WorkStep, "status">[]): number {
   return steps.filter((step) => step.status === "done" || step.status === "error").length;
 }
+
+/** Live ETA shown for intent classification — mirrors the backend budget
+ *  (`agent::PLAN_TOTAL_BUDGET`): past it the plan is built-in, not model-made. */
+export const PLAN_ETA_SECONDS = 25;
+
+/** Stage label used for intent classification in the live progress line. */
+export const CLASSIFY_STAGE = "Understanding your request";
+
+/** Queue a second message typed while the agent is still replying. Nothing is
+ *  dropped and the composer is never locked: prompts leave in the order sent. */
+export function enqueueChatPrompt(queue: readonly string[], prompt: string): string[] {
+  const trimmed = prompt.trim();
+  return trimmed ? [...queue, trimmed] : [...queue];
+}
+
+/** Pop the next queued prompt (null when empty) plus the remaining queue. */
+export function dequeueChatPrompt(queue: readonly string[]): { prompt: string | null; rest: string[] } {
+  const [prompt = null, ...rest] = queue;
+  return { prompt, rest };
+}
+
+/** One line of real progress for the typing bubble: what is running, for how
+ *  long, and the honest switch-over once the classification budget is spent. */
+export function busyStageLine(stage: string, elapsedSeconds: number, budgetSeconds = PLAN_ETA_SECONDS): string {
+  const base = elapsedSeconds > 0 ? `${stage}… ${elapsedSeconds}s` : `${stage}…`;
+  return stage === CLASSIFY_STAGE && elapsedSeconds >= budgetSeconds
+    ? `${base} — slow model, switching to built-in understanding`
+    : base;
+}
 interface ChatMsg {
   id: string;
   role: "user" | "agent" | "system";
   text: string;
   card?: ResultCard;
   time: number;
+  /** UI-only (never persisted): a model switch is active in memory but its
+   *  save failed — the bubble offers Retry instead of leaving it session-only. */
+  modelSaveRetry?: boolean;
   /** FreeBuff-style work metadata (UI-only, not persisted to SQLite). */
   startedAt?: number;
   finishedAt?: number;
@@ -330,6 +372,45 @@ const WORK_ICON: Record<WorkStepIcon, string> = {
   run: "⚙️",
   check: "✅",
 };
+/** One row of the work log (the code-agent run history among others): icon,
+ *  label and progress bar. `step.title` is the hover explanation — a `repair`
+ *  row needs one, because its label is a recovery rather than a file action. */
+export function WorkStepRow({ step }: { step: WorkStep }) {
+  return (
+    <div
+      className={`studio-work__step studio-work__step--${step.status}`}
+      title={step.title}
+    >
+      <span
+        className={`studio-work__step-bar${stepBarShimmer(step.status, step.progress) ? " studio-work__step-bar--shimmer" : ""}`}
+        aria-hidden="true"
+        style={{ width: `${stepBarPercent(step.status, step.progress)}%` }}
+      />
+      <span className="studio-work__step-icon" aria-hidden="true">
+        {step.status === "error"
+          ? "❌"
+          : step.status === "done"
+            ? "✅"
+            : step.status === "queued"
+              ? "⏳"
+              : WORK_ICON[step.icon]}
+      </span>
+      <span className="studio-work__step-text">
+        {step.label}
+        {step.status === "done" && step.result ? (
+          <span className="studio-work__step-detail"> — {step.result}</span>
+        ) : null}
+        {step.status === "error" && step.result ? (
+          <span className="studio-work__step-error"> — {step.result}</span>
+        ) : null}
+        {step.status === "running" && step.command ? (
+          <span className="studio-work__step-command">{step.command}</span>
+        ) : null}
+      </span>
+      {step.status === "running" && <span className="studio-work__pulse" />}
+    </div>
+  );
+}
 function formatDuration(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
   if (s < 60) return `${s}s`;
@@ -347,14 +428,63 @@ function formatClock(time: number): string {
 }
 
 /**
+ * Persist an LLM config, retrying a transient failure once.
+ *
+ * A model switch is applied in memory before it is written to disk, so a save
+ * that fails would otherwise leave the new model active for this session only,
+ * with nothing the user could do about it. Two attempts cover a momentary lock
+ * on the settings file; the caller surfaces a Retry bubble when both fail.
+ * Returns true once the config reached disk.
+ */
+export async function saveConfigWithRetry(
+  save: () => Promise<unknown>,
+  delayMs = 400,
+): Promise<boolean> {
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      await save();
+      return true;
+    } catch {
+      if (attempt === 2) return false;
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  return false;
+}
+
+/**
  * Live inline status line for a running work step on the plan card:\n * the Job Monitor's exact percent (`formatJobProgress`) once the job reports
  * progress, "running" before that. Shared by the video.generate,
  * image.generate, model3d.generate and model3d.processing (Blender) steps —
  * all watch the same `jobs.progress` column the Job Monitor reads (the
  * Blender step falls back to the processing job's own stage progress).
  */
-function jobRunCommand(label: string, jobId: string, progress: number | null | undefined): string {
+/** Honest one-liner for a card, read from the job row: a queued job says where
+ *  it stands in the queue instead of pretending to run, a running one shows its
+ *  percent, and a finished one its terminal status. */
+export function cardJobLine(job: { status: string; progress?: number; queuePosition?: number | null }): string {
+  if (job.status === "queued") {
+    const ahead = job.queuePosition ?? 0;
+    return ahead > 0
+      ? `queued — ${ahead} job${ahead === 1 ? "" : "s"} ahead`
+      : "queued — next in line";
+  }
+  if (job.status === "running") {
+    return (job.progress ?? 0) > 0 ? `running — ${formatJobProgress(job.progress ?? 0)}` : "running — starting";
+  }
+  return job.status;
+}
+
+function jobRunCommand(
+  label: string,
+  jobId: string,
+  progress: number | null | undefined,
+  job?: { status: string; queuePosition?: number | null },
+): string {
   const head = `${label} ${jobId.slice(0, 8)}…`;
+  if (job?.status === "queued") {
+    return `${head} — ${cardJobLine({ status: "queued", queuePosition: job.queuePosition })}`;
+  }
   return typeof progress === "number" && Number.isFinite(progress) && progress > 0
     ? `${head} — ${formatJobProgress(progress)}`
     : `${head} — running`;
@@ -364,8 +494,12 @@ export function videoJobCommand(jobId: string, progress: number | null | undefin
   return jobRunCommand("video job", jobId, progress);
 }
 
-export function imageJobCommand(jobId: string, progress: number | null | undefined): string {
-  return jobRunCommand("image job", jobId, progress);
+export function imageJobCommand(
+  jobId: string,
+  progress: number | null | undefined,
+  job?: { status: string; queuePosition?: number | null },
+): string {
+  return jobRunCommand("image job", jobId, progress, job);
 }
 
 export function model3dJobCommand(jobId: string, progress: number | null | undefined): string {
@@ -1018,92 +1152,99 @@ export function stripFileCitations(text: string): string {
 
 export type ChatMode = "agent" | "codex" | "midjourney";
 
-/** One mode's remembered provider + model selection. */
-export interface ModeModel {
-  provider: LlmProviderId;
-  model: string;
-}
-
-export type ModeModelMap = Partial<Record<ChatMode, ModeModel>>;
-
-const MODE_MODEL_STORAGE_KEY = "nexora_mode_models";
-const CHAT_MODES: ChatMode[] = ["agent", "codex", "midjourney"];
-const KNOWN_PROVIDERS: LlmProviderId[] = ["openai", "anthropic", "gemini", "custom", "local"];
-
-/** Parse the stored per-mode model map; anything malformed is dropped. */
-export function parseModeModels(raw: string | null): ModeModelMap {
-  if (!raw) return {};
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return {};
-  }
-  if (!parsed || typeof parsed !== "object") return {};
-  const out: ModeModelMap = {};
-  for (const m of CHAT_MODES) {
-    const v = (parsed as Record<string, unknown>)[m];
-    if (!v || typeof v !== "object") continue;
-    const sel = v as Partial<ModeModel>;
-    if (
-      typeof sel.provider === "string" &&
-      KNOWN_PROVIDERS.includes(sel.provider as LlmProviderId) &&
-      typeof sel.model === "string" &&
-      sel.model.trim()
-    ) {
-      out[m] = { provider: sel.provider as LlmProviderId, model: sel.model };
-    }
-  }
-  return out;
-}
-
-/** Merge one mode's selection into a map (pure — storage handled by callers). */
-
-/**
- * Can this remembered selection be safely restored?
- *
- * A remembered model is restorable only when the backend's curated model list
- * confirms it (same list that feeds the dropdown) or when it matches the
- * provider's currently saved model — a deliberate custom model typed in AI
- * Settings stays valid even though it isn't in the shared list. This stops
- * stale entries (e.g. an invalid Ollama tag saved by an older build) from
- * silently overwriting the config on every startup.
- *
- * `providerModels === null` means the curated list has not loaded (or the
- * fetch failed) — restore unvalidated rather than blocking the chat.
- */
-export function isRestorableModeModel(
-  sel: ModeModel,
-  providerModels: Record<string, string[]> | null,
-  savedModel: Record<string, string | undefined> = {},
+/** True when a restored card points at an asset the open project no longer
+ *  has. Chat history keeps its ready cards forever; the asset behind one can
+ *  be deleted from the Assets page long after the card was written. */
+export function cardAssetGone(
+  card: { assetId?: string },
+  missingAssetIds: readonly string[],
 ): boolean {
-  if (!providerModels) return true;
-  const list = providerModels[sel.provider];
-  if (Array.isArray(list) && list.includes(sel.model)) return true;
-  return savedModel[sel.provider] === sel.model;
+  return typeof card.assetId === "string" && missingAssetIds.includes(card.assetId);
 }
 
-export function withModeModel(map: ModeModelMap, mode: ChatMode, sel: ModeModel): ModeModelMap {
-  return { ...map, [mode]: sel };
+/** A card as it comes back from saved history. `busy` never survives a
+ *  restart: it only tracks a click in the current session, and a crash in the
+ *  middle of a chain would otherwise leave the card's actions disabled for
+ *  good (an approved image's Continue to 3D could never be clicked again). */
+export function restoredCard(raw: unknown): ResultCard | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  return { ...(raw as ResultCard), busy: false };
 }
 
-/** Read the persisted per-mode model map ({} when storage is unavailable). */
-export function readModeModels(): ModeModelMap {
-  try {
-    return parseModeModels(window.localStorage.getItem(MODE_MODEL_STORAGE_KEY));
-  } catch {
-    return {};
+/** The distinct asset ids restored cards address — the payload of the
+ *  existence check that runs right after a history load. Legacy chat rows and
+ *  cards without an asset (code, maintenance, plain replies) contribute
+ *  nothing. */
+export function uniqueCardAssetIds(messages: { card?: unknown }[]): string[] {
+  const ids = messages
+    .map((message) => (message.card as { assetId?: unknown } | null | undefined)?.assetId)
+    .filter((id): id is string => typeof id === "string" && id.length > 0);
+  return [...new Set(ids)];
+}
+
+/** Actions of an image or 3D card — Approve, Make a 3D asset from this,
+ *  Continue to 3D, Send to Unity. Approving an image does not dead-end the
+ *  card: it keeps Continue to 3D, so the approved concept can still become a
+ *  model. A card whose asset is gone offers NONE of them and says why instead:
+ *  each one addresses an asset id the project no longer has, so the click could
+ *  only fail. */
+export function AssetCardActions({
+  card,
+  assetGone,
+  onApprove,
+  onMake3d,
+  onDeployUnity,
+}: {
+  card: Pick<ResultCard, "kind" | "status" | "busy">;
+  assetGone: boolean;
+  onApprove: () => void;
+  onMake3d: () => void;
+  onDeployUnity: () => void;
+}) {
+  const assetKind = card.kind === "image" || card.kind === "model3d";
+  if (assetGone && assetKind) {
+    return (
+      <div className="studio-chat-card__stale">
+        🗑 This asset is no longer in the project — there is nothing left to approve, convert or deploy.
+      </div>
+    );
   }
-}
-
-/** Remember the model picked while in `mode`; no-ops without storage. */
-export function writeModeModel(mode: ChatMode, sel: ModeModel): void {
-  try {
-    const next = withModeModel(readModeModels(), mode, sel);
-    window.localStorage.setItem(MODE_MODEL_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    /* storage unavailable — per-mode memory just won't persist */
+  if (card.kind === "image" && card.status === "ready") {
+    return (
+      <>
+        <button className="btn" disabled={card.busy} onClick={onApprove}>
+          ✅ Approve
+        </button>
+        <button className="btn btn--primary" disabled={card.busy} onClick={onMake3d}>
+          🧊 Make a 3D asset from this
+        </button>
+      </>
+    );
   }
+  if (card.kind === "image" && card.status === "approved") {
+    // The approval is done, the concept is not: escalate re-confirms the
+    // approval (idempotent) and runs the 3D chain from the same asset.
+    return (
+      <button className="btn btn--primary" disabled={card.busy} onClick={onMake3d}>
+        🧊 Continue to 3D
+      </button>
+    );
+  }
+  if (card.kind === "model3d" && (card.status === "ready" || card.status === "approved")) {
+    return (
+      <>
+        {card.status === "ready" && (
+          <button className="btn" disabled={card.busy} onClick={onApprove}>
+            ✅ Approve
+          </button>
+        )}
+        <button className="btn btn--primary" disabled={card.busy} onClick={onDeployUnity}>
+          🎮 Send to Unity
+        </button>
+      </>
+    );
+  }
+  return null;
 }
 
 export function StudioChatPage({
@@ -1121,6 +1262,9 @@ export function StudioChatPage({
   onClearAvailabilityChange?: (canClear: boolean) => void;
 }) {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
+  /** Asset ids a restored card points at that the project no longer has.
+   *  Empty until the existence check after the history load answers. */
+  const [missingAssetIds, setMissingAssetIds] = useState<string[]>([]);
   // Code Studio merged into the dashboard: a docked file tree/editor/build
   // workspace that auto-opens when a prompt starts coding work.
   const [codeDockOpen, setCodeDockOpen] = useState(false);
@@ -1136,6 +1280,15 @@ export function StudioChatPage({
     [messages],
   );
   const [busy, setBusy] = useState(false);
+  // A running turn holds `busy`, but it never holds the composer: further
+  // messages queue here (in order) and are sent the moment the turn ends.
+  const busyRef = useRef(false);
+  const queuedRef = useRef<string[]>([]);
+  const [queuedPrompts, setQueuedPrompts] = useState<string[]>([]);
+  const [busyStage, setBusyStage] = useState("Thinking");
+  const [busySeconds, setBusySeconds] = useState(0);
+  const busySinceRef = useRef(0);
+  const liveStepRef = useRef<{ msgId: string; stepId: string } | null>(null);
   // Write access is the default: the agent edits project files unless the
   // user opts out. Persisted intent is per-session state (checkbox in the
   // composer), so a fresh chat starts ready to write.
@@ -1231,7 +1384,7 @@ export function StudioChatPage({
   };
   /** Mark all running steps done (hiding their command reports), then append
    *  a new running step. Returns step id. */
-  const addWorkStep = (msgId: string, icon: WorkStepIcon, label: string, command?: string): string => {
+  const addWorkStep = (msgId: string, icon: WorkStepIcon, label: string, command?: string, title?: string): string => {
     const stepId = newId();
     setMessages((prev) =>
       prev.map((m) =>
@@ -1242,7 +1395,7 @@ export function StudioChatPage({
                 ...(m.steps ?? []).map((s) =>
                   s.status === "running" ? { ...s, status: "done" as const, command: undefined } : s,
                 ),
-                { id: stepId, icon, label, command, status: "running" as const },
+                { id: stepId, icon, label, command, title, status: "running" as const },
               ],
             }
           : m,
@@ -1375,30 +1528,25 @@ export function StudioChatPage({
     );
   };
 
-  /**
-   * Switch the active provider + model to this mode's remembered selection.
-   * No-op when the mode has no memory yet (falls back to the global active
-   * model) or when that selection is already active.
-   */
-  const applyModeModel = async (m: ChatMode, cfg: LlmConfig | null) => {
-    if (!cfg) return;
-    const sel = readModeModels()[m];
-    if (!sel || !isRestorableModeModel(sel, backendProviders, { [sel.provider]: cfg.providers[sel.provider]?.model })) return;
-    const pcfg = cfg.providers[sel.provider];
-    if (!pcfg) return;
-    if (cfg.activeProvider === sel.provider && pcfg.model === sel.model) return;
-    const next: LlmConfig = {
-      ...cfg,
-      activeProvider: sel.provider,
-      providers: { ...cfg.providers, [sel.provider]: { ...pcfg, model: sel.model } },
-    };
-    setLlmConfig(next);
-    try {
-      await saveLlmConfig(next);
-    } catch {
-      /* save failed — the next send still uses whatever the backend has */
+  // One-second heartbeat for the live turn: elapsed time in the typing bubble
+  // and on the running classification step, so a slow model reads as visible
+  // progress with an ETA instead of a silent freeze.
+  useEffect(() => {
+    if (!busy) {
+      busySinceRef.current = 0;
+      setBusySeconds(0);
+      return;
     }
-  };
+    busySinceRef.current = Date.now();
+    setBusySeconds(0);
+    const timer = window.setInterval(() => {
+      const seconds = Math.floor((Date.now() - busySinceRef.current) / 1000);
+      setBusySeconds(seconds);
+      const live = liveStepRef.current;
+      if (live) setStepCommand(live.msgId, live.stepId, `agent_interpret_prompt · ${seconds}s / ${PLAN_ETA_SECONDS}s`);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [busy]);
 
   // Restore the unified persisted thread (agent + legacy chat-mode rows) on mount.
   useEffect(() => {
@@ -1411,17 +1559,33 @@ export function StudioChatPage({
           ...agentRows.map((row) => ({ row, legacyChat: false })),
           ...chatRows.map((row) => ({ row, legacyChat: true })),
         ].sort((a, b) => a.row.time - b.row.time);
+        const restored: ChatMsg[] = merged.map(({ row, legacyChat }) => ({
+          id: row.id,
+          role: (row.role === "user" ? "user" : "agent") as ChatMsg["role"],
+          text: row.text,
+          card: legacyChat ? undefined : restoredCard(row.card),
+          time: row.time,
+        }));
         setMessages(
-          merged.length === 0
+          restored.length === 0
             ? [{ id: newId(), role: "agent", text: AGENT_WELCOME, time: Date.now() }]
-            : merged.map(({ row, legacyChat }) => ({
-                id: row.id,
-                role: (row.role === "user" ? "user" : "agent") as ChatMsg["role"],
-                text: row.text,
-                card: (legacyChat ? undefined : (row.card ?? undefined)) as ChatMsg["card"],
-                time: row.time,
-              })),
+            : restored,
         );
+        // The saved cards outlive the assets they point at: ask once which ids
+        // the project still has, so a card for a deleted asset drops its
+        // actions (AssetCardActions) instead of offering clicks that can only
+        // fail. New cards are minted with a live asset id, so they are never
+        // in this list.
+        const cardAssetIds = uniqueCardAssetIds(restored);
+        if (cardAssetIds.length > 0) {
+          splitExistingAssets(cardAssetIds)
+            .then((existence) => {
+              if (!cancelled) setMissingAssetIds(existence.missing);
+            })
+            // No project open, or it closed mid-check: leave the cards as
+            // history had them rather than hiding a live asset's actions.
+            .catch(() => undefined);
+        }
       })
       .catch(() => {
         if (cancelled) return;
@@ -1434,6 +1598,11 @@ export function StudioChatPage({
     };
   }, []);
 
+  // The saved LlmConfig is the single source of truth for the active
+  // provider + model. Nothing re-applies an older remembered selection over
+  // it on startup: a model deliberately saved in AI Settings (or by the
+  // offline setup flow) must survive a restart instead of being silently
+  // reverted by stale per-mode memory from a previous session.
   useEffect(() => {
     getLlmConfig()
       .then(setLlmConfig)
@@ -1502,20 +1671,6 @@ export function StudioChatPage({
     onClearAvailabilityChange?.(!(busy || !historyReady || browserPreview));
   }, [busy, historyReady, browserPreview, onClearAvailabilityChange]);
 
-  // Mode restore removed along with the pills — the chat is always "agent"
-  // (auto-detect). Stale prefs from previous versions are ignored.
-  // Once config AND the backend model lists have loaded, apply the current
-  // mode's remembered model (runs a single time; later mode switches go
-  // through setModePersisted instead). The lists gate prevents restoring an
-  // unvalidated stale entry before `llm_list_providers` resolves.
-  const modeModelRestoredRef = useRef(false);
-  const [providersReady, setProvidersReady] = useState(false);
-  useEffect(() => {
-    if (modeModelRestoredRef.current || !llmConfig || !providersReady) return;
-    modeModelRestoredRef.current = true;
-    void applyModeModel(mode, llmConfig);
-  }, [llmConfig, mode, providersReady]);
-
   // Backend is the single source of truth for model lists (llm_list_providers).
   // Fetched on mount so the model dropdown always shows the current slate.
   const [backendProviders, setBackendProviders] = useState<Record<string, string[]>>({});
@@ -1528,10 +1683,7 @@ export function StudioChatPage({
         for (const prov of providers) byId[prov.id] = prov.models;
         setBackendProviders(byId);
       })
-      .catch(() => undefined)
-      .finally(() => {
-        if (!cancelled) setProvidersReady(true);
-      });
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -1597,7 +1749,8 @@ export function StudioChatPage({
     }
   }
 
-  const handleModelSelect = async (value: string) => {      if (!llmConfig) return;
+  const handleModelSelect = async (value: string) => {
+    if (!llmConfig) return;
     const sep = value.indexOf("|");
     const pid = value.slice(0, sep) as LlmProviderId;
     const model = value.slice(sep + 1);
@@ -1633,17 +1786,35 @@ export function StudioChatPage({
         : llmConfig.providers,
     };
     setLlmConfig(next);
-    // Remember this pick for the mode it was made in (per-mode model memory).
-    writeModeModel(mode, { provider: pid, model });
-    try {
-      await saveLlmConfig(next);
-    } catch {
-      const id = newId();
-      const time = Date.now();
-      const text = "Couldn't save the model switch — please try again.";
-      setMessages((prev) => [...prev, { id, role: "agent", text, time }]);
-      void appendChatHistory({ mode: "agent", role: "agent", text, id, time }).catch(() => undefined);
+    if (await saveConfigWithRetry(() => saveLlmConfig(next))) return;
+    // The switch works for this session; only the save failed. Say so and keep
+    // a Retry on the bubble rather than silently dropping it.
+    const id = newId();
+    const time = Date.now();
+    const text =
+      `Active model: ${providerDisplayName(pid)} — ${model}, but it couldn't be saved ` +
+      "for next time. It works for this session only — use Retry to store it.";
+    setMessages((prev) => [...prev, { id, role: "agent", text, time, modelSaveRetry: true }]);
+    void appendChatHistory({ mode: "agent", role: "agent", text, id, time }).catch(() => undefined);
+  };
+
+  /** Retry the failed model-switch save from its error bubble. */
+  const handleRetryModelSave = async (msgId: string) => {
+    if (!llmConfig) return;
+    updateMsg(msgId, { text: "Saving the model switch…", modelSaveRetry: false });
+    const config = llmConfig;
+    if (await saveConfigWithRetry(() => saveLlmConfig(config), 0)) {
+      updateMsg(msgId, {
+        text: `Model switch saved ✓ — ${providerDisplayName(config.activeProvider)} is stored for next time.`,
+      });
+      return;
     }
+    updateMsg(msgId, {
+      text:
+        "Still couldn't save the model switch — it works for this session only. " +
+        "Check the app's data folder is writable, then retry.",
+      modelSaveRetry: true,
+    });
   };
 
   /** Tauri rejections can be raw objects/arrays — render them as readable text. */
@@ -1732,23 +1903,33 @@ export function StudioChatPage({
     // Retry now: an eligible failed job goes through the real backend re-queue
     // (attempt bookkeeping preserved); anything else starts a fresh job.
     const requeued = retryJobId ? await retryJob(retryJobId).catch(() => null) : null;
-    const jobId = requeued?.jobId
-      ?? (await createImageGenerationJob({
-        request: {
-          schemaVersion: 1,
-          prompt: composeImagePrompt(plan.subject, plan.quality),
-          negativePrompt: plan.negativePrompt ?? "",
-          width: 768,
-          height: 768,
-          seed: null,
-          steps: plan.quality === "high" ? 34 : plan.quality === "standard" ? 26 : 18,
-          guidance: 7.5,
-          outputCount: plan.count,
-        },
-        providerId: "local.a1111",
-      })).job.jobId;
+    const created = requeued
+      ? null
+      : await createImageGenerationJob({
+          request: {
+            schemaVersion: 1,
+            prompt: composeImagePrompt(plan.subject, plan.quality),
+            negativePrompt: plan.negativePrompt ?? "",
+            width: 768,
+            height: 768,
+            seed: null,
+            steps: plan.quality === "high" ? 34 : plan.quality === "standard" ? 26 : 18,
+            guidance: 7.5,
+            outputCount: plan.count,
+          },
+          providerId: "local.a1111",
+        });
+    const jobId = requeued?.jobId ?? created!.job.jobId;
+    const jobRow = requeued ?? created!.job;
     jobHolder.jobId = jobId;
-    setStepCommand(msgId, stepId, imageJobCommand(jobId, null));
+    // From the very first read the card mirrors the row: a job that is still
+    // waiting in the queue reads "queued — N ahead", never "running".
+    updateCard(msgId, {
+      jobStatus: jobRow.status,
+      jobProgress: jobRow.progress,
+      queuePosition: jobRow.queuePosition,
+    });
+    setStepCommand(msgId, stepId, imageJobCommand(jobId, jobRow.progress, jobRow));
     const result = await pollJob(
       () => getImageGenerationResult(jobId),
       (r) => r.status,
@@ -1756,8 +1937,17 @@ export function StudioChatPage({
       // Live percent inline on the plan card (same number the Job Monitor
       // shows) — the job's progress column, updated by the image backend.
       async () => {
+        // One read of the job row feeds both the step and the card, so the two
+        // can never disagree with each other or with the database.
         const job = await getJobDetails(jobId).catch(() => null);
-        if (job) setStepCommand(msgId, stepId, imageJobCommand(jobId, job.progress), job.progress);
+        if (job) {
+          setStepCommand(msgId, stepId, imageJobCommand(jobId, job.progress, job), job.progress);
+          updateCard(msgId, {
+            jobStatus: job.status,
+            jobProgress: job.progress,
+            queuePosition: job.queuePosition,
+          });
+        }
       },
     ).catch((err) => {
       // Carry the job id so the error bubble can offer Retry now.
@@ -1973,14 +2163,21 @@ export function StudioChatPage({
           for (const step of result.steps) {
             if (step.intent === "finalize") continue;
             const stepIcon = step.intent === "write_files" ? "write" : step.intent === "run_command" ? "run" : "read";
-            const stepId = addWorkStep(msgId, stepIcon, `${step.summary} (${step.durationMs} ms)`);
+            // A `repair` step gets the friendly intent label + hover text: its
+            // summary names the broken reply, which reads like a failed step
+            // even though the agent recovered and kept going.
+            const row = codeAgentStepRow(step);
+            const stepId = addWorkStep(msgId, stepIcon, row.label, undefined, row.title);
             if (step.errorMessage) failWorkStep(msgId, stepId, step.errorMessage);
             else completeWorkStep(msgId, stepId);
           }
           const fileLines = result.filesWritten
             .map((f) => `\`${f.relPath}\` — ${formatBytes(f.bytesWritten)}${f.syntaxChecked ? (f.syntaxCheckPassed ? " ✓" : " ⚠️") : " (unchecked)"}`)
             .join("  \n  ");
-          const doneText = `**${result.status === "succeeded" ? "Done" : result.status === "needs_input" ? "Needs input" : result.status === "cancelled" ? "Stopped" : "Run failed"}** ${result.summary}\n\n${fileLines ? `Touched files:\n  ${fileLines}\n\n` : ""}${result.errorMessage ? `⚠️ ${result.errorMessage}` : ""}`.trim();
+          // The agent may have retried itself after unreadable model replies;
+          // that failed attempt lives in the run history, so say so here.
+          const retryNote = parseRetryNote(result);
+          const doneText = `**${result.status === "succeeded" ? "Done" : result.status === "needs_input" ? "Needs input" : result.status === "cancelled" ? "Stopped" : "Run failed"}** ${result.summary}\n\n${fileLines ? `Touched files:\n  ${fileLines}\n\n` : ""}${result.errorMessage ? `⚠️ ${result.errorMessage}` : ""}${retryNote ? `\n\n_${retryNote}_` : ""}`.trim();
           updateMsg(msgId, { text: doneText, card: undefined });
           agentRan = true;
           // Self-checks: the project's own build + test commands run right
@@ -2744,7 +2941,9 @@ ${graphicsReport}`,
       .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.text }));
 
   const runAgent = async (prompt: string) => {
-    if (busy || !historyReady) return;
+    // The queue drains itself through this guard: by the time it calls back in,
+    // the finished turn has already released `busyRef`.
+    if (busyRef.current || !historyReady) return;
     if (browserPreview) {
       setUiError("Browser preview has no desktop backend. Open Nexora desktop to run models, edit files, or generate assets.");
       return;
@@ -2755,7 +2954,9 @@ ${graphicsReport}`,
     setInput("");
     setHistoryPos(null);
     draftRef.current = "";
+    busyRef.current = true;
     setBusy(true);
+    setBusyStage(CLASSIFY_STAGE);
     pushUser(prompt);
     // Simple smalltalk/salams skip the plan interpreter AND the work timeline
     // — the agent just answers like a chatbot (no To-dos, no step rows).
@@ -2764,7 +2965,8 @@ ${graphicsReport}`,
     if (!small) {
       beginWork(planMsgId);
     }
-    const thinkId = small ? "" : addWorkStep(planMsgId, "think", "Understanding your request", "agent_interpret_prompt");
+    const thinkId = small ? "" : addWorkStep(planMsgId, "think", CLASSIFY_STAGE, "agent_interpret_prompt");
+    liveStepRef.current = small ? null : { msgId: planMsgId, stepId: thinkId };
     try {
       // Browser dev preview: no Tauri backend to interpret prompts.
       const isBrowserDev = !(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
@@ -2791,6 +2993,8 @@ ${graphicsReport}`,
         (activePid === "local" || Boolean(llmConfig?.providers?.[activePid]?.apiKey?.trim())
           || (activePid === "custom" && Boolean(llmConfig?.providers?.custom?.baseUrl?.trim())));
       if (!small) completeWorkStep(planMsgId, thinkId, INTENT_LABEL[plan.intent]);
+      liveStepRef.current = null;
+      setBusyStage(plan.intent === "chat" ? "Writing the reply" : INTENT_LABEL[plan.intent] ?? "Working");
       if (!small) {
       updateMsg(planMsgId, {
         // Language mirroring: the plan's summary is already written in the
@@ -2840,7 +3044,16 @@ ${graphicsReport}`,
       updateMsg(planMsgId, { text: `Couldn't understand the prompt: ${message}` });
     } finally {
       if (!small) finishWork(planMsgId);
+      liveStepRef.current = null;
+      busyRef.current = false;
       setBusy(false);
+      setBusyStage("Thinking");
+      // Drain the composer queue here, after the turn released its lock, so a
+      // message typed mid-reply is answered without the user sending it again.
+      const { prompt: next, rest } = dequeueChatPrompt(queuedRef.current);
+      queuedRef.current = rest;
+      setQueuedPrompts(rest);
+      if (next) void runAgent(next);
     }
   };
 
@@ -2860,7 +3073,16 @@ ${graphicsReport}`,
 
   const handleSend = async () => {
     const prompt = input.trim();
-    if (!prompt || busy) return;
+    if (!prompt) return;
+    if (busyRef.current) {
+      // Not dropped and not blocked: the composer stays usable and this message
+      // waits its turn behind the one being answered.
+      queuedRef.current = enqueueChatPrompt(queuedRef.current, prompt);
+      setQueuedPrompts(queuedRef.current);
+      setInput("");
+      setHistoryPos(null);
+      return;
+    }
     await runAgent(prompt);
   };
 
@@ -2914,7 +3136,11 @@ ${graphicsReport}`,
   };
 
   const handleEscalateTo3d = async (msgId: string, card: ResultCard) => {
-    if (!card.assetId) return;
+    // `busy` is the card's own guard: the 3D chain runs for minutes (Hunyuan3D
+    // + Blender), and a second click would start a duplicate chain on the same
+    // source asset.
+    if (!card.assetId || card.busy) return;
+    updateCard(msgId, { busy: true });
     setBusy(true);
     try {
       await approveImageAsset(card.assetId, card.jobId ?? null);
@@ -2930,10 +3156,10 @@ ${graphicsReport}`,
         source: "heuristic",
       };
       const { assetId, processingJobId } = await runModel3d(plan, msgId, card.assetId);
-      updateCard(msgId, { kind: "model3d", status: "ready", assetId, processingJobId, previewUrl: undefined });
+      updateCard(msgId, { kind: "model3d", status: "ready", assetId, processingJobId, previewUrl: undefined, busy: false });
       updateMsg(msgId, { text: "3D asset created from the concept ✓ — clean + painted + optimized. Approve it, then send to Unity." });
     } catch (err) {
-      updateCard(msgId, { error: err instanceof Error ? err.message : String(err) });
+      updateCard(msgId, { busy: false, error: err instanceof Error ? err.message : String(err) });
     } finally {
       setBusy(false);
     }
@@ -3001,35 +3227,7 @@ ${graphicsReport}`,
         {!isCollapsed && (
           <div className="studio-work__steps">
             {steps.map((step) => (
-              <div key={step.id} className={`studio-work__step studio-work__step--${step.status}`}>
-                <span
-                  className={`studio-work__step-bar${stepBarShimmer(step.status, step.progress) ? " studio-work__step-bar--shimmer" : ""}`}
-                  aria-hidden="true"
-                  style={{ width: `${stepBarPercent(step.status, step.progress)}%` }}
-                />
-                <span className="studio-work__step-icon" aria-hidden="true">
-                  {step.status === "error"
-                    ? "❌"
-                    : step.status === "done"
-                      ? "✅"
-                      : step.status === "queued"
-                        ? "⏳"
-                        : WORK_ICON[step.icon]}
-                </span>
-                <span className="studio-work__step-text">
-                  {step.label}
-                  {step.status === "done" && step.result ? (
-                    <span className="studio-work__step-detail"> — {step.result}</span>
-                  ) : null}
-                  {step.status === "error" && step.result ? (
-                    <span className="studio-work__step-error"> — {step.result}</span>
-                  ) : null}
-                  {step.status === "running" && step.command ? (
-                    <span className="studio-work__step-command">{step.command}</span>
-                  ) : null}
-                </span>
-                {step.status === "running" && <span className="studio-work__pulse" />}
-              </div>
+              <WorkStepRow key={step.id} step={step} />
             ))}
           </div>
         )}
@@ -3338,6 +3536,7 @@ ${graphicsReport}`,
   const renderCard = (msg: ChatMsg) => {
     const card = msg.card;
     if (!card) return null;
+    const assetGone = cardAssetGone(card, missingAssetIds);
     return (
       <div className="studio-chat-card">
         {card.kind === "image" && card.previewUrl && (
@@ -3347,11 +3546,19 @@ ${graphicsReport}`,
           <video className="studio-chat-card__media" src={card.previewUrl} controls muted loop />
         )}
         <div className="studio-chat-card__meta">
-          {/* Status badge only on terminal states — the perpetual "Working"
-              pill under every reply read as noise (ChatGPT-style minimalism:
-              the typing indicator already shows progress). */}
-          {card.status !== "working" && (
-            <span className={`studio-chat-card__badge studio-chat-card__badge--${card.status}`}>{card.status}</span>
+          {/* While a job is in flight the badge reports the JOB ROW's state
+              (queued with its place in line, or running with its percent) —
+              the old perpetual "Working" pill was the card guessing, and it
+              could say "running" while the row still said queued. Terminal
+              states keep their own badge. */}
+          {card.status === "working" && card.jobStatus ? (
+            <span className={`studio-chat-card__badge studio-chat-card__badge--${card.jobStatus}`}>
+              {cardJobLine({ status: card.jobStatus, progress: card.jobProgress, queuePosition: card.queuePosition })}
+            </span>
+          ) : (
+            card.status !== "working" && (
+              <span className={`studio-chat-card__badge studio-chat-card__badge--${card.status}`}>{card.status}</span>
+            )
           )}
           <span className="studio-chat-card__label">{card.label}</span>
           {card.assetId && <code>{card.assetId.slice(0, 13)}…</code>}
@@ -3389,28 +3596,15 @@ ${graphicsReport}`,
               )}
             </>
           )}
-          {card.kind === "image" && card.status === "ready" && (
-            <>
-              <button className="btn" disabled={card.busy} onClick={() => void handleApproveImage(msg.id, card)}>
-                ✅ Approve
-              </button>
-              <button className="btn btn--primary" disabled={card.busy} onClick={() => void handleEscalateTo3d(msg.id, card)}>
-                🧊 Make a 3D asset from this
-              </button>
-            </>
-          )}
-          {card.kind === "model3d" && (card.status === "ready" || card.status === "approved") && (
-            <>
-              {card.status === "ready" && (
-                <button className="btn" disabled={card.busy} onClick={() => void handleApprove3d(msg.id, card)}>
-                  ✅ Approve
-                </button>
-              )}
-              <button className="btn btn--primary" disabled={card.busy} onClick={() => void handleDeployUnity(msg.id, card)}>
-                🎮 Send to Unity
-              </button>
-            </>
-          )}
+          <AssetCardActions
+            card={card}
+            assetGone={assetGone}
+            onApprove={() =>
+              void (card.kind === "model3d" ? handleApprove3d(msg.id, card) : handleApproveImage(msg.id, card))
+            }
+            onMake3d={() => void handleEscalateTo3d(msg.id, card)}
+            onDeployUnity={() => void handleDeployUnity(msg.id, card)}
+          />
           {card.status === "error" && card.retry && (
             <button className="btn btn--primary" disabled={card.busy} onClick={() => void handleRetryImage(msg.id, card)}>
               🔁 Retry now
@@ -3482,6 +3676,13 @@ ${graphicsReport}`,
                   <div className="studio-chat__assistant-card">
                     {renderWork(msg)}
                     <MarkdownText text={msg.text} />
+                    {msg.modelSaveRetry && (
+                      <div className="studio-chat-card__actions">
+                        <button className="btn btn--primary" onClick={() => void handleRetryModelSave(msg.id)}>
+                          🔁 Retry save
+                        </button>
+                      </div>
+                    )}
                     {renderCard(msg)}
                   </div>
                 )
@@ -3509,7 +3710,10 @@ ${graphicsReport}`,
         {busy && (
           <div className="studio-chat__row studio-chat__row--agent">
             <div className="studio-chat__assistant-card studio-chat__assistant-card--typing">
-              <span className="studio-chat__typing-dots">Thinking…</span>
+              <span className="studio-chat__typing-dots">{busyStageLine(busyStage, busySeconds)}</span>
+              {busyStage === CLASSIFY_STAGE && busySeconds < PLAN_ETA_SECONDS && (
+                <small className="studio-chat__typing-hint">intent classification · ETA {PLAN_ETA_SECONDS}s</small>
+              )}
             </div>
           </div>
         )}
@@ -3547,6 +3751,17 @@ ${graphicsReport}`,
             {codeDockOpen ? "Hide code workspace" : "Code workspace"}
           </button>
         </div>
+        {queuedPrompts.length > 0 && (
+          <div className="studio-chat__queued" role="status" aria-live="polite">
+            <span>
+              {queuedPrompts.length === 1 ? "1 message queued" : `${queuedPrompts.length} messages queued`} — sent when the current reply finishes
+            </span>
+            <button className="btn btn--sm" type="button" onClick={() => {
+              queuedRef.current = [];
+              setQueuedPrompts([]);
+            }}>Clear</button>
+          </div>
+        )}
         <div className="studio-chat__inputrow">
           <textarea
             className="studio-chat__input"
@@ -3583,15 +3798,15 @@ ${graphicsReport}`,
           <button
             className="btn btn--primary studio-chat__send studio-chat__send--freebuff"
             onClick={() => void handleSend()}
-            disabled={busy || !input.trim()}
-            aria-label="Send"
-            title="Send"
+            disabled={!input.trim()}
+            aria-label={busy ? "Queue message" : "Send"}
+            title={busy ? "Queue this message — it sends when the current reply finishes" : "Send"}
           >
-            {busy ? "…" : "↑"}
+            {busy ? "＋" : "↑"}
           </button>
         </div>
         <div className="studio-chat__composer-footer">
-          <span id="composer-hint">Enter to send · Shift+Enter for a new line · AI output needs review</span>
+          <span id="composer-hint">Enter to send · Shift+Enter for a new line · a second message queues while the agent replies · AI output needs review</span>
           {activeCodeRun && <button className="btn btn--sm" onClick={() => {
             void cancelCodeAgent(activeCodeRun).catch((error) => setUiError(`Could not stop the run: ${describeError(error)}`));
           }}>■ Stop code agent</button>}

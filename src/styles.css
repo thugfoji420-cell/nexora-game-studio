@@ -4001,6 +4001,42 @@ a {
   overflow-y: auto;
 }
 
+/* Repair-retry stats on Diagnostics: three plain numbers, no chart chrome. */
+.repair-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--nx-space-sm);
+  margin: 0 0 var(--nx-space-md);
+  padding: 0;
+}
+
+.repair-stats div {
+  padding: var(--nx-space-md);
+  background: var(--nx-bg-base);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+}
+
+.repair-stats dt {
+  font-size: 11.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--nx-text-tertiary);
+}
+
+.repair-stats dd {
+  margin: 4px 0 0;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--nx-text-primary);
+}
+
+.repair-stats dd span {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--nx-text-secondary);
+}
+
 .diag-entry {
   padding: var(--nx-space-md);
   background: var(--nx-bg-base);
@@ -10086,6 +10122,28 @@ textarea:focus,
   color: rgba(148, 163, 184, 0.85);
 }
 
+/* Result of a manual model-catalog refresh: what each live source served and
+   what was new. Informational, not an error banner. */
+.llm-refresh-note {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  border-radius: 8px;
+  color: rgba(226, 232, 240, 0.95);
+  border: 1px solid rgba(0, 240, 255, 0.22);
+  background: rgba(0, 240, 255, 0.06);
+}
+
+/* Explains a curated-only model list (e.g. a Custom endpoint with no key, so
+   its live catalog cannot be read) — quiet enough not to read as an error. */
+.llm-provider-hint {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: rgba(148, 163, 184, 0.95);
+}
+
 .llm-provider-field input,
 .llm-provider-field select {
   padding: 8px 12px;
@@ -10336,7 +10394,11 @@ textarea:focus,
 .studio-chat-card__badge--approved { background: rgba(126, 226, 160, 0.15); color: #7ee2a0; border: 1px solid rgba(126, 226, 160, 0.4); }
 .studio-chat-card__badge--deployed { background: rgba(0, 212, 255, 0.12); color: #7ee2a0; border: 1px solid rgba(0, 212, 255, 0.3); }
 .studio-chat-card__badge--error { background: rgba(232, 160, 160, 0.12); color: #e8a0a0; border: 1px solid rgba(232, 160, 160, 0.3); }
+.studio-chat-card__badge--queued { background: rgba(200, 210, 221, 0.1); color: #c8d2dd; border: 1px solid rgba(200, 210, 221, 0.28); }
+.studio-chat-card__badge--running { background: rgba(232, 197, 122, 0.15); color: #e8c57a; border: 1px solid rgba(232, 197, 122, 0.3); }
 .studio-chat-card__error { margin-top: 5px; color: #e8a0a0; font-size: 12.5px; }
+/* A restored card whose asset was deleted since: no actions, just the reason. */
+.studio-chat-card__stale { margin-top: 5px; color: #f0c98a; font-size: 12.5px; }
 /* Green/red re-check summary on self-fix cards: one row per check with the
    failure evidence inline, the verdict up top and rollback in the actions. */
 .studio-chat-card__recheck { margin-top: 8px; padding: 9px 11px; border-radius: 10px; background: rgba(148, 163, 184, 0.07); border: 1px solid rgba(148, 163, 184, 0.22); font-size: 13px; }
@@ -10399,6 +10461,8 @@ textarea:focus,
 .studio-chat__inputrow { display: flex; gap: 10px; align-items: flex-end; }
 .studio-chat__input { flex: 1; resize: none; padding: 10px 14px; border-radius: 12px; border: 1px solid var(--nx-border); background: var(--nx-bg-base, #161c24); color: var(--nx-text-primary, #dbe2ea); font-size: 14px; font-family: inherit; max-height: 200px; overflow-y: auto; }
 .studio-chat__input:focus { outline: none; border-color: var(--nx-accent, #2f6fed); }
+.studio-chat__queued { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; padding: 5px 10px; border: 1px solid #2f6fed55; border-radius: 9px; background: #182b3a; color: #cfe0ea; font-size: 12px; }
+.studio-chat__typing-hint { display: block; margin-top: 4px; color: var(--nx-text-tertiary); font-size: 11.5px; font-style: normal; }
 .studio-chat__send { padding: 12px 16px; border-radius: 12px; }
 
 /* AI Studio — dual mode (Chat / Agent) */
@@ -10861,7 +10925,7 @@ textarea:focus,
 .studio-chat__typing, .studio-chat__typing-dots { font-size: 12px; }
 .studio-chat-card__meta { font-size: 11px; }
 .studio-chat-card__code { font-size: 11px; }
-.studio-chat-card__error, .studio-chat-card__ok { font-size: 11px; }
+.studio-chat-card__error, .studio-chat-card__ok, .studio-chat-card__stale { font-size: 11px; }
 .studio-chat-card__actions .btn { font-size: 11.5px; }
 .studio-chat__chip { font-size: 11.5px; padding: 5px 11px; }
 .studio-chat__input { font-size: 12.5px; padding: 8px 11px; }

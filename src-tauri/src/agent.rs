@@ -6,6 +6,8 @@
 //! Fallback path: deterministic keyword heuristics, so the chat dashboard
 //! keeps working with no API key configured or the network down.
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 use crate::llm::{self, ChatMessage, ChatRequest, MessageRole};
@@ -21,6 +23,36 @@ pub const INTENTS: [&str; 8] = [
     "code",
 ];
 pub const QUALITIES: [&str; 3] = ["draft", "standard", "high"];
+
+/// How long ONE classification attempt may take. The provider client allows an
+/// HTTP call 180 s — a chat reply can genuinely need that — but intent
+/// classification is a 400-token JSON answer: a model still silent after this
+/// many seconds is not going to beat the built-in understanding.
+pub const PLAN_ATTEMPT_BUDGET: Duration = Duration::from_secs(15);
+
+/// The whole classification, every provider leg included. The chat composer
+/// shows this as the ETA; past it the plan is heuristic and the reply is
+/// written from the prompt alone, so one slow provider cannot freeze a message
+/// for minutes.
+pub const PLAN_TOTAL_BUDGET: Duration = Duration::from_secs(25);
+
+/// Test builds shrink the budgets so the hung-provider regression test runs in
+/// milliseconds instead of the real 25 s.
+fn plan_attempt_budget() -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(300)
+    } else {
+        PLAN_ATTEMPT_BUDGET
+    }
+}
+
+fn plan_total_budget() -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(900)
+    } else {
+        PLAN_TOTAL_BUDGET
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +92,11 @@ pub struct AgentPlan {
 
 const SYSTEM_PROMPT: &str = r#"You are the Nexora Studio agent — an all-rounder app-building AI inside a production studio app. It can create games AND any other application (desktop, web, mobile) by generating assets and writing code for any platform/language.
 LANGUAGE RULE: the user may write in ANY language (English, Urdu, Roman Urdu, Arabic, Spanish, Hindi, Chinese, ...). Detect the language the user wrote in and write the "summary" field in THAT SAME language. The "subject" field must ALWAYS be a polished English generation prompt optimized for image/video/3D models, regardless of the user's language.
+CONTEXT RULES (most important — understand before you act):
+- "chat" is the DEFAULT intent. Choose a generation intent ONLY when the user is explicitly asking you to CREATE or GENERATE something right now.
+- Questions, how-to questions, explanations, opinions, advice, comparisons and general conversation are ALWAYS "chat" — even when they mention image, video, 3D, texture, model, game, code or generation words. "How do I make a texture?" is chat; "make a brick texture" is image.
+- Read the conversation history for context: follow-ups like "haan bana do" or "ab iska 3D banao" refer to the previous message and its subject.
+- If the request is ambiguous or you are not sure what the user wants, pick "chat" and ask one short clarifying question — never start a generation pipeline on a guess.
 Classify the user's request into EXACTLY ONE intent:
 - "image": the user wants only a 2D image / picture / concept art / texture.
 - "video": the user wants only a video / animation / clip.
@@ -68,7 +105,7 @@ Classify the user's request into EXACTLY ONE intent:
 - "asset_pack": the user wants a COMPLETE game-ready asset pack produced AUTONOMOUSLY from one subject — e.g. 'make me a full asset pack of this car', 'complete game-ready pack'. The agent will run every step itself: concept image -> approve -> 3D generation -> optimization -> approve -> Unity deploy. Use it when the user asks for the whole thing end-to-end, not just one asset. You may add an optional "steps" array to customize the chain, e.g. ["image","video","model3d"] — valid step intents are image, video, model3d (no chat, max 4 steps).
 - "full_game": the user wants a COMPLETE, ready-to-play GAME built end-to-end from one prompt — game design + gameplay code + hero assets assembled into their installed game engine. Use for 'full game banao', 'complete ready-to-play game', 'make me a whole AAA game', 'ready to play game just on one prompt'.
 - "code": the user wants code written or edited for ANY kind of application — there is no platform or genre limit: desktop apps, web apps and sites, mobile apps (Flutter/Dart, Kotlin, Swift), games and game tools, CLI tools, APIs and servers, bots, browser extensions, plugins/mods, scripts and automation, databases, embedded/Arduino, machine-learning scripts (Unity/C#, Python, JS/TS, Rust, Go, PHP, Ruby, Lua, ...). Set "subject" to a precise English description of what the code must do, and set "fileName" to a sensible relative path with the RIGHT extension for the language (e.g. "CarController.cs", "src/main.py", "lib/main.dart", "src/app.ts", "index.html"). If the user names an existing file to edit, use that exact path.
-- "chat": a general question, advice, or anything with no asset to create.
+- "chat": the default — a general question, advice, discussion, how-to, or anything with no explicit asset or code to create right now.
 Reply with ONLY a JSON object, no markdown, no commentary:
 {"intent":"image|video|model3d|full_pipeline|asset_pack|full_game|code|chat","subject":"<one-line English generation prompt describing the subject, optimized for the target generator>","negativePrompt":"<short comma-separated list or empty string>","quality":"draft|standard|high","count":1,"steps":[],"fileName":null,"summary":"<one short sentence in the USER'S language describing what you will do>"}"#;
 
@@ -115,9 +152,14 @@ fn strip_fillers(prompt: &str) -> String {
 // Used by both `heuristic_plan` and the plan arbiter so the fallback and the
 // last-line brain check can never disagree about what "build me an app" means.
 
-const CREATE_VERBS: &[&str] = &[
-    "make", "create", "generate", "banao", "banado", "bana do", "chahiye",
-];
+/// Words that ORDER work ("make a car", "banao ek car"). "chahiye" is NOT
+/// one of them — "mujhy help chahiye" is conversation, not a job ticket.
+/// `WISH_WORDS` below gives "want/need" its own, guarded meaning.
+const CREATE_VERBS: &[&str] = &["make", "create", "generate", "banao", "banado", "bana do"];
+/// "want/need" expressions. Only a creation signal when the prompt also
+/// names WHAT to create ("mujhy ek 3d character chahiye") — never for bare
+/// conversation ("mujhy help chahiye", "kya karna chahiye?").
+const WISH_WORDS: &[&str] = &["chahiye", "chahta", "chahte"];
 const CODE_EDIT_VERBS: &[&str] = &[
     "likho",
     "write",
@@ -137,7 +179,34 @@ const CODE_EDIT_VERBS: &[&str] = &[
     "disassemble",
 ];
 const BUILD_VERBS: &[&str] = &["build", "develop", "design"];
-const QUESTION_STARTS: &[&str] = &["how", "what", "why", "kaise", "kya", "kyun"];
+/// Sentence-initial question words — the user is asking, not ordering.
+/// Bare "kia"/"kab" deliberately stay out: "Kia sportage asset banao" and
+/// "kabab recipe image banao" are work orders, not questions.
+const QUESTION_STARTS: &[&str] = &[
+    "how",
+    "what",
+    "why",
+    "where",
+    "when",
+    "which",
+    "who",
+    "kaise",
+    "kaisay",
+    "kaisa",
+    "kaisi",
+    "kese",
+    "kya",
+    "kyun",
+    "kyon",
+    "kyu",
+    "batao",
+    "btao",
+    "mujhe batao",
+    "mujhy batao",
+    "samjhao",
+    "explain",
+    "describe",
+];
 
 // Concrete application/tool nouns — "make an calculator", "calculator banao",
 // "snake game", "todo app": the user wants a WORKING program, never a picture
@@ -184,42 +253,9 @@ const ASSET_CONTEXT_WORDS: &[&str] = &[
     "poster",
 ];
 
-/// Unambiguous "build me a working application/tool" signal: an app noun
-/// with a build/create/edit verb, not a question and not asset context.
-/// Narrow on purpose — noisy words ("error", "bug") must never override a
-/// planner, only prompts that name the program to build.
-pub fn strong_app_build_signal(prompt: &str) -> bool {
-    let lower = prompt.to_lowercase();
-    if !contains_word(&lower, APP_NOUNS) || contains_any(&lower, ASSET_CONTEXT_WORDS) {
-        return false;
-    }
-    (contains_any(&lower, CREATE_VERBS)
-        || contains_any(&lower, CODE_EDIT_VERBS)
-        || contains_any(&lower, BUILD_VERBS))
-        && !QUESTION_STARTS.iter().any(|q| lower.starts_with(q))
-}
-
-/// Plan arbitration — the last-line brain check that runs on top of ANY
-/// model's plan. When the prompt unambiguously asks for a working
-/// application ("make an calculator"), a media plan is a misreading and the
-/// app is built instead of drawn. Every other plan passes through untouched.
-pub fn arbitrate_plan(mut plan: AgentPlan, prompt: &str) -> AgentPlan {
-    if plan.intent != "code" && strong_app_build_signal(prompt) {
-        let judged = heuristic_plan(prompt);
-        plan.intent = "code".to_string();
-        plan.summary = judged.summary;
-        plan.subject = judged.subject;
-        plan.steps.clear();
-    }
-    plan
-}
-
-/// Deterministic fallback planner — no network, no API key required.
-pub fn heuristic_plan(prompt: &str) -> AgentPlan {
-    let lower = prompt.to_lowercase();
-    let wants_video = contains_any(&lower, &["video", "animation", "animate", "clip", "movie"]);
-    let wants_image = contains_any(
-        &lower,
+fn wants_image_words(lower: &str) -> bool {
+    contains_any(
+        lower,
         &[
             "image",
             "picture",
@@ -229,10 +265,17 @@ pub fn heuristic_plan(prompt: &str) -> AgentPlan {
             "texture",
             "2d",
         ],
-    );
-    // Words that strongly imply a game-ready 3D asset (full-pipeline target).
-    let strong_3d = contains_any(
-        &lower,
+    )
+}
+
+fn wants_video_words(lower: &str) -> bool {
+    contains_any(lower, &["video", "animation", "animate", "clip", "movie"])
+}
+
+/// Words that strongly imply a game-ready 3D asset (full-pipeline target).
+fn strong_3d_words(lower: &str) -> bool {
+    contains_any(
+        lower,
         &[
             "3d",
             "model",
@@ -242,14 +285,18 @@ pub fn heuristic_plan(prompt: &str) -> AgentPlan {
             "game asset",
             "character model",
         ],
-    );
-    let wants_create = contains_any(&lower, CREATE_VERBS);
-    let only_marker = contains_any(&lower, &["only", "sirf", "just", "solely"]);
-    let direct_3d = contains_any(&lower, &["direct 3d", "text to 3d", "text-to-3d"]);
-    // "Full game, one prompt" requests: design + gameplay code + hero asset,
-    // assembled into the installed engine and ready to press Play.
-    let wants_full_game = contains_any(
-        &lower,
+    )
+}
+
+fn direct_3d_words(lower: &str) -> bool {
+    contains_any(lower, &["direct 3d", "text to 3d", "text-to-3d"])
+}
+
+/// "Full game, one prompt" requests: design + gameplay code + hero asset,
+/// assembled into the installed engine and ready to press Play.
+fn wants_full_game_words(lower: &str) -> bool {
+    contains_any(
+        lower,
         &[
             "full game",
             "complete game",
@@ -264,11 +311,14 @@ pub fn heuristic_plan(prompt: &str) -> AgentPlan {
             "end to end game",
             "aaa game",
         ],
-    ) && !contains_any(&lower, &["game-ready", "game ready", "asset pack"]);
-    // "Complete game-ready asset pack" style requests: the agent runs every
-    // step autonomously (image -> approve -> 3D -> approve -> Unity).
-    let wants_pack = contains_any(
-        &lower,
+    ) && !contains_any(lower, &["game-ready", "game ready", "asset pack"])
+}
+
+/// "Complete game-ready asset pack" style requests: the agent runs every
+/// step autonomously (image -> approve -> 3D -> approve -> Unity).
+fn wants_pack_words(lower: &str) -> bool {
+    contains_any(
+        lower,
         &[
             "asset pack",
             "pack",
@@ -280,14 +330,17 @@ pub fn heuristic_plan(prompt: &str) -> AgentPlan {
             "game ready set",
             "end to end",
         ],
-    );
-    // Code requests for ANY platform: "car controller script banao",
-    // "fix the bug in my project", "mera flutter project theek karo",
-    // "mobile app banao", "website banao" — app/website words now count as
-    // code intent (the earlier list only knew C#/Unity keywords, so app
-    // requests fell through to the asset pipeline).
-    let wants_code = contains_any(
-        &lower,
+    )
+}
+
+/// Code requests for ANY platform: "car controller script banao",
+/// "fix the bug in my project", "mera flutter project theek karo",
+/// "mobile app banao", "website banao" — app/website words now count as
+/// code intent (the earlier list only knew C#/Unity keywords, so app
+/// requests fell through to the asset pipeline).
+fn wants_code_words(lower: &str) -> bool {
+    contains_any(
+        lower,
         &[
             "script",
             "reverse engineer",
@@ -333,7 +386,7 @@ pub fn heuristic_plan(prompt: &str) -> AgentPlan {
         // "build a REST api", "develop a telegram bot", "php website banao",
         // "make a launcher for minecraft". Word matching keeps short words
         // like "api" out of "capital".
-        &lower,
+        lower,
         &[
             "api",
             "bot",
@@ -377,38 +430,140 @@ pub fn heuristic_plan(prompt: &str) -> AgentPlan {
             "launcher",
             "database",
         ],
-    );
-    // App/tool nouns with the asset-context guard (see APP_NOUNS docs).
-    let wants_app_noun =
-        contains_word(&lower, APP_NOUNS) && !contains_any(&lower, ASSET_CONTEXT_WORDS);
-    // English build verbs the narrow wants_create list never learned:
-    // "build a clock", "develop a dashboard".
+    )
+}
+
+/// App/tool nouns with the asset-context guard (see APP_NOUNS docs).
+fn app_noun_words(lower: &str) -> bool {
+    contains_word(lower, APP_NOUNS) && !contains_any(lower, ASSET_CONTEXT_WORDS)
+}
+
+/// A concrete thing to create — media, software or 3D/asset words. Tells a
+/// real work order ("make a video", "mujhy ek 3d character chahiye") apart
+/// from conversation that merely uses want/create words ("help chahiye").
+fn target_anchor(lower: &str) -> bool {
+    wants_image_words(lower)
+        || wants_video_words(lower)
+        || strong_3d_words(lower)
+        || direct_3d_words(lower)
+        || wants_code_words(lower)
+        || wants_full_game_words(lower)
+        || wants_pack_words(lower)
+        || app_noun_words(lower)
+}
+
+/// Explicit "do it" signal: a create verb, or a want word naming its target.
+/// "chahiye" alone never qualifies.
+fn creation_signal(lower: &str) -> bool {
+    contains_any(lower, CREATE_VERBS) || (contains_any(lower, WISH_WORDS) && target_anchor(lower))
+}
+
+// ---- Question detection ------------------------------------------------
+// The brain must UNDERSTAND before it acts: questions, how-to requests and
+// plain conversation are chat — never a job ticket for the media pipelines.
+
+/// Roman-Urdu interrogatives — anywhere in the sentence they mean the user
+/// is ASKING ("image kaise generate karein?" is a how-to question, never an
+/// image job), so they win over every keyword in the prompt.
+const ROMAN_QUESTION_WORDS: &[&str] = &[
+    "kaise", "kaisay", "kaisa", "kaisi", "kese", "kyun", "kyon", "kyu", "kahan", "kab", "batao",
+    "btao", "bataye",
+];
+const ROMAN_QUESTION_PHRASES: &[&str] = &[
+    "bata do",
+    "bata de",
+    "bata sakte",
+    "mujhe batao",
+    "mujhy batao",
+    "k ni",
+    "k nahi",
+    "k nai",
+    "hai ya nahi",
+    "kis tarah",
+    "kis tarike",
+];
+const ENGLISH_QUESTION_WORDS: &[&str] = &["how", "what", "why", "where", "when", "which", "who"];
+
+/// True when the prompt is asking something rather than ordering work.
+///
+/// Sentence-initial question words and Roman-Urdu interrogatives are
+/// decisive. Mid-sentence English question words and "?" yield only to an
+/// explicit work order that names its target ("make a video of how a car
+/// works" is still a video job).
+pub fn is_question_like(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    if QUESTION_STARTS.iter().any(|q| lower.starts_with(q)) {
+        return true;
+    }
+    if contains_word(&lower, ROMAN_QUESTION_WORDS) || contains_any(&lower, ROMAN_QUESTION_PHRASES) {
+        return true;
+    }
+    if !contains_word(&lower, ENGLISH_QUESTION_WORDS) && !lower.contains('?') {
+        return false;
+    }
+    !(creation_signal(&lower) && target_anchor(&lower))
+}
+
+/// Unambiguous "build me a working application/tool" signal: an app noun
+/// with a build/create/edit verb, not a question and not asset context.
+/// Narrow on purpose — noisy words ("error", "bug") must never override a
+/// planner, only prompts that name the program to build.
+pub fn strong_app_build_signal(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    if !contains_word(&lower, APP_NOUNS) || contains_any(&lower, ASSET_CONTEXT_WORDS) {
+        return false;
+    }
+    (creation_signal(&lower)
+        || contains_any(&lower, CODE_EDIT_VERBS)
+        || contains_any(&lower, BUILD_VERBS))
+        && !QUESTION_STARTS.iter().any(|q| lower.starts_with(q))
+}
+
+/// Plan arbitration — the last-line brain check that runs on top of ANY
+/// model's plan. When the prompt unambiguously asks for a working
+/// application ("make an calculator"), a media plan is a misreading and the
+/// app is built instead of drawn. Every other plan passes through untouched.
+pub fn arbitrate_plan(mut plan: AgentPlan, prompt: &str) -> AgentPlan {
+    if plan.intent != "code" && strong_app_build_signal(prompt) {
+        let judged = heuristic_plan(prompt);
+        plan.intent = "code".to_string();
+        plan.summary = judged.summary;
+        plan.subject = judged.subject;
+        plan.steps.clear();
+    } else if plan.intent != "chat" && is_question_like(prompt) {
+        // The other half of the same brain check: a question never starts a
+        // pipeline. A model that reads "kya tum video bana sakte ho?" as a
+        // video job (or "image kaise generate karein?" as an image job) is
+        // misreading the user — answer like a chatbot instead.
+        let judged = heuristic_plan(prompt);
+        plan.intent = "chat".to_string();
+        plan.summary = judged.summary;
+        plan.steps.clear();
+    }
+    plan
+}
+
+/// Deterministic fallback planner — no network, no API key required.
+pub fn heuristic_plan(prompt: &str) -> AgentPlan {
+    let lower = prompt.to_lowercase();
+    let wants_video = wants_video_words(&lower);
+    let wants_image = wants_image_words(&lower);
+    let strong_3d = strong_3d_words(&lower);
+    let only_marker = contains_any(&lower, &["only", "sirf", "just", "solely"]);
+    let direct_3d = direct_3d_words(&lower);
+    let wants_full_game = wants_full_game_words(&lower);
+    let wants_pack = wants_pack_words(&lower);
+    let wants_code = wants_code_words(&lower);
+    let wants_app_noun = app_noun_words(&lower);
     let wants_build = contains_any(&lower, BUILD_VERBS);
     let wants_code_edit = contains_any(&lower, CODE_EDIT_VERBS);
-    let starts_question = QUESTION_STARTS.iter().any(|q| lower.starts_with(q));
-    // Roman-Urdu question markers anywhere in the sentence ("mujhy yeh batao k...",
-    // "... match karti he k ni") — these must win over the "3d" keyword.
-    let asks_in_roman_urdu = contains_any(
-        &lower,
-        &[
-            "batao",
-            "bata do",
-            "bata de",
-            "btao",
-            "batayen",
-            "k ni",
-            "k nahi",
-            "k nai",
-            "hai ya nahi",
-            "mujhe batao",
-            "mujhy batao",
-            "bata sakte",
-        ],
-    );
-    let looks_like_question = (lower.contains('?') && !wants_create)
-        || (starts_question && !wants_create)
-        || (asks_in_roman_urdu && !wants_create)
-        || contains_any(&lower, &["explain", "mujhe batao"]);
+    // "Do it" signal: a real create verb, or "chahiye" WITH a named target
+    // ("mujhy ek 3d character chahiye") — bare "help chahiye" is talk.
+    let wants_create = creation_signal(&lower);
+    // The brain understands before it acts: questions and how-to requests
+    // are conversation, never a pipeline ticket ("image kaise generate
+    // karein?"). See `is_question_like` for the work-order escape.
+    let question_like = is_question_like(prompt);
     // Greetings and small talk ("hi", "hello there", "assalam o alaikum") must
     // never trigger an asset pipeline — route them to chat.
     let normalized = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric());
@@ -430,11 +585,12 @@ pub fn heuristic_plan(prompt: &str) -> AgentPlan {
         .iter()
         .any(|g| normalized == *g || normalized.starts_with(&format!("{g} ")));
 
-    // Priority: an explicit "sirf/only" scope wins, then the media type the
-    // prompt names, then greetings/questions, then 3D asset work, then — only
-    // for explicit creation requests — the full pipeline. Anything else that
-    // looks like conversation stays in chat instead of spawning jobs.
-    let intent = if is_greeting {
+    // Priority: greetings and questions are always conversation. Then an
+    // explicit "sirf/only" scope wins, then the media type the prompt names,
+    // then code/app work, then 3D asset work, then — only for explicit
+    // creation requests — the full pipeline. Anything else that looks like
+    // conversation stays in chat instead of spawning jobs.
+    let intent = if is_greeting || question_like {
         "chat"
     } else if wants_image && only_marker {
         "image"
@@ -448,17 +604,12 @@ pub fn heuristic_plan(prompt: &str) -> AgentPlan {
         "code"
     } else if wants_full_game {
         "full_game"
-    } else if (wants_app_noun || wants_code)
-        && (wants_create || wants_code_edit || wants_build)
-        && !starts_question
-    {
+    } else if (wants_app_noun || wants_code) && (wants_create || wants_code_edit || wants_build) {
         // "make an calculator" / "calculator banao" / "build a clock" /
         // "build a REST api" — build the actual program instead of falling
         // through to the image pipeline. Real questions ("what is a
-        // calculator?") stay chat.
+        // calculator?") already routed to chat above.
         "code"
-    } else if looks_like_question && !wants_create {
-        "chat"
     } else if wants_pack && wants_create {
         "asset_pack"
     } else if strong_3d {
@@ -683,6 +834,7 @@ pub async fn llm_plan(
         max_tokens: Some(400),
         temperature: Some(0.2),
     };
+    let deadline = Instant::now() + plan_total_budget();
 
     // Try every configured provider in ranked order: active first, then
     // free-tier + capability ranked alternatives. The ranked list also swaps
@@ -720,9 +872,35 @@ pub async fn llm_plan(
             // picked its provider — nothing walks a chain here.
             auto_switch_on_quota_hit: config.auto_switch_on_quota_hit,
         };
-        let response = match llm::chat(&trial_config, request.clone()).await {
-            Ok(resp) => resp,
-            Err(err) => {
+        // Budget guard: classification is a small JSON answer, so a provider
+        // that is merely slow must not consume the chat's whole request
+        // timeout. Each leg gets `plan_attempt_budget`, and the chain as a
+        // whole never exceeds `plan_total_budget`.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            tracing::warn!(
+                "llm_plan budget spent before trying {provider} — falling back to the built-in understanding",
+                provider = provider_cfg.provider.to_string(),
+            );
+            break;
+        }
+        let attempt = tokio::time::timeout(
+            remaining.min(plan_attempt_budget()),
+            llm::chat(&trial_config, request.clone()),
+        )
+        .await;
+        let response = match attempt {
+            Ok(Ok(resp)) => resp,
+            Err(_) => {
+                tracing::warn!(
+                    "llm_plan attempt timed out: provider={provider} budget_ms={budget}",
+                    provider = provider_cfg.provider.to_string(),
+                    budget = remaining.min(plan_attempt_budget()).as_millis(),
+                );
+                first_try = false;
+                continue;
+            }
+            Ok(Err(err)) => {
                 // Transient failures are worth retrying on another provider.
                 // Permanent auth / config problems are not — skip to the next.
                 let transient = matches!(err.error_type.as_str(), "rate_limit" | "network");
@@ -849,6 +1027,73 @@ mod tests {
             "mujhy yeh batao k es nexora gaming studio ki 3d quality AAA class games ko match karti he k ni",
         );
         assert_eq!(plan.intent, "chat");
+    }
+
+    #[test]
+    fn media_questions_never_start_pipelines() {
+        // The reported bug: any text mentioning image/video/3D words started
+        // a generation pipeline instead of understanding the question.
+        for text in [
+            "image kaise generate karein?",
+            "photo kaise banate hain?",
+            "texture banana kaise seekhein?",
+            "kya tum video bana sakte ho?",
+            "how do I generate an image of a car?",
+            "what is this 3d model?",
+        ] {
+            let plan = heuristic_plan(text);
+            assert_eq!(plan.intent, "chat", "{text:?} must route to chat");
+        }
+    }
+
+    #[test]
+    fn conversational_wants_never_start_pipelines() {
+        // "chahiye" is a want word, not a work order — without a named
+        // target it is conversation ("help chahiye"), never the pipeline.
+        for text in [
+            "mujhy aap ki help chahiye",
+            "yeh janna chahiye ke game kaise banti he",
+            "kya karna chahiye is project me?",
+        ] {
+            let plan = heuristic_plan(text);
+            assert_eq!(plan.intent, "chat", "{text:?} must route to chat");
+        }
+    }
+
+    #[test]
+    fn wants_with_a_named_target_still_create() {
+        // "chahiye" WITH a target is a real request — keep creating.
+        let plan = heuristic_plan("mujhy ek 3d character chahiye");
+        assert_eq!(plan.intent, "full_pipeline");
+    }
+
+    #[test]
+    fn question_phrased_work_orders_still_run() {
+        // An order with a question word inside is still an order.
+        let plan = heuristic_plan("make a video of how a paper plane flies");
+        assert_eq!(plan.intent, "video");
+    }
+
+    #[test]
+    fn arbitration_downgrades_media_plans_for_questions() {
+        // The LLM half of the same bug: a model that reads a question as a
+        // media job loses to the brain check — the agent answers instead.
+        let video = parse_plan_json(
+            r#"{"intent":"video","subject":"talking head","quality":"standard","count":1,"summary":"Video"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            arbitrate_plan(video, "kya tum video bana sakte ho?").intent,
+            "chat"
+        );
+        let image = parse_plan_json(
+            r#"{"intent":"image","subject":"a glowing render","quality":"standard","count":1,"summary":"Image"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            arbitrate_plan(image, "image kaise generate karein?").intent,
+            "chat"
+        );
     }
 
     #[test]
@@ -1228,6 +1473,57 @@ mod tests {
         assert_eq!(plans[2].steps, ["image", "model3d"]);
         assert_eq!(plans[2].quality, "draft");
         assert_eq!(plans[2].count, 1);
+    }
+
+    /// A provider that accepts the request and then says nothing used to cost
+    /// the full 180 s HTTP timeout per provider leg — which is how one simple
+    /// message froze the chat for minutes. Classification now has its own
+    /// budget and falls back to the built-in understanding inside it.
+    #[test]
+    fn a_silent_provider_cannot_stall_intent_classification() {
+        let reply = test_support::json_response(
+            200,
+            "OK",
+            &serde_json::json!({
+                "model": "mock-planner",
+                "choices": [{
+                    "message": {"role": "assistant", "content": r#"{"intent":"image","subject":"car"}"#},
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string(),
+        );
+        // The handler sleeps far past the (test-sized) attempt budget before
+        // answering, so only the budget can end the wait.
+        let server = test_support::MockHttpServer::serve_with(1, move |_index, _request| {
+            std::thread::sleep(Duration::from_millis(1_500));
+            reply.clone()
+        });
+        let config = scripted_config(format!("{}/v1", server.base_url()));
+        let started = Instant::now();
+        let plan = tauri::async_runtime::block_on(interpret(
+            &config,
+            "make a 3d car asset for my game, AAA quality",
+            &[],
+        ));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "waited {elapsed:?} on a silent provider"
+        );
+        assert!(
+            elapsed >= plan_attempt_budget(),
+            "the attempt should use its budget before giving up: {elapsed:?}"
+        );
+        assert_eq!(
+            plan.source, "heuristic",
+            "a silent model must not block the plan"
+        );
+        assert!(plan.plan_provider.is_none());
+        assert_eq!(plan.intent, "full_pipeline");
+        // The request really did reach the provider — the timeout, not a
+        // connection error, is what ended the wait.
+        assert_eq!(server.requests().len(), 1);
     }
 
     /// The other half of the interpret contract: with every provider

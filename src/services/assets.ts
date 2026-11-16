@@ -19,6 +19,20 @@ export const listAssets = (): Promise<AssetInfo[]> =>
 export const searchAssets = (query: string): Promise<AssetInfo[]> =>
   invoke<AssetInfo[]>("search_assets", { query });
 
+export interface AssetExistence {
+  /** Ids the open project still has. */
+  existing: string[];
+  /** Ids that are gone — deleted since the card was written, or never here. */
+  missing: string[];
+}
+
+/** Which of these asset ids still exist in the open project. Chat history keeps
+ *  its cards long after an asset can be deleted, so the restore path asks this
+ *  to stop offering actions (Approve / Make 3D / Send to Unity) on a dead
+ *  reference. Throws `"no project open"` when none is open. */
+export const splitExistingAssets = (assetIds: string[]): Promise<AssetExistence> =>
+  invoke<AssetExistence>("assets_existing", { assetIds });
+
 export interface DeleteAssetResult {
   assetId: string;
   deletedRows: {
