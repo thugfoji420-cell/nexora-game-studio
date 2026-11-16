@@ -401,6 +401,151 @@ def stage_repair():
 # PBR Material Readiness Stages (AAA standard)
 # ============================================================================
 
+ALBEDO_UV_NAME = "UVMap"
+LIGHTMAP_UV_NAME = "lightmap"
+
+
+def _albedo_uv_layer(mesh):
+    """The UV channel the albedo is painted in (UV0 by convention)."""
+    if not mesh.uv_layers:
+        return None
+    layer = mesh.uv_layers.get(ALBEDO_UV_NAME)
+    return layer if layer is not None else mesh.uv_layers[0]
+
+
+def _ensure_albedo_uv_channel():
+    """Name the albedo UV channel consistently and make it the active render
+    channel for every mesh. Returns the channel name (None when no mesh has UVs).
+
+    Two UV layouts live on the delivered mesh: the albedo's own islands (UV0,
+    where the painted texture actually is) and the smart-projected lightmap
+    atlas (UV1). They are unrelated layouts, so an albedo texture that is not
+    pinned to UV0 by name ends up sampled through the lightmap atlas - mostly
+    empty atlas background - and the exported base color stops being the albedo.
+    """
+    name = None
+    for obj in get_scene_mesh_objects():
+        uvs = obj.data.uv_layers
+        if not uvs:
+            continue
+        layer = uvs.get(ALBEDO_UV_NAME)
+        if layer is None:
+            layer = uvs[0]
+            if layer.name != ALBEDO_UV_NAME:
+                layer.name = ALBEDO_UV_NAME
+        uvs.active = layer
+        layer.active_render = True
+        name = layer.name
+    return name
+
+
+def _walk_uv_input(node, depth=0):
+    """Follow an image texture's Vector input upstream to its UV Map node.
+
+    The glTF importer stages a Mapping node between the UV Map and the image
+    when a texture carries a transform, so the UV node is not always the direct
+    upstream node.
+    """
+    if node is None or depth > 3:
+        return None
+    vec = node.inputs.get('Vector')
+    if vec is None or not vec.is_linked:
+        return None
+    src = vec.links[0].from_node
+    if src.type == 'UVMAP':
+        return src
+    if src.type == 'MAPPING':
+        return _walk_uv_input(src, depth + 1)
+    return None
+
+
+def _bind_texture_uv(nt, tex_node, uv_map, location=(-1050, 200)):
+    """Feed an image texture from one explicit UV channel.
+
+    The glTF exporter writes `texCoord` from the texture's UV input; with the
+    input unconnected it guesses from the mesh's active render layer, which is
+    how the base color ended up on the lightmap atlas. Wiring the channel by
+    name makes TEXCOORD_0 the albedo for certain and keeps every face inside a
+    real island. A texture already pinned elsewhere (an imported model that
+    sampled TEXCOORD_1) is re-pointed, never duplicated.
+    """
+    if tex_node is None or not uv_map:
+        return None
+    vec = tex_node.inputs.get('Vector')
+    if vec is not None and vec.is_linked:
+        src = vec.links[0].from_node
+        if src.type == 'UVMAP':
+            src.uv_map = uv_map
+            tex_node.extension = 'EXTEND'
+            return src
+        if src.type == 'MAPPING':
+            inner = src.inputs.get('Vector')
+            if inner is not None and not inner.is_linked:
+                uv_node = nt.nodes.new('ShaderNodeUVMap')
+                uv_node.uv_map = uv_map
+                uv_node.location = (location[0] - 200, location[1])
+                nt.links.new(uv_node.outputs['UV'], inner)
+                tex_node.extension = 'EXTEND'
+                return uv_node
+            existing = _walk_uv_input(tex_node)
+            if existing is not None:
+                existing.uv_map = uv_map
+            tex_node.extension = 'EXTEND'
+            return existing or src
+        return src
+    uv_node = nt.nodes.new('ShaderNodeUVMap')
+    uv_node.uv_map = uv_map
+    uv_node.location = location
+    nt.links.new(uv_node.outputs['UV'], tex_node.inputs['Vector'])
+    # Bilinear taps at an island border must clamp to the island, never wrap
+    # around to the opposite side of the atlas.
+    tex_node.extension = 'EXTEND'
+    return uv_node
+
+
+def _basecolor_uv_bindings():
+    """Map material name -> the UV channel its base-color texture samples.
+
+    A None value means the texture has no UV input, so the exporter would pick
+    a channel by itself (and can pick the lightmap atlas).
+    """
+    rows = {}
+    for mat in bpy.data.materials:
+        if not mat.use_nodes:
+            continue
+        node, image = _find_basecolor_image(mat)
+        if image is None:
+            continue
+        uv_node = _walk_uv_input(node)
+        rows[mat.name] = uv_node.uv_map if uv_node is not None else None
+    return rows
+
+
+def _texture_uv_bindings():
+    """Every image texture in the scene: material -> [(image, uv channel)].
+
+    The validation report carries this so a mis-bound map (a normal map on the
+    lightmap atlas, say) is visible in the report instead of only in the GLB.
+    """
+    rows = {}
+    for mat in bpy.data.materials:
+        if not mat.use_nodes:
+            continue
+        entries = []
+        for node in mat.node_tree.nodes:
+            if node.type != 'TEX_IMAGE' or not node.image:
+                continue
+            # Only maps the shader actually reads matter here; an unlinked
+            # bake target is not exported at all.
+            if not any(out.is_linked for out in node.outputs):
+                continue
+            uv_node = _walk_uv_input(node)
+            entries.append([node.image.name, uv_node.uv_map if uv_node is not None else None])
+        if entries:
+            rows[mat.name] = entries
+    return rows
+
+
 def _find_basecolor_image(mat):
     """Return (image_node, image) feeding Principled Base Color, if any."""
     if not mat.use_nodes:
@@ -522,6 +667,10 @@ def stage_pbr_materials(segmentation=None):
         stats["sanity_verified"] = stats["materials_processed"] > 0
         log(f"PBR finish (segmented, params preserved) complete: {stats}")
         return stats
+    # No segmentation: the imported single material keeps its own albedo, and
+    # every texture added or found here is pinned to the albedo UV channel.
+    uv_map = _ensure_albedo_uv_channel()
+    stats["albedo_uv"] = uv_map
     for mat in bpy.data.materials:
         if not mat.use_nodes:
             mat.use_nodes = True
@@ -540,6 +689,13 @@ def stage_pbr_materials(segmentation=None):
         _tex_node, image = _find_basecolor_image(mat)
         if image is None:
             continue
+        # A reprocessed asset already carries maps (normal, roughness, AO).
+        # They are kept, but every one of them has to sample the albedo
+        # channel too: an imported normal map bound to TEXCOORD_1 is exactly
+        # the stale binding this pass exists to repair.
+        for node in nt.nodes:
+            if node.type == 'TEX_IMAGE':
+                _bind_texture_uv(nt, node, uv_map)
         if any(n.type == 'NORMAL_MAP' for n in nt.nodes):
             continue  # already has a normal map
         normal_img = _derive_normal_map(image)
@@ -565,6 +721,7 @@ def stage_pbr_materials(segmentation=None):
             tex = nt.nodes.new('ShaderNodeTexImage')
             tex.image = normal_img
             tex.location = (-800, -300)
+            _bind_texture_uv(nt, tex, uv_map, (-1050, -300))
             nt.links.new(tex.outputs['Color'], nm_node.inputs['Color'])
             nt.links.new(nm_node.outputs['Normal'], bsdf.inputs['Normal'])
             normal_img.pack()
@@ -573,6 +730,7 @@ def stage_pbr_materials(segmentation=None):
             tex = nt.nodes.new('ShaderNodeTexImage')
             tex.image = rough_img
             tex.location = (-800, -600)
+            _bind_texture_uv(nt, tex, uv_map, (-1050, -600))
             nt.links.new(tex.outputs['Color'], rgh)
             rough_img.pack()
             stats["roughness_maps_created"] += 1
@@ -618,9 +776,10 @@ def _sample_face_albedo(obj, arr):
     """Per-face (area, r, g, b, z_world) sampled from albedo at the UV centroid."""
     import numpy as np
     mesh = obj.data
-    if not mesh.uv_layers or len(mesh.polygons) == 0:
+    albedo_layer = _albedo_uv_layer(mesh)
+    if albedo_layer is None or len(mesh.polygons) == 0:
         return None
-    uv = mesh.uv_layers[0].data
+    uv = albedo_layer.data
     h, w = arr.shape[:2]
     rows = []
     mw = obj.matrix_world
@@ -704,8 +863,12 @@ def _classify_vehicle_faces(rows, bounds_z):
     return classes
 
 
-def _build_class_material(base_mat, base_image, cls, normal_image=None):
-    """Create a PBR material for a semantic class, sharing the albedo texture."""
+def _build_class_material(base_mat, base_image, cls, normal_image=None, uv_map=None):
+    """Create a PBR material for a semantic class, sharing the albedo texture.
+
+    Every image node is pinned to `uv_map` (the albedo channel), so the export
+    samples the painted islands instead of the lightmap atlas.
+    """
     params = VEHICLE_CLASS_PARAMS[cls]
     mat = bpy.data.materials.new(f"Nexora_{cls.capitalize()}")
     mat.use_nodes = True
@@ -719,6 +882,7 @@ def _build_class_material(base_mat, base_image, cls, normal_image=None):
         tex.location = (-800, 0)
         nt.links.new(tex.outputs['Color'], bsdf.inputs['Base Color'])
         tex.interpolation = 'Smart'
+        _bind_texture_uv(nt, tex, uv_map, (-1050, 200))
     bsdf.inputs['Metallic'].default_value = params["metallic"]
     bsdf.inputs['Roughness'].default_value = params["roughness"]
     coat_w = bsdf.inputs.get('Coat Weight')
@@ -731,6 +895,7 @@ def _build_class_material(base_mat, base_image, cls, normal_image=None):
         tex = nt.nodes.new('ShaderNodeTexImage')
         tex.image = normal_image
         tex.location = (-800, -400)
+        _bind_texture_uv(nt, tex, uv_map, (-1050, -400))
         nm = nt.nodes.new('ShaderNodeNormalMap')
         nm.location = (-500, -400)
         nm.inputs['Strength'].default_value = params["normal_strength"]
@@ -762,6 +927,11 @@ def stage_material_segmentation(profile):
     arr = np.array(base_image.pixels[:], dtype=np.float32).reshape(
         base_image.size[1], base_image.size[0], 4)
     stats["attempted"] = True
+
+    # Pin every image to the albedo channel before any material is built: the
+    # lightmap atlas is created later and must never become the base-color UV.
+    uv_map = _ensure_albedo_uv_channel()
+    stats["albedo_uv"] = uv_map
 
     # Scene z-bounds for normalized height
     zmin, zmax = 1e9, -1e9
@@ -800,7 +970,7 @@ def stage_material_segmentation(profile):
         for cls in present:
             if cls not in made_mats:
                 made_mats[cls] = _build_class_material(
-                    slots[0], base_image, cls, normal_image)
+                    slots[0], base_image, cls, normal_image, uv_map)
         # Deterministic slot layout: first class replaces slot 0, rest are
         # appended. No pop()/reindex tricks - those scramble indices.
         index_of = {}
@@ -876,14 +1046,16 @@ def stage_bake_ao_artifact(output_dir, img_size=1024, samples=48):
         for obj in objs:
             obj.select_set(True)
         bpy.context.view_layer.objects.active = objs[0]
-        # Bake with the lightmap UV active for render/baking
-        for obj in objs:
-            lm = obj.data.uv_layers.get("lightmap") or obj.data.uv_layers[1]
-            lm.active_render = True
-        bpy.ops.object.bake(type='AO', use_clear=True, margin=8, pass_filter={'COLOR'})
-        for obj in objs:
-            lm = obj.data.uv_layers.get("lightmap") or obj.data.uv_layers[1]
-            lm.active_render = False
+        # Bake with the lightmap UV active for render/baking, and hand the
+        # active render channel back to the albedo in EVERY case: a bake must
+        # never be able to leave the lightmap atlas as the sampling UV.
+        try:
+            for obj in objs:
+                lm = obj.data.uv_layers.get(LIGHTMAP_UV_NAME) or obj.data.uv_layers[1]
+                lm.active_render = True
+            bpy.ops.object.bake(type='AO', use_clear=True, margin=8, pass_filter={'COLOR'})
+        finally:
+            _ensure_albedo_uv_channel()
         out_path = Path(output_dir) / "ao.png"
         ao_img.filepath_raw = str(out_path)
         ao_img.file_format = 'PNG'
@@ -927,12 +1099,17 @@ def stage_lightmap_uvs():
             stats["uv1_failed"] += 1
             continue
         if len(uvs) == 1:
-            uvs[0].name = "UVMap"
-        if "lightmap" in uvs:
+            uvs[0].name = ALBEDO_UV_NAME
+        if LIGHTMAP_UV_NAME in uvs:
             continue
         try:
-            uvs.new(name="lightmap")
-            lm = uvs["lightmap"]
+            if len(uvs) > 1:
+                # A reprocessed asset already carries a second channel: reuse
+                # it as the lightmap instead of stacking a third UV set.
+                lm = uvs[1]
+                lm.name = LIGHTMAP_UV_NAME
+            else:
+                lm = uvs.new(name=LIGHTMAP_UV_NAME)
             uvs.active = lm
             lm.active_render = False
             bpy.context.view_layer.objects.active = obj
@@ -944,6 +1121,9 @@ def stage_lightmap_uvs():
         except Exception as exc:
             log(f"lightmap UV failed on {obj.name}: {exc}", "WARN")
             stats["uv1_failed"] += 1
+    # smart_project needed the lightmap channel active; the albedo channel must
+    # be the default again before any texture is sampled or the scene exported.
+    stats["albedo_uv"] = _ensure_albedo_uv_channel()
     log(f"Lightmap UV complete: {stats}")
     return stats
 
@@ -1342,14 +1522,48 @@ def stage_validate(output_dir):
     """Stage 10: Final master export & validation."""
     log("Exporting and validating clean master GLB...")
     master_path = output_dir / "clean_master.glb"
+
+    # Last line of defence before export: the albedo channel is the active
+    # render channel and every base-color texture names it explicitly, so the
+    # GLB's baseColorTexture resolves to TEXCOORD_0 (the painted islands) and
+    # not to whatever channel happens to be active.
+    albedo_uv = _ensure_albedo_uv_channel()
+    for mat in bpy.data.materials:
+        if not mat.use_nodes:
+            continue
+        # Every map the shader reads - base color, normal, roughness, whatever
+        # an earlier run left behind - samples the albedo channel.
+        for node in mat.node_tree.nodes:
+            if node.type == 'TEX_IMAGE' and node.image is not None:
+                _bind_texture_uv(mat.node_tree, node, albedo_uv)
+    base_color_uv = _basecolor_uv_bindings()
+
     export_objects(get_scene_mesh_objects(), str(master_path))
-    
+
     if not master_path.exists() or master_path.stat().st_size == 0:
         raise RuntimeError("Master export failed or is 0 bytes")
-    
+
+    misbound = sorted(name for name, uv in base_color_uv.items() if uv != albedo_uv)
+    if misbound:
+        log(f"base color not sampling the albedo UV channel: {misbound}", "WARN")
+    texture_uv = _texture_uv_bindings()
+    stray = sorted(
+        f"{mat}:{image}→{uv}"
+        for mat, entries in texture_uv.items()
+        for image, uv in entries
+        if uv != albedo_uv
+    )
+    if stray:
+        log(f"textures not sampling the albedo UV channel: {stray}", "WARN")
+
     return {
         "master_exists": True,
         "master_size": master_path.stat().st_size,
+        "albedo_uv": albedo_uv,
+        "base_color_uv": base_color_uv,
+        "base_color_misbound": misbound,
+        "texture_uv": texture_uv,
+        "stray_uv": stray,
     }
 
 def calculate_quality_score(report, final_stats):
