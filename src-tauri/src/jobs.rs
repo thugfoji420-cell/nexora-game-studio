@@ -2504,7 +2504,7 @@ fn finish_image_error(
     // Structured trail: an exhausted chain persists every abandoned
     // provider as a provider_failed event before the terminal transition,
     // so per-provider failure metrics see the full chain.
-    if let image_generation::ImageError::FailoverExhausted { failures } = error {
+    if let image_generation::ImageError::FailoverExhausted { failures, .. } = error {
         record_provider_failures(&tx, &job.job_id, job.attempt_count, failures)?;
     }
     if cancelled {
@@ -2518,12 +2518,16 @@ fn finish_image_error(
             None,
             None,
         )?;
-    } else if let Some(seconds) = park.filter(|_| job.attempt_count < job.max_attempts) {
-        // Far enough that no thread may wait it out, near enough that the
-        // generation is worth keeping: park the job until the provider's own
-        // reset time. It stays queued carrying the quota message, and `claim`
-        // refuses it until the window reopens, so the retry is a real request
-        // against a restored quota instead of a failure the user must re-run.
+    } else if let Some(seconds) = park {
+        // Far enough that no thread may wait it out: park the job until the
+        // provider's own reset time. It stays queued carrying the quota message,
+        // and `claim` refuses it until the window reopens, so the retry is a
+        // real request against a restored quota instead of a failure the user
+        // must re-run.
+        //
+        // A spent attempt budget does not fail it: waiting for a daily window is
+        // not a failed generation, so the park refunds the attempt the claim
+        // spent and the job is tried again when the quota returns.
         let resume_at = now_ms() + seconds as i64 * 1000;
         transition(
             &tx,
@@ -2536,12 +2540,10 @@ fn finish_image_error(
             Some(0),
         )?;
         tx.execute(
-            "UPDATE jobs SET not_before_ms=?1 WHERE job_id=?2",
+            "UPDATE jobs SET not_before_ms=?1, attempt_count=MAX(attempt_count-1,0) WHERE job_id=?2",
             params![resume_at, &job.job_id],
         )?;
-    // A parked job whose attempts ran out must fail, not requeue: re-queueing it
-    // ungated would retry instantly into the same closed window.
-    } else if error.retryable() && park.is_none() && job.attempt_count < job.max_attempts {
+    } else if error.retryable() && job.attempt_count < job.max_attempts {
         // A cropped generation must not repeat: the seed is baked into the
         // stored payload, so re-queueing unchanged would reproduce the exact
         // same framing. Crop rejections get a fresh seed AND an escalated CFG
@@ -5003,6 +5005,30 @@ mod tests {
         );
     }
 
+    /// The terminal error belongs to the leg that ended the chain — an offline
+    /// local fallback, which knows nothing about the cloud window. The hint has
+    /// to travel with the exhaustion, or a daily quota becomes a failure.
+    #[test]
+    fn a_failover_chain_that_ends_in_a_quota_wait_parks_the_job() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        let claimed = claimed_image_job(&project, &job);
+
+        finish_image_error(
+            &project,
+            &claimed,
+            &image_generation::ImageError::FailoverExhausted {
+                failures: vec![],
+                retry_after_seconds: Some(38_447),
+            },
+        )
+        .unwrap();
+
+        let parked = get(&project, &job.job_id).unwrap();
+        assert_eq!(parked.status, "queued");
+        assert_eq!(parked.error_code.as_deref(), Some("IMAGE_QUOTA_WAITING"));
+    }
+
     #[test]
     fn quota_rejection_honors_the_provider_delay_instead_of_burning_attempts() {
         // Live failure this pins: a Gemini 429 whose RetryInfo asked for 38,447s
@@ -5063,8 +5089,9 @@ mod tests {
             "the job must wait the provider's window, got {wait_ms}ms"
         );
 
-        // The job is still bounded: on its last attempt a far reset is honest
-        // failure rather than an endless park.
+        // Waiting for a daily window is not a failed generation: even on the
+        // job's last attempt it stays queued behind the reset, and the park
+        // refunds the attempt the claim spent so the retry has budget.
         let exhausted = image_job(&project);
         let claimed = claimed_image_job(&project, &exhausted);
         project
@@ -5081,12 +5108,18 @@ mod tests {
             ..claimed
         };
         finish_image_error(&project, &claimed, &far_quota_error()).unwrap();
-        let failed = get(&project, &exhausted.job_id).unwrap();
-        assert_eq!(failed.status, "failed");
-        // Stopped for the key's window, not for lack of retries: the code must
-        // not claim retries were exhausted.
-        assert_eq!(failed.error_code.as_deref(), Some("IMAGE_QUOTA_EXHAUSTED"));
-        let message = failed.error_message.unwrap_or_default();
+        let parked = get(&project, &exhausted.job_id).unwrap();
+        assert_eq!(
+            parked.status, "queued",
+            "a spent budget must not fail a job that is only waiting for its quota"
+        );
+        assert_eq!(parked.error_code.as_deref(), Some("IMAGE_QUOTA_WAITING"));
+        assert_eq!(
+            parked.attempt_count,
+            claimed.max_attempts - 1,
+            "waiting for a quota window must not spend the attempt budget"
+        );
+        let message = parked.error_message.unwrap_or_default();
         assert!(message.contains("quota exhausted"), "{message}");
         assert!(
             message.contains("38447s"),
@@ -5115,7 +5148,10 @@ mod tests {
         );
         assert_eq!(
             provider_wait(
-                &image_generation::ImageError::FailoverExhausted { failures: vec![] },
+                &image_generation::ImageError::FailoverExhausted {
+                    failures: vec![],
+                    retry_after_seconds: None,
+                },
                 2
             ),
             Some(Duration::from_secs(4)),
@@ -5386,6 +5422,7 @@ mod tests {
             &claimed,
             &image_generation::ImageError::FailoverExhausted {
                 failures: failures.clone(),
+                retry_after_seconds: None,
             },
         )
         .unwrap();

@@ -331,7 +331,14 @@ pub enum ImageError {
         render_trail(.failures),
         recovery_hint(.failures)
     )]
-    FailoverExhausted { failures: Vec<ProviderFailure> },
+    FailoverExhausted {
+        failures: Vec<ProviderFailure>,
+        /// The longest quota reset the chain saw. The terminal error is the leg
+        /// that ended the chain (an offline local fallback, say) and knows
+        /// nothing about the window, so the wait is carried here or the job
+        /// retries into a closed quota instead of waiting it out.
+        retry_after_seconds: Option<u64>,
+    },
     #[error(
         "generated concept was cropped (subject touches the image edge); retrying with a fresh seed"
     )]
@@ -376,6 +383,10 @@ impl ImageError {
     pub fn retry_after_seconds(&self) -> Option<u64> {
         match self {
             Self::QuotaExhausted {
+                retry_after_seconds,
+                ..
+            }
+            | Self::FailoverExhausted {
                 retry_after_seconds,
                 ..
             } => *retry_after_seconds,
@@ -948,6 +959,9 @@ impl FailoverCommandExecutor {
             .next()
             .ok_or_else(|| ImageError::InvalidConfig("failover chain is empty".into()))?;
         let mut failures: Vec<ProviderFailure> = Vec::new();
+        // The chain outlives each leg's error, but the reset a limited leg named
+        // must survive it: see `FailoverExhausted::retry_after_seconds`.
+        let mut quota_hint: Option<u64> = None;
         let mut healed_leg = false;
         loop {
             let last = failures.len() + 1 >= total;
@@ -987,6 +1001,7 @@ impl FailoverCommandExecutor {
                 Err(error) if !last && error.rate_limited() => {
                     // The trail keeps the honest reason: a cloud quota rejection
                     // carries the provider's own reset hint, a local 429 does not.
+                    quota_hint = quota_hint.max(error.retry_after_seconds());
                     let detail = match &error {
                         ImageError::Server(_) => "429 rate limited".to_string(),
                         other => other.to_string(),
@@ -1040,9 +1055,13 @@ impl FailoverCommandExecutor {
                     if failures.is_empty() {
                         return Err(error);
                     }
+                    quota_hint = quota_hint.max(error.retry_after_seconds());
                     failures
                         .push(current.failure(ProviderFailureKind::Terminal, &error.to_string()));
-                    return Err(ImageError::FailoverExhausted { failures });
+                    return Err(ImageError::FailoverExhausted {
+                        failures,
+                        retry_after_seconds: quota_hint,
+                    });
                 }
             }
         }
@@ -2468,7 +2487,7 @@ mod tests {
                 outcomes.borrow_mut().remove(0)
             })
             .unwrap_err();
-        let ImageError::FailoverExhausted { failures } = &error else {
+        let ImageError::FailoverExhausted { failures, .. } = &error else {
             panic!("unexpected error: {error:?}");
         };
         let trail = render_trail(failures);
@@ -2568,7 +2587,7 @@ mod tests {
                 outcomes.borrow_mut().remove(0)
             })
             .unwrap_err();
-        let ImageError::FailoverExhausted { failures } = &error else {
+        let ImageError::FailoverExhausted { failures, .. } = &error else {
             panic!("unexpected error: {error:?}");
         };
         assert_eq!(
@@ -2612,7 +2631,7 @@ mod tests {
                 outcomes.borrow_mut().remove(0)
             })
             .unwrap_err();
-        let ImageError::FailoverExhausted { failures } = &error else {
+        let ImageError::FailoverExhausted { failures, .. } = &error else {
             panic!("unexpected error: {error:?}");
         };
         // Per-provider records: id and display label stay separate fields,
