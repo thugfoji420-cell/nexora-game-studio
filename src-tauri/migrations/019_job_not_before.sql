@@ -1,14 +1,14 @@
--- Deferrable retry window
+-- Provider-window gate on the queue
 --
--- A provider can answer 429 with a RetryInfo delay that is far longer than the
--- worker may hold a thread (observed live: 38,447s). Failing the job there
--- throws away a generation whose quota comes back hours later, so such a job is
--- re-queued and parked until the provider's own reset time instead. The gate has
--- to live on the row: the worker must not claim it before then, and nothing may
--- sit on a worker thread for hours waiting it out.
+-- A provider that refuses a request (429, quota) generates nothing, so the job
+-- is re-queued behind the provider's own reset time instead of being failed: it
+-- keeps its attempt and waits for its window. The gate has to live on the row
+-- because the worker must not claim the job before then, and nothing may sit on
+-- a worker thread for hours waiting it out.
 --
--- NULL means "claimable now", which is every job that is not waiting on a
--- provider window.
+-- NULL means "claimable now", which is every job not waiting on a provider
+-- window. Only a queued row ever carries a value; `claim` clears it on the way
+-- to running, so a failed job has none and a manual retry needs to clear none.
 -- Version: 19
 
 BEGIN;

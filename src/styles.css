@@ -3076,6 +3076,28 @@ a {
   font-size: 13px;
 }
 
+/* A queued job waiting out a provider window: same cell as the badge, so the
+   reset time reads as part of the status rather than a separate column. */
+.job-wait {
+  display: block;
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--nx-text-tertiary);
+}
+
+/* Why it is waiting, in the provider's words. Wraps rather than clipping: a
+   failover trail names every provider that turned the request away. */
+.job-wait-reason {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--nx-text-tertiary);
+  font-style: italic;
+}
+
 .job-timestamps {
   display: flex;
   flex-direction: column;
@@ -10397,6 +10419,7 @@ textarea:focus,
 .studio-chat-card__badge--queued { background: rgba(200, 210, 221, 0.1); color: #c8d2dd; border: 1px solid rgba(200, 210, 221, 0.28); }
 .studio-chat-card__badge--running { background: rgba(232, 197, 122, 0.15); color: #e8c57a; border: 1px solid rgba(232, 197, 122, 0.3); }
 .studio-chat-card__error { margin-top: 5px; color: #e8a0a0; font-size: 12.5px; }
+.studio-chat-card__wait { margin-top: 5px; color: #c8d2dd; font-size: 12.5px; }
 /* A restored card whose asset was deleted since: no actions, just the reason. */
 .studio-chat-card__stale { margin-top: 5px; color: #f0c98a; font-size: 12.5px; }
 /* Green/red re-check summary on self-fix cards: one row per check with the

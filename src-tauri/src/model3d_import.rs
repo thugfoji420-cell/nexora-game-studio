@@ -7,11 +7,17 @@ use uuid::Uuid;
 /// import's staged file would fail an import that is perfectly healthy.
 static LIVE_IMPORTS: Mutex<Vec<Uuid>> = Mutex::new(Vec::new());
 
-fn live_import_ids() -> Vec<Uuid> {
+/// Is this import running right now?
+///
+/// Asked per candidate, not once per scan: an import that starts *while* the
+/// scan is walking the staging directory must not lose the directory it just
+/// created to a list the scan read before it existed. A poisoned lock answers
+/// "live", because not deleting is the safe direction.
+fn import_is_live(id: &Uuid) -> bool {
     LIVE_IMPORTS
         .lock()
-        .map(|live| live.clone())
-        .unwrap_or_default()
+        .map(|live| live.contains(id))
+        .unwrap_or(true)
 }
 
 /// Holds one import's liveness for as long as the returned paths are held.
@@ -23,18 +29,21 @@ struct LiveImport {
 
 impl LiveImport {
     fn register(asset_id: Uuid) -> Self {
-        if let Ok(mut live) = LIVE_IMPORTS.lock() {
-            live.push(asset_id);
-        }
+        // Survives a poisoned lock: the guard's whole job is to be recorded.
+        LIVE_IMPORTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(asset_id);
         Self { asset_id }
     }
 }
 
 impl Drop for LiveImport {
     fn drop(&mut self) {
-        if let Ok(mut live) = LIVE_IMPORTS.lock() {
-            live.retain(|id| *id != self.asset_id);
-        }
+        LIVE_IMPORTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id| *id != self.asset_id);
     }
 }
 
@@ -86,7 +95,6 @@ pub fn recover(project: &ProjectState) -> Result<usize, String> {
         return Ok(0);
     }
     let masters = direct_child(&assets, &masters_path, "masters")?;
-    let live = live_import_ids();
     let mut recovered = 0;
     for entry in fs::read_dir(&staging_root).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
@@ -105,7 +113,7 @@ pub fn recover(project: &ProjectState) -> Result<usize, String> {
             continue;
         }
         // A live import owns its staging directory: leave it and its files alone.
-        if live.contains(&id) {
+        if import_is_live(&id) {
             continue;
         }
         let staging = match safe_existing_child(&staging_root, &entry.path()) {

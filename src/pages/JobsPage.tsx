@@ -6,6 +6,8 @@ import {
   createDiagnosticJob,
   deleteJob,
   formatJobProgress,
+  jobWaitLabel,
+  jobWaitReason,
   listJobs,
   presentJobFailure,
   presentJobServiceError,
@@ -168,11 +170,18 @@ export function JobsPage() {
               <tbody>
                 {jobs.map((job) => {
                   const failure = presentJobFailure(job);
+                  // A parked job is queued on purpose: without its reset time a
+                  // row that is waiting out a provider window is
+                  // indistinguishable from one that is wedged.
+                  const wait = job.status === "queued" ? jobWaitLabel(job) : null;
+                  // The clock alone says nothing about why nothing is happening;
+                  // the row stores the provider's own words for the wait.
+                  const waitReason = jobWaitReason(job);
                   const pending = pendingJobId === job.jobId;
                   return (
                     <tr key={job.jobId}>
-                      <td><strong>{job.jobType === "model3d.generate" ? "3D Generation" : job.jobType}</strong><code title={job.jobId}>{job.jobId}</code>{failure && <span className="job-failure">{failure}</span>}</td>
-                      <td><span className={`status-badge status-badge--job-${job.status}`}>{job.cancellationRequested && job.status === "running" ? "Cancelling" : renderJobStatus(job.status)}</span></td>
+                      <td><strong>{job.jobType === "model3d.generate" ? "3D Generation" : job.jobType}</strong> <code title={job.jobId}>{job.jobId}</code>{failure && <span className="job-failure">{failure}</span>}{waitReason && <span className="job-wait-reason" title={waitReason}>{waitReason}</span>}</td>
+                      <td><span className={`status-badge status-badge--job-${job.status}`}>{job.cancellationRequested && job.status === "running" ? "Cancelling" : renderJobStatus(job.status)}</span>{wait && <span className="job-wait">{wait}</span>}</td>
                       <td><div className="job-progress"><span style={{ width: formatJobProgress(job.progress) }} /><small>{formatJobProgress(job.progress)}</small></div></td>
                       <td>{job.attemptCount} / {job.maxAttempts}</td>
                       <td className="job-timestamps"><span>Created {formatTimestamp(job.createdAtMs)}</span><span>Updated {formatTimestamp(job.updatedAtMs)}</span></td>

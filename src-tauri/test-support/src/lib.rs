@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 
 /// How long the server waits for the next connection before failing: a
 /// client that stops reaching the mock endpoint is a real test failure, not
-/// something to hang on.
+/// something to hang on. It has to outlast test scheduling, not just a
+/// loopback connect: the cancellation tests wait for a worker thread to get a
+/// request in flight, and at 5 s they failed under full-suite parallelism.
 const ACCEPT_DEADLINE: Duration = Duration::from_secs(15);
 
 /// One captured HTTP request: raw bytes plus small helpers so tests assert

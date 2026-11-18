@@ -321,7 +321,23 @@ pub enum VideoError {
         render_trail(.failures),
         recovery_hint(.failures)
     )]
-    FailoverExhausted { failures: Vec<ProviderFailure> },
+    FailoverExhausted {
+        failures: Vec<ProviderFailure>,
+        /// The longest quota reset the chain saw. The terminal error is the leg
+        /// that ended the chain (an offline local fallback, say) and knows
+        /// nothing about the window, so the wait is carried here or the job
+        /// retries into a closed quota instead of waiting it out.
+        retry_after_seconds: Option<u64>,
+    },
+    /// The provider refused the request because its quota is exhausted (HTTP
+    /// 429). `retry_after_seconds` is the provider's own hint (a `Retry-After`
+    /// header), so the scheduler can wait out the window instead of failing a
+    /// generation whose quota comes back later.
+    #[error("{message}")]
+    QuotaExhausted {
+        retry_after_seconds: Option<u64>,
+        message: String,
+    },
     #[error("malformed local video provider output: {0}")]
     Malformed(String),
     #[error("io error: {0}")]
@@ -339,11 +355,33 @@ impl VideoError {
             Self::Unavailable(_)
                 | Self::Timeout
                 | Self::Server(_)
+                // A quota window resets on its own; the scheduler waits it out.
+                | Self::QuotaExhausted { .. }
                 // The chain is only entered through transient failures
                 // (rate limit or availability), so a later manual retry may
                 // find the primary restored or the backup running.
                 | Self::FailoverExhausted { .. }
         )
+    }
+
+    /// True when the provider refused the request outright, so nothing ran.
+    pub fn rate_limited(&self) -> bool {
+        matches!(self, Self::Server(429) | Self::QuotaExhausted { .. })
+    }
+
+    /// The wait the provider named for itself, when it named one.
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        match self {
+            Self::QuotaExhausted {
+                retry_after_seconds,
+                ..
+            }
+            | Self::FailoverExhausted {
+                retry_after_seconds,
+                ..
+            } => *retry_after_seconds,
+            _ => None,
+        }
     }
 }
 
@@ -361,17 +399,49 @@ fn endpoint(config: &VideoProviderConfig, path: &str) -> Result<Url, VideoError>
     url.set_path(path);
     Ok(url)
 }
-fn status(value: StatusCode) -> Result<(), VideoError> {
-    if value.is_success() {
-        Ok(())
-    } else if value.is_server_error()
-        || value == StatusCode::REQUEST_TIMEOUT
-        || value == StatusCode::TOO_MANY_REQUESTS
-    {
-        Err(VideoError::Server(value.as_u16()))
-    } else {
-        Err(VideoError::Rejected(value.as_u16()))
+/// Read the provider's own answer to "when may I try again?" — a `Retry-After`
+/// in seconds (a bare number or a duration string), never inferred.
+fn retry_after_hint(response: &reqwest::blocking::Response) -> Option<u64> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(crate::image_generation::parse_retry_delay)
+}
+
+/// The honest reading of a video provider's 429: quota exhausted, and — when the
+/// provider said so — when it resets. A bare 429 states no window; the caller
+/// falls back to the scheduler's default park.
+fn quota_rejection(retry_after_seconds: Option<u64>) -> VideoError {
+    let wait = match retry_after_seconds {
+        Some(seconds) => format!(
+            " The provider asked to wait {} ({}s) before the next attempt.",
+            crate::image_generation::human_retry_delay(seconds),
+            seconds
+        ),
+        None => " The provider did not say when the quota resets.".to_string(),
+    };
+    VideoError::QuotaExhausted {
+        retry_after_seconds,
+        message: format!("video provider quota exhausted (HTTP 429).{wait}"),
     }
+}
+
+fn status(response: &reqwest::blocking::Response) -> Result<(), VideoError> {
+    let value = response.status();
+    if value.is_success() {
+        return Ok(());
+    }
+    // A 429 is a quota statement, not a transient hiccup: the provider states
+    // when the key may try again, and dropping that hint burns the job's
+    // attempts on a window that was never going to open yet.
+    if value == StatusCode::TOO_MANY_REQUESTS {
+        return Err(quota_rejection(retry_after_hint(response)));
+    }
+    if value.is_server_error() || value == StatusCode::REQUEST_TIMEOUT {
+        return Err(VideoError::Server(value.as_u16()));
+    }
+    Err(VideoError::Rejected(value.as_u16()))
 }
 fn transport(error: reqwest::Error) -> VideoError {
     if error.is_timeout() {
@@ -386,7 +456,7 @@ fn get_json(config: &VideoProviderConfig, path: &str) -> Result<serde_json::Valu
         .get(endpoint(config, path)?)
         .send()
         .map_err(transport)?;
-    status(response.status())?;
+    status(&response)?;
     let mut bytes = Vec::new();
     response
         .by_ref()
@@ -402,7 +472,7 @@ fn get_json(config: &VideoProviderConfig, path: &str) -> Result<serde_json::Valu
 fn response_json(
     mut response: reqwest::blocking::Response,
 ) -> Result<serde_json::Value, VideoError> {
-    status(response.status())?;
+    status(&response)?;
     let mut bytes = Vec::new();
     response
         .by_ref()
@@ -787,13 +857,18 @@ fn fallback_label(manifest: &ProviderManifest) -> String {
 fn failover_eligible(error: &VideoError) -> bool {
     matches!(
         error,
-        VideoError::Server(429) | VideoError::Unavailable(_) | VideoError::Timeout
+        VideoError::Server(429)
+            | VideoError::QuotaExhausted { .. }
+            | VideoError::Unavailable(_)
+            | VideoError::Timeout
     )
 }
 
 fn failure_kind(error: &VideoError) -> ProviderFailureKind {
     match error {
-        VideoError::Server(429) => ProviderFailureKind::RateLimited,
+        VideoError::Server(429) | VideoError::QuotaExhausted { .. } => {
+            ProviderFailureKind::RateLimited
+        }
         _ => ProviderFailureKind::Availability,
     }
 }
@@ -951,6 +1026,9 @@ impl FailoverCommandExecutor {
             .next()
             .ok_or_else(|| VideoError::InvalidConfig("failover chain is empty".into()))?;
         let mut failures: Vec<ProviderFailure> = Vec::new();
+        // The chain outlives each leg's error, but the reset a limited leg named
+        // must survive it: see `FailoverExhausted::retry_after_seconds`.
+        let mut quota_hint: Option<u64> = None;
         let mut healed_leg = false;
         loop {
             let last = failures.len() + 1 >= total;
@@ -982,6 +1060,7 @@ impl FailoverCommandExecutor {
                     continue;
                 }
             }
+            quota_hint = quota_hint.max(error.retry_after_seconds());
             if !last && failover_eligible(&error) {
                 failures.push(current.failure(failure_kind(&error), &failure_detail(&error)));
                 current = commands.next().expect("chain length pre-checked");
@@ -992,7 +1071,10 @@ impl FailoverCommandExecutor {
                 return Err(error);
             }
             failures.push(current.failure(ProviderFailureKind::Terminal, &error.to_string()));
-            return Err(VideoError::FailoverExhausted { failures });
+            return Err(VideoError::FailoverExhausted {
+                failures,
+                retry_after_seconds: quota_hint,
+            });
         }
     }
 }
@@ -1226,7 +1308,7 @@ fn download_video(
         .append_pair("subfolder", subfolder)
         .append_pair("type", output_type);
     let mut response = http.get(view).send().map_err(transport)?;
-    status(response.status())?;
+    status(&response)?;
     let mut bytes = Vec::new();
     response
         .by_ref()
@@ -1869,6 +1951,80 @@ mod tests {
     }
 
     #[test]
+    fn a_quota_hint_survives_the_failover_chain() {
+        // The chain is tried first, and the reset a limited leg named must
+        // outlive it: the terminal error is whichever leg fell last and knows
+        // nothing about the window. Without the carried hint the scheduler
+        // would park for its default instead of the provider's own reset.
+        let outcomes = std::cell::RefCell::new(vec![
+            Err(VideoError::QuotaExhausted {
+                retry_after_seconds: Some(40),
+                message: "video provider quota exhausted (HTTP 429).".into(),
+            }),
+            Err(VideoError::QuotaExhausted {
+                retry_after_seconds: Some(900),
+                message: "video provider quota exhausted (HTTP 429).".into(),
+            }),
+        ]);
+        let leg = |id: &str| FailoverCommand {
+            label: id.into(),
+            payload: VideoJobPayload {
+                provider_id: id.into(),
+                ..payload(request(VideoMode::TextToVideo, None))
+            },
+            config: VideoProviderConfig::default(),
+        };
+        let error = FailoverCommandExecutor::new(leg("one"))
+            .then(leg("two"))
+            .execute_with(|_payload, _config| outcomes.borrow_mut().remove(0))
+            .unwrap_err();
+        assert_eq!(error.retry_after_seconds(), Some(900));
+        // The terminal error is the last leg, which may not be the limited one;
+        // the scheduler reads the quota state from the trail for that reason.
+        assert!(!error.rate_limited());
+        assert!(error.retryable());
+        let VideoError::FailoverExhausted {
+            failures,
+            retry_after_seconds,
+        } = &error
+        else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(*retry_after_seconds, Some(900));
+        assert_eq!(
+            failures.first().map(|failure| failure.kind),
+            Some(ProviderFailureKind::RateLimited),
+            "a refused leg is a failover step, not a terminal error"
+        );
+        // The chain stepped past the refusal to the next provider.
+        assert_eq!(failures.len(), 2);
+    }
+
+    #[test]
+    fn a_video_429_becomes_a_quota_refusal_with_the_providers_wait() {
+        // A bare 429 states no window, so the error says so instead of
+        // inventing a wait; the scheduler then parks for its default.
+        let bare = quota_rejection(None);
+        assert!(bare.rate_limited());
+        assert_eq!(bare.retry_after_seconds(), None);
+        assert!(
+            bare.to_string()
+                .contains("did not say when the quota resets")
+        );
+
+        let stated = quota_rejection(Some(45));
+        assert_eq!(stated.retry_after_seconds(), Some(45));
+        assert!(stated.to_string().contains("45s"), "{stated}");
+        assert!(
+            stated
+                .to_string()
+                .contains("video provider quota exhausted")
+        );
+        // A refusal is never a generic 5xx, so nothing treats it as transient.
+        assert!(!matches!(stated, VideoError::Server(_)));
+    }
+
+    #[test]
     fn failover_executor_exhausts_the_chain_with_structured_records() {
         // The trail is machine-readable on video too: one ProviderFailure
         // record per abandoned provider (id, label, kind, detail), display
@@ -1891,7 +2047,7 @@ mod tests {
             .then(leg("three"))
             .execute_with(|_payload, _config| outcomes.borrow_mut().remove(0))
             .unwrap_err();
-        let VideoError::FailoverExhausted { failures } = &error else {
+        let VideoError::FailoverExhausted { failures, .. } = &error else {
             panic!("unexpected error: {error:?}");
         };
         assert_eq!(
@@ -2157,6 +2313,102 @@ mod tests {
         .unwrap();
         assert_eq!(result, video);
         server.join();
+    }
+
+    /// End to end through the worker: the leg writes the asset rows and the
+    /// single `completed` transition in one transaction, and the worker's
+    /// dispatch must not report it again. A second `running -> completed` is an
+    /// illegal transition and would fail the tick after every success — the
+    /// shape the hunyuan module had before it stopped completing its own row.
+    #[test]
+    fn the_worker_completes_a_promoted_video_job_exactly_once() {
+        const PROMPT_ID: &str = "6c6f528f-da84-4a47-a7d3-5c575b9dbc0a";
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(&dir.path().join("project"), "Video").unwrap();
+        let video = crate::video_validation::structural_fixture();
+        let job_id = uuid::Uuid::now_v7().to_string();
+        let payload_json =
+            serde_json::to_string(&payload(request(VideoMode::TextToVideo, None))).unwrap();
+        let stamp = now_ms();
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,created_at_ms,updated_at_ms,max_attempts,attempt_count) VALUES (?1,'video.generate','queued',?2,?3,?3,2,0)",
+                    rusqlite::params![job_id, payload_json, stamp],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        let expected_job_id = job_id.clone();
+        let expected_video = video.clone();
+        // Path-dispatched so the worker's WebSocket progress attempt and any
+        // preflight can land in any order without consuming a scripted slot.
+        let server = test_support::MockHttpServer::serve_with(12, move |_index, request| {
+            let line = request.request_line();
+            let body = if line.contains("system_stats") {
+                br#"{"system":{},"devices":[]}"#.to_vec()
+            } else if line.contains("object_info") {
+                serde_json::to_vec(&object_info_fixture()).unwrap()
+            } else if line.contains("/history") && !line.contains("/view") {
+                serde_json::to_vec(&serde_json::json!({
+                    (PROMPT_ID): {
+                        "prompt": [17, PROMPT_ID, {}, {"client_id": expected_job_id}, [OUTPUT_NODE_ID]],
+                        "status": {"completed": true, "status_str": "success"},
+                        "outputs": {"11": {"images": [{"filename": "clip.mp4", "subfolder": "", "type": "output"}]}}
+                    }
+                }))
+                .unwrap()
+            } else if line.contains("/view") {
+                expected_video.clone()
+            } else {
+                b"{}".to_vec()
+            };
+            test_support::ok_response(&body)
+        });
+        let config = VideoProviderConfig {
+            enabled: true,
+            base_url: server.base_url().to_string(),
+            timeout_seconds: 10,
+            ..VideoProviderConfig::default()
+        };
+        let ran = crate::jobs::tick_with_configs(
+            &project,
+            "worker",
+            crate::jobs::TickInputs {
+                video_config: Some(&config),
+                ..Default::default()
+            },
+        )
+        .expect("a promoted video job must not fail its tick");
+        assert!(ran, "the queued video job must be claimed and run");
+        drop(server);
+
+        let (status, completions, error_code): (String, i64, Option<String>) = project
+            .with_db(|db| {
+                Ok((
+                    db.query_row(
+                        "SELECT status FROM jobs WHERE job_id=?1",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                    db.query_row(
+                        "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                    db.query_row(
+                        "SELECT error_code FROM jobs WHERE job_id=?1",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(
+            (status.as_str(), completions, error_code.is_none()),
+            ("completed", 1, true),
+            "a successful video generation is completed exactly once"
+        );
     }
 
     #[test]
@@ -2605,6 +2857,34 @@ mod tests {
         purge_staging(&project, &job_id);
         let result = get_result(&project, &job_id).unwrap();
         assert_eq!(result.asset_ids.len(), 1);
+        // The leg writes the asset rows and the `completed` transition in one
+        // transaction; the worker must not report it again.
+        let completions: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
+                    [&job_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(completions, 1, "a promoted video job is completed once");
+        // Same guard as the image leg: the worker repeats nothing after the leg
+        // wrote its single completion (a second one is an illegal transition).
+        assert!(!crate::jobs::tick(&project, "worker").unwrap());
+        let completions_after: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
+                    [&job_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            completions_after, 1,
+            "the worker must not complete an already-completed row again"
+        );
         let asset_id = result.asset_ids[0].clone();
         let stored: (String, String, String, i64, i64, i64) = project.with_db(|db| db.query_row("SELECT media_kind,validation_level,checksum,media_width,media_height,(SELECT COUNT(*) FROM asset_provenance WHERE asset_id=assets.asset_id AND generating_job_id=?2 AND parent_asset_id=?3) FROM assets WHERE asset_id=?1", rusqlite::params![asset_id, job_id, source_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)))).unwrap();
         assert_eq!(

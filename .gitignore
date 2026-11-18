@@ -77,3 +77,6 @@ venv/
 # Playwright visual regression output (baselines in tests/**/*-snapshots/ are committed)
 test-results/
 playwright-report/
+
+# Rust test-helper build output
+/src-tauri/test-support/target/

@@ -34,22 +34,44 @@ export const formatJobProgress = (progress: number): string => {
   return `${Math.round(bounded)}%`;
 };
 
+/** The fields a queued job's wait is read from: a row, or a card standing in
+ *  for one before its job details load. */
+export type JobWaitState = {
+  status?: string | null;
+  notBeforeMs?: number | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+};
+
 /**
  * Why a queued job is waiting, when the row knows. A job parked behind a
  * provider's quota carries the reset time in `notBeforeMs`, so the UI can say
  * when it will be tried again instead of an unexplained "queued" — the row is
  * already scheduled to resume on its own, so silence here read as stuck.
  */
-export const jobWaitLabel = (job: {
-  notBeforeMs?: number | null;
-  errorCode?: string | null;
-}): string | null => {
+export const jobWaitLabel = (job: JobWaitState): string | null => {
   if (!job.notBeforeMs) return null;
   const reset = new Date(job.notBeforeMs);
   const clock = `${String(reset.getHours()).padStart(2, "0")}:${String(reset.getMinutes()).padStart(2, "0")}`;
-  return job.errorCode === "IMAGE_QUOTA_WAITING"
-    ? `quota resets at ${clock}`
+  // Every leg parks behind the same kind of gate and codes it the same way
+  // (IMAGE_/VIDEO_QUOTA_WAITING), so the wording is chosen by suffix.
+  return job.errorCode?.endsWith("_QUOTA_WAITING")
+    ? `waiting until ${clock} for provider quota`
     : `retries at ${clock}`;
+};
+
+/**
+ * Why a queued job is waiting, in the row's own words.
+ *
+ * A job parked behind a quota window stores the reason it stopped — the
+ * provider's message, or the whole failover trail when a chain was refused —
+ * next to its reset time. Neither is a failure (`presentJobFailure` says
+ * nothing for a queued row), so without this the job reads as a silent 0%
+ * queue entry with no explanation for why nothing is happening.
+ */
+export const jobWaitReason = (job: JobWaitState): string | null => {
+  if (job.status !== "queued" || !job.notBeforeMs) return null;
+  return job.errorMessage?.trim() || null;
 };
 
 export const canCancelJob = (job: JobInfo): boolean =>

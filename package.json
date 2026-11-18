@@ -1,6 +1,6 @@
 {
   "name": "nexora-game-studio",
-  "version": "0.2.12",
+  "version": "0.2.13",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -13,6 +13,7 @@
     "test:visual": "playwright test",
     "test:e2e": "node scripts/e2e/run.mjs",
     "test:e2e:fast": "node scripts/e2e/run.mjs --fast",
+    "test:e2e:build": "node scripts/e2e/run.mjs --build --require-app",
     "test:rust": "python scripts/fix_test_manifest.py --run -- --lib",
     "test:rust:all": "python scripts/fix_test_manifest.py --run",
     "ci": "npm run secrets:check && npm run typecheck && npm test && npm run build && cargo check --manifest-path src-tauri/Cargo.toml && npm run lint:rust && npm run fmt:check && npm run test:e2e -- --fast",

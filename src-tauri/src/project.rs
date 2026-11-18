@@ -527,6 +527,31 @@ impl ProjectState {
             migration?;
         }
 
+        // Migration 20: provider quota windows. One refusal names a reset for
+        // a provider; every job aimed at it honours that window instead of
+        // submitting into a closed quota and burning an attempt each.
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 20 {
+            let migration =
+                db.execute_batch(include_str!("../migrations/020_provider_quota_windows.sql"));
+            migration?;
+        }
+
+        // Migration 21: the consecutive-park streak. Parking refunds the
+        // attempt, so a dead key could wait out window after window forever;
+        // the streak bounds that without spending the budget a real generation
+        // needs.
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 21 {
+            let migration =
+                db.execute_batch(include_str!("../migrations/021_job_quota_park_streak.sql"));
+            migration?;
+        }
+
         Ok(())
     }
 
@@ -1352,7 +1377,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (assets, jobs, events, version, source.as_str()),
-            (1, 0, 0, 19, "imported")
+            (1, 0, 0, 20, "imported")
         );
     }
 
@@ -1385,7 +1410,7 @@ mod tests {
             db.query_row("SELECT COUNT(*) FROM job_events WHERE job_id='job-1'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved, (1, 1, 1, 19));
+        assert_eq!(preserved, (1, 1, 1, 20));
         project.with_db(|db| {
             db.execute("INSERT INTO jobs (job_id, job_type, status, payload_json, created_at_ms, updated_at_ms, max_attempts) VALUES ('job-2', 'provider.diagnostic', 'queued', '{}', 3, 3, 1)", [])?;
             Ok(())
@@ -1424,7 +1449,7 @@ mod tests {
             db.query_row("SELECT media_width FROM assets WHERE asset_id='image-asset'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 19));
+        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 20));
     }
 
     #[test]

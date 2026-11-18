@@ -28,31 +28,26 @@ pub const QUALITIES: [&str; 3] = ["draft", "standard", "high"];
 /// HTTP call 180 s — a chat reply can genuinely need that — but intent
 /// classification is a 400-token JSON answer: a model still silent after this
 /// many seconds is not going to beat the built-in understanding.
+#[cfg(not(test))]
 pub const PLAN_ATTEMPT_BUDGET: Duration = Duration::from_secs(15);
+/// Test builds shrink every budget so the hung-provider regression test runs in
+/// milliseconds instead of the real seconds.
+#[cfg(test)]
+pub const PLAN_ATTEMPT_BUDGET: Duration = Duration::from_millis(300);
 
 /// The whole classification, every provider leg included. The chat composer
 /// shows this as the ETA; past it the plan is heuristic and the reply is
 /// written from the prompt alone, so one slow provider cannot freeze a message
 /// for minutes.
+#[cfg(not(test))]
 pub const PLAN_TOTAL_BUDGET: Duration = Duration::from_secs(25);
+#[cfg(test)]
+pub const PLAN_TOTAL_BUDGET: Duration = Duration::from_millis(900);
 
-/// Test builds shrink the budgets so the hung-provider regression test runs in
-/// milliseconds instead of the real 25 s.
-fn plan_attempt_budget() -> Duration {
-    if cfg!(test) {
-        Duration::from_millis(300)
-    } else {
-        PLAN_ATTEMPT_BUDGET
-    }
-}
-
-fn plan_total_budget() -> Duration {
-    if cfg!(test) {
-        Duration::from_millis(900)
-    } else {
-        PLAN_TOTAL_BUDGET
-    }
-}
+/// How long research augmentation may run before `agent_interpret_prompt`
+/// classifies the raw prompt instead. It is several HTTP fetches whose only job
+/// is to enrich the generation prompt, so it must never gate classification.
+pub const RESEARCH_AUGMENT_BUDGET: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -834,7 +829,7 @@ pub async fn llm_plan(
         max_tokens: Some(400),
         temperature: Some(0.2),
     };
-    let deadline = Instant::now() + plan_total_budget();
+    let deadline = Instant::now() + PLAN_TOTAL_BUDGET;
 
     // Try every configured provider in ranked order: active first, then
     // free-tier + capability ranked alternatives. The ranked list also swaps
@@ -858,7 +853,6 @@ pub async fn llm_plan(
     // The first entry of the ranked chain is the active provider; anything
     // past it is an auto-switch fallback worth surfacing in the UI.
     let active_pid = config.active_provider.clone();
-    let mut first_try = true;
     for provider_cfg in chain {
         let trial_config = llm::LlmConfig {
             active_provider: provider_cfg.provider.clone(),
@@ -874,8 +868,8 @@ pub async fn llm_plan(
         };
         // Budget guard: classification is a small JSON answer, so a provider
         // that is merely slow must not consume the chat's whole request
-        // timeout. Each leg gets `plan_attempt_budget`, and the chain as a
-        // whole never exceeds `plan_total_budget`.
+        // timeout. Each leg gets `PLAN_ATTEMPT_BUDGET`, and the chain as a
+        // whole never exceeds `PLAN_TOTAL_BUDGET`.
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             tracing::warn!(
@@ -884,47 +878,37 @@ pub async fn llm_plan(
             );
             break;
         }
-        let attempt = tokio::time::timeout(
-            remaining.min(plan_attempt_budget()),
-            llm::chat(&trial_config, request.clone()),
-        )
-        .await;
+        let attempt_budget = remaining.min(PLAN_ATTEMPT_BUDGET);
+        let attempt =
+            tokio::time::timeout(attempt_budget, llm::chat(&trial_config, request.clone())).await;
         let response = match attempt {
             Ok(Ok(resp)) => resp,
             Err(_) => {
                 tracing::warn!(
                     "llm_plan attempt timed out: provider={provider} budget_ms={budget}",
                     provider = provider_cfg.provider.to_string(),
-                    budget = remaining.min(plan_attempt_budget()).as_millis(),
+                    budget = attempt_budget.as_millis(),
                 );
-                first_try = false;
                 continue;
             }
             Ok(Err(err)) => {
-                // Transient failures are worth retrying on another provider.
-                // Permanent auth / config problems are not — skip to the next.
-                let transient = matches!(err.error_type.as_str(), "rate_limit" | "network");
+                // Rate limits, network glitches and auth/config problems all
+                // mean "this leg will not answer" — the next provider is
+                // tried either way, so only the log distinguishes them.
                 tracing::warn!(
-                    "llm_plan provider failed: provider={provider} error_type={error_type} retry={retry}",
+                    "llm_plan provider failed: provider={provider} error_type={error_type}",
                     provider = provider_cfg.provider.to_string(),
                     error_type = err.error_type,
-                    retry = transient,
                 );
-                if !transient {
-                    // Auth or config issue — this provider won't work, skip.
-                    continue;
-                }
-                // Rate limit / network glitch — fall through to next provider.
                 continue;
             }
         };
         if let Some(mut plan) = parse_plan_json(&response.content) {
             plan.plan_provider = Some(provider_cfg.provider.to_string());
             plan.plan_model = Some(response.model);
-            plan.plan_is_fallback = !first_try && provider_cfg.provider != active_pid;
+            plan.plan_is_fallback = provider_cfg.provider != active_pid;
             return Some(plan);
         }
-        first_try = false;
     }
     None
 }
@@ -1512,7 +1496,7 @@ mod tests {
             "waited {elapsed:?} on a silent provider"
         );
         assert!(
-            elapsed >= plan_attempt_budget(),
+            elapsed >= PLAN_ATTEMPT_BUDGET,
             "the attempt should use its budget before giving up: {elapsed:?}"
         );
         assert_eq!(

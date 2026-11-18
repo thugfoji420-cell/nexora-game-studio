@@ -495,14 +495,20 @@ const stages = [
         .locator(".studio-chat-card")
         .filter({ hasText: /Ready ·|Approve/ });
       const cardsBefore = await readyCards.count();
+      // One deadline for the whole pipeline, and the chat's settle window covers
+      // it: a cold local engine has to be started and warmed before the first
+      // frame is rendered, so the 5-minute window expired while the card was
+      // already on screen and the stage reported a hung chat instead of a
+      // finished image. Both waits move together so they cannot disagree.
+      const pipelineMs = 12 * 60_000;
       const chat = await sendAndSettle(page, "make a neon sports car concept art only", {
-        idleTimeout: 300_000,
+        idleTimeout: pipelineMs,
       });
       // Outcome-based: a finished-asset card beyond the ones already on screen.
       // Counting (rather than waiting for `> 0`) is what scopes the assertion to
       // the exchange just sent: history alone leaves the count unchanged.
       const appeared = await waitForNewReadyCard(() => readyCards.count(), cardsBefore, {
-        timeoutMs: 300_000,
+        timeoutMs: pipelineMs,
       });
       const cardsAfter = await readyCards.count();
       return artifactStageVerdict(
@@ -510,7 +516,7 @@ const stages = [
           ok: appeared,
           detail: appeared
             ? `a new ready-asset card appeared for this prompt (${cardsBefore} → ${cardsAfter})`
-            : `no NEW ready-asset card within 5 min (still ${cardsBefore} from history)`,
+            : `no NEW ready-asset card within ${Math.round(pipelineMs / 60_000)} min (still ${cardsBefore} from history)`,
         },
         chat,
       );

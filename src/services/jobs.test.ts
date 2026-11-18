@@ -13,6 +13,8 @@ import {
   deleteJob,
   formatJobProgress,
   getJobDetails,
+  jobWaitLabel,
+  jobWaitReason,
   listJobs,
   presentJobFailure,
   presentJobServiceError,
@@ -97,6 +99,41 @@ describe("jobs service", () => {
     expect(canRetryJob(job({ status: "failed", retryable: false }))).toBe(false);
     expect(canRetryJob(job({ status: "failed", retryable: true, maxAttempts: 5 }))).toBe(false);
     expect(canRetryJob(job({ status: "running", retryable: true }))).toBe(false);
+  });
+
+  it("names the reset time a parked job is waiting for", () => {
+    // Built from local wall-clock parts: the label is for a person reading the
+    // monitor, so it must not be a UTC instant.
+    const reset = new Date(2026, 10, 16, 14, 30).getTime();
+    expect(jobWaitLabel({ notBeforeMs: reset, errorCode: "IMAGE_QUOTA_WAITING" })).toBe(
+      "waiting until 14:30 for provider quota",
+    );
+    expect(
+      jobWaitLabel({ notBeforeMs: reset, errorCode: "VIDEO_QUOTA_WAITING" }),
+    ).toBe("waiting until 14:30 for provider quota");
+    expect(jobWaitLabel({ notBeforeMs: reset })).toBe("retries at 14:30");
+    // Nothing scheduled: no line at all rather than a bogus time.
+    expect(jobWaitLabel({ notBeforeMs: null, errorCode: "IMAGE_QUOTA_WAITING" })).toBeNull();
+    expect(jobWaitLabel({})).toBeNull();
+  });
+
+  it("explains a parked job with the reason the row stored", () => {
+    const reset = new Date(2026, 10, 16, 14, 30).getTime();
+    const parked = job({
+      status: "queued",
+      notBeforeMs: reset,
+      errorCode: "IMAGE_QUOTA_WAITING",
+      errorMessage: "image provider failover exhausted: cloud.gemini (429 rate limited)",
+    });
+    expect(jobWaitReason(parked)).toBe(
+      "image provider failover exhausted: cloud.gemini (429 rate limited)",
+    );
+    // Nothing stored, nothing claimed.
+    expect(jobWaitReason(job({ status: "queued", notBeforeMs: reset }))).toBeNull();
+    expect(jobWaitReason(job({ status: "queued", notBeforeMs: reset, errorMessage: "   " }))).toBeNull();
+    // Only a gated row is waiting; a message on a running row is not a wait.
+    expect(jobWaitReason(job({ status: "running", errorMessage: "old reason" }))).toBeNull();
+    expect(jobWaitReason(job({ status: "queued", errorMessage: "no gate" }))).toBeNull();
   });
 
   it("presents job failures and service errors without losing useful detail", () => {

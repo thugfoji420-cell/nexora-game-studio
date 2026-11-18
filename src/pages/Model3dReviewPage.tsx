@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { formatFileSize, listAssets } from "../services/assets";
 import { formatJobProgress, getJobDetails, listJobs, renderJobStatus, requestJobCancellation } from "../services/jobs";
+import { JobWait } from "../components/JobWait";
 import {
   createModel3dProcessingJob,
   getModel3dProcessingResult,
@@ -354,6 +355,7 @@ export function Model3dReviewPage() {
                         <span style={{ width: formatJobProgress(job.progress) }} />
                         <small>{formatJobProgress(job.progress)}</small>
                       </div>
+                      <JobWait job={job} />
                       <small>Created {new Date(job.createdAtMs).toLocaleString()}</small>
                       {job.errorCode && (
                         <span className={`review-job-status-code review-job-status-code--${job.errorCode.toLowerCase()}`}>

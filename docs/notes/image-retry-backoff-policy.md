@@ -123,16 +123,39 @@ On project open, every `running` row is a stale claim. In order:
 Staging directories and uncommitted writes are purged before the
 transition, so a recovered job never promotes half-written output.
 
-## The video divergence
+## The video divergence (and its quota parity)
 
 `finish_video_error` shares the classification shape but **never
-auto-requeues**: a failed video attempt goes straight to `failed` with
-`retryable` set and a code from its own table
-(`VIDEO_PROVIDER_TIMEOUT`, `VIDEO_PROVIDER_UNREACHABLE`,
-`VIDEO_PROVIDER_FAILOVER_EXHAUSTED`, …). There is no attempt loop to back
-off for, so the 429 sleep does not apply. For video jobs the in-attempt
-failover chain (see the failover contract's *video chain* section) is the
-only recovery that costs no user action; everything else is manual retry.
+auto-requeues** a generation failure: it goes straight to `failed` with
+`retryable` set and a code from its own table (`VIDEO_PROVIDER_TIMEOUT`,
+`VIDEO_PROVIDER_UNREACHABLE`, `VIDEO_PROVIDER_FAILOVER_EXHAUSTED`, …).
+There is no attempt loop to back off for, so the 429 step-back-off does not
+apply.
+
+A **refusal** is the exception, because nothing generated and nothing was
+spent. Video now mirrors the image park exactly:
+
+- the failover chain still runs first (a 429 or availability failure is a
+  chain step, see the failover contract);
+- a leg's `Retry-After` is parsed into `VideoError::QuotaExhausted`, and the
+  longest hint any leg named survives an exhausted chain on
+  `VideoError::FailoverExhausted::retry_after_seconds`;
+- a refusal — `Server(429)`, `QuotaExhausted`, or a chain whose trail holds a
+  `RateLimited` leg — parks the job with `VIDEO_QUOTA_WAITING`, gives the
+  attempt back, and writes `not_before_ms = now + wait` (the stated hint, or
+  `DEFAULT_QUOTA_WAIT_SECONDS` when the provider named none);
+- waiting is bounded by the same `QUOTA_PARK_HORIZON_MS`; past it the job
+  fails `VIDEO_QUOTA_EXPIRED` (retryable) instead of parking forever.
+
+The park itself lives in one shared `park_for_quota` helper, and the Jobs
+panel treats any `*_QUOTA_WAITING` code as a quota wait.
+
+Regression guards: `a_rate_limited_video_job_parks_behind_the_providers_reset`,
+`hintless_video_refusals_park_for_the_default_window`,
+`a_video_job_past_the_quota_horizon_reports_the_shut_provider`,
+`a_timed_out_video_job_still_fails_with_its_provider_code`,
+`a_quota_hint_survives_the_failover_chain`,
+`a_video_429_becomes_a_quota_refusal_with_the_providers_wait`.
 
 ## Regression guards (src-tauri/src/jobs.rs)
 

@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import {
+  chatImageProvider,
+  cloudSwitchPrompt,
   createImageGenerationJob,
   getImageGenerationResult,
+  listImageGenerationProviders,
+  presentImageGenerationError,
 } from "../services/imageGeneration";
 import {
   createVideoGenerationJob,
@@ -69,7 +73,16 @@ import {
   updateChatHistory,
   clearChatHistory,
 } from "../services/chatHistory";
-import { formatJobProgress, getJobDetails, jobWaitLabel, presentJobFailure, retryJob } from "../services/jobs";
+import {
+  formatJobProgress,
+  getJobDetails,
+  jobWaitLabel,
+  jobWaitReason,
+  presentJobFailure,
+  presentJobServiceError,
+  requestJobCancellation,
+  retryJob,
+} from "../services/jobs";
 import {
   autopilotChatNotice,
   autopilotChipLine,
@@ -253,6 +266,9 @@ interface ResultCard {
   /** Provider reset time while the job waits on a quota window. */
   notBeforeMs?: number | null;
   jobErrorCode?: string | null;
+  /** The row's stored reason for a non-terminal wait (the quota message, or the
+   *  failover trail that ended in one). */
+  jobErrorMessage?: string | null;
   processingJobId?: string;
   previewUrl?: string;
   unityRoot?: string;
@@ -488,6 +504,18 @@ export function cardJobLine(job: {
   return job.status;
 }
 
+/** The row's own reason for a parked job, under the badge: the badge says when
+ *  it will retry, this says what the provider did. A queued card with neither
+ *  reads as a job that is simply doing nothing. */
+function JobWaitNote({ card }: { card: ResultCard }) {
+  const wait = jobWaitReason({
+    status: card.jobStatus,
+    notBeforeMs: card.notBeforeMs,
+    errorMessage: card.jobErrorMessage,
+  });
+  return wait ? <div className="studio-chat-card__wait">⏳ {wait}</div> : null;
+}
+
 function jobRunCommand(
   label: string,
   jobId: string,
@@ -495,21 +523,22 @@ function jobRunCommand(
   job?: { status: string; queuePosition?: number | null; notBeforeMs?: number | null; errorCode?: string | null },
 ): string {
   const head = `${label} ${jobId.slice(0, 8)}…`;
-  if (job?.status === "queued") {
-    return `${head} — ${cardJobLine({
-      status: "queued",
-      queuePosition: job.queuePosition,
-      notBeforeMs: job.notBeforeMs,
-      errorCode: job.errorCode,
-    })}`;
+  // With a job row in hand the line is exactly the card's line — no separate
+  // "queued" wording to keep in sync with it.
+  if (job) {
+    return `${head} — ${cardJobLine({ ...job, progress: progress ?? undefined })}`;
   }
   return typeof progress === "number" && Number.isFinite(progress) && progress > 0
     ? `${head} — ${formatJobProgress(progress)}`
     : `${head} — running`;
 }
 
-export function videoJobCommand(jobId: string, progress: number | null | undefined): string {
-  return jobRunCommand("video job", jobId, progress);
+export function videoJobCommand(
+  jobId: string,
+  progress: number | null | undefined,
+  job?: { status: string; queuePosition?: number | null; notBeforeMs?: number | null; errorCode?: string | null },
+): string {
+  return jobRunCommand("video job", jobId, progress, job);
 }
 
 export function imageJobCommand(
@@ -520,12 +549,20 @@ export function imageJobCommand(
   return jobRunCommand("image job", jobId, progress, job);
 }
 
-export function model3dJobCommand(jobId: string, progress: number | null | undefined): string {
-  return jobRunCommand("3D job", jobId, progress);
+export function model3dJobCommand(
+  jobId: string,
+  progress: number | null | undefined,
+  job?: { status: string; queuePosition?: number | null; notBeforeMs?: number | null; errorCode?: string | null },
+): string {
+  return jobRunCommand("3D job", jobId, progress, job);
 }
 
-export function blenderJobCommand(jobId: string, progress: number | null | undefined): string {
-  return jobRunCommand("blender job", jobId, progress);
+export function blenderJobCommand(
+  jobId: string,
+  progress: number | null | undefined,
+  job?: { status: string; queuePosition?: number | null; notBeforeMs?: number | null; errorCode?: string | null },
+): string {
+  return jobRunCommand("blender job", jobId, progress, job);
 }
 
 /**
@@ -1056,6 +1093,118 @@ const detectCategory = (subject: string): { profile: Model3dProcessingProfile; u
 
 const terminal = (status: string) => status === "completed" || status === "failed" || status === "cancelled";
 
+/** One message of a streamed reply, mirroring `llm::ChatStreamEvent`. */
+export type ChatStreamEvent =
+  | { type: "delta"; text: string }
+  | {
+      type: "done";
+      content: string;
+      provider: string;
+      model: string;
+      isFallback: boolean;
+      fallbackFrom: string | null;
+    }
+  | { type: "error"; message: string; provider: string; errorType: string };
+
+/**
+ * Ask for a reply token by token, so text appears while the model is still
+ * answering. `onDelta` receives the text accumulated so far.
+ *
+ * Every provider still answers: the backend streams where the API supports it
+ * and sends a single delta when the server replies without a stream; when the
+ * command itself fails before any text (or the backend predates streaming) this
+ * falls back to the blocking call. A failure *after* text has arrived is thrown
+ * as-is — the caller keeps what is already on screen instead of re-asking.
+ */
+/** The stream the Stop button aborts; null when no reply is in flight. */
+let activeRunId: string | null = null;
+let activeRunStopped = false;
+
+/** Abort the reply currently streaming, if any. */
+export function stopActiveChatStream(): boolean {
+  if (!activeRunId) return false;
+  activeRunStopped = true;
+  void invoke("cancel_llm_run", { runId: activeRunId }).catch(() => {});
+  return true;
+}
+
+/** Is a reply streaming right now? Drives the composer's Stop control. */
+export function chatStreamInFlight(): boolean {
+  return activeRunId !== null;
+}
+
+export async function invokeChatStream(
+  messages: ChatMessage[],
+  maxTokens: number,
+  temperature: number,
+  onDelta: (accumulated: string) => void,
+): Promise<ChatResponse & { content: string }> {
+  const channel = new Channel<ChatStreamEvent>();
+  const runId = `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  activeRunId = runId;
+  activeRunStopped = false;
+  let accumulated = "";
+  let done: Extract<ChatStreamEvent, { type: "done" }> | null = null;
+  channel.onmessage = (event) => {
+    if (event.type === "delta") {
+      // Stopped means stopped: late deltas must not keep growing the bubble.
+      if (activeRunStopped) return;
+      accumulated += event.text;
+      onDelta(accumulated);
+    } else if (event.type === "done") {
+      done = event;
+    }
+  };
+  try {
+    await invoke("llm_chat_stream_command", {
+      messages,
+      maxTokens,
+      temperature,
+      runId,
+      onEvent: channel,
+    });
+  } catch (err) {
+    if (activeRunStopped) {
+      // A stopped turn keeps the text that already arrived; it is not a
+      // failure and must not trigger the blocking retry.
+      return {
+        content: accumulated,
+        model: "",
+        provider: "",
+        tokensUsed: null,
+        finishReason: "cancelled",
+        isFallback: false,
+        fallbackFrom: null,
+      };
+    }
+    if (accumulated) throw err;
+    return invokeChatGuarded(messages, maxTokens, temperature);
+  } finally {
+    if (activeRunId === runId) activeRunId = null;
+  }
+  if (!done) {
+    return {
+      content: accumulated,
+      model: "",
+      provider: "",
+      tokensUsed: null,
+      finishReason: null,
+      isFallback: false,
+      fallbackFrom: null,
+    };
+  }
+  const finished: Extract<ChatStreamEvent, { type: "done" }> = done;
+  return {
+    content: finished.content,
+    model: finished.model,
+    provider: finished.provider,
+    tokensUsed: null,
+    finishReason: null,
+    isFallback: finished.isFallback,
+    fallbackFrom: finished.fallbackFrom,
+  };
+}
+
 /**
  * `llm_chat_command` wrapper that guards against EMPTY content. Free Gemini
  * models can return `""` when the token budget cuts them off before the first
@@ -1132,6 +1281,53 @@ export function looksLikeRomanUrdu(text: string): boolean {
  * go straight to chat — the agent answers directly like a normal chatbot.
  * Work orders (make/generate/fix…) still get the full pipeline treatment.
  */
+/**
+ * Whether a message needs the planner at all.
+ *
+ * The planner is a full model round trip with a 25 s ceiling, and everything it
+ * can decide for a message with no work words is "chat". Those skip it and go
+ * straight to the answer, which is what makes a plain question feel instant.
+ * Work words keep the planner: they need an intent, a subject and a quality.
+ */
+export function needsPlanning(text: string): boolean {
+  const t = text.trim();
+  // An order is an order wherever the work word sits in it.
+  if (
+    /^(make|create|generate|build|draw|render|write|banao|bana|banado|likho|fix|add|remove|update|edit|run|test|deploy|install|convert|optimize)\b/i.test(
+      t,
+    )
+  ) {
+    return true;
+  }
+  // A question about work is still a question: "kya tum video bana sakte ho?"
+  // asks what the agent can do, it does not order a video. Answer it directly.
+  if (
+    /\?\s*$/.test(t) ||
+    /^(what|why|how|when|where|who|which|can|could|do|does|did|is|are|should|kya|kia|kaise|kaisa|kyun|kyu|tum|aap|mujhy|mujhe)\b/i.test(
+      t,
+    )
+  ) {
+    return false;
+  }
+  // Anything else that names work still needs an intent, a subject and a quality.
+  return /\b(make|create|generate|build|image|picture|video|3d|model|asset|pack|pipeline|game|code|script|file)\b/i.test(
+    t,
+  );
+}
+
+/**
+ * Whether a chat question needs the project's own code in front of the model.
+ *
+ * Reading it is two extra steps — a listing plus a second model call that picks
+ * the files — so a question that names nothing code-shaped ("tum kaise ho?")
+ * is answered without them and lands sooner.
+ */
+export function mentionsProjectFiles(text: string): boolean {
+  return /\b(code|file|files|script|scripts|class|function|method|variable|compile|error|bug|fix|unity|blender|project|assets?|api|database|schema)\b|\.(cs|ts|tsx|py|rs|js|json|md)\b|line\s*\d+/i.test(
+    text,
+  );
+}
+
 export function isSmallTalk(text: string): boolean {
   const t = text.trim().toLowerCase();
   if (!t || t.length > 90) return false;
@@ -1198,6 +1394,79 @@ export function uniqueCardAssetIds(messages: { card?: unknown }[]): string[] {
     .map((message) => (message.card as { assetId?: unknown } | null | undefined)?.assetId)
     .filter((id): id is string => typeof id === "string" && id.length > 0);
   return [...new Set(ids)];
+}
+
+/** The job row a card mirrors. Once the Blender processing job exists the card
+ *  follows that one (its badge and Cancel button already do), else the
+ *  generation job. */
+export function cardJobId(card: ResultCard): string | null {
+  return card.processingJobId ?? card.jobId ?? null;
+}
+
+/** How many restored cards are re-read against their job rows on load. A long
+ *  thread can hold dozens of finished cards; the stale ones are the working
+ *  ones, and re-reading more than this many rows on startup is not worth it. */
+const MAX_RECONCILED_CARDS = 20;
+
+/** Re-read one restored card's live state from its job row.
+ *
+ *  A saved card is the only place its turn's state survives a restart, so its
+ *  `jobStatus`/`queuePosition` can be hours stale: the job may have finished,
+ *  failed or been swept while the app was closed. Nothing here may claim a state
+ *  the row does not have — `job === null` means the row is gone, and the card
+ *  says so instead of showing a queue position it can no longer justify. */
+export function reconcileCardWithJob(card: ResultCard, job: JobInfo | null): ResultCard {
+  if (!job) {
+    return {
+      ...card,
+      status: "error",
+      jobStatus: "unknown",
+      jobProgress: undefined,
+      queuePosition: null,
+      notBeforeMs: null,
+      jobErrorCode: "JOB_ROW_MISSING",
+      jobErrorMessage: null,
+      busy: false,
+      error:
+        "This job is no longer in the project's job history, so its outcome is unknown. Ask again if you still need the asset.",
+    };
+  }
+  const live: ResultCard = {
+    ...card,
+    jobStatus: job.status,
+    jobProgress: job.progress,
+    queuePosition: job.queuePosition,
+    notBeforeMs: job.notBeforeMs,
+    jobErrorCode: job.errorCode,
+    jobErrorMessage: job.errorMessage,
+    busy: false,
+  };
+  switch (job.status) {
+    case "completed":
+      return {
+        ...live,
+        status: card.status === "approved" ? "approved" : "ready",
+        queuePosition: null,
+        notBeforeMs: null,
+        error: undefined,
+      };
+    case "failed":
+      return {
+        ...live,
+        status: "error",
+        error: job.errorMessage ?? card.error ?? "The job failed.",
+      };
+    case "cancelled":
+      return {
+        ...live,
+        status: "error",
+        queuePosition: null,
+        notBeforeMs: null,
+        error: "Cancelled before it finished.",
+      };
+    default:
+      return { ...live, status: "working" };
+  }
 }
 
 /** Actions of an image or 3D card — Approve, Make a 3D asset from this,
@@ -1301,8 +1570,17 @@ export function StudioChatPage({
   // A running turn holds `busy`, but it never holds the composer: further
   // messages queue here (in order) and are sent the moment the turn ends.
   const busyRef = useRef(false);
+  /** Set by Stop: the turn keeps what it has and does not drain the queue. */
+  const stoppedRef = useRef(false);
   const queuedRef = useRef<string[]>([]);
   const [queuedPrompts, setQueuedPrompts] = useState<string[]>([]);
+  /** The single writer for the composer queue: the ref is what a turn drains
+   *  synchronously, the state is what the badge renders. Writing both in one
+   *  place is the only way they cannot disagree. */
+  const applyQueue = useCallback((next: string[]) => {
+    queuedRef.current = next;
+    setQueuedPrompts(next);
+  }, []);
   const [busyStage, setBusyStage] = useState("Thinking");
   const [busySeconds, setBusySeconds] = useState(0);
   const busySinceRef = useRef(0);
@@ -1594,6 +1872,46 @@ export function StudioChatPage({
         // actions (AssetCardActions) instead of offering clicks that can only
         // fail. New cards are minted with a live asset id, so they are never
         // in this list.
+        // A card's saved job state is frozen at the moment the app closed, so a
+        // "queued — 2 jobs ahead" badge can outlive its job. Re-read every
+        // working card's row once, and let a swept row say it is gone instead of
+        // inventing a queue position.
+        const stale = restored
+          .filter((message) => message.card?.status === "working" && cardJobId(message.card))
+          .slice(0, MAX_RECONCILED_CARDS);
+        if (stale.length > 0) {
+          Promise.all(
+            stale.map(async (message) => ({
+              id: message.id,
+              job: await getJobDetails(cardJobId(message.card!)!).catch(() => null),
+            })),
+          )
+            .then((rows) => {
+              if (cancelled) return;
+              // Reconciled outside the state updater: the corrected cards are
+              // also written back to history, so the next restart starts from
+              // the truth rather than the stale snapshot.
+              const fixes = rows.flatMap((row) => {
+                const message = restored.find((entry) => entry.id === row.id);
+                return message?.card
+                  ? [{ id: row.id, card: reconcileCardWithJob(message.card, row.job) }]
+                  : [];
+              });
+              if (fixes.length === 0) return;
+              setMessages((prev) =>
+                prev.map((message) => {
+                  const fix = fixes.find((entry) => entry.id === message.id);
+                  return fix ? { ...message, card: fix.card } : message;
+                }),
+              );
+              for (const fix of fixes) {
+                void updateChatHistory({ mode: "agent", id: fix.id, card: fix.card }).catch(
+                  () => undefined,
+                );
+              }
+            })
+            .catch(() => undefined);
+        }
         const cardAssetIds = uniqueCardAssetIds(restored);
         if (cardAssetIds.length > 0) {
           splitExistingAssets(cardAssetIds)
@@ -1921,9 +2239,34 @@ export function StudioChatPage({
     // Retry now: an eligible failed job goes through the real backend re-queue
     // (attempt bookkeeping preserved); anything else starts a fresh job.
     const requeued = retryJobId ? await retryJob(retryJobId).catch(() => null) : null;
-    const created = requeued
-      ? null
-      : await createImageGenerationJob({
+    // Nothing in the chat picks a provider, so the backend would route a cold
+    // local engine straight to cloud.gemini. That is a different machine and a
+    // different quota, so ask first and leave the job uncreated when the answer
+    // is no. An explicitly picked provider never reaches this path: the Image
+    // Generator waits for its own engine instead.
+    if (!requeued) {
+      const providers = await listImageGenerationProviders().catch(() => []);
+      // The backend's cloud fallback is keyed on a configured Gemini key (the
+      // same key it mirrors into the image config), so the question uses that
+      // rather than the registry's unprobed cloud row.
+      const route = cloudSwitchPrompt(providers, {
+        keyAvailable: Boolean(llmConfig?.providers?.gemini?.apiKey?.trim()),
+      });
+      if (route && !window.confirm(route.question)) {
+        throw new Error(
+          `${route.reason} Nothing was sent to ${route.providerName}; start the local image engine on the Providers page, then run this again.`,
+        );
+      }
+    }
+    // No provider id on purpose. The backend owns the routing: the local engine
+    // when it is enabled and healthy, cloud.gemini when a key is configured and
+    // the local engine cannot run the job. Naming `local.a1111` here (as this
+    // used to) made that fallback unreachable — a chat image job failed whenever
+    // the local engine was off, even with a working cloud provider configured.
+    let created: Awaited<ReturnType<typeof createImageGenerationJob>> | null = null;
+    if (!requeued) {
+      try {
+        created = await createImageGenerationJob({
           request: {
             schemaVersion: 1,
             prompt: composeImagePrompt(plan.subject, plan.quality),
@@ -1935,8 +2278,18 @@ export function StudioChatPage({
             guidance: 7.5,
             outputCount: plan.count,
           },
-          providerId: "local.a1111",
         });
+      } catch (err) {
+        // The backend's message says what it tried; the local blockers say why
+        // the engine could not take it either, so the answer reads as one
+        // decision rather than a bare provider error.
+        const local = await listImageGenerationProviders()
+          .then(chatImageProvider)
+          .catch(() => ({ providerId: null, reason: null }));
+        const detail = presentImageGenerationError(err);
+        throw new Error(local.reason ? `${local.reason} ${detail}` : detail);
+      }
+    }
     const jobId = requeued?.jobId ?? created!.job.jobId;
     const jobRow = requeued ?? created!.job;
     jobHolder.jobId = jobId;
@@ -1948,6 +2301,7 @@ export function StudioChatPage({
       queuePosition: jobRow.queuePosition,
       notBeforeMs: jobRow.notBeforeMs,
       jobErrorCode: jobRow.errorCode,
+      jobErrorMessage: jobRow.errorMessage,
     });
     setStepCommand(msgId, stepId, imageJobCommand(jobId, jobRow.progress, jobRow));
     const result = await pollJob(
@@ -1968,6 +2322,7 @@ export function StudioChatPage({
             queuePosition: job.queuePosition,
             notBeforeMs: job.notBeforeMs,
             jobErrorCode: job.errorCode,
+            jobErrorMessage: job.errorMessage,
           });
         }
       },
@@ -2009,7 +2364,7 @@ export function StudioChatPage({
       },
       providerId: "local.hunyuan",
     });
-    setStepCommand(msgId, stepId, model3dJobCommand(created.job.jobId, null));
+    setStepCommand(msgId, stepId, model3dJobCommand(created.job.jobId, null, created.job));
     const result = await pollJob(
       () => getHunyuanGenerationResult(created.job.jobId),
       (r) => r.status,
@@ -2018,7 +2373,7 @@ export function StudioChatPage({
       // column, refreshed by the Hunyuan backend while the mesh generates.
       async () => {
         const job = await getJobDetails(created.job.jobId).catch(() => null);
-        if (job) setStepCommand(msgId, stepId, model3dJobCommand(created.job.jobId, job.progress), job.progress);
+        if (job) setStepCommand(msgId, stepId, model3dJobCommand(created.job.jobId, job.progress, job), job.progress);
       },
     );
     if (result.status !== "completed" || !result.assetIds.length) {
@@ -2035,7 +2390,7 @@ export function StudioChatPage({
       profile,
       quality: "master",
     });
-    setStepCommand(msgId, optId, blenderJobCommand(processing.job.jobId, null));
+    setStepCommand(msgId, optId, blenderJobCommand(processing.job.jobId, null, processing.job));
     const processed = await pollJob(
       () => getModel3dProcessingResult(processing.job.jobId),
       (r) => r.status,
@@ -2048,7 +2403,7 @@ export function StudioChatPage({
         const job = await getJobDetails(processing.job.jobId).catch(() => null);
         const jobProgress = job ? job.progress : 0;
         const progress = jobProgress > 0 ? jobProgress : r.progress > 0 ? r.progress : null;
-        setStepCommand(msgId, optId, blenderJobCommand(processing.job.jobId, progress), progress);
+        setStepCommand(msgId, optId, blenderJobCommand(processing.job.jobId, progress, job ?? processing.job), progress);
       },
     );
     if (processed.status !== "completed") {
@@ -2745,17 +3100,23 @@ ${graphicsReport}`,
       // (if any) it needs to answer well. Pass 2: inject the raw content of up
       // to 5 matched files (16 KB each) as an extra system message so answers
       // can quote and explain the user's actual code.
+      // Only a question that names code needs the project in front of the
+      // model: listing the files and picking from them is a second model call,
+      // so a general question is answered sooner without either.
+      const wantsProject = mentionsProjectFiles(originalPrompt);
       let projectContext = "";
       let fileListing: string[] = [];
-      try {
-        fileListing = await invoke<string[]>("project_list_files").catch(() =>
-          invoke<string[]>("unity_list_scripts").catch(() => []),
-        );
-        if (fileListing.length) {
-          projectContext = `The user's project contains these code files (you may reference them in answers):\n${fileListing.slice(0, 120).join("\n")}`;
+      if (wantsProject) {
+        try {
+          fileListing = await invoke<string[]>("project_list_files").catch(() =>
+            invoke<string[]>("unity_list_scripts").catch(() => []),
+          );
+          if (fileListing.length) {
+            projectContext = `The user's project contains these code files (you may reference them in answers):\n${fileListing.slice(0, 120).join("\n")}`;
+          }
+        } catch {
+          /* no open project — plain chat */
         }
-      } catch {
-        /* no open project — plain chat */
       }
 
       let fileContentsContext = "";
@@ -2814,20 +3175,26 @@ ${graphicsReport}`,
         .slice(-24)
         .map((m) => ({ role: (m.role === "user" ? "user" : "assistant") as "user" | "assistant", content: stripFileCitations(m.text) }));
       try {
-        const response = await invoke<ChatResponse & { content: string }>("llm_chat_command", {
-          messages: [
-            ...(looksLikeRomanUrdu(originalPrompt)
-              ? [{ role: "system" as const, content: ROMAN_URDU_INSTRUCTION }]
-              : []),
-            { role: "system", content: mode === "midjourney" ? MIDJOURNEY_SYSTEM_PROMPT : CHAT_SYSTEM_PROMPT },
-            ...(projectContext ? [{ role: "system", content: projectContext }] : []),
-            ...(fileContentsContext ? [{ role: "system", content: fileContentsContext }] : []),
-            ...context,
-            { role: "user", content: originalPrompt },
-          ],
-          maxTokens: 2200,
-          temperature: 0.7,
-        });
+        // Streamed: the answer builds up in the bubble instead of appearing
+        // after the whole reply is generated.
+        const chatMessages: ChatMessage[] = [
+          ...(looksLikeRomanUrdu(originalPrompt)
+            ? [{ role: "system" as const, content: ROMAN_URDU_INSTRUCTION }]
+            : []),
+          { role: "system", content: mode === "midjourney" ? MIDJOURNEY_SYSTEM_PROMPT : CHAT_SYSTEM_PROMPT },
+          ...(projectContext ? [{ role: "system" as const, content: projectContext }] : []),
+          ...(fileContentsContext ? [{ role: "system" as const, content: fileContentsContext }] : []),
+          ...context,
+          { role: "user" as const, content: originalPrompt },
+        ];
+        // A conversational turn is a short answer; capping it means the model
+        // stops sooner instead of writing a page nobody asked for.
+        const response = await invokeChatStream(
+          chatMessages,
+          plan.source === "heuristic" ? 900 : 2200,
+          0.7,
+          (text) => updateMsg(msgId, { text }),
+        );
         const answerText =
           response.isFallback && response.fallbackFrom
             ? `${response.content}\n⚡ ${providerDisplayName(response.provider)} — ${response.model} ne jawab diya (${providerDisplayName(response.fallbackFrom)} ki limit hit ho gayi thi).`
@@ -2882,7 +3249,7 @@ ${graphicsReport}`,
           providerId: VIDEO_PROVIDER_ID,
         });
         const videoJobId = created.job.jobId;
-        setStepCommand(msgId, vidId, videoJobCommand(videoJobId, null));
+        setStepCommand(msgId, vidId, videoJobCommand(videoJobId, null, created.job));
         const result = await pollJob(
           () => getVideoGenerationResult(videoJobId),
           (r) => r.status,
@@ -2891,7 +3258,7 @@ ${graphicsReport}`,
           // shows) — the job's progress column, updated by the video backend.
           async () => {
             const job = await getJobDetails(videoJobId).catch(() => null);
-            if (job) setStepCommand(msgId, vidId, videoJobCommand(videoJobId, job.progress), job.progress);
+            if (job) setStepCommand(msgId, vidId, videoJobCommand(videoJobId, job.progress, job), job.progress);
           },
         );
         if (result.status !== "completed" || !result.assetIds.length) {
@@ -2983,16 +3350,21 @@ ${graphicsReport}`,
     // Simple smalltalk/salams skip the plan interpreter AND the work timeline
     // — the agent just answers like a chatbot (no To-dos, no step rows).
     const small = isSmallTalk(prompt);
-    const planMsgId = pushAgent(small ? "" : "Understanding your request...");
-    if (!small) {
+    // A message with no work words cannot be anything but chat, and the planner
+    // can cost up to 25 s before the answer starts. Skip it: the fast path is
+    // one streamed model call instead of two.
+    const quick = !small && !needsPlanning(prompt);
+    const skipPlanner = small || quick;
+    const planMsgId = pushAgent(skipPlanner ? "" : "Understanding your request...");
+    if (!skipPlanner) {
       beginWork(planMsgId);
     }
-    const thinkId = small ? "" : addWorkStep(planMsgId, "think", CLASSIFY_STAGE, "agent_interpret_prompt");
-    liveStepRef.current = small ? null : { msgId: planMsgId, stepId: thinkId };
+    const thinkId = skipPlanner ? "" : addWorkStep(planMsgId, "think", CLASSIFY_STAGE, "agent_interpret_prompt");
+    liveStepRef.current = skipPlanner ? null : { msgId: planMsgId, stepId: thinkId };
     try {
       // Browser dev preview: no Tauri backend to interpret prompts.
       const isBrowserDev = !(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
-      const plan: AgentPlan = small
+      const plan: AgentPlan = skipPlanner
         ? { intent: "chat", summary: "", subject: prompt, negativePrompt: null, quality: "standard", count: 1, steps: [], fileName: null, source: "heuristic" }
         : isBrowserDev
         ? {
@@ -3014,10 +3386,10 @@ ${graphicsReport}`,
         llmConfig?.providers?.[activePid]?.enabled &&
         (activePid === "local" || Boolean(llmConfig?.providers?.[activePid]?.apiKey?.trim())
           || (activePid === "custom" && Boolean(llmConfig?.providers?.custom?.baseUrl?.trim())));
-      if (!small) completeWorkStep(planMsgId, thinkId, INTENT_LABEL[plan.intent]);
+      if (!skipPlanner) completeWorkStep(planMsgId, thinkId, INTENT_LABEL[plan.intent]);
       liveStepRef.current = null;
       setBusyStage(plan.intent === "chat" ? "Writing the reply" : INTENT_LABEL[plan.intent] ?? "Working");
-      if (!small) {
+      if (!skipPlanner) {
       updateMsg(planMsgId, {
         // Language mirroring: the plan's summary is already written in the
         // user's language (enforced by the backend agent prompt). Lead with
@@ -3062,19 +3434,24 @@ ${graphicsReport}`,
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       failRunningSteps(planMsgId, message);
-      if (!small) failWorkStep(planMsgId, thinkId, message);
+      if (!skipPlanner) failWorkStep(planMsgId, thinkId, message);
       updateMsg(planMsgId, { text: `Couldn't understand the prompt: ${message}` });
     } finally {
-      if (!small) finishWork(planMsgId);
+      if (!skipPlanner) finishWork(planMsgId);
       liveStepRef.current = null;
       busyRef.current = false;
       setBusy(false);
       setBusyStage("Thinking");
       // Drain the composer queue here, after the turn released its lock, so a
       // message typed mid-reply is answered without the user sending it again.
+      // A stopped turn drains nothing: the user interrupted on purpose.
+      if (stoppedRef.current) {
+        stoppedRef.current = false;
+        applyQueue([]);
+        return;
+      }
       const { prompt: next, rest } = dequeueChatPrompt(queuedRef.current);
-      queuedRef.current = rest;
-      setQueuedPrompts(rest);
+      applyQueue(rest);
       if (next) void runAgent(next);
     }
   };
@@ -3093,6 +3470,34 @@ ${graphicsReport}`,
     setInput(sentHistory[step.index]);
   };
 
+  /** Stop the reply that is streaming (or about to answer) right now. */
+  const handleStop = () => {
+    stoppedRef.current = true;
+    stopActiveChatStream();
+    // A turn that never reached the model (still waiting on a job) also needs
+    // its busy state cleared — the backend cancel only covers the stream.
+    setBusyStage("Stopped");
+  };
+
+  /** Cancel a card's image/video/3D job through the job queue, not the Jobs page. */
+  const handleCancelCardJob = async (msgId: string, card: ResultCard) => {
+    const jobId = card.processingJobId ?? card.jobId;
+    if (!jobId) return;
+    try {
+      const job = await requestJobCancellation(jobId);
+      updateMsg(msgId, {
+        card: {
+          ...card,
+          busy: false,
+          jobStatus: job.status,
+          status: job.status === "cancelled" ? "error" : card.status,
+        },
+      });
+    } catch (err) {
+      setUiError(presentJobServiceError(err));
+    }
+  };
+
   const handleSend = async () => {
     const prompt = input.trim();
     if (!prompt) return;
@@ -3100,7 +3505,7 @@ ${graphicsReport}`,
       // Not dropped and not blocked: the composer stays usable and this message
       // waits its turn behind the one being answered.
       queuedRef.current = enqueueChatPrompt(queuedRef.current, prompt);
-      setQueuedPrompts(queuedRef.current);
+      applyQueue(queuedRef.current);
       setInput("");
       setHistoryPos(null);
       return;
@@ -3591,6 +3996,7 @@ ${graphicsReport}`,
           <span className="studio-chat-card__label">{card.label}</span>
           {card.assetId && <code>{card.assetId.slice(0, 13)}…</code>}
         </div>
+        <JobWaitNote card={card} />
         {card.kind === "game_preview" && card.look && <GamePreviewPanel look={card.look} />}
         {card.kind === "unity_launcher" && <UnityLauncherCard projectRoot={card.unityRoot ?? ""} />}
         {card.kind === "code" && card.content && (
@@ -3633,6 +4039,12 @@ ${graphicsReport}`,
             onMake3d={() => void handleEscalateTo3d(msg.id, card)}
             onDeployUnity={() => void handleDeployUnity(msg.id, card)}
           />
+          {(card.jobStatus === "queued" || card.jobStatus === "running") &&
+            (card.processingJobId || card.jobId) && (
+              <button className="btn" disabled={card.busy} onClick={() => void handleCancelCardJob(msg.id, card)}>
+                ⏹ Cancel job
+              </button>
+            )}
           {card.status === "error" && card.retry && (
             <button className="btn btn--primary" disabled={card.busy} onClick={() => void handleRetryImage(msg.id, card)}>
               🔁 Retry now
@@ -3784,10 +4196,7 @@ ${graphicsReport}`,
             <span>
               {queuedPrompts.length === 1 ? "1 message queued" : `${queuedPrompts.length} messages queued`} — sent when the current reply finishes
             </span>
-            <button className="btn btn--sm" type="button" onClick={() => {
-              queuedRef.current = [];
-              setQueuedPrompts([]);
-            }}>Clear</button>
+            <button className="btn btn--sm" type="button" onClick={() => applyQueue([])}>Clear</button>
           </div>
         )}
         <div className="studio-chat__inputrow">
@@ -3823,6 +4232,16 @@ ${graphicsReport}`,
               }
             }}
           />
+          {busy && (
+            <button
+              className="btn studio-chat__stop"
+              onClick={handleStop}
+              aria-label="Stop"
+              title="Stop this reply — it keeps the text that already arrived"
+            >
+              ⏹
+            </button>
+          )}
           <button
             className="btn btn--primary studio-chat__send studio-chat__send--freebuff"
             onClick={() => void handleSend()}

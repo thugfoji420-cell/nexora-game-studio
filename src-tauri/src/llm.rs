@@ -8,6 +8,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 // ---------------------------------------------------------------------------
 // Provider definitions
@@ -1252,28 +1256,7 @@ async fn call_anthropic(
     model: &str,
     request: &ChatRequest,
 ) -> Result<ChatResponse, ChatError> {
-    let mut system_prompt: Option<String> = None;
-    let mut messages: Vec<AnthropicMessage> = Vec::new();
-
-    for msg in &request.messages {
-        match msg.role {
-            MessageRole::System => {
-                system_prompt = Some(msg.content.clone());
-            }
-            MessageRole::User => {
-                messages.push(AnthropicMessage {
-                    role: "user".into(),
-                    content: msg.content.clone(),
-                });
-            }
-            MessageRole::Assistant => {
-                messages.push(AnthropicMessage {
-                    role: "assistant".into(),
-                    content: msg.content.clone(),
-                });
-            }
-        }
-    }
+    let (system_prompt, messages) = anthropic_messages(&request.messages);
 
     let body = AnthropicRequest {
         model: model.to_string(),
@@ -1399,37 +1382,7 @@ async fn call_gemini(
     model: &str,
     request: &ChatRequest,
 ) -> Result<ChatResponse, ChatError> {
-    let mut system_instruction: Option<GeminiContent> = None;
-    let mut contents: Vec<GeminiContent> = Vec::new();
-
-    for msg in &request.messages {
-        match msg.role {
-            MessageRole::System => {
-                system_instruction = Some(GeminiContent {
-                    parts: vec![GeminiPart {
-                        text: msg.content.clone(),
-                    }],
-                    role: "user".into(),
-                });
-            }
-            MessageRole::User => {
-                contents.push(GeminiContent {
-                    parts: vec![GeminiPart {
-                        text: msg.content.clone(),
-                    }],
-                    role: "user".into(),
-                });
-            }
-            MessageRole::Assistant => {
-                contents.push(GeminiContent {
-                    parts: vec![GeminiPart {
-                        text: msg.content.clone(),
-                    }],
-                    role: "model".into(),
-                });
-            }
-        }
-    }
+    let (contents, system_instruction) = gemini_contents(&request.messages);
 
     let body = GeminiRequest {
         contents,
@@ -1632,6 +1585,593 @@ pub async fn chat_with_fallback(
     chat(config, request).await
 }
 
+// ---------------------------------------------------------------------------
+// Streaming replies
+// ---------------------------------------------------------------------------
+
+/// One message of a streamed reply, sent to the composer over a Tauri channel.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ChatStreamEvent {
+    Delta {
+        text: String,
+    },
+    Done {
+        content: String,
+        provider: String,
+        model: String,
+        is_fallback: bool,
+        fallback_from: Option<String>,
+    },
+    Error {
+        message: String,
+        provider: String,
+        error_type: String,
+    },
+}
+
+/// Text carried by one SSE `data:` frame. Each provider names the same thing
+/// differently, and every other provider here speaks the OpenAI shape.
+pub fn sse_delta(provider: &LlmProvider, data: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    let text = match provider {
+        LlmProvider::Anthropic => value.pointer("/delta/text").and_then(|v| v.as_str())?,
+        LlmProvider::Gemini => value
+            .pointer("/candidates/0/content/parts/0/text")
+            .and_then(|v| v.as_str())?,
+        _ => value
+            .pointer("/choices/0/delta/content")
+            .and_then(|v| v.as_str())?,
+    };
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+struct StreamRoute {
+    provider: LlmProvider,
+    key: String,
+    model: String,
+    base: String,
+}
+
+/// The same validation `chat_inner` applies, so streaming cannot bypass a
+/// disabled provider or a missing key.
+fn stream_route(config: &LlmConfig) -> Result<StreamRoute, ChatError> {
+    let provider_config = config.get_active().ok_or_else(|| ChatError {
+        message: "No active LLM provider configured".into(),
+        provider: "none".into(),
+        error_type: "configuration".into(),
+    })?;
+    if !provider_config.enabled {
+        return Err(ChatError {
+            message: "Active LLM provider is disabled".into(),
+            provider: provider_config.provider.to_string(),
+            error_type: "configuration".into(),
+        });
+    }
+    let local = matches!(provider_config.provider, LlmProvider::Local)
+        || (matches!(provider_config.provider, LlmProvider::Custom)
+            && is_loopback_endpoint(&config.get_active_base_url()));
+    let key = if local {
+        provider_config.api_key.clone().unwrap_or_default()
+    } else {
+        provider_config
+            .api_key
+            .clone()
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| ChatError {
+                message: "No API key configured for active provider".into(),
+                provider: provider_config.provider.to_string(),
+                error_type: "configuration".into(),
+            })?
+    };
+    Ok(StreamRoute {
+        provider: provider_config.provider.clone(),
+        key,
+        model: provider_config.model.clone(),
+        base: config.get_active_base_url(),
+    })
+}
+
+/// Stream one provider's reply, calling `on_delta` as text arrives.
+///
+/// Errors before any text let the caller fall back to the blocking path (the
+/// server may not support SSE — some local runtimes ignore `stream: true`);
+/// `emitted` reports whether text was already shown, so a mid-stream failure
+/// keeps what the user can see instead of pretending nothing happened.
+/// Streams that a `cancel_llm_run` call can stop, keyed by the run id the
+/// frontend generated for the turn.
+fn active_streams() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    static STREAMS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+    STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Abort a reply that is still streaming. The next chunk read sees the flag and
+/// drops the HTTP response, so the provider stops generating instead of the UI
+/// merely ignoring it.
+#[tauri::command]
+pub fn cancel_llm_run(run_id: String) {
+    if let Some(flag) = active_streams()
+        .lock()
+        .ok()
+        .and_then(|runs| runs.get(&run_id).cloned())
+    {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+pub async fn chat_stream<F>(
+    config: &LlmConfig,
+    request: ChatRequest,
+    on_delta: &mut F,
+    emitted: &mut bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<ChatResponse, ChatError>
+where
+    F: FnMut(&str),
+{
+    let route = stream_route(config)?;
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(ChatError {
+            message: "reply cancelled".into(),
+            provider: route.provider.to_string(),
+            error_type: "cancelled".into(),
+        });
+    }
+    let (url, headers, body) = stream_request(&route, &request)?;
+
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(180))
+        .connect_timeout(std::time::Duration::from_secs(15));
+    if is_loopback_endpoint(&route.base) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().map_err(|e| ChatError {
+        message: format!("failed to build HTTP client: {}", e),
+        provider: route.provider.to_string(),
+        error_type: "network".into(),
+    })?;
+    let mut request_builder = client.post(&url).json(&body);
+    for (name, value) in headers {
+        request_builder = request_builder.header(name, value);
+    }
+    let mut resp = request_builder.send().await.map_err(|e| ChatError {
+        message: format!("Request failed: {}", e),
+        provider: route.provider.to_string(),
+        error_type: "network".into(),
+    })?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let text = bounded_response_error(resp).await;
+        return Err(ChatError {
+            message: friendly_api_error(
+                &route.provider.to_string(),
+                &route.model,
+                status.as_u16(),
+                &text,
+            ),
+            provider: route.provider.to_string(),
+            error_type: "api".into(),
+        });
+    }
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("event-stream"));
+    if !is_sse {
+        return Err(ChatError {
+            message: "provider answered without a stream".into(),
+            provider: route.provider.to_string(),
+            error_type: "stream_unsupported".into(),
+        });
+    }
+
+    let mut buffer = String::new();
+    let mut content = String::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| ChatError {
+        message: format!("stream interrupted: {}", e),
+        provider: route.provider.to_string(),
+        error_type: "network".into(),
+    })? {
+        // Stop means stop: drop the response and let the provider notice the
+        // closed connection, instead of reading the rest and discarding it.
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(ChatError {
+                message: "reply cancelled".into(),
+                provider: route.provider.to_string(),
+                error_type: "cancelled".into(),
+            });
+        }
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(newline) = buffer.find('\n') {
+            let line = buffer[..newline].trim_end_matches('\r').to_string();
+            buffer.drain(..=newline);
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                buffer.clear();
+                break;
+            }
+            if let Some(text) = sse_delta(&route.provider, data) {
+                content.push_str(&text);
+                *emitted = true;
+                on_delta(&text);
+            }
+        }
+    }
+    if content.is_empty() {
+        return Err(ChatError {
+            message: "the stream ended without any text".into(),
+            provider: route.provider.to_string(),
+            error_type: "api".into(),
+        });
+    }
+    Ok(ChatResponse {
+        content,
+        model: route.model,
+        provider: route.provider.to_string(),
+        tokens_used: None,
+        finish_reason: Some("stop".into()),
+        is_fallback: false,
+        fallback_from: None,
+    })
+}
+
+/// URL, headers and body for a streaming call: `stream: true` where the API
+/// takes a flag, and the `alt=sse` endpoint for Gemini, whose streaming is a
+/// different method rather than a parameter.
+type StreamRequest = (String, Vec<(String, String)>, serde_json::Value);
+
+fn stream_request(route: &StreamRoute, request: &ChatRequest) -> Result<StreamRequest, ChatError> {
+    let base = route.base.trim_end_matches('/');
+    match route.provider {
+        LlmProvider::Anthropic => {
+            let (system, messages) = anthropic_messages(&request.messages);
+            let mut body = serde_json::json!({
+                "model": route.model,
+                "messages": messages,
+                "max_tokens": request.max_tokens.unwrap_or(2048),
+                "stream": true,
+            });
+            if let Some(system) = system {
+                body["system"] = serde_json::json!(system);
+            }
+            if let Some(temperature) = request.temperature {
+                body["temperature"] = serde_json::json!(temperature);
+            }
+            Ok((
+                "https://api.anthropic.com/v1/messages".into(),
+                vec![
+                    ("x-api-key".into(), route.key.clone()),
+                    ("anthropic-version".into(), "2023-06-01".into()),
+                ],
+                body,
+            ))
+        }
+        LlmProvider::Gemini => {
+            let (contents, system_instruction) = gemini_contents(&request.messages);
+            let mut body = serde_json::json!({ "contents": contents });
+            if let Some(system) = system_instruction {
+                body["system_instruction"] = serde_json::json!(system);
+            }
+            if request.max_tokens.is_some() || request.temperature.is_some() {
+                body["generationConfig"] = serde_json::json!({
+                    "maxOutputTokens": request.max_tokens,
+                    "temperature": request.temperature,
+                });
+            }
+            Ok((
+                format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
+                    route.model
+                ),
+                vec![("x-goog-api-key".into(), route.key.clone())],
+                body,
+            ))
+        }
+        LlmProvider::OpenAI => Ok((
+            "https://api.openai.com/v1/chat/completions".into(),
+            vec![("Authorization".into(), format!("Bearer {}", route.key))],
+            openai_body(route, request),
+        )),
+        LlmProvider::Custom | LlmProvider::Local => {
+            let mut headers = Vec::new();
+            if !route.key.is_empty() {
+                headers.push(("Authorization".into(), format!("Bearer {}", route.key)));
+            }
+            Ok((
+                format!("{base}/chat/completions"),
+                headers,
+                openai_body(route, request),
+            ))
+        }
+    }
+}
+
+/// Anthropic splits the system prompt out of the turn list; both the blocking
+/// and streaming calls build their bodies from this.
+fn anthropic_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<AnthropicMessage>) {
+    let mut system_prompt: Option<String> = None;
+    let mut turns: Vec<AnthropicMessage> = Vec::new();
+    for msg in messages {
+        match msg.role {
+            MessageRole::System => system_prompt = Some(msg.content.clone()),
+            MessageRole::User => turns.push(AnthropicMessage {
+                role: "user".into(),
+                content: msg.content.clone(),
+            }),
+            MessageRole::Assistant => turns.push(AnthropicMessage {
+                role: "assistant".into(),
+                content: msg.content.clone(),
+            }),
+        }
+    }
+    (system_prompt, turns)
+}
+
+/// Gemini calls the assistant role `model` and keeps the system prompt apart.
+fn gemini_contents(messages: &[ChatMessage]) -> (Vec<GeminiContent>, Option<GeminiContent>) {
+    let mut system_instruction: Option<GeminiContent> = None;
+    let mut contents: Vec<GeminiContent> = Vec::new();
+    for msg in messages {
+        let role = match msg.role {
+            MessageRole::System => {
+                system_instruction = Some(GeminiContent {
+                    parts: vec![GeminiPart {
+                        text: msg.content.clone(),
+                    }],
+                    role: "user".into(),
+                });
+                continue;
+            }
+            MessageRole::User => "user",
+            MessageRole::Assistant => "model",
+        };
+        contents.push(GeminiContent {
+            parts: vec![GeminiPart {
+                text: msg.content.clone(),
+            }],
+            role: role.into(),
+        });
+    }
+    (contents, system_instruction)
+}
+
+fn openai_body(route: &StreamRoute, request: &ChatRequest) -> serde_json::Value {
+    let messages: Vec<OpenAiMessage> = request
+        .messages
+        .iter()
+        .map(|m| OpenAiMessage {
+            role: match m.role {
+                MessageRole::System => "system".into(),
+                MessageRole::User => "user".into(),
+                MessageRole::Assistant => "assistant".into(),
+            },
+            content: m.content.clone(),
+        })
+        .collect();
+    let mut body = serde_json::json!({
+        "model": route.model,
+        "messages": messages,
+        "stream": true,
+    });
+    if let Some(max_tokens) = request.max_tokens {
+        body["max_tokens"] = serde_json::json!(max_tokens);
+    }
+    if let Some(temperature) = request.temperature {
+        body["temperature"] = serde_json::json!(temperature);
+    }
+    body
+}
+
+/// Research findings for a question, appended to the last user message.
+/// Shared by the blocking and streaming chat paths so both answer with the
+/// same context.
+async fn augment_with_research(messages: &mut [ChatMessage]) {
+    let query = messages
+        .iter()
+        .rev()
+        .find(|m| matches!(m.role, MessageRole::User))
+        .map(|m| m.content.clone())
+        .filter(|text| crate::research::is_research_query(text));
+    let Some(query) = query else { return };
+    if !crate::connectivity::is_online().await {
+        return;
+    }
+    let note = crate::research::render_for_prompt(
+        &crate::research::research(&query, crate::research::MAX_SOURCES).await,
+    );
+    if note.is_empty() {
+        return;
+    }
+    if let Some(last_user) = messages
+        .iter_mut()
+        .rev()
+        .find(|m| matches!(m.role, MessageRole::User))
+    {
+        last_user.content = format!("{}\n\n---\n{}", last_user.content, note);
+    }
+}
+
+/// Stream a reply over a channel, walking the same provider chain as
+/// `chat_with_fallback` and degrading to the blocking call per provider when a
+/// server will not stream. Text already shown is never retracted: a failure
+/// after the first delta ends the turn with an error instead of restarting.
+#[tauri::command]
+pub(crate) async fn llm_chat_stream_command(
+    messages: Vec<ChatMessage>,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+    run_id: String,
+    on_event: tauri::ipc::Channel<ChatStreamEvent>,
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<(), ChatError> {
+    // Registered before the first request so Stop works from the very first
+    // millisecond of the turn; removed on every exit path below.
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut runs) = active_streams().lock() {
+        runs.insert(run_id.clone(), cancel.clone());
+    }
+    let config_path = crate::config_dir().join("llm_config.json");
+    let config: LlmConfig = if config_path.exists() {
+        load_config(&config_path)
+    } else {
+        LlmConfig::default()
+    };
+    let mut messages = messages;
+    augment_with_research(&mut messages).await;
+    let request = ChatRequest {
+        messages,
+        max_tokens,
+        temperature,
+    };
+
+    let active_id = config.active_provider.clone();
+    let ranked = ranked_fallback_configs(&config);
+    let single_provider: Vec<LlmProviderConfig> = if ranked.is_empty() {
+        config.get_active().cloned().into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    let chain: &[LlmProviderConfig] = if ranked.is_empty() {
+        &single_provider
+    } else {
+        &ranked
+    };
+
+    let mut last_error: Option<ChatError> = None;
+    for provider_cfg in chain {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let trial = LlmConfig {
+            active_provider: provider_cfg.provider.clone(),
+            providers: {
+                let mut map = std::collections::HashMap::new();
+                map.insert(provider_cfg.provider.clone(), provider_cfg.clone());
+                map
+            },
+            auto_switch_on_quota_hit: config.auto_switch_on_quota_hit,
+        };
+        let mut emitted = false;
+        let mut send = |text: &str| {
+            let _ = on_event.send(ChatStreamEvent::Delta {
+                text: text.to_string(),
+            });
+        };
+        match chat_stream(
+            &trial,
+            request.clone(),
+            &mut send,
+            &mut emitted,
+            Some(&cancel),
+        )
+        .await
+        {
+            Ok(response) => {
+                let switched = provider_cfg.provider != active_id;
+                let _ = on_event.send(ChatStreamEvent::Done {
+                    content: response.content,
+                    provider: response.provider,
+                    model: response.model,
+                    is_fallback: switched,
+                    fallback_from: switched.then(|| active_id.to_string()),
+                });
+                if let Ok(mut runs) = active_streams().lock() {
+                    runs.remove(&run_id);
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                if error.error_type == "cancelled" {
+                    // The user stopped this turn: no error bubble, no retry on
+                    // another provider. Whatever they can see stays.
+                    let _ = on_event.send(ChatStreamEvent::Error {
+                        message: error.message.clone(),
+                        provider: error.provider.clone(),
+                        error_type: error.error_type.clone(),
+                    });
+                    if let Ok(mut runs) = active_streams().lock() {
+                        runs.remove(&run_id);
+                    }
+                    return Err(error);
+                }
+                if emitted {
+                    // Part of the reply is already on screen; restarting on
+                    // another provider would duplicate it.
+                    let _ = on_event.send(ChatStreamEvent::Error {
+                        message: error.message.clone(),
+                        provider: error.provider.clone(),
+                        error_type: error.error_type.clone(),
+                    });
+                    return Err(error);
+                }
+                if error.error_type == "stream_unsupported" {
+                    // The server answered normally instead of streaming: use
+                    // the blocking call and show the reply in one piece.
+                    match chat(&trial, request.clone()).await {
+                        Ok(response) => {
+                            let _ = on_event.send(ChatStreamEvent::Delta {
+                                text: response.content.clone(),
+                            });
+                            let switched = provider_cfg.provider != active_id;
+                            let _ = on_event.send(ChatStreamEvent::Done {
+                                content: response.content,
+                                provider: response.provider,
+                                model: response.model,
+                                is_fallback: switched,
+                                fallback_from: switched.then(|| active_id.to_string()),
+                            });
+                            if let Ok(mut runs) = active_streams().lock() {
+                                runs.remove(&run_id);
+                            }
+                            return Ok(());
+                        }
+                        Err(error) => last_error = Some(error),
+                    }
+                    continue;
+                }
+                tracing::warn!(
+                    "llm_stream provider failed: provider={provider} error_type={error_type}",
+                    provider = provider_cfg.provider.to_string(),
+                    error_type = error.error_type,
+                );
+                last_error = Some(error);
+            }
+        }
+    }
+
+    if let Ok(mut runs) = active_streams().lock() {
+        runs.remove(&run_id);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ChatError {
+            message: "reply cancelled".into(),
+            provider: active_id.to_string(),
+            error_type: "cancelled".into(),
+        });
+    }
+    let error = last_error.unwrap_or(ChatError {
+        message: "No active LLM provider configured".into(),
+        provider: "none".into(),
+        error_type: "configuration".into(),
+    });
+    state.logger.error(
+        "llm_stream_failed",
+        &format!("{} ({})", error.message, error.provider),
+    );
+    let _ = on_event.send(ChatStreamEvent::Error {
+        message: error.message.clone(),
+        provider: error.provider.clone(),
+        error_type: error.error_type.clone(),
+    });
+    Err(error)
+}
+
 #[tauri::command]
 pub(crate) async fn llm_chat_command(
     messages: Vec<ChatMessage>,
@@ -1651,27 +2191,7 @@ pub(crate) async fn llm_chat_command(
     // model the findings (with sources to cite). Offline or a plain task →
     // no research, no delay.
     let mut messages = messages;
-    let research_query = messages
-        .iter()
-        .rev()
-        .find(|m| matches!(m.role, MessageRole::User))
-        .map(|m| m.content.clone())
-        .filter(|text| crate::research::is_research_query(text));
-    if let Some(query) = research_query
-        && crate::connectivity::is_online().await
-    {
-        let note = crate::research::render_for_prompt(
-            &crate::research::research(&query, crate::research::MAX_SOURCES).await,
-        );
-        if !note.is_empty()
-            && let Some(last_user) = messages
-                .iter_mut()
-                .rev()
-                .find(|m| matches!(m.role, MessageRole::User))
-        {
-            last_user.content = format!("{}\n\n---\n{}", last_user.content, note);
-        }
-    }
+    augment_with_research(&mut messages).await;
     let request = ChatRequest {
         messages,
         max_tokens,
@@ -3653,5 +4173,171 @@ mod local_provider_tests {
                 .iter()
                 .any(|c| matches!(c.provider, LlmProvider::Local))
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn custom_config(base_url: String) -> LlmConfig {
+        let mut providers = std::collections::HashMap::new();
+        providers.insert(
+            LlmProvider::Custom,
+            LlmProviderConfig {
+                provider: LlmProvider::Custom,
+                api_key: None,
+                model: "mock-streamer".into(),
+                enabled: true,
+                base_url: Some(base_url),
+            },
+        );
+        LlmConfig {
+            active_provider: LlmProvider::Custom,
+            providers,
+            auto_switch_on_quota_hit: false,
+        }
+    }
+
+    fn one_turn() -> ChatRequest {
+        ChatRequest {
+            messages: vec![ChatMessage {
+                role: MessageRole::User,
+                content: "neon car?".into(),
+            }],
+            max_tokens: Some(64),
+            temperature: Some(0.2),
+        }
+    }
+
+    /// Every provider names the same delta differently; all three shapes must
+    /// be understood, and a frame without text must yield nothing (role-only
+    /// and usage-only frames are normal in all three APIs).
+    #[test]
+    fn each_provider_delta_shape_is_understood() {
+        let openai = r#"{"choices":[{"delta":{"content":"Hi"}}]}"#;
+        let anthropic = r#"{"type":"content_block_delta","delta":{"text":"Hi"}}"#;
+        let gemini = r#"{"candidates":[{"content":{"parts":[{"text":"Hi"}]}}]}"#;
+        for provider in [LlmProvider::OpenAI, LlmProvider::Custom, LlmProvider::Local] {
+            assert_eq!(sse_delta(&provider, openai).as_deref(), Some("Hi"));
+        }
+        assert_eq!(
+            sse_delta(&LlmProvider::Anthropic, anthropic).as_deref(),
+            Some("Hi")
+        );
+        assert_eq!(
+            sse_delta(&LlmProvider::Gemini, gemini).as_deref(),
+            Some("Hi")
+        );
+        assert_eq!(
+            sse_delta(
+                &LlmProvider::OpenAI,
+                r#"{"choices":[{"delta":{"role":"assistant"}}]}"#
+            ),
+            None
+        );
+        assert_eq!(sse_delta(&LlmProvider::OpenAI, "not json"), None);
+    }
+
+    /// The whole point: text is handed to the caller as it arrives, not after
+    /// the reply is complete.
+    #[test]
+    fn a_streamed_reply_arrives_token_by_token() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Neon \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"car \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ready\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let server = test_support::MockHttpServer::serve(vec![test_support::response(
+            "HTTP/1.1 200 OK",
+            &[("Content-Type", "text/event-stream")],
+            body.as_bytes(),
+        )]);
+        let config = custom_config(format!("{}/v1", server.base_url()));
+        let mut seen: Vec<String> = Vec::new();
+        let mut emitted = false;
+        let response = tauri::async_runtime::block_on(chat_stream(
+            &config,
+            one_turn(),
+            &mut |text: &str| seen.push(text.to_string()),
+            &mut emitted,
+            None,
+        ))
+        .expect("stream");
+        assert_eq!(
+            seen,
+            vec!["Neon ", "car ", "ready"],
+            "one callback per delta"
+        );
+        assert_eq!(response.content, "Neon car ready");
+        assert!(emitted);
+        server.join();
+    }
+
+    /// Stop must abort a reply even before the first token: the flag is
+    /// checked before the request is sent, so a Stop pressed during setup does
+    /// not still cost a provider call.
+    #[test]
+    fn a_cancelled_stream_never_reaches_the_provider() {
+        let config = custom_config("http://127.0.0.1:1/v1".to_string());
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let mut seen: Vec<String> = Vec::new();
+        let mut emitted = false;
+        let error = tauri::async_runtime::block_on(chat_stream(
+            &config,
+            one_turn(),
+            &mut |text: &str| seen.push(text.to_string()),
+            &mut emitted,
+            Some(&cancelled),
+        ))
+        .expect_err("a cancelled run must not start");
+        assert_eq!(error.error_type, "cancelled");
+        assert!(seen.is_empty());
+        assert!(!emitted);
+    }
+
+    /// `cancel_llm_run` is the stop signal the Stop button sends: it flips the
+    /// flag for the registered run and nothing else.
+    #[test]
+    fn cancel_llm_run_flips_only_its_own_flag() {
+        let mine = Arc::new(AtomicBool::new(false));
+        let other = Arc::new(AtomicBool::new(false));
+        {
+            let mut runs = active_streams().lock().unwrap();
+            runs.insert("run-mine".into(), mine.clone());
+            runs.insert("run-other".into(), other.clone());
+        }
+        cancel_llm_run("run-mine".into());
+        assert!(mine.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!other.load(std::sync::atomic::Ordering::Relaxed));
+        let mut runs = active_streams().lock().unwrap();
+        runs.remove("run-mine");
+        runs.remove("run-other");
+    }
+
+    /// A server that ignores `stream: true` must be reported as such, so the
+    /// command can fall back to the blocking call instead of losing the reply.
+    #[test]
+    fn a_reply_without_a_stream_is_reported_for_fallback() {
+        let server = test_support::MockHttpServer::serve(vec![test_support::json_response(
+            200,
+            "OK",
+            r#"{"choices":[{"message":{"content":"whole answer"}}]}"#,
+        )]);
+        let config = custom_config(format!("{}/v1", server.base_url()));
+        let mut seen: Vec<String> = Vec::new();
+        let mut emitted = false;
+        let error = tauri::async_runtime::block_on(chat_stream(
+            &config,
+            one_turn(),
+            &mut |text: &str| seen.push(text.to_string()),
+            &mut emitted,
+            None,
+        ))
+        .expect_err("a JSON reply is not a stream");
+        assert_eq!(error.error_type, "stream_unsupported");
+        assert!(seen.is_empty(), "no delta may be invented for a non-stream");
+        server.join();
     }
 }

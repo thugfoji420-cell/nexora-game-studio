@@ -19,33 +19,57 @@ pub const HUNYUAN_PROFILE_ID: &str = "foundation.hunyuan.v1";
 
 const HUNYUAN_BASE_URL: &str = "http://127.0.0.1:8081";
 
-/// Where the local server listens. Tests point this at a loopback mock so the
-/// resume path can be driven without a GPU.
-fn base_url() -> String {
+/// How long the wait sleeps between status checks. A cold 20-step job can run
+/// for 45 minutes, so 5 s is frequent enough without hammering the GPU box.
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Where the local server listens and how often to poll it.
+///
+/// One seam, resolved once per wait. `start_or_resume` and `live_server_job`
+/// already take the URL as an argument, so the only test that needs an override
+/// is the one that drives the whole worker through `jobs::tick` — which cannot
+/// be handed a URL. The cadence travels with the URL because it is test data:
+/// a mock that answers two polls should not cost two 5 s sleeps, and gating it
+/// on `cfg!(test)` would leave the shipped cadence as the one thing never
+/// exercised.
+fn server_endpoint() -> (String, std::time::Duration) {
     #[cfg(test)]
     {
-        if let Some(url) = TEST_BASE_URL.with(|slot| slot.borrow().clone()) {
-            return url;
+        if let Some(endpoint) = TEST_ENDPOINT.with(|slot| slot.borrow().clone()) {
+            return endpoint;
         }
     }
-    HUNYUAN_BASE_URL.to_string()
+    (HUNYUAN_BASE_URL.to_string(), POLL_INTERVAL)
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Set by the test on its own thread; never read outside `cfg(test)`.
-    static TEST_BASE_URL: std::cell::RefCell<Option<String>> =
+    /// Set only by [`TestEndpoint`], and only on the thread that runs the job
+    /// body: `jobs::tick` executes bodies inline. A job moved onto a spawned
+    /// runner would miss this override and talk to the real endpoint.
+    static TEST_ENDPOINT: std::cell::RefCell<Option<(String, std::time::Duration)>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// How long the poll loop waits between status checks. Tests shrink it so a
-/// resumed server job can be driven to completion without a 5 s stall each
-/// round.
-fn poll_interval() -> std::time::Duration {
-    if cfg!(test) {
-        std::time::Duration::from_millis(20)
-    } else {
-        std::time::Duration::from_secs(5)
+/// Points this thread's next wait at a mock server, with a cadence that polls a
+/// mock several times inside a test. Clears the override on drop, including
+/// when an assertion fails mid-job.
+#[cfg(test)]
+struct TestEndpoint;
+
+#[cfg(test)]
+impl TestEndpoint {
+    fn at(base_url: &str) -> Self {
+        let endpoint = (base_url.to_string(), std::time::Duration::from_millis(20));
+        TEST_ENDPOINT.with(|slot| *slot.borrow_mut() = Some(endpoint));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestEndpoint {
+    fn drop(&mut self) {
+        TEST_ENDPOINT.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
@@ -338,9 +362,12 @@ pub fn run_hunyuan_generation(
         .timeout(std::time::Duration::from_secs(30 * 60))
         .build()
         .map_err(|e| HunyuanError::InvalidRequest(format!("http client: {e}")))?;
-    let base_url = base_url();
+    let (base_url, poll_interval) = server_endpoint();
     // Reuse the server job a previous attempt started while it is still alive;
-    // only ask the GPU to start over when the server has forgotten it.
+    // only ask the GPU to start over when the server has forgotten it. The
+    // submit blocks inside the server's queue — there is no liveness write to be
+    // had here, and none is needed: the runner's keeper renews the lease every
+    // 5 s for as long as this body runs (`jobs::with_lease_keepalive`).
     let uid = start_or_resume(&client, &base_url, payload, &job_output_dir, input_path_buf)?;
 
     // Poll for completion
@@ -364,6 +391,12 @@ pub fn run_hunyuan_generation(
 
         // Keep the UI informed: scale progress 5% -> 85% across the expected
         // generation window so the job does not look stuck at 5%.
+        //
+        // This is progress, not liveness. The job's lease is renewed by the
+        // runner's keeper (`jobs::with_lease_keepalive`, every 5 s) for as long
+        // as the body runs, so a cold model load that writes nothing for
+        // minutes — or a slow shape step between these writes — cannot expire
+        // it. Nothing here may become load-bearing for the lease.
         if last_progress_update.elapsed() >= std::time::Duration::from_secs(15) {
             let elapsed_ms = start_time.elapsed().as_millis() as i64;
             let window_ms = 45 * 60 * 1000; // expected duration on low-VRAM hardware
@@ -389,7 +422,7 @@ pub fn run_hunyuan_generation(
             return Err(HunyuanError::InvalidRequest("Job cancelled".into()));
         }
 
-        std::thread::sleep(poll_interval());
+        std::thread::sleep(poll_interval);
         // The status poll is best-effort: a transient failure (server busy,
         // brief crash-restart) must not kill the job, but a persistently dead
         // server should. Timeouts on the client bound each attempt.
@@ -981,8 +1014,9 @@ mod tests {
                 "server-uid-1",
                 "a resumed uid must stay on disk for the next interruption"
             );
-            let requests = server.requests();
-            assert_eq!(requests.len(), 1, "a {status} uid must not trigger /send");
+            // Joining propagates the handler's request-line assertion, and the
+            // mock serves exactly one exchange, so a stray /send fails here too.
+            server.join();
         }
     }
 
@@ -1009,9 +1043,8 @@ mod tests {
                 )
             }
         });
-        TEST_BASE_URL.with(|slot| *slot.borrow_mut() = Some(server.base_url().to_string()));
+        let _endpoint = TestEndpoint::at(server.base_url());
         let result = run_hunyuan_generation(&project, &job_id, "worker", &payload);
-        TEST_BASE_URL.with(|slot| *slot.borrow_mut() = None);
         let result = result.unwrap();
 
         assert_eq!(result.status, "completed");
@@ -1040,8 +1073,7 @@ mod tests {
             !staging.join(PENDING_UID).exists(),
             "a finished generation must drop its server pointer"
         );
-        let requests = server.requests();
-        assert_eq!(requests.len(), 2, "expected the probe and one status poll");
+        server.join();
     }
 
     /// A uid the server has forgotten (404) or reports as failed cannot be
@@ -1090,14 +1122,9 @@ mod tests {
                 "fresh-uid",
                 "the fresh uid must replace the dead one on disk"
             );
-            let requests = server.requests();
-            assert_eq!(requests.len(), 2, "{label}: expected a probe then /send");
-            assert!(
-                requests[0]
-                    .request_line()
-                    .starts_with("GET /status/dead-uid ")
-            );
-            assert!(requests[1].request_line().starts_with("POST /send "));
+            // The handler already pins request 0 to the dead uid's probe and
+            // request 1 to /send; joining surfaces those assertions.
+            server.join();
         }
     }
 
@@ -1189,9 +1216,8 @@ mod tests {
                 )
             }
         });
-        TEST_BASE_URL.with(|slot| *slot.borrow_mut() = Some(server.base_url().to_string()));
+        let _endpoint = TestEndpoint::at(server.base_url());
         let ran = crate::jobs::tick(&project, "worker");
-        TEST_BASE_URL.with(|slot| *slot.borrow_mut() = None);
         assert!(
             ran.expect("the worker must not error after a successful generation"),
             "the queued job must be claimed and run"
@@ -1221,6 +1247,187 @@ mod tests {
         assert_eq!(completions, 1, "the row may be reported completed once");
         assert_eq!(assets, 1, "one generation makes one master");
         assert!(!staging.join(PENDING_UID).exists());
+        server.join();
+    }
+    /// Queue `job_id` for a retry, the state recovery leaves behind.
+    fn queue_for_retry(project: &ProjectState, job_id: &str) {
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET status='queued', owner_token=NULL, attempt_count=0 WHERE job_id=?1",
+                    [job_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+    }
+
+    /// Run `worker` on its own thread and report whether the job's lease was
+    /// renewed *late* — after `late_after` — while the body was silent. The only
+    /// other writes in that window are dispatch's own progress stamp at t≈0, so
+    /// a renewal this late can only be the keeper.
+    fn renewed_while_silent(
+        project: &ProjectState,
+        job_id: &str,
+        late_after: std::time::Duration,
+        worker: impl FnOnce() -> Result<bool, crate::jobs::JobError> + Send,
+    ) -> bool {
+        use rusqlite::OptionalExtension;
+        use std::time::Instant;
+
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(worker);
+            let mut claimed_at: Option<i64> = None;
+            let mut renewed_late = false;
+            while !worker.is_finished() {
+                let row: Option<(String, i64)> = project
+                    .with_db(|db| {
+                        db.query_row(
+                            "SELECT status,updated_at_ms FROM jobs WHERE job_id=?1",
+                            [job_id],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                        )
+                        .optional()
+                    })
+                    .unwrap();
+                if let Some((status, updated_at)) = row
+                    && status == "running"
+                {
+                    let claimed = *claimed_at.get_or_insert(updated_at);
+                    if updated_at > claimed && started.elapsed() > late_after {
+                        renewed_late = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            worker.join().unwrap().expect("the worker must not error");
+            renewed_late
+        })
+    }
+
+    /// The keeper only keeps anything alive if the worker actually wraps it
+    /// around the body it runs — and nothing else proves that. Every other lease
+    /// test calls `with_lease_keepalive_at` itself, so `run_claimed` could drop
+    /// the wrapper and they would all stay green while every leg (Blender
+    /// processing included) was retired at the TTL.
+    #[test]
+    fn the_worker_renews_a_silent_waits_lease() {
+        use std::time::Duration;
+
+        let dir = tempdir().unwrap();
+        let (project, job_id, _payload, staging) = resumable_job(dir.path(), "server-uid-6");
+        queue_for_retry(&project, &job_id);
+        let model = BASE64_STANDARD.encode(crate::model3d_generation::fixture_output());
+
+        // The first status poll says nothing for longer than the 5 s heartbeat.
+        let server = test_support::MockHttpServer::serve_with(2, move |index, _request| {
+            if index == 0 {
+                std::thread::sleep(Duration::from_millis(5_800));
+                test_support::ok_response(br#"{"status":"processing"}"#)
+            } else {
+                test_support::ok_response(
+                    format!(r#"{{"status":"completed","model_base64":"{model}"}}"#).as_bytes(),
+                )
+            }
+        });
+        let url = server.base_url().to_string();
+
+        let renewed_late =
+            renewed_while_silent(&project, &job_id, Duration::from_millis(4_500), || {
+                let _endpoint = TestEndpoint::at(&url);
+                crate::jobs::tick(&project, "worker")
+            });
+
+        assert!(
+            renewed_late,
+            "a silent wait must renew its lease through the worker's keeper"
+        );
+        assert!(
+            !staging.join(PENDING_UID).exists(),
+            "the resumed generation must still finish normally"
+        );
+        server.join();
+    }
+
+    /// `/send` itself blocks: the server queues the generation and may sit on the
+    /// request for a long time before answering with a uid. Nothing in the job
+    /// row moves while it does, so without the keeper a live submit would look
+    /// like a dead worker and recovery would start a second generation.
+    #[test]
+    fn the_worker_renews_its_lease_while_the_submit_is_in_flight() {
+        use std::time::Duration;
+
+        let dir = tempdir().unwrap();
+        let (project, job_id, _payload, staging) = resumable_job(dir.path(), "unused");
+        // No `pending.json`: this attempt must submit, not resume.
+        fs::remove_file(staging.join(PENDING_UID)).unwrap();
+        queue_for_retry(&project, &job_id);
+        let model = BASE64_STANDARD.encode(crate::model3d_generation::fixture_output());
+
+        let server = test_support::MockHttpServer::serve_with(2, move |index, request| {
+            if index == 0 {
+                assert_eq!(
+                    request.request_line(),
+                    "POST /send HTTP/1.1",
+                    "the stalled request must be the submit"
+                );
+                std::thread::sleep(Duration::from_millis(5_800));
+                test_support::ok_response(br#"{"uid":"server-uid-7"}"#)
+            } else {
+                assert_eq!(request.request_line(), "GET /status/server-uid-7 HTTP/1.1");
+                test_support::ok_response(
+                    format!(r#"{{"status":"completed","model_base64":"{model}"}}"#).as_bytes(),
+                )
+            }
+        });
+        let url = server.base_url().to_string();
+
+        let renewed_late =
+            renewed_while_silent(&project, &job_id, Duration::from_millis(4_500), || {
+                let _endpoint = TestEndpoint::at(&url);
+                crate::jobs::tick(&project, "worker")
+            });
+
+        assert!(
+            renewed_late,
+            "a submit in flight must keep renewing its lease"
+        );
+        // The submit's uid was followed to completion: the generation committed
+        // its mesh and dropped the pointer it wrote when the uid arrived.
+        let (status, assets): (String, i64) = project
+            .with_db(|db| {
+                Ok((
+                    db.query_row(
+                        "SELECT status FROM jobs WHERE job_id=?1",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                    db.query_row(
+                        "SELECT COUNT(*) FROM asset_provenance WHERE generating_job_id=?1",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .unwrap();
+        // Driven through `tick`, so the worker's own transition reported it —
+        // exactly once, and the submitted uid was followed to completion.
+        let completions: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
+                    [&job_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!((status.as_str(), assets, completions), ("completed", 1, 1));
+        assert!(
+            !staging.join(PENDING_UID).exists(),
+            "a finished generation must drop its server pointer"
+        );
         server.join();
     }
 }

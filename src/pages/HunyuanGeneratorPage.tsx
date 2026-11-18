@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { formatFileSize, listAssets, pickAssetFile, importAsset, getAssetPreview } from "../services/assets";
 import { formatJobProgress, getJobDetails, listJobs, renderJobStatus, requestJobCancellation } from "../services/jobs";
+import { JobWait } from "../components/JobWait";
 import {
   completedHunyuanAssetIds,
   createHunyuanGenerationJob,
@@ -19,6 +20,7 @@ import {
   shouldPollImageGenerationJob,
   completedAssetIds as completedImageAssetIds,
   presentImageGenerationError,
+  usableImageProviders,
 } from "../services/imageGeneration";
 import {
   createModel3dProcessingJob,
@@ -730,7 +732,10 @@ export function HunyuanGeneratorPage({
           guidance: 7,
           outputCount: 1,
         },
-        providerId: "local.a1111",
+        // No provider id on purpose: the backend owns the routing (the local
+        // engine while it can run, the cloud provider as fallback). Naming
+        // `local.a1111` here made that fallback unreachable — the concept step
+        // failed whenever the A1111 engine was off, cloud provider configured or not.
       });
       activeJobId.current = created.job.jobId;
       setJob(created.job);
@@ -889,14 +894,10 @@ export function HunyuanGeneratorPage({
   const hunyuanStatus = runtimeHealth.hunyuan3d ?? (hunyuanProviderReadyForStatus ? "ready" : hunyuanRuntime?.status ?? "unavailable");
   const blenderStatus = runtimeHealth.blender ?? blenderRuntime?.status ?? "unavailable";
   const modelAssets = assets.filter((asset) => asset.mediaKind === "model3d" && asset.status === "ready");
-  const imageProviderReady = providers.some((provider) =>
-    provider.manifest.providerId === "local.a1111"
-    && provider.manifest.enabled
-    && provider.manifest.nature === "real"
-    && provider.manifest.capabilities.includes("text_to_image")
-    && provider.health.state === "healthy"
-    && (provider.fit.status === "compatible" || provider.fit.status === "compatible_with_warning")
-  );
+  // Same rule as the backend and the chat: the first usable image provider, not
+  // a pinned id. Cloud rows are not "usable" here, so this still means "a local
+  // engine can run the concept step" rather than "some provider exists".
+  const imageProviderReady = usableImageProviders(providers).length > 0;
   const hunyuanProviderReady = providers.some((provider) =>
     isEligibleHunyuanProvider(provider, studioMode === "image_to_3d" ? "image_to_3d" : "text_to_3d")
   );
@@ -1473,6 +1474,9 @@ export function HunyuanGeneratorPage({
               <div className="job-progress-bar-container">
                 <div className="job-progress-bar" style={{ width: job ? formatJobProgress(job.progress) : "30%" }} />
               </div>
+              {/* The concept leg of the factory is an image job: when it parks
+                  behind a quota window this stage said "Synthesizing" at 0%. */}
+              <JobWait job={job} />
               <button className="btn btn--secondary cancel-btn" type="button" onClick={() => setFactoryStep("prompt")}>
                 🛑 Cancel
               </button>
@@ -1852,6 +1856,7 @@ export function HunyuanGeneratorPage({
                       <span style={{ width: formatJobProgress(videoJob.progress) }} />
                       <small>{formatJobProgress(videoJob.progress)}</small>
                     </div>
+                    <JobWait job={videoJob} />
                     {canCancelVideoGenerationJob(videoJob) && (
                       <button className="btn btn--secondary" type="button" disabled={videoCancelling} onClick={handleVideoCancel}>
                         {videoCancelling ? "Cancelling..." : "Cancel"}
@@ -1934,6 +1939,7 @@ export function HunyuanGeneratorPage({
                                 <span style={{ width: formatJobProgress(job.progress) }} />
                                 <small>{formatJobProgress(job.progress)}</small>
                               </div>
+                              <JobWait job={job} />
                               <small>Created {new Date(job.createdAtMs).toLocaleString()}</small>
                               {job.errorCode && (
                                 <span className={`review-job-status-code review-job-status-code--${job.errorCode.toLowerCase()}`}>

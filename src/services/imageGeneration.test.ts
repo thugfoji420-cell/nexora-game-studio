@@ -6,16 +6,21 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 import {
   canCancelImageGenerationJob,
+  chatImageProvider,
+  cloudImageFallback,
+  cloudSwitchPrompt,
   completedAssetIds,
   createImageGenerationJob,
   getImageGenerationResult,
   getImageProviderConfig,
+  imageProviderBlocker,
   imageProviderWarnings,
   initialVariant,
   isUsableImageProvider,
   listImageGenerationProviders,
   presentImageGenerationError,
   saveImageProviderConfig,
+  selectableImageProviders,
   shouldPollImageGenerationJob,
   usableImageProviders,
   validateImageGenerationRequest,
@@ -61,6 +66,108 @@ describe("image generation service", () => {
     const rejected = [provider({ enabled: false }), provider({ nature: "mock" }), provider({ classification: "remote" }), provider({ executionMode: "internalMock" }), provider({ capabilities: ["image_to_image"] }), provider({}, { health: { providerId: "local.a1111", state: "unavailable", checkedAt: "now", detail: null } }), provider({}, { fit: { status: "incompatible", reasonCodes: [] } })];
     expect(rejected.every((item) => !isUsableImageProvider(item))).toBe(true);
     expect(usableImageProviders([provider(), ...rejected])).toHaveLength(1);
+  });
+
+  it("offers the cloud provider to the picker only when a key can route to it", () => {
+    const local = provider();
+    const cloud = provider(
+      { providerId: "cloud.gemini", displayName: "Gemini (Nano Banana)", classification: "remote", executionMode: "remoteApi", enabled: false },
+      { health: { providerId: "cloud.gemini", state: "unknown", checkedAt: "now", detail: null } },
+    );
+    expect(selectableImageProviders([local, cloud])).toEqual([local]);
+    expect(selectableImageProviders([local, cloud], { keyAvailable: true })).toEqual([local, cloud]);
+    // Local stays first even with a configured key; the cloud entry is an
+    // option, not a new default.
+    expect(selectableImageProviders([local, cloud], { keyAvailable: true })[0]).toBe(local);
+    // A cold local engine drops out, leaving the keyed cloud provider selectable.
+    const cold = provider(
+      {},
+      { health: { providerId: "local.a1111", state: "unavailable", checkedAt: "now", detail: "engine offline" } },
+    );
+    expect(selectableImageProviders([cold, cloud], { keyAvailable: true }).map((p) => p.manifest.providerId)).toEqual([
+      "cloud.gemini",
+    ]);
+  });
+
+  it("routes a chat image job to the first usable provider, never a hardcoded id", () => {
+    const comfy = provider({ providerId: "local.comfy", displayName: "ComfyUI" });
+    expect(chatImageProvider([comfy])).toEqual({ providerId: "local.comfy", reason: null });
+    // Disabled/unhealthy entries are skipped, not chosen blindly.
+    expect(
+      chatImageProvider([provider({ enabled: false }), comfy]).providerId,
+    ).toBe("local.comfy");
+    expect(chatImageProvider([]).providerId).toBeNull();
+  });
+
+  it("asks before a cold local engine hands the job to the cloud", () => {
+    const cold = provider(
+      {},
+      { health: { providerId: "local.a1111", state: "unavailable", checkedAt: "now", detail: "engine offline" } },
+    );
+    const cloud = provider({
+      providerId: "cloud.gemini",
+      displayName: "Gemini (Nano Banana)",
+      classification: "remote",
+      executionMode: "remoteApi",
+    });
+    expect(cloudImageFallback([cold, cloud])).toBe(cloud);
+    const prompt = cloudSwitchPrompt([cold, cloud]);
+    expect(prompt?.reason).toBe("Automatic1111 is unavailable (engine offline)");
+    expect(prompt?.question).toContain("Automatic1111 is unavailable (engine offline)");
+    expect(prompt?.question).toContain("Gemini (Nano Banana)");
+    expect(prompt?.question).toContain("cloud");
+    // A usable local engine has nothing to switch away from.
+    expect(cloudSwitchPrompt([provider(), cloud])).toBeNull();
+    // No healthy cloud provider means the job is blocked, never routed silently.
+    expect(cloudSwitchPrompt([cold])).toBeNull();
+    expect(
+      cloudSwitchPrompt([
+        cold,
+        provider(
+          { providerId: "cloud.gemini", classification: "remote", executionMode: "remoteApi" },
+          { health: { providerId: "cloud.gemini", state: "unavailable", checkedAt: "now", detail: "no key" } },
+        ),
+      ]),
+    ).toBeNull();
+    expect(
+      cloudImageFallback([provider({ providerId: "cloud.gemini", classification: "remote", executionMode: "remoteApi", enabled: false })]),
+    ).toBeNull();
+
+    // The registry registers cloud.gemini disabled/unknown and only marks it
+    // healthy after a cloud job; a configured key is what the backend routes
+    // on, so the question must still be reachable then. Without this the switch
+    // was silent exactly when it mattered.
+    const unprobedCloud = provider(
+      { providerId: "cloud.gemini", displayName: "Gemini (Nano Banana)", classification: "remote", executionMode: "remoteApi", enabled: false },
+      { health: { providerId: "cloud.gemini", state: "unknown", checkedAt: "now", detail: null } },
+    );
+    expect(cloudImageFallback([cold, unprobedCloud])).toBeNull();
+    expect(cloudImageFallback([cold, unprobedCloud], { keyAvailable: true })).toBe(unprobedCloud);
+    expect(cloudSwitchPrompt([cold, unprobedCloud], { keyAvailable: true })?.question).toContain(
+      "Gemini (Nano Banana)",
+    );
+  });
+
+  it("says which provider blocks a chat image job and why", () => {
+    expect(imageProviderBlocker(provider({ enabled: false }))).toBe("Automatic1111 is disabled");
+    expect(imageProviderBlocker(provider({ classification: "remote" }))).toContain("remote provider");
+    expect(imageProviderBlocker(provider({ capabilities: ["image_to_image"] }))).toContain(
+      "cannot generate images",
+    );
+    expect(
+      imageProviderBlocker(
+        provider({}, { health: { providerId: "local.a1111", state: "unavailable", checkedAt: "now", detail: "engine offline" } }),
+      ),
+    ).toBe("Automatic1111 is unavailable (engine offline)");
+    expect(
+      imageProviderBlocker(provider({}, { fit: { status: "incompatible", reasonCodes: ["vram_below_minimum"] } })),
+    ).toBe("Automatic1111 does not fit this machine (vram_below_minimum)");
+    expect(imageProviderBlocker(provider())).toBeNull();
+
+    const blocked = chatImageProvider([provider({ enabled: false })]);
+    expect(blocked.providerId).toBeNull();
+    expect(blocked.reason).toContain("Automatic1111 is disabled");
+    expect(chatImageProvider([]).reason).toContain("no image provider is installed");
   });
 
   it("presents provider warnings", () => {

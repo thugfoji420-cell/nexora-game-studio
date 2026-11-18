@@ -160,7 +160,6 @@ impl BlenderAdapter {
         &self,
         project: &ProjectState,
         job_id: &str,
-        owner: &str,
         source_asset_path: &Path,
         profile: &str,
         quality: &str,
@@ -247,7 +246,7 @@ impl BlenderAdapter {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-        let _timeout = std::time::Duration::from_secs(self.config.timeout_seconds);
+        let deadline = std::time::Duration::from_secs(self.config.timeout_seconds);
         let mut child = cmd.spawn()?;
         // Drain both pipes on their own threads: the wait below polls the child
         // instead of parking in `wait_with_output()`, so nothing else would read
@@ -255,14 +254,7 @@ impl BlenderAdapter {
         let stdout_reader = child.stdout.take().map(spawn_pipe_reader);
         let stderr_reader = child.stderr.take().map(spawn_pipe_reader);
         let start = std::time::Instant::now();
-        let job_id_text = job_id.to_string();
-        // A single Blender pass can be silent for half an hour; the autopilot
-        // scan retires a job whose lease went stale, so the wait renews it.
-        let exit_status = wait_with_lease_heartbeat(&mut child, LEASE_RENEW_INTERVAL, || {
-            if let Err(error) = crate::jobs::heartbeat_job(project, &job_id_text, owner) {
-                eprintln!("[blender] lease renewal failed for job {job_id_text}: {error}");
-            }
-        })?;
+        let exit_status = wait_for_child(&mut child, deadline)?;
         let elapsed = start.elapsed();
 
         let stdout_bytes = join_pipe_reader(stdout_reader);
@@ -424,6 +416,11 @@ pub enum BlenderAdapterError {
     ValidationFailed(String),
     #[error("Blender execution failed: {0}")]
     ExecutionFailed(String),
+    /// The pass outlived its deadline and was killed. Its own variant because
+    /// it is recoverable: a retry may render fine, while a Blender error usually
+    /// repeats.
+    #[error("Blender pass exceeded its {0:?} deadline and was killed")]
+    TimedOut(std::time::Duration),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -432,37 +429,34 @@ pub enum BlenderAdapterError {
     Utf8(#[from] std::string::FromUtf8Error),
 }
 
-/// How often the Blender wait renews the job lease. The lease TTL is 15 minutes
-/// (`jobs::LEASE_TTL_MS`), so a minute of grace per renewal is ample and cheap:
-/// one UPDATE per minute while a pass runs.
-const LEASE_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// How often the wait loop looks at the child: short enough that a finished pass
 /// is noticed at once, long enough to be a rounding error.
 const CHILD_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Wait for a child process while renewing the job's lease.
+/// Wait for a child process to exit, polling it rather than parking in
+/// `wait_with_output()`: callers own the pipes and drain them on their own
+/// threads (see [`spawn_pipe_reader`]), so nothing here can block on a buffer.
 ///
-/// `wait_with_output()` cannot be used here: it blocks with no hook, so a silent
-/// Blender pass outliving the lease TTL would look like a dead worker to the
-/// autopilot scan and get retired mid-render. Callers own the pipes and drain
-/// them on their own threads (see [`spawn_pipe_reader`]).
-fn wait_with_lease_heartbeat<H>(
+/// Liveness is not this function's job. `jobs::run_claimed` renews the job's
+/// lease every 5 s for as long as the body runs (`with_lease_keepalive`), so a
+/// silent 30-minute pass keeps its job without a renewal here — and a second
+/// renewal path would only hide a broken keeper.
+fn wait_for_child(
     child: &mut std::process::Child,
-    renew_every: std::time::Duration,
-    mut renew_lease: H,
-) -> Result<std::process::ExitStatus, BlenderAdapterError>
-where
-    H: FnMut(),
-{
-    let mut last_renewal = std::time::Instant::now();
+    deadline: std::time::Duration,
+) -> Result<std::process::ExitStatus, BlenderAdapterError> {
+    let started = std::time::Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        if last_renewal.elapsed() >= renew_every {
-            renew_lease();
-            last_renewal = std::time::Instant::now();
+        if started.elapsed() >= deadline {
+            // Nothing else can end this pass: the keeper renews the job's lease
+            // for as long as the body runs, so a hung child would hold both its
+            // lease and the single worker forever. Kill and reap it here.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BlenderAdapterError::TimedOut(deadline));
         }
         std::thread::sleep(CHILD_POLL_INTERVAL);
     }
@@ -486,12 +480,38 @@ fn join_pipe_reader(reader: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8>
         .unwrap_or_default()
 }
 
+// The run a test's Blender would have produced.
+//
+// A real Blender is not installed where the tests run, yet the worker's
+// processing leg — persist, then its single `completed` transition — is exactly
+// what a double write (the hunyuan leg's old bug) would break. Tests install the
+// outcome their Blender would have returned; there is no production path into
+// this slot (see [`stub_next_processing_run`]).
+#[cfg(test)]
+thread_local! {
+    static STUBBED_RUN: std::cell::RefCell<
+        Option<Result<model3d_processing::Model3dProcessingResult, BlenderAdapterError>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Install the result this thread's next Blender pass would return, in place of
+/// spawning Blender. Test-only: it lets the worker's completion be exercised.
+#[cfg(test)]
+pub(crate) fn stub_next_processing_run(
+    result: Result<model3d_processing::Model3dProcessingResult, BlenderAdapterError>,
+) {
+    STUBBED_RUN.with(|slot| *slot.borrow_mut() = Some(result));
+}
+
 pub fn run_model3d_processing(
     project: &ProjectState,
     job_id: &str,
-    owner: &str,
     payload: &crate::jobs::Model3dProcessingJobPayload,
 ) -> Result<model3d_processing::Model3dProcessingResult, BlenderAdapterError> {
+    #[cfg(test)]
+    if let Some(result) = STUBBED_RUN.with(|slot| slot.borrow_mut().take()) {
+        return result;
+    }
     let config = BlenderProcessingConfig::default();
 
     let adapter = BlenderAdapter::new(config)?;
@@ -509,7 +529,6 @@ pub fn run_model3d_processing(
     adapter.process_model(
         project,
         job_id,
-        owner,
         &PathBuf::from(source_asset_path),
         &payload.request.profile,
         &payload.request.quality,
@@ -553,106 +572,46 @@ mod tests {
             .expect("spawn test child")
     }
 
-    /// The wait loop is what keeps a live Blender pass from being retired as a
-    /// dead worker: a pass that outlives several renewal windows must renew the
-    /// lease every window, not once at the start and never again.
+    /// The wait still returns the child's real exit status: it replaced
+    /// `wait_with_output()`, so a regression here would report a finished pass
+    /// as a failure or return before the pass ended.
     #[test]
-    fn a_long_pass_renews_the_lease_while_it_waits() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
+    fn a_pass_is_waited_for_until_its_child_exits() {
         let mut child = sleeping_child();
-        let renewals = Arc::new(AtomicUsize::new(0));
-        let counter = renewals.clone();
-        let status = wait_with_lease_heartbeat(
-            &mut child,
-            std::time::Duration::from_millis(80),
-            move || {
-                counter.fetch_add(1, Ordering::SeqCst);
-            },
-        )
-        .expect("wait must succeed");
-
-        assert!(status.success(), "the child must have run to completion");
-        let count = renewals.load(Ordering::SeqCst);
-        assert!(
-            count >= 2,
-            "a wait longer than several renewal windows must heartbeat repeatedly, got {count}"
-        );
-    }
-
-    fn epoch_ms() -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64
-    }
-
-    /// A silent pass outliving the lease TTL must keep its job alive against the
-    /// scan that would otherwise retire it. The previous test counts renewals on
-    /// a dummy closure; this one renews a real row and asks the recovery scan
-    /// what it makes of the result.
-    #[test]
-    fn a_long_silent_pass_keeps_its_job_lease_alive() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = ProjectState::create(&dir.path().join("project"), "Models").unwrap();
-        let stale_lease = epoch_ms() - crate::jobs::LEASE_TTL_MS - 60_000;
-        project
-            .with_db(|db| {
-                for (job_id, updated_at) in [("live-pass", epoch_ms()), ("stale-pass", stale_lease)]
-                {
-                    db.execute(
-                        "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts,owner_token) VALUES (?1,'model3d.generate','running','{}',1,?2,?3,2,'blender')",
-                        rusqlite::params![job_id, updated_at, updated_at],
-                    )?;
-                }
-                Ok::<_, rusqlite::Error>(())
-            })
-            .unwrap();
-
-        // The child lives ~1 s, so a 100 ms window renews the lease many times
-        // while the pass stays completely silent.
-        let mut child = sleeping_child();
-        let status =
-            wait_with_lease_heartbeat(&mut child, std::time::Duration::from_millis(100), || {
-                crate::jobs::heartbeat_job(&project, "live-pass", "blender")
-                    .expect("the renewal must reach the job row");
-            })
+        let started = std::time::Instant::now();
+        let status = wait_for_child(&mut child, std::time::Duration::from_secs(30))
             .expect("wait must succeed");
         assert!(status.success(), "the child must have run to completion");
-
-        // Renewed to the end of the pass, not once at the start.
-        let last_renewal: i64 = project
-            .with_db(|db| {
-                db.query_row(
-                    "SELECT updated_at_ms FROM jobs WHERE job_id='live-pass'",
-                    [],
-                    |row| row.get(0),
-                )
-            })
-            .unwrap();
-        let age = epoch_ms() - last_renewal;
         assert!(
-            age < 500,
-            "a silent pass must keep renewing its lease; the last renewal was {age}ms ago"
+            started.elapsed() >= std::time::Duration::from_millis(500),
+            "a wait must not return before its child exits"
         );
+    }
 
-        // What the periodic scan sees: the unrenewed row is retired, the
-        // renewed one is left to its still-running pass.
-        assert_eq!(
-            crate::jobs::recover_expired(&project).unwrap(),
-            1,
-            "only the job whose lease expired may be retired"
+    /// A wedged pass has to be ended here, because the job's lease is renewable
+    /// for as long as the body runs: without this deadline the worker would wait
+    /// on a dead child forever and the queue behind it would never move.
+    #[test]
+    fn a_pass_that_outlives_its_deadline_is_killed() {
+        let deadline = std::time::Duration::from_millis(300);
+        let mut child = sleeping_child();
+        let started = std::time::Instant::now();
+        let error = wait_for_child(&mut child, deadline).expect_err("the pass must time out");
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(error, BlenderAdapterError::TimedOut(given) if given == deadline),
+            "a deadline overrun must be reported as a timeout, got {error:?}"
         );
-        let live_status: String = project
-            .with_db(|db| {
-                db.query_row(
-                    "SELECT status FROM jobs WHERE job_id='live-pass'",
-                    [],
-                    |row| row.get(0),
-                )
-            })
-            .unwrap();
-        assert_eq!(live_status, "running");
+        // Returns at the deadline, not when the child would have exited.
+        assert!(
+            elapsed >= deadline && elapsed < std::time::Duration::from_millis(900),
+            "the wait must end at its deadline, took {elapsed:?}"
+        );
+        // Killed and reaped: no child left running, no zombie.
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "the timed-out child must be reaped, not left running"
+        );
     }
 }

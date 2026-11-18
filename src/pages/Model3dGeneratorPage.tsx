@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { formatFileSize, listAssets } from "../services/assets";
 import { formatModel3dAssetFormat } from "../services/assetModel3d";
 import { formatJobProgress, getJobDetails, listJobs, renderJobStatus, requestJobCancellation } from "../services/jobs";
+import { JobWait } from "../components/JobWait";
 import {
   completedModel3dAssetIds,
   createModel3dGenerationJob,
@@ -374,7 +375,7 @@ export function Model3dGeneratorPage({
 
         <section className="image-generator-panel image-output-panel">
           <div className="image-panel-heading"><div><div className="panel-label">PROJECT RECORDS</div><h3>3D jobs and assets</h3></div><div className="model3d-output-links"><button className="btn btn--secondary" type="button" onClick={() => { window.location.hash = "jobs"; }}>Jobs</button><button className="btn btn--secondary" type="button" onClick={() => { window.location.hash = "assets"; }}>Assets</button></div></div>
-          {job && <div className="image-job-status"><div><span className={`status-badge status-badge--job-${job.status}`}>{job.cancellationRequested && active ? "Cancelling" : renderJobStatus(job.status)}</span><code>{job.jobId}</code></div><div className="job-progress"><span style={{ width: formatJobProgress(job.progress) }} /><small>{formatJobProgress(job.progress)}</small></div>{active && !job.cancellationRequested && <button className="btn btn--secondary" type="button" disabled={cancelling} onClick={() => void handleCancel()}>{cancelling ? "Cancelling..." : "Cancel"}</button>}</div>}
+          {job && <div className="image-job-status"><div><span className={`status-badge status-badge--job-${job.status}`}>{job.cancellationRequested && active ? "Cancelling" : renderJobStatus(job.status)}</span><code>{job.jobId}</code></div><div className="job-progress"><span style={{ width: formatJobProgress(job.progress) }} /><small>{formatJobProgress(job.progress)}</small></div>{active && !job.cancellationRequested && <button className="btn btn--secondary" type="button" disabled={cancelling} onClick={() => void handleCancel()}>{cancelling ? "Cancelling..." : "Cancel"}</button>}<JobWait job={job} /></div>}
           {job?.status === "failed" && <div className="error-banner" role="alert">{job.errorCode && `${job.errorCode}: `}{job.errorMessage || "3D generation failed."}</div>}
           <div className="model3d-records">
             <div><h4>Model assets ({modelAssets.length})</h4>{modelAssets.length ? modelAssets.map((asset) => <article className={resultAssetIds.includes(asset.assetId) ? "model3d-record model3d-record--result" : "model3d-record"} key={asset.assetId}><span>MODEL 3D</span><div><strong>{asset.originalFilename}</strong><small>{formatModel3dAssetFormat(asset)} / {formatFileSize(asset.fileSize)} / {asset.status.toUpperCase()}</small></div><button className="btn btn--secondary" type="button" onClick={() => { window.location.hash = "assets"; }}>View</button></article>) : <p>No managed 3D assets are present in this project.</p>}</div>

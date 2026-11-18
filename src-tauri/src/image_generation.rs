@@ -880,6 +880,9 @@ impl FailoverOutcome {
 pub struct FailoverCommandExecutor {
     commands: Vec<FailoverCommand>,
     engine_healer: Option<std::sync::Arc<crate::providers::EngineHealer>>,
+    /// Providers whose quota window is shut, with the seconds left. Their legs
+    /// are recorded as refused and skipped without a request.
+    closed: Vec<(String, u64)>,
 }
 
 impl FailoverCommandExecutor {
@@ -887,7 +890,17 @@ impl FailoverCommandExecutor {
         Self {
             commands: vec![command],
             engine_healer: None,
+            closed: Vec::new(),
         }
+    }
+
+    /// Providers whose stated window is still shut: the chain skips their legs
+    /// instead of submitting into a quota the provider already closed on the
+    /// queue. The remaining seconds feed the same quota hint as a live 429, so
+    /// the job parks rather than spending its attempts.
+    pub fn with_closed_providers(mut self, closed: Vec<(String, u64)>) -> Self {
+        self.closed = closed;
+        self
     }
 
     pub fn then(mut self, command: FailoverCommand) -> Self {
@@ -989,6 +1002,26 @@ impl FailoverCommandExecutor {
                         adapt_request_to_few_step(&mut payload.request);
                     }
                 }
+            }
+            if let Some(&(_, seconds)) = self
+                .closed
+                .iter()
+                .find(|(provider, _)| *provider == payload.provider_id)
+            {
+                quota_hint = quota_hint.max(Some(seconds));
+                failures.push(current.failure(
+                    ProviderFailureKind::RateLimited,
+                    &format!("quota window still shut ({seconds}s left)"),
+                ));
+                if last {
+                    return Err(ImageError::FailoverExhausted {
+                        failures,
+                        retry_after_seconds: quota_hint,
+                    });
+                }
+                current = commands.next().expect("chain length pre-checked");
+                healed_leg = false;
+                continue;
             }
             match run(&payload, config) {
                 Ok(bytes) => {
@@ -1303,12 +1336,12 @@ fn quota_rejection(body: Option<&[u8]>, retry_after_header: Option<&str>) -> Ima
 
 /// A Google duration string (`"38447s"`, `"1.5s"`, or a bare `Retry-After`
 /// number) as whole seconds, rounded up so a hint is never under-waited.
-fn parse_retry_delay(value: &str) -> Option<u64> {
+pub(crate) fn parse_retry_delay(value: &str) -> Option<u64> {
     let seconds: f64 = value.trim().trim_end_matches('s').parse().ok()?;
     (seconds.is_finite() && seconds >= 0.0).then(|| seconds.ceil() as u64)
 }
 
-fn human_retry_delay(seconds: u64) -> String {
+pub(crate) fn human_retry_delay(seconds: u64) -> String {
     if seconds < 60 {
         format!("{seconds}s")
     } else if seconds < 3600 {
@@ -2563,6 +2596,97 @@ mod tests {
         );
     }
 
+    /// A leg whose provider already stated its window is shut is skipped: no
+    /// request is made to it, its refusal enters the trail, and the remaining
+    /// seconds feed the quota hint so the job parks instead of spending
+    /// attempts on the same closed window.
+    #[test]
+    fn a_chain_skips_a_leg_whose_window_is_shut() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let executor = FailoverCommandExecutor::new(FailoverCommand {
+            label: "local.a1111".into(),
+            payload: payload(),
+        })
+        .then(FailoverCommand {
+            label: "cloud.gemini".into(),
+            payload: cloud_payload(),
+        })
+        .with_closed_providers(vec![("local.a1111".into(), 600)]);
+        let error = executor
+            .execute_with(&ImageProviderConfig::default(), |command, _config| {
+                calls.borrow_mut().push(command.provider_id.clone());
+                // The cloud leg is the only one that may run, and it 429s.
+                Err(ImageError::QuotaExhausted {
+                    retry_after_seconds: Some(120),
+                    message: "cloud quota exhausted".into(),
+                })
+            })
+            .unwrap_err();
+        assert_eq!(
+            calls.into_inner(),
+            vec!["cloud.gemini".to_string()],
+            "the shut leg must not be submitted to"
+        );
+        let ImageError::FailoverExhausted {
+            failures,
+            retry_after_seconds,
+        } = &error
+        else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(
+            failures[0].detail.contains("quota window still shut"),
+            "{}",
+            failures[0].detail
+        );
+        // The longer of the two statements wins: the local window (600s) is
+        // longer than the 429's own hint.
+        assert_eq!(*retry_after_seconds, Some(600));
+        assert_eq!(error.retry_after_seconds(), Some(600));
+    }
+
+    /// The terminal leg is whichever provider fell last — an offline fallback
+    /// states no window at all — so a 10-hour reset named by the cloud leg has
+    /// to survive the chain. Dropping it makes the scheduler burn attempts
+    /// inside a quota window that will not open for hours.
+    #[test]
+    fn a_chain_carries_the_longest_quota_reset_it_saw() {
+        let outcomes = std::cell::RefCell::new(vec![
+            Err(ImageError::QuotaExhausted {
+                retry_after_seconds: Some(38_447),
+                message: "Gemini image quota exhausted (HTTP 429 for this API key)".into(),
+            }),
+            Err(ImageError::Unavailable("provider is disabled".into())),
+        ]);
+        let executor = FailoverCommandExecutor::new(FailoverCommand {
+            label: "cloud.gemini".into(),
+            payload: payload(),
+        })
+        .then(FailoverCommand {
+            label: "local.a1111".into(),
+            payload: payload(),
+        });
+        let error = executor
+            .execute_with(&ImageProviderConfig::default(), |_command, _config| {
+                outcomes.borrow_mut().remove(0)
+            })
+            .unwrap_err();
+        let ImageError::FailoverExhausted {
+            failures,
+            retry_after_seconds,
+        } = &error
+        else {
+            panic!("unexpected error: {error:?}");
+        };
+        // The terminal leg knows nothing about the window; the chain still does.
+        assert_eq!(*retry_after_seconds, Some(38_447));
+        assert_eq!(error.retry_after_seconds(), Some(38_447));
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert_eq!(failures[0].kind, ProviderFailureKind::RateLimited);
+        assert!(error.retryable(), "{error}");
+    }
+
     #[test]
     fn failover_executor_exhausts_an_n_provider_chain_with_the_full_trail() {
         let outcomes = std::cell::RefCell::new(vec![
@@ -3117,6 +3241,87 @@ mod tests {
         assert!(recovered.gemini_api_key.is_none());
     }
 
+    /// End to end through the worker: the leg writes its assets and the single
+    /// `completed` transition in one transaction, and the worker's dispatch must
+    /// not report it again. That second `running -> completed` would be an
+    /// illegal transition and would fail the tick after every success, the way
+    /// the hunyuan module once did before it stopped completing its own row.
+    #[test]
+    fn the_worker_completes_a_promoted_image_job_exactly_once() {
+        let (_dir, project) = project();
+        let registry = ProviderRegistry::phase6(true).unwrap();
+        let mut registry = registry;
+        registry
+            .set_local_a1111_state(true, crate::providers::HealthState::Healthy, None)
+            .unwrap();
+        let created = crate::jobs::create_image_generation(
+            &project,
+            &registry,
+            &crate::hardware::HardwareSnapshot::unknown(),
+            crate::jobs::CreateImageGenerationJobInput {
+                request: request(1),
+                provider_id: None,
+            },
+        )
+        .unwrap();
+        let job_id = created.job.job_id;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "images": [encoded(ImageFormat::Png)],
+            "info": {"all_seeds": [7]}
+        }))
+        .unwrap();
+        // Any preflight the leg makes before txt2img gets an empty JSON answer;
+        // the generation request itself gets the fixture.
+        let server = MockHttpServer::serve_with(4, move |_index, request| {
+            if request.request_line().contains("txt2img") {
+                ok_response(&body)
+            } else {
+                ok_response(b"{}")
+            }
+        });
+        let config = ImageProviderConfig {
+            enabled: true,
+            base_url: server.base_url().to_string(),
+            local_checkpoint: Some("fixture.safetensors".into()),
+            ..ImageProviderConfig::default()
+        };
+        let ran = crate::jobs::tick_with_configs(
+            &project,
+            "worker",
+            crate::jobs::TickInputs {
+                image_config: Some(&config),
+                ..Default::default()
+            },
+        )
+        .expect("a promoted image job must not fail its tick");
+        assert!(ran, "the queued image job must be claimed and run");
+        drop(server);
+
+        let (status, completions, error_code): (String, i64, Option<String>) =
+            project
+                .with_db(|db| {
+                    Ok((
+                    db.query_row("SELECT status FROM jobs WHERE job_id=?1", [&job_id], |row| {
+                        row.get(0)
+                    })?,
+                    db.query_row(
+                        "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                    db.query_row("SELECT error_code FROM jobs WHERE job_id=?1", [&job_id], |row| {
+                        row.get(0)
+                    })?,
+                ))
+                })
+                .unwrap();
+        assert_eq!(
+            (status.as_str(), completions, error_code.is_none()),
+            ("completed", 1, true),
+            "a successful image generation is completed exactly once"
+        );
+    }
+
     #[test]
     fn real_adapter_maps_request_and_refuses_redirects() {
         let body = serde_json::to_vec(&serde_json::json!({
@@ -3554,6 +3759,38 @@ mod tests {
         assert_eq!(
             (generated.status.as_str(), generated.asset_ids.len()),
             ("completed", 1)
+        );
+        // The leg completes the row inside the same transaction that inserts its
+        // assets — that atomicity is the point of the leg owning the write — so
+        // the completion must exist exactly once. The worker must not repeat it:
+        // a second `running -> completed` would find no running row and fail.
+        let completions: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
+                    [&job_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(completions, 1, "a promoted image job is completed once");
+        // The worker finds nothing to claim for a finished row, and must not
+        // report the leg's completion a second time: that second
+        // `running -> completed` is the illegal transition the hunyuan leg
+        // produced when its module completed the row and the worker repeated it.
+        assert!(!crate::jobs::tick(&project, "worker").unwrap());
+        let completions_after: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
+                    [&job_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            completions_after, 1,
+            "the worker must not complete an already-completed row again"
         );
         let (source, checksum, path, provenance): (String, String, String, i64) = project.with_db(|db| db.query_row(
             "SELECT a.source_type,a.checksum,a.managed_master_path,(SELECT COUNT(*) FROM asset_provenance p WHERE p.asset_id=a.asset_id AND p.actual_seed=7 AND p.provider_id='local.a1111') FROM assets a WHERE a.asset_id=?1",

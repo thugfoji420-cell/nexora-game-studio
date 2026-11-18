@@ -92,6 +92,43 @@ fn set_live_batch(id: Option<String>) {
     }
 }
 
+/// Liveness of one runner thread, released by Drop — including when the thread
+/// panics and unwinds.
+///
+/// A plain set/clear around `run_loop` left `LIVE_BATCH` naming a batch whose
+/// thread was already dead, so [`recover_interrupted`] skipped it forever: the
+/// hourly scan never paused it, the UI kept offering a batch nothing was
+/// working on, and the in-flight item was never reset. The guard also owns
+/// [`RUNNING_BATCH`], which had the same failure — a panicked runner left the
+/// process convinced a batch was running, so no later batch could start.
+struct RunnerGuard {
+    batch_id: String,
+}
+
+impl RunnerGuard {
+    /// Takes over an already-claimed marker. The caller claims liveness *before*
+    /// spawning, so a runner that exits instantly cannot be re-marked live by a
+    /// late write from the spawning thread.
+    fn hold(batch_id: String) -> Self {
+        Self { batch_id }
+    }
+}
+
+impl Drop for RunnerGuard {
+    fn drop(&mut self) {
+        // Only clear our own id: a guard unwinding late must not un-register a
+        // newer runner that already took over.
+        let ours = LIVE_BATCH
+            .lock()
+            .map(|live| live.as_deref() == Some(self.batch_id.as_str()))
+            .unwrap_or(false);
+        if ours {
+            set_live_batch(None);
+        }
+        RUNNING_BATCH.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn now_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -273,32 +310,44 @@ pub fn spawn_runner(
     if RUNNING_BATCH.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Err("a batch is already running".into());
     }
-    {
-        let mut m = shared.lock().unwrap();
-        m.status = BatchStatus::Running;
-        m.note = None;
-        m.updated_at_ms = now_ms();
-    }
-    if persist(&project, &shared.lock().unwrap()).is_err() {
+    // Persist the Running mark before touching the in-memory manifest: if the
+    // write fails, memory must not claim a state the disk never got (that would
+    // leave the UI showing a running batch with no runner behind it).
+    let running = {
+        let m = shared.lock().unwrap();
+        BatchManifest {
+            status: BatchStatus::Running,
+            note: None,
+            updated_at_ms: now_ms(),
+            ..m.clone()
+        }
+    };
+    if persist(&project, &running).is_err() {
         RUNNING_BATCH.store(false, std::sync::atomic::Ordering::SeqCst);
         return Err("failed to persist batch manifest".into());
     }
+    *shared.lock().unwrap() = running;
     let runner_manifest = shared.clone();
     let live_id = shared.lock().unwrap().batch_id.clone();
+    let thread_live_id = live_id.clone();
+    // Claimed before the thread exists, and released by the guard inside it, so
+    // there is no window where a finished runner's marker is written back.
+    set_live_batch(Some(live_id));
     let spawn_result = std::thread::Builder::new()
         .name("batch-queue-runner".into())
         .spawn(move || {
+            // First statement in the thread: the guard owns the marker from
+            // here on and clears it on the way out — normal return or panic.
+            let _runner = RunnerGuard::hold(thread_live_id);
             let _gpu = crate::gpu_guard::GenerationGuard::acquire();
             run_loop(&project, &registry, &snapshot, &runner_manifest);
-            set_live_batch(None);
-            RUNNING_BATCH.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     if spawn_result.is_err() {
+        // No thread will ever drop the guard, so release the claim here.
+        set_live_batch(None);
         RUNNING_BATCH.store(false, std::sync::atomic::Ordering::SeqCst);
         return Err("failed to spawn batch runner thread".into());
     }
-    // Only after the thread exists: until then the manifest must look dead.
-    set_live_batch(Some(live_id));
     Ok(())
 }
 
@@ -342,9 +391,8 @@ pub fn resume_batch(
     snapshot: HardwareSnapshot,
     shared: &Arc<Mutex<BatchManifest>>,
 ) -> Result<(), String> {
-    if RUNNING_BATCH.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err("a batch is already running".into());
-    }
+    // No pre-check here: `spawn_runner`'s atomic swap is the single gate, so a
+    // resume racing a start cannot slip past a stale read.
     spawn_runner(project, registry, snapshot, shared.clone())
 }
 
@@ -508,11 +556,17 @@ pub fn summarize(manifest: &BatchManifest) -> (usize, usize, usize, usize) {
 mod tests {
     use super::*;
 
+    /// Both tests below drive the process-wide `LIVE_BATCH`/`RUNNING_BATCH`
+    /// markers, and Rust runs tests in parallel threads: without this lock they
+    /// can clear each other's liveness between assertion and read.
+    static MARKER_LOCK: Mutex<()> = Mutex::new(());
+
     /// Autopilot calls recovery on its hourly scan while a batch may be
     /// generating. A live runner owns its manifest, so the scan must leave it
     /// exactly as it found it — no pause, no in-flight item reset.
     #[test]
     fn an_hourly_scan_never_pauses_a_live_batch() {
+        let _markers = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let project = ProjectState::create(&dir.path().join("project"), "Batches").unwrap();
         let id = "01a1e4d4-0000-7000-8000-00000000abcd".to_string();
@@ -649,5 +703,58 @@ mod tests {
         assert!(json.contains("\"batchId\""));
         assert!(json.contains("\"updatedAtMs\""));
         assert!(json.contains("\"snake_case\"") || json.contains("\"paused\""));
+    }
+
+    /// A panicking runner must not leave its batch looking alive: the guard
+    /// releases liveness on unwind, so the very next scan retires the orphaned
+    /// `running` manifest instead of skipping it forever.
+    #[test]
+    fn a_panicked_runner_releases_its_liveness() {
+        let _markers = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(&dir.path().join("project"), "Batches").unwrap();
+        let id = "01a1e4d4-0000-7000-8000-00000000ff11".to_string();
+        let manifest = BatchManifest {
+            schema_version: 1,
+            batch_id: id.clone(),
+            quality: "standard".into(),
+            items: vec![BatchItem {
+                prompt: "generating when the thread died".into(),
+                status: BatchItemStatus::Running,
+                job_id: Some("job-lost".into()),
+                error: None,
+            }],
+            status: BatchStatus::Running,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            note: None,
+        };
+        persist(&project, &manifest).unwrap();
+
+        // Exactly the sequence `spawn_runner` performs: claim, then hand the
+        // claim to a thread that dies without reaching its own cleanup.
+        RUNNING_BATCH.store(true, std::sync::atomic::Ordering::SeqCst);
+        set_live_batch(Some(id.clone()));
+        let panic_id = id.clone();
+        let joined = std::thread::spawn(move || {
+            let runner = RunnerGuard::hold(panic_id);
+            assert_eq!(live_batch_id().as_deref(), Some(runner.batch_id.as_str()));
+            panic!("runner blew up mid-batch");
+        })
+        .join();
+        assert!(joined.is_err(), "the runner thread must have panicked");
+        assert_eq!(live_batch_id(), None, "a dead runner must not stay live");
+        assert!(
+            !RUNNING_BATCH.load(std::sync::atomic::Ordering::SeqCst),
+            "a panicked runner must not block every later batch"
+        );
+
+        // The end-to-end consequence: recovery now sees the manifest as
+        // orphaned and pauses it, resetting the in-flight item.
+        assert_eq!(recover_interrupted(&project), vec![id.clone()]);
+        let text = std::fs::read_to_string(manifest_path(&project, &id)).unwrap();
+        let paused: BatchManifest = serde_json::from_str(&text).unwrap();
+        assert_eq!(paused.status, BatchStatus::Paused);
+        assert_eq!(paused.items[0].status, BatchItemStatus::Pending);
     }
 }

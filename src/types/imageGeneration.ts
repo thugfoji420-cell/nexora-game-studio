@@ -7,6 +7,12 @@ export interface ImageProviderConfig {
   providerId: "local.a1111";
   baseUrl: string;
   timeoutSeconds: number;
+  /** AI Studio key for the cloud Gemini (Nano Banana) image provider. The
+   * backend mirrors the chat's Gemini key here; its presence is what lets the
+   * cloud provider appear in the picker and route a cloud job. */
+  geminiApiKey?: string;
+  /** Image model id for the cloud provider (e.g. "gemini-nano-banana-2.1"). */
+  geminiModel?: string;
   /** Local A1111 checkpoint to select per request (an A1111 model name such
    * as "sd_xl_base_1.0.safetensors" or "Juggernaut-XI-byRunDiffusion-Lightning").
    * Empty keeps A1111's loaded one. When the named checkpoint fails for a

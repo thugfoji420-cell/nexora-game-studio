@@ -15,6 +15,7 @@ import {
   composerBoxFor,
   composerHistoryStep,
   busyStageLine,
+  cardJobId,
   cardJobLine,
   CLASSIFY_STAGE,
   dequeueChatPrompt,
@@ -31,8 +32,11 @@ import {
   imageJobCommand,
   isLocalEngineTransportError,
   isTypingTarget,
+  needsPlanning,
+  mentionsProjectFiles,
   model3dJobCommand,
   parseGeneratedFiles,
+  reconcileCardWithJob,
   checksBadgeLine,
   checkDetail,
   codeFailureHint,
@@ -54,6 +58,50 @@ import {
   videoJobCommand,
 } from "./StudioChatPage";
 import type { JobInfo } from "../types/core";
+
+describe("fast path (a conversational turn skips the planner call)", () => {
+  it("plans only when the message asks for work", () => {
+    for (const text of [
+      "make a neon sports car concept art only",
+      "neon car ki image banao",
+      "fix the player controller script",
+      "create a 3d asset of a car",
+      "video bana do",
+    ]) {
+      expect(needsPlanning(text), text).toBe(true);
+    }
+    // A question that merely names a medium is still a question: it can only be
+    // chat, so paying a planner call for it just delays the answer.
+    for (const text of [
+      "kya tum video bana sakte ho?",
+      "can you make images?",
+      "how do I set up a Unity project for my assets?",
+    ]) {
+      expect(needsPlanning(text), text).toBe(false);
+    }
+    // Questions are answered on the first model call; the planner could only say
+    // "chat" after spending up to 25 s of it.
+    for (const text of [
+      "mujhy aap ki help chahiye",
+      "tum kaise ho?",
+      "what can you do for me",
+      "tell me something interesting",
+    ]) {
+      expect(needsPlanning(text), text).toBe(false);
+    }
+  });
+
+  it("reads the project only for a code-shaped question", () => {
+    expect(mentionsProjectFiles("PlayerController.cs me jump kahan hai?"))
+      .toBe(true);
+    expect(mentionsProjectFiles("is project me kitne scripts hain")).toBe(true);
+    expect(mentionsProjectFiles("ye error kyun aa raha hai, line 42")).toBe(true);
+    // No files named, no file call and no picker call.
+    expect(mentionsProjectFiles("tum kaise ho?")
+    ).toBe(false);
+    expect(mentionsProjectFiles("thanks, that helped")).toBe(false);
+  });
+});
 
 describe("composeImagePrompt (short raw requests need a full-frame tail)", () => {
   it("appends composition and quality tags to short requests", () => {
@@ -687,6 +735,25 @@ describe("imageJobCommand / model3dJobCommand / blenderJobCommand (same live-per
     expect(blenderJobCommand("abcd1234efgh5678", 120)).toBe("blender job abcd1234… — 100%");
     expect(blenderJobCommand("abcd1234efgh5678", Number.NaN)).toBe("blender job abcd1234… — running");
   });
+
+  it("names the provider's reset time when the row is parked", () => {
+    // Every step that watches a job takes the row, so a quota-parked job reads
+    // "queued — waiting until 14:05" on the plan card instead of "running".
+    const reset = new Date(2026, 0, 1, 14, 5).getTime();
+    const parked = { status: "queued", queuePosition: 0, notBeforeMs: reset, errorCode: "IMAGE_QUOTA_WAITING" };
+    expect(imageJobCommand("abcd1234efgh5678", 0, parked)).toBe(
+      "image job abcd1234… — queued — waiting until 14:05 for provider quota",
+    );
+    expect(model3dJobCommand("abcd1234efgh5678", 0, parked)).toBe(
+      "3D job abcd1234… — queued — waiting until 14:05 for provider quota",
+    );
+    expect(blenderJobCommand("abcd1234efgh5678", 0, parked)).toBe(
+      "blender job abcd1234… — queued — waiting until 14:05 for provider quota",
+    );
+    expect(videoJobCommand("abcd1234efgh5678", 0, parked)).toBe(
+      "video job abcd1234… — queued — waiting until 14:05 for provider quota",
+    );
+  });
 });
 
 describe("stepBarPercent (subtle per-step progress bar behind each work step)", () => {
@@ -975,7 +1042,7 @@ describe("cardJobLine (the chat card mirrors the job row)", () => {
     const reset = new Date(2026, 10, 16, 14, 5).getTime();
     expect(
       cardJobLine({ status: "queued", progress: 0, notBeforeMs: reset, errorCode: "IMAGE_QUOTA_WAITING" }),
-    ).toBe("queued — quota resets at 14:05");
+    ).toBe("queued — waiting until 14:05 for provider quota");
     // A gate from any other wait keeps the honest, generic wording.
     expect(cardJobLine({ status: "queued", notBeforeMs: reset })).toBe("queued — retries at 14:05");
     // Once running, the reset time is spent state and must not appear.
@@ -983,7 +1050,7 @@ describe("cardJobLine (the chat card mirrors the job row)", () => {
     const id = "01a1e4d4-0000-7000-8000-000000000000";
     expect(
       imageJobCommand(id, 0, { status: "queued", notBeforeMs: reset, errorCode: "IMAGE_QUOTA_WAITING" }),
-    ).toBe("image job 01a1e4d4… — queued — quota resets at 14:05");
+    ).toBe("image job 01a1e4d4… — queued — waiting until 14:05 for provider quota");
   });
 
   it("reports running progress and terminal states from the row", () => {
@@ -999,5 +1066,122 @@ describe("cardJobLine (the chat card mirrors the job row)", () => {
       "image job 01a1e4d4… — queued — 3 jobs ahead",
     );
     expect(imageJobCommand(id, 50)).toBe("image job 01a1e4d4… — 50%");
+  });
+});
+
+describe("restored card reconciliation", () => {
+  // The saved card snapshot is the only thing a restart sees, so a queued
+  // badge can outlive its job by hours.
+  const job = (overrides: Partial<JobInfo> = {}): JobInfo => ({
+    jobId: "job-1",
+    jobType: "image.generation",
+    status: "running",
+    createdAtMs: 1,
+    updatedAtMs: 1,
+    startedAtMs: 1,
+    completedAtMs: null,
+    progress: 0,
+    attemptCount: 1,
+    maxAttempts: 5,
+    errorCode: null,
+    errorMessage: null,
+    cancellationRequested: false,
+    payloadVersion: 1,
+    retryable: false,
+    queuePosition: null,
+    notBeforeMs: null,
+    ...overrides,
+  });
+  const staleCard = () => ({
+    kind: "image" as const,
+    status: "working" as const,
+    label: "neon car",
+    jobId: "job-1",
+    jobStatus: "queued",
+    queuePosition: 2,
+    jobProgress: 0,
+  });
+
+  it("mirrors the finished row instead of the stale queue position", () => {
+    const card = reconcileCardWithJob(
+      staleCard(),
+      job({ status: "completed", queuePosition: null, progress: 100 }),
+    );
+    expect(card.status).toBe("ready");
+    expect(card.jobStatus).toBe("completed");
+    expect(card.queuePosition).toBeNull();
+    expect(card.error).toBeUndefined();
+    // The badge follows the row: no queue text can survive a finished job.
+    expect(cardJobLine({ status: card.jobStatus!, queuePosition: card.queuePosition })).toBe("completed");
+  });
+
+  it("keeps an approval that already happened when the row finished", () => {
+    const card = reconcileCardWithJob(
+      { ...staleCard(), status: "approved" },
+      job({ status: "completed", queuePosition: null }),
+    );
+    expect(card.status).toBe("approved");
+  });
+
+  it("surfaces the row's failure text", () => {
+    const card = reconcileCardWithJob(
+      staleCard(),
+      job({ status: "failed", errorCode: "IMAGE_RETRY_EXHAUSTED", errorMessage: "provider said no" }),
+    );
+    expect(card.status).toBe("error");
+    expect(card.error).toBe("provider said no");
+    expect(card.jobErrorCode).toBe("IMAGE_RETRY_EXHAUSTED");
+  });
+
+  it("carries the row's stored reason for a job parked behind a quota window", () => {
+    const reset = new Date(2026, 10, 16, 14, 30).getTime();
+    const card = reconcileCardWithJob(
+      staleCard(),
+      job({
+        status: "queued",
+        notBeforeMs: reset,
+        errorCode: "IMAGE_QUOTA_WAITING",
+        errorMessage: "image provider failover exhausted: cloud.gemini (429 rate limited)",
+      }),
+    );
+    expect(card.status).toBe("working");
+    expect(card.notBeforeMs).toBe(reset);
+    expect(card.jobErrorMessage).toBe(
+      "image provider failover exhausted: cloud.gemini (429 rate limited)",
+    );
+    // The badge names the window; the note carries the reason.
+    expect(cardJobLine({ status: card.jobStatus!, notBeforeMs: card.notBeforeMs, errorCode: card.jobErrorCode })).toBe(
+      "queued — waiting until 14:30 for provider quota",
+    );
+  });
+
+  it("follows the live row while it is still running", () => {
+    const card = reconcileCardWithJob(
+      staleCard(),
+      job({ status: "running", queuePosition: null, progress: 42 }),
+    );
+    expect(card.status).toBe("working");
+    expect(card.jobProgress).toBe(42);
+    expect(card.jobStatus).toBe("running");
+    expect(cardJobLine({ status: card.jobStatus!, progress: card.jobProgress, queuePosition: card.queuePosition })).toBe("running — 42%");
+  });
+
+  it("says the row is gone instead of inventing a queue position", () => {
+    const card = reconcileCardWithJob(staleCard(), null);
+    expect(card.status).toBe("error");
+    expect(card.jobStatus).toBe("unknown");
+    expect(card.queuePosition).toBeNull();
+    expect(card.notBeforeMs).toBeNull();
+    expect(card.jobErrorCode).toBe("JOB_ROW_MISSING");
+    expect(card.error).toContain("no longer in the project's job history");
+    const badge = cardJobLine({ status: card.jobStatus!, queuePosition: card.queuePosition, notBeforeMs: card.notBeforeMs });
+    expect(badge).toBe("unknown");
+    expect(badge).not.toContain("jobs ahead");
+  });
+
+  it("mirrors the processing job once a 3D card has one", () => {
+    expect(cardJobId({ kind: "model3d", status: "working", label: "car", jobId: "gen", processingJobId: "blender" })).toBe("blender");
+    expect(cardJobId({ kind: "image", status: "working", label: "car", jobId: "gen" })).toBe("gen");
+    expect(cardJobId({ kind: "code", status: "working", label: "code" })).toBeNull();
   });
 });

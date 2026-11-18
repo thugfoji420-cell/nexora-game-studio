@@ -74,6 +74,117 @@ export const isUsableImageProvider = (provider: ProviderView): boolean =>
 
 export const usableImageProviders = (providers: ProviderView[]): ProviderView[] => providers.filter(isUsableImageProvider);
 
+/** The Image Generator picker's options: every usable local engine, plus the
+ *  cloud provider when a key can actually route to it. Local stays first so
+ *  the local-first default survives a configured Gemini key. */
+export const selectableImageProviders = (
+  providers: ProviderView[],
+  options: { keyAvailable?: boolean } = {},
+): ProviderView[] => {
+  const local = usableImageProviders(providers);
+  const cloud = cloudImageFallback(providers, options);
+  return cloud ? [...local, cloud] : local;
+};
+
+/** Why one provider cannot take a chat image job, or null when it can.
+ *  Each sentence names the provider and the actual blocker, so the chat can
+ *  say what is wrong instead of falling back to a hardcoded id. */
+export const imageProviderBlocker = (provider: ProviderView): string | null => {
+  const { manifest, health, fit } = provider;
+  if (!manifest.enabled) return `${manifest.displayName} is disabled`;
+  if (manifest.nature !== "real") return `${manifest.displayName} is a mock provider, not a real image model`;
+  // Remote providers are a fallback the backend owns, not a chat selection:
+  // cloud.gemini covers a job the local engine cannot take.
+  if (manifest.classification !== "local") return `${manifest.displayName} is a remote provider — it only covers a job the local engine cannot take`;
+  if (manifest.executionMode !== "localHttp") return `${manifest.displayName} runs as ${manifest.executionMode}, not a local HTTP engine`;
+  if (!manifest.capabilities.includes("text_to_image")) {
+    return `${manifest.displayName} cannot generate images (capabilities: ${manifest.capabilities.join(", ") || "none"})`;
+  }
+  if (health.state !== "healthy" && health.state !== "degraded") {
+    return `${manifest.displayName} is ${health.state}${health.detail ? ` (${health.detail})` : ""}`;
+  }
+  if (fit.status === "incompatible") {
+    return `${manifest.displayName} does not fit this machine${fit.reasonCodes.length ? ` (${fit.reasonCodes.join(", ")})` : ""}`;
+  }
+  return null;
+};
+
+/** The cloud image provider the backend routes to when no local engine can
+ *  take a job (`cloud.gemini`), or null when there is none.
+ *
+ *  The backend decides on the configured API key, not on a health probe: the
+ *  row is registered disabled/unknown and only ever marked healthy by a cloud
+ *  job that already ran. Gating on health here would make the question
+ *  unreachable and leave the switch silent, so `keyAvailable` is the real
+ *  signal and health is only a fallback for a row a probe did enable. */
+export const cloudImageFallback = (
+  providers: ProviderView[],
+  options: { keyAvailable?: boolean } = {},
+): ProviderView | null =>
+  providers.find(
+    (provider) =>
+      provider.manifest.nature === "real"
+      && provider.manifest.classification !== "local"
+      && provider.manifest.capabilities.includes("text_to_image")
+      && (options.keyAvailable === true
+        || (provider.manifest.enabled && provider.health.state === "healthy")),
+  ) ?? null;
+
+/** The confirmation a chat image job needs before it leaves the machine, or
+ *  null when it does not.
+ *
+ *  A chat has no provider picker, so a job is created without a provider id and
+ *  the backend routes it: the local engine when it is healthy, cloud.gemini
+ *  when it is not. That switch spends a different quota on a different machine,
+ *  so it is asked about rather than made quietly. An explicitly picked provider
+ *  never reaches this path — the Image Generator waits for its own readiness
+ *  instead. */
+export const cloudSwitchPrompt = (
+  providers: ProviderView[],
+  options: { keyAvailable?: boolean } = {},
+): { question: string; reason: string; providerName: string } | null => {
+  if (chatImageProvider(providers).providerId) return null;
+  const cloud = cloudImageFallback(providers, options);
+  if (!cloud) return null;
+  const local = providers.find(({ manifest }) => manifest.classification === "local");
+  const reason = (local && imageProviderBlocker(local))
+    ?? "The local image engine is not ready.";
+  return {
+    question:
+      `${reason}\n\nGenerate this image with ${cloud.manifest.displayName} in the cloud instead? `
+      + "It runs on the provider's servers with your API key and uses that provider's quota.",
+    reason,
+    providerName: cloud.manifest.displayName,
+  };
+};
+
+/** Which provider a chat image job runs on, and why not when none can.
+ *
+ *  The registry decides — the first usable provider, the same rule the Image
+ *  Generator's picker defaults to — rather than a hardcoded `local.a1111`, so a
+ *  user whose selected engine is a different local provider (or a cloud one,
+ *  when the chat is allowed to use it) actually gets it. */
+export const chatImageProvider = (
+  providers: ProviderView[],
+): { providerId: string | null; reason: string | null } => {
+  const chosen = usableImageProviders(providers)[0];
+  if (chosen) return { providerId: chosen.manifest.providerId, reason: null };
+  if (providers.length === 0) {
+    return {
+      providerId: null,
+      reason:
+        "The chat cannot generate an image: no image provider is installed. Add one on the Providers page first.",
+    };
+  }
+  const blockers = providers
+    .map(imageProviderBlocker)
+    .filter((blocker): blocker is string => blocker !== null);
+  return {
+    providerId: null,
+    reason: `The chat cannot generate an image right now: ${blockers.join("; ") || "no image provider is usable"}. Fix it on the Providers page, then resend.`,
+  };
+};
+
 export const imageProviderWarnings = (provider: ProviderView): string[] => {
   const warnings: string[] = [];
   if (provider.health.state === "degraded") warnings.push(provider.health.detail || "Provider health is degraded.");

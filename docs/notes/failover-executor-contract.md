@@ -243,8 +243,10 @@ wire-level evidence in [live-429-failover-validation.md](live-429-failover-valid
   and the human-facing error message stays the derived display trail.
 - `video_exhausted_chain_persists_provider_failure_records` — the video
   mirror: `finish_video_error` persists the full chain before the terminal
-  transition, with the derived display message and the
-  `VIDEO_PROVIDER_FAILOVER_EXHAUSTED` code.
+  transition, with the derived display message. A chain whose trail holds a
+  `RateLimited` leg parks (`VIDEO_QUOTA_WAITING`, see the quota section of
+  `image-retry-backoff-policy.md`); a chain that ends without one still
+  fails with `VIDEO_PROVIDER_FAILOVER_EXHAUSTED`.
 
 ## Known gaps / open discrepancies
 

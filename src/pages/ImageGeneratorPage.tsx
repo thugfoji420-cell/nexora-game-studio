@@ -14,12 +14,14 @@ import {
   listImageGenerationProviders,
   presentImageGenerationError,
   saveImageProviderConfig,
+  selectableImageProviders,
   shouldPollImageGenerationJob,
-  usableImageProviders,
   validateImageGenerationRequest,
   validateImageProviderConfig,
 } from "../services/imageGeneration";
-import { formatJobProgress, getJobDetails, jobWaitLabel, renderJobStatus, requestJobCancellation } from "../services/jobs";
+import { formatJobProgress, getJobDetails, renderJobStatus, requestJobCancellation } from "../services/jobs";
+import { JobWait } from "../components/JobWait";
+import { getLlmConfig } from "../services/llm";
 import { presentFitReason, presentHealth, getRuntime } from "../services/providers";
 import { refreshProviderHealth } from "../services/providers";
 import { approveImageAsset } from "../services/model3dProcessing";
@@ -132,6 +134,10 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
   const [a1111Runtime, setA1111Runtime]   = useState<RuntimeState | null>(null);
   const [request, setRequest]             = useState(initialRequest);
   const [providerId, setProviderId]       = useState("");
+  // Whether a Gemini key exists at all (the chat key, mirrored by the backend
+  // into the image config). The cloud row in the registry is registered
+  // disabled/unknown, so the key is the only honest "can route to cloud" signal.
+  const [geminiKeyConfigured, setGeminiKeyConfigured] = useState(false);
   const [randomSeed, setRandomSeed]       = useState(true);
   const [job, setJob]                     = useState<JobInfo | null>(null);
   const [compatibility, setCompatibility] = useState<ProviderFit | null>(null);
@@ -163,7 +169,11 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
   const loadProviders = async () => {
     const nextProviders = await listImageGenerationProviders();
     setProviders(nextProviders);
-    const usable = usableImageProviders(nextProviders);
+    // The cloud provider is an option whenever a key can route to it; the local
+    // engine stays first so the default stays local-first.
+    const usable = selectableImageProviders(nextProviders, {
+      keyAvailable: geminiKeyConfigured || Boolean(config?.geminiApiKey?.trim()),
+    });
     setProviderId((current) =>
       usable.some(({ manifest }) => manifest.providerId === current)
         ? current
@@ -185,13 +195,23 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
       listImageGenerationProviders(),
       // Engine offline → no live model list; the preset chips still work.
       listImageCheckpoints().catch(() => [] as ImageCheckpointInfo[]),
+      // The saved chat config is where the Gemini key lives; the image config
+      // only carries a mirror of it.
+      getLlmConfig().catch(() => null),
     ])
-      .then(([nextConfig, nextProviders, nextCheckpoints]) => {
+      .then(([nextConfig, nextProviders, nextCheckpoints, nextLlm]) => {
         if (!mounted) return;
+        const keyPresent = Boolean(
+          nextLlm?.providers?.gemini?.apiKey?.trim() || nextConfig.geminiApiKey?.trim(),
+        );
+        setGeminiKeyConfigured(keyPresent);
         setConfig(nextConfig);
         setProviders(nextProviders);
         setCheckpoints(nextCheckpoints);
-        setProviderId(usableImageProviders(nextProviders)[0]?.manifest.providerId ?? "");
+        setProviderId(
+          selectableImageProviders(nextProviders, { keyAvailable: keyPresent })[0]?.manifest
+            .providerId ?? "",
+        );
       })
       .catch((nextError: unknown) => { if (mounted) setError(presentImageGenerationError(nextError)); })
       .finally(() => { if (mounted) setLoading(false); });
@@ -397,11 +417,21 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
     return <div className="image-generator-loading">Loading image generator…</div>;
   }
 
-  const usableProviders    = usableImageProviders(providers);
-  const selectedProvider   = providers.find(({ manifest }) => manifest.providerId === providerId);
+  // The cloud provider can only route when an API key exists; the registry row
+  // itself is registered disabled/unknown and is not the gate.
+  const keyAvailable        = geminiKeyConfigured || Boolean(config.geminiApiKey?.trim());
+  const usableProviders     = selectableImageProviders(providers, { keyAvailable });
+  const selectedProvider    = providers.find(({ manifest }) => manifest.providerId === providerId);
+  const selectedIsCloud     = Boolean(selectedProvider && selectedProvider.manifest.classification !== "local");
   const unavailableProvider = providers.find(({ manifest }) => manifest.providerId === "local.a1111") ?? providers[0];
-  const runtimeReady       = a1111Runtime?.status === "ready";
-  const providerReady      = Boolean(config.enabled && selectedProvider && usableProviders.includes(selectedProvider) && runtimeReady);
+  const runtimeReady        = a1111Runtime?.status === "ready";
+  // Readiness is per provider: the A1111 runtime only gates the local engine,
+  // a cloud job needs the key that will pay for it.
+  const providerReady       = Boolean(
+    selectedProvider
+    && usableProviders.includes(selectedProvider)
+    && (selectedIsCloud ? keyAvailable : config.enabled && runtimeReady),
+  );
 
   const runtimePresented = a1111Runtime ? runtimePresentation(a1111Runtime.status) : null;
   const hint             = a1111Runtime ? engineHint(a1111Runtime.status) : null;
@@ -456,14 +486,18 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
       <div className="image-engine-status">
         <div className="image-engine-status__left">
           <span className="panel-label">ENGINE</span>
-          {runtimePresented ? (
+          {selectedIsCloud && selectedProvider ? (
+            <span className="status-badge status-badge--provider-good">
+              {selectedProvider.manifest.displayName} · Cloud
+            </span>
+          ) : runtimePresented ? (
             <span className={`status-badge status-badge--provider-${runtimePresented.tone}`}>
               {runtimePresented.label}
             </span>
           ) : (
             <span className="status-badge status-badge--provider-muted">Unknown</span>
           )}
-          {a1111Runtime?.config.baseUrl && (
+          {!selectedIsCloud && a1111Runtime?.config.baseUrl && (
             <code className="image-engine-status__endpoint">{a1111Runtime.config.baseUrl}</code>
           )}
         </div>
@@ -497,7 +531,7 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
         )}
       </div>
 
-      {hint && a1111Runtime?.status !== "ready" && a1111Runtime?.status !== "starting" && (
+      {!selectedIsCloud && hint && a1111Runtime?.status !== "ready" && a1111Runtime?.status !== "starting" && (
         <div className="image-provider-state image-provider-state--warning">{hint}</div>
       )}
 
@@ -654,7 +688,9 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
                 <option value="">No usable provider</option>
                 {usableProviders.map((p) => (
                   <option key={p.manifest.providerId} value={p.manifest.providerId}>
-                    {p.manifest.displayName}
+                    {p.manifest.classification === "local"
+                      ? p.manifest.displayName
+                      : `${p.manifest.displayName} — cloud, uses your API key`}
                   </option>
                 ))}
               </select>
@@ -736,6 +772,15 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
             Use random seed
           </label>
 
+          {/* Say which provider actually runs, and what it does with these
+              controls: the cloud model takes the prompt only. */}
+          {selectedIsCloud && selectedProvider && (
+            <p className="image-provider-state">
+              Runs on {selectedProvider.manifest.displayName} in the cloud with your API key and quota.
+              It follows the prompt only — negative prompt, steps, CFG and dimensions are local-engine settings.
+            </p>
+          )}
+
           {warnings.length > 0 && (
             <ul className="provider-warnings">
               {warnings.map((w) => <li key={w}>{w}</li>)}
@@ -777,9 +822,8 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
                   {job.cancellationRequested && isPolling ? "Cancelling" : renderJobStatus(job.status)}
                 </span>
                 <code>{job.jobId}</code>
-                {job.status === "queued" && jobWaitLabel(job) && (
-                  <small className="job-wait">{jobWaitLabel(job)}</small>
-                )}
+                {/* The reset time says when, the row's message says why. */}
+                <JobWait job={job} />
               </div>
               <div className="job-progress">
                 <span style={{ width: formatJobProgress(job.progress) }} />

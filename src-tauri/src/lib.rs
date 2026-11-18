@@ -313,9 +313,16 @@ fn detect_engine_targets(_state: State<'_, AppState>) -> Vec<EngineTargetInfo> {
     ]
 }
 
+/// How long a claimable queued job may wait before the watcher names it, and
+/// how often it repeats the same report while nothing changes.
+const STALL_AFTER: Duration = Duration::from_secs(60);
+const STALL_REPEAT: Duration = Duration::from_secs(300);
+const STALL_POLL: Duration = Duration::from_secs(5);
+
 struct JobWorker {
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    watch: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl JobWorker {
@@ -328,6 +335,9 @@ impl JobWorker {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
+        // Cloned before the worker closure takes ownership: the watcher reads
+        // the same project handle from its own thread.
+        let watch_project = current_project.clone();
         let owner = uuid::Uuid::now_v7().to_string();
         let handle = thread::spawn(move || {
             // Self-healing for the failover chains: an unreachable local
@@ -340,45 +350,53 @@ impl JobWorker {
                 })
             };
             let mut last_job_log_sweep: Option<std::time::Instant> = None;
-            // Queued-but-unclaimable tracking: a job the worker cannot claim
-            // (e.g. execution disabled on the project) must say so in the log
-            // instead of sitting silently at 0% with no claim event.
-            let mut unclaimed_since: Option<std::time::Instant> = None;
             while !thread_stop.load(Ordering::Relaxed) {
                 let project = current_project.lock().ok().and_then(|guard| guard.clone());
                 if let Some(project) = project {
-                    // Cheap DB-only probe FIRST: claiming must depend on the
-                    // jobs table alone, never on the provider-config or
-                    // registry locks below. A chat request probing providers
-                    // (or building a failover chain) can hold one of those, and
-                    // a queued job must still be claimed on time.
-                    let has_work = jobs::has_work(&project, &owner).unwrap_or_else(|error| {
-                        eprintln!("[job-worker] queue probe failed: {error}");
-                        true
-                    });
-                    if !has_work {
-                        unclaimed_since = None;
-                    } else {
-                        let config = image_config.lock().ok().map(|value| value.clone());
-                        let video = video_config.lock().ok().map(|value| value.clone());
-                        // Manifest snapshots for the failover chains (image and
-                        // video): chain membership and order are driven by the
-                        // provider manifests (see
-                        // ProviderRegistry::failover_candidates).
-                        let image_failover = provider_registry
-                            .lock()
-                            .map(|registry| registry.failover_candidates(Capability::TextToImage))
-                            .ok();
-                        let video_failover = provider_registry
-                            .lock()
-                            .map(|registry| registry.failover_candidates(Capability::TextToVideo))
-                            .ok();
-                        // A panic inside tick must not kill the worker thread —
-                        // that silently halts every future job until restart.
+                    // Claim FIRST, with the jobs table alone. The provider
+                    // configs and the registry are snapshotted only after a job
+                    // is ours — a chat request building a failover chain can
+                    // hold those locks, and a queued job must not wait for it.
+                    let claimed = jobs::claim_job(&project, &owner);
+                    let job = match claimed {
+                        Ok(job) => job,
+                        Err(error) => {
+                            eprintln!("[job-worker] claim failed: {error}");
+                            None
+                        }
+                    };
+                    if let Some(job) = job {
+                        // Only what this job type reads: an image job needs the
+                        // image leg, a video job the video leg, and everything
+                        // else (3D, code agent, diagnostics) needs neither, so
+                        // it touches no lock at all.
+                        let (config, image_failover, video, video_failover) =
+                            match jobs::config_need(&job.job_type) {
+                                jobs::ConfigNeed::Image => (
+                                    image_config.lock().ok().map(|value| value.clone()),
+                                    provider_registry.lock().ok().map(|registry| {
+                                        registry.failover_candidates(Capability::TextToImage)
+                                    }),
+                                    None,
+                                    None,
+                                ),
+                                jobs::ConfigNeed::Video => (
+                                    None,
+                                    None,
+                                    video_config.lock().ok().map(|value| value.clone()),
+                                    provider_registry.lock().ok().map(|registry| {
+                                        registry.failover_candidates(Capability::TextToVideo)
+                                    }),
+                                ),
+                                jobs::ConfigNeed::None => (None, None, None, None),
+                            };
+                        // A panic inside the run must not kill the worker thread
+                        // — that silently halts every future job until restart.
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            jobs::tick_with_configs(
+                            jobs::run_claimed(
                                 &project,
                                 &owner,
+                                job,
                                 jobs::TickInputs {
                                     image_config: config.as_ref(),
                                     image_failover: image_failover.as_deref(),
@@ -390,29 +408,15 @@ impl JobWorker {
                             )
                         }));
                         match &result {
-                            Ok(Ok(true)) => unclaimed_since = None,
-                            Ok(Ok(false)) => {
-                                let since =
-                                    *unclaimed_since.get_or_insert_with(std::time::Instant::now);
-                                if since.elapsed() >= Duration::from_secs(60) {
-                                    eprintln!(
-                                        "[job-worker] queued jobs still unclaimed for {}s (execution_enabled={})",
-                                        since.elapsed().as_secs(),
-                                        project.execution_enabled()
-                                    );
-                                    unclaimed_since = None;
-                                }
-                            }
-                            Ok(Err(error)) => {
-                                eprintln!("[job-worker] tick failed: {error}");
-                                unclaimed_since = None;
-                            }
-                            Err(_) => {
-                                eprintln!("[job-worker] tick panicked; continuing");
-                                unclaimed_since = None;
-                            }
+                            Ok(Ok(_)) => {}
+                            Ok(Err(error)) => eprintln!("[job-worker] tick failed: {error}"),
+                            Err(_) => eprintln!("[job-worker] tick panicked; continuing"),
                         }
                     }
+                    // A queued job that stays unclaimed is reported by the
+                    // watcher thread below, not here: this loop is blocked
+                    // inside the job it is running, which is exactly the case
+                    // the warning exists for.
                     // Job-log retention sweep: finished job records (and
                     // their event logs) older than 24h are deleted at most
                     // once an hour, so the Jobs view keeps only the recent
@@ -424,20 +428,75 @@ impl JobWorker {
                         if let Err(error) = jobs::purge_expired_job_logs(&project) {
                             eprintln!("[job-worker] job log sweep failed: {error}");
                         }
+                        // Staging directories outlive their rows: deleting a job
+                        // and the retention sweep above both drop the row and
+                        // leave the staged mesh behind, and a 3D one is tens of
+                        // megabytes. Same hourly pass, so the two cannot drift.
+                        match jobs::sweep_orphan_job_dirs(&project) {
+                            Ok(0) => {}
+                            Ok(removed) => eprintln!(
+                                "[job-worker] removed {removed} orphaned job staging dir(s)"
+                            ),
+                            Err(error) => {
+                                eprintln!("[job-worker] job staging sweep failed: {error}")
+                            }
+                        }
                     }
                 }
                 thread::sleep(Duration::from_millis(25));
             }
         });
+        // Independent watcher: its own thread, so a job that runs for minutes
+        // cannot hide the queued job waiting behind it. Reads the jobs table
+        // only (the worker releases the DB lock across provider calls), and
+        // names the job, its type, how long it has waited and its position.
+        let watch_stop = stop.clone();
+        let watch = thread::spawn(move || {
+            let mut reported: Option<(String, std::time::Instant)> = None;
+            while !watch_stop.load(Ordering::Relaxed) {
+                let project = watch_project.lock().ok().and_then(|guard| guard.clone());
+                if let Some(project) = project {
+                    match jobs::stalled_queued(&project, STALL_AFTER) {
+                        Ok(Some(stall)) => {
+                            let already_said = reported.as_ref().is_some_and(|(id, at)| {
+                                *id == stall.job_id && at.elapsed() < STALL_REPEAT
+                            });
+                            if !already_said {
+                                eprintln!(
+                                    "[job-worker] job {} ({}) queued {}s without a claim — queue position {} (execution_enabled={})",
+                                    stall.job_id,
+                                    stall.job_type,
+                                    stall.waiting_ms / 1000,
+                                    stall.queue_position,
+                                    project.execution_enabled()
+                                );
+                                reported = Some((stall.job_id.clone(), std::time::Instant::now()));
+                            }
+                        }
+                        Ok(None) => reported = None,
+                        Err(error) => eprintln!("[job-worker] queue watch failed: {error}"),
+                    }
+                }
+                // Sleep in slices so shutdown is not delayed by a full poll.
+                let until = std::time::Instant::now() + STALL_POLL;
+                while std::time::Instant::now() < until && !watch_stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
         Self {
             stop,
             thread: Mutex::new(Some(handle)),
+            watch: Mutex::new(Some(watch)),
         }
     }
 
     fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.watch.lock().unwrap().take() {
             let _ = handle.join();
         }
     }
@@ -449,10 +508,27 @@ impl Drop for JobWorker {
     }
 }
 
-fn config_dir() -> std::path::PathBuf {
+/// Root for the app's own state: config, logs, chat history, provider config.
+///
+/// `dirs` resolves the Windows known folder from the registry, so overriding
+/// LOCALAPPDATA in the environment does NOT redirect it — a test run that
+/// changed LOCALAPPDATA still wrote the developer's real profile. This explicit
+/// override is what lets the e2e suite launch a private instance whose
+/// conversation and settings are its own (and leaves app discovery such as
+/// Blender's LOCALAPPDATA lookup untouched).
+fn data_root() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("NEXORA_DATA_DIR") {
+        if !dir.is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
     dirs::data_local_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("com.nexora.gamestudio")
+}
+
+fn config_dir() -> std::path::PathBuf {
+    data_root()
 }
 
 struct AppState {
@@ -2677,7 +2753,7 @@ async fn agent_interpret_prompt(
     // fetches); a short budget is enough for the common case, and past it the
     // raw prompt is classified so the message is answered in seconds.
     let prompt = match tokio::time::timeout(
-        std::time::Duration::from_secs(6),
+        agent::RESEARCH_AUGMENT_BUDGET,
         research::augmented_prompt(&prompt),
     )
     .await
@@ -5026,7 +5102,7 @@ pub fn run() {
             asset_delivery::handle_protocol(context.app_handle(), request, responder);
         })
         .setup(|app| {
-            let data_dir = app.path().app_local_data_dir()?;
+            let data_dir = data_root();
             let settings_dir = data_dir.join("config");
             let recent_projects_path = settings_dir.join("recent-projects.v1.json");
             let log_dir = data_dir.join("logs");
@@ -5400,6 +5476,8 @@ pub fn run() {
             llm::get_llm_config,
             llm::save_llm_config,
             llm::llm_chat_command,
+            llm::llm_chat_stream_command,
+            llm::cancel_llm_run,
             llm::llm_list_providers,
             llm::llm_refresh_model_lists,
             llm::llm_test_connection,

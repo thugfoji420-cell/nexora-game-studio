@@ -136,6 +136,19 @@ enum JobPayload {
 }
 
 impl JobPayload {
+    /// The provider this job is aimed at, when it names one. The queue uses it
+    /// to honour that provider's quota window instead of submitting into it.
+    fn provider_id(&self) -> Option<&str> {
+        match self {
+            Self::Image(payload) => Some(&payload.provider_id),
+            Self::Video(payload) => Some(&payload.provider_id),
+            Self::Model3d(payload) => Some(&payload.provider_id),
+            Self::Model3dProcessing(payload) => Some(&payload.provider_id),
+            Self::Hunyuan(payload) => Some(&payload.provider_id),
+            Self::Delay(_) | Self::Provider(_) => None,
+        }
+    }
+
     fn duration_ms(&self) -> u64 {
         match self {
             Self::Delay(payload) => payload.duration_ms,
@@ -288,9 +301,9 @@ pub struct CreateHunyuanGenerationJobResult {
 }
 
 #[derive(Clone, Debug)]
-struct ClaimedJob {
+pub struct ClaimedJob {
     job_id: String,
-    job_type: String,
+    pub(crate) job_type: String,
     payload_json: String,
     started_at_ms: i64,
     attempt_count: u32,
@@ -1141,10 +1154,13 @@ pub fn retry(project: &ProjectState, job_id: &str) -> Result<JobInfo, JobError> 
     if status != "failed" || !retryable || cancelled || max_attempts >= MAX_ATTEMPTS {
         return Err(JobError::RetryNotAllowed);
     }
-    // A manual retry is the user overriding the wait: drop any quota gate the
-    // job was parked behind.
+    // No gate to clear: only a `queued` row carries `not_before_ms` (a park),
+    // and `claim` clears it on the way to `running`, so every `failed` row — the
+    // only status accepted above — has none.
+    // A person asking again is a fresh decision to wait: the park streak starts
+    // over instead of resuming a bound the job already spent.
     tx.execute(
-        "UPDATE jobs SET max_attempts=max_attempts+1, progress=0, started_at_ms=NULL, cancellation_requested=0, not_before_ms=NULL WHERE job_id=?1",
+        "UPDATE jobs SET max_attempts=max_attempts+1, progress=0, started_at_ms=NULL, cancellation_requested=0, quota_parks=0, quota_park_since_ms=NULL WHERE job_id=?1",
         [job_id],
     )?;
     transition(
@@ -1162,6 +1178,21 @@ pub fn retry(project: &ProjectState, job_id: &str) -> Result<JobInfo, JobError> 
     get(project, job_id)
 }
 
+/// The one claim gate, shared by the claim, the stall watcher and the idle
+/// probe: a job is due when it is queued, not cancelled, and not parked behind a
+/// provider window.
+///
+/// `param` is the placeholder bound to the current millisecond. Each caller
+/// numbers its own parameters, so the predicate is written once and takes the
+/// name of the one it must compare against — a gate that disagreed in any one of
+/// the three would either stall a claimable job or report a parked one as
+/// stalled.
+fn due_queued(param: &str) -> String {
+    format!(
+        "status='queued' AND cancellation_requested=0 AND (not_before_ms IS NULL OR not_before_ms <= {param})"
+    )
+}
+
 fn claim(
     project: &ProjectState,
     db: &mut Connection,
@@ -1175,9 +1206,49 @@ fn claim(
     // Nothing due yet is not the same as nothing to do: a job parked until a
     // provider's quota reset simply fails this claim, and the next tick after
     // its window reopens takes it.
-    let candidate: Option<String> = tx
-        .query_row("SELECT job_id FROM jobs WHERE status='queued' AND cancellation_requested=0 AND (not_before_ms IS NULL OR not_before_ms <= ?1) ORDER BY created_at_ms, job_id LIMIT 1", [timestamp], |row| row.get(0))
-        .optional()?;
+    let due = format!(
+        "SELECT job_id, job_type, payload_json, payload_version FROM jobs WHERE {} ORDER BY created_at_ms, job_id",
+        due_queued("?1")
+    );
+    let candidates: Vec<(String, String, String, u32)> = {
+        let mut statement = tx.prepare(&due)?;
+        let rows = statement.query_map([timestamp], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    // A provider's closed window is honoured for every job aimed at it, not
+    // only the one that was refused. The skipped rows carry the same gate and
+    // reason the refused job has, so the queue shows why it is paused instead
+    // of a silent 0% entry.
+    let mut candidate: Option<String> = None;
+    for (job_id, job_type, payload_json, payload_version) in candidates {
+        let provider = parse_payload(&job_type, payload_version, &payload_json)
+            .ok()
+            .and_then(|payload| payload.provider_id().map(str::to_owned));
+        let window = match provider.as_deref() {
+            Some(provider) => window_for(&tx, provider)?,
+            None => None,
+        };
+        match window {
+            Some(window) if window.resume_at_ms > timestamp => {
+                tx.execute(
+                    "UPDATE jobs SET not_before_ms=?1, error_code=?2, error_message=?3, retryable=1, updated_at_ms=?4 WHERE job_id=?5 AND status='queued' AND (not_before_ms IS NULL OR not_before_ms < ?1)",
+                    params![
+                        window.resume_at_ms + quota_jitter_ms(&job_id),
+                        waiting_code_for(&job_type),
+                        window.message,
+                        timestamp,
+                        job_id
+                    ],
+                )?;
+            }
+            _ => {
+                candidate = Some(job_id);
+                break;
+            }
+        }
+    }
     let Some(job_id) = candidate else {
         tx.commit()?;
         return Ok(None);
@@ -1304,6 +1375,58 @@ pub fn purge_expired_job_logs(project: &ProjectState) -> Result<PurgeJobLogsRepo
     purge_job_logs(project, now_ms() - JOB_LOG_RETENTION_MS)
 }
 
+/// Remove `.nexora/jobs/<job_id>` staging directories that no job row points at.
+///
+/// Staging outlives its row: deleting a finished job, the retention sweep above
+/// and a cancelled 3D attempt all drop the row while the staged mesh, textures
+/// and downloaded model stay on disk — tens of megabytes each for the 3D legs,
+/// and nothing ever pointed at them again. Only directory names that parse as a
+/// job id are considered, so no other file in the tree can be touched.
+///
+/// Runs on the same hourly pass as the log sweep. A removal that fails (a file
+/// still open elsewhere) is logged and left for the next pass rather than
+/// failing the sweep, so one stuck directory cannot keep every later orphan.
+pub fn sweep_orphan_job_dirs(project: &ProjectState) -> Result<usize, JobError> {
+    let jobs_root = project.root.join(".nexora").join("jobs");
+    let entries = match fs::read_dir(&jobs_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if Uuid::parse_str(&name).is_err() {
+            continue;
+        }
+        let referenced = {
+            let db = project.db.lock().unwrap();
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id=?1)",
+                [&name],
+                |row| row.get::<_, bool>(0),
+            )?
+        };
+        if referenced {
+            continue;
+        }
+        match fs::remove_dir_all(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(error) => eprintln!(
+                "[job-sweep] could not remove {}: {error}",
+                entry.path().display()
+            ),
+        }
+    }
+    Ok(removed)
+}
+
 /// Everything a tick runs with, beyond the project and owner: provider
 /// configs and failover manifests snapshotted by the caller, the worker's
 /// stop flag, and the optional self-healing hook (an unreachable local
@@ -1351,22 +1474,195 @@ pub fn tick_with_config(
 ///
 /// True when a job is queued, or when this owner still holds a `running` job
 /// that needs resuming in-process.
+/// Test-only since the worker started claiming first: it asks `claim_job` and
+/// `stalled_queued` rather than probing the queue, so this stays as the
+/// expression of "is there work" the tests assert against.
+#[cfg(test)]
 pub fn has_work(project: &ProjectState, owner: &str) -> Result<bool, JobError> {
     let db = project.db.lock().unwrap();
     db.query_row(
-        // A job parked until a provider window reopens is not work yet: keeping
-        // it out of this probe keeps the worker idle and its "unclaimed" warning
-        // quiet while the gate holds.
-        "SELECT EXISTS(SELECT 1 FROM jobs WHERE (status='queued' AND cancellation_requested=0 AND (not_before_ms IS NULL OR not_before_ms <= ?2)) OR (status='running' AND owner_token=?1))",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE ({}) OR (status='running' AND owner_token=?1))",
+            due_queued("?2")
+        ),
         params![owner, now_ms()],
         |row| row.get(0),
     )
     .map_err(JobError::from)
 }
 
+/// Which provider snapshots a claimed job actually needs. Only the image and
+/// video payloads read them; every other type runs without either, so the
+/// worker must not touch those locks for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigNeed {
+    None,
+    Image,
+    Video,
+}
+
+pub fn config_need(job_type: &str) -> ConfigNeed {
+    match job_type {
+        IMAGE_GENERATION_JOB_TYPE => ConfigNeed::Image,
+        VIDEO_GENERATION_JOB_TYPE => ConfigNeed::Video,
+        _ => ConfigNeed::None,
+    }
+}
+
+/// Claim the next job with the jobs table alone — no provider config, no
+/// registry, no failover chain. A chat request holding one of those locks must
+/// never delay a claim, so the worker calls this first and only then snapshots
+/// what the job it actually got needs.
+pub fn claim_job(project: &ProjectState, owner: &str) -> Result<Option<ClaimedJob>, JobError> {
+    if !project.execution_enabled() {
+        return Ok(None);
+    }
+    let mut db = project.db.lock().unwrap();
+    let running: Option<ClaimedJob> = db
+        .query_row("SELECT job_id, job_type, payload_json, started_at_ms, attempt_count, max_attempts, payload_version FROM jobs WHERE status='running' AND owner_token=?1 ORDER BY started_at_ms LIMIT 1", [owner], |row| {
+            Ok(ClaimedJob { job_id: row.get(0)?, job_type: row.get(1)?, payload_json: row.get(2)?, started_at_ms: row.get(3)?, attempt_count: row.get(4)?, max_attempts: row.get(5)?, payload_version: row.get(6)? })
+        }).optional()?;
+    match running {
+        Some(job) => Ok(Some(job)),
+        None => claim(project, &mut db, owner),
+    }
+}
+
+/// A queued job that should already have been claimed, and where it stands in
+/// the queue. Reported by a watcher that does not share the worker's loop, so a
+/// long-running job cannot silence the warning about the one behind it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedStall {
+    pub job_id: String,
+    pub job_type: String,
+    pub queue_position: u32,
+    pub waiting_ms: i64,
+}
+
+/// The longest-waiting queued job that is claimable right now, if it has waited
+/// at least `min_wait`. One read of the jobs table: the worker holds the DB lock
+/// only around its own statements, never across a provider call, so this can
+/// answer while a job is mid-execution.
+pub fn stalled_queued(
+    project: &ProjectState,
+    min_wait: Duration,
+) -> Result<Option<QueuedStall>, JobError> {
+    let db = project.db.lock().unwrap();
+    let now = now_ms();
+    // `queue_position` comes from INFO_COLUMNS itself, so the watcher can never
+    // disagree with what the Jobs view and the chat card show.
+    let sql = format!(
+        "SELECT job_id, job_type, ?1 - created_at_ms, queue_position\n           FROM (SELECT {INFO_COLUMNS} FROM jobs)\n          WHERE {}\n          ORDER BY created_at_ms ASC, job_id ASC\n          LIMIT 1",
+        due_queued("?1")
+    );
+    let mut statement = db.prepare(&sql)?;
+    let stall = statement
+        .query_row([now], |row| {
+            Ok(QueuedStall {
+                job_id: row.get(0)?,
+                job_type: row.get(1)?,
+                waiting_ms: row.get(2)?,
+                queue_position: row.get(3)?,
+            })
+        })
+        .optional()?;
+    Ok(stall.filter(|job| job.waiting_ms >= min_wait.as_millis() as i64))
+}
+
+/// Test-only composition of the two phases. The worker itself calls
+/// [`claim_job`] and then [`run_claimed`] so it can snapshot provider state only
+/// for the type it actually got — this helper exists for tests that pass
+/// configs up front.
+#[cfg(test)]
 pub fn tick_with_configs(
     project: &ProjectState,
     owner: &str,
+    inputs: TickInputs<'_>,
+) -> Result<bool, JobError> {
+    match claim_job(project, owner)? {
+        Some(job) => run_claimed(project, owner, job, inputs),
+        None => Ok(false),
+    }
+}
+
+/// How often a running job renews its lease while its body is executing.
+///
+/// One blob of silence is normal: a single Blender pass, a Hunyuan request or an
+/// image provider call writes nothing to `jobs` for many minutes. Any of those
+/// outlasting [`LEASE_TTL_MS`] would look like a dead worker to
+/// [`recover_expired`], which is exactly what the keeper below prevents.
+pub(crate) const LEASE_HEARTBEAT: Duration = Duration::from_secs(5);
+
+/// Run one job body with its lease kept fresh for as long as it is running.
+///
+/// The renewal is *central* on purpose: it wraps every job type, so a stage that
+/// never touches the row (3D processing, Blender passes, video queue waits,
+/// code agent runs) is covered without each leg remembering to beat. The
+/// heartbeat thread stops when the body returns, so a job that is done cannot
+/// keep its own lease alive.
+pub fn run_claimed(
+    project: &ProjectState,
+    owner: &str,
+    job: ClaimedJob,
+    inputs: TickInputs<'_>,
+) -> Result<bool, JobError> {
+    let job_id = job.job_id.clone();
+    with_lease_keepalive(project, &job_id, owner, || {
+        run_claimed_body(project, owner, job, inputs)
+    })
+}
+
+/// [`run_claimed`] with tunable heartbeat cadence and clock, so a lease can be
+/// renewed at a simulated time under test.
+fn with_lease_keepalive<T>(
+    project: &ProjectState,
+    job_id: &str,
+    owner: &str,
+    body: impl FnOnce() -> T,
+) -> T {
+    with_lease_keepalive_at(project, job_id, owner, LEASE_HEARTBEAT, &now_ms, body)
+}
+
+fn with_lease_keepalive_at<T>(
+    project: &ProjectState,
+    job_id: &str,
+    owner: &str,
+    interval: Duration,
+    clock: &(dyn Fn() -> i64 + Sync),
+    body: impl FnOnce() -> T,
+) -> T {
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // 100 ms granularity keeps the join prompt when the body returns;
+            // the renewal itself happens on the lease interval.
+            let tick = Duration::from_millis(100).min(interval);
+            let mut last = Instant::now();
+            while !done.load(Ordering::Relaxed) {
+                std::thread::sleep(tick);
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+                if last.elapsed() >= interval {
+                    // A failed renewal is not fatal: the body's own writes and
+                    // the next tick will try again.
+                    let _ = heartbeat_job_at(project, job_id, owner, clock());
+                    last = Instant::now();
+                }
+            }
+        });
+        let result = body();
+        done.store(true, Ordering::Relaxed);
+        result
+    })
+}
+
+/// Execute a job `claim_job` already claimed, with the snapshots the caller
+/// took for it.
+fn run_claimed_body(
+    project: &ProjectState,
+    owner: &str,
+    job: ClaimedJob,
     inputs: TickInputs<'_>,
 ) -> Result<bool, JobError> {
     let TickInputs {
@@ -1377,26 +1673,7 @@ pub fn tick_with_configs(
         stop,
         engine_healer,
     } = inputs;
-    if !project.execution_enabled() {
-        return Ok(false);
-    }
     let mut db = project.db.lock().unwrap();
-    let running: Option<ClaimedJob> = db
-        .query_row("SELECT job_id, job_type, payload_json, started_at_ms, attempt_count, max_attempts, payload_version FROM jobs WHERE status='running' AND owner_token=?1 ORDER BY started_at_ms LIMIT 1", [owner], |row| {
-            Ok(ClaimedJob { job_id: row.get(0)?, job_type: row.get(1)?, payload_json: row.get(2)?, started_at_ms: row.get(3)?, attempt_count: row.get(4)?, max_attempts: row.get(5)?, payload_version: row.get(6)? })
-        }).optional()?;
-    let job = match running {
-        Some(job) => job,
-        None => match project
-            .execution_enabled()
-            .then(|| claim(project, &mut db, owner))
-            .transpose()?
-            .flatten()
-        {
-            Some(job) => job,
-            None => return Ok(false),
-        },
-    };
 
     let (status, cancellation, current_progress): (String, bool, u32) = db.query_row(
         "SELECT status, cancellation_requested, progress FROM jobs WHERE job_id=?1 AND owner_token=?2",
@@ -1455,6 +1732,17 @@ pub fn tick_with_configs(
         let thread_payload = payload.clone();
         let fallbacks = image_failover.unwrap_or(&[]).to_vec();
         let healer = engine_healer.cloned();
+        // Providers whose stated window is shut are skipped by the chain
+        // without a request: submitting would only spend the attempt on a
+        // refusal the provider already gave the queue.
+        let closed = closed_provider_windows(project)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|window| {
+                let remaining_ms = (window.resume_at_ms - now_ms()).max(0);
+                (window.provider_id, (remaining_ms as u64).div_ceil(1000))
+            })
+            .collect::<Vec<_>>();
         let (sender, receiver) = mpsc::sync_channel(1);
         thread::spawn(move || {
             // Auto provider fallback: a 429 (rate limit) on one chain leg
@@ -1466,14 +1754,14 @@ pub fn tick_with_configs(
             // engine (A1111) is restarted and its leg retried once before
             // the chain abandons it.
             let chain =
-                image_generation::FailoverCommandExecutor::for_payload(&thread_payload, &fallbacks);
+                image_generation::FailoverCommandExecutor::for_payload(&thread_payload, &fallbacks)
+                    .with_closed_providers(closed);
             let chain = match healer {
                 Some(heal) => chain.with_engine_healer(heal),
                 None => chain,
             };
             let _ = sender.send(chain.execute(&config));
         });
-        let mut last_heartbeat = Instant::now();
         let response = loop {
             match receiver.recv_timeout(Duration::from_millis(50)) {
                 Ok(result) => break Some(result),
@@ -1492,10 +1780,6 @@ pub fn tick_with_configs(
                         image_generation::purge_staging(project, &job.job_id);
                         finish_image_cancelled(project, &job, "cancelled during provider request")?;
                         break None;
-                    }
-                    if last_heartbeat.elapsed() >= Duration::from_secs(5) {
-                        heartbeat_job(project, &job.job_id, owner)?;
-                        last_heartbeat = Instant::now();
                     }
                 }
             }
@@ -2094,8 +2378,7 @@ pub fn tick_with_configs(
             update_image_progress(&mut db, &job, owner, 5, "starting model3d processing")?;
             drop(db);
 
-            let result =
-                blender_adapter::run_model3d_processing(project, &job.job_id, owner, &payload);
+            let result = blender_adapter::run_model3d_processing(project, &job.job_id, &payload);
 
             // Re-acquire the database lock for post-processing
             let mut db = project.db.lock().unwrap();
@@ -2151,6 +2434,14 @@ pub fn tick_with_configs(
                     Ok(true)
                 }
                 Err(e) => {
+                    // A killed pass is a machine hiccup, not a broken model: it is
+                    // the one Blender failure the queue should try again.
+                    let (code, retryable) = match e {
+                        blender_adapter::BlenderAdapterError::TimedOut(_) => {
+                            ("BLENDER_TIMEOUT", true)
+                        }
+                        _ => ("BLINKER_ADAPTER_ERROR", false),
+                    };
                     let tx = db.transaction()?;
                     transition(
                         &tx,
@@ -2159,7 +2450,7 @@ pub fn tick_with_configs(
                         "failed",
                         "failed",
                         Some(&e.to_string()),
-                        Some(("BLINKER_ADAPTER_ERROR", &e.to_string(), false)),
+                        Some((code, &e.to_string(), retryable)),
                         None,
                     )?;
                     tx.commit()?;
@@ -2238,22 +2529,12 @@ pub fn tick_with_configs(
 
 /// Renew the calling worker's lease on a job it is still working on.
 ///
-/// `updated_at_ms` is the lease timestamp recovery checks (see
-/// [`LEASE_TTL_MS`]). The image leg calls this every 5 s because one provider
-/// request can be silent for minutes, and the Blender processing leg calls it
-/// from its wait loop because a single pass writes no progress of its own.
+/// `updated_at_ms` is the lease timestamp recovery checks (see [`LEASE_TTL_MS`]).
+/// Every claimed job gets this through [`with_lease_keepalive`] while its body
+/// runs, at the clock [`with_lease_keepalive_at`] injects — the only renewal
+/// path, so a leg that forgets to beat cannot mask a broken keeper.
 /// Scoped by `owner_token`, so a worker that lost the job (cancelled, retired)
 /// cannot extend someone else's lease.
-pub(crate) fn heartbeat_job(
-    project: &ProjectState,
-    job_id: &str,
-    owner: &str,
-) -> Result<(), JobError> {
-    heartbeat_job_at(project, job_id, owner, now_ms())
-}
-
-/// [`heartbeat_job`] with an injectable clock, so a lease can be renewed at a
-/// simulated time in tests.
 fn heartbeat_job_at(
     project: &ProjectState,
     job_id: &str,
@@ -2438,32 +2719,293 @@ fn finish_image_registration_error(
     Ok(())
 }
 
-/// Longest quota reset the worker waits out in-line before giving up.
+/// How long one job may keep waiting for provider quota before the wait is
+/// reported instead of extended.
 ///
-/// The wait happens while the row is `running`, and no progress write renews its
-/// lease meanwhile, so this must stay well under [`LEASE_TTL_MS`]. A hint longer
-/// than this is not "retried in a moment": the job is parked `queued` behind its
-/// own reset time (see [`claim`]) instead of failing a generation whose quota
-/// comes back hours later.
-const MAX_HONORED_QUOTA_WAIT_SECONDS: u64 = 300;
+/// A quota refusal did no work, so it must not spend one of the job's attempts —
+/// otherwise five busy windows kill a generation that never ran once. Attempts
+/// therefore bound *work* only, and waiting is bounded here instead: after this
+/// the job stops being parked and fails with `IMAGE_QUOTA_EXPIRED`, which says
+/// the provider stayed shut rather than blaming retries.
+///
+/// The clock starts at the job's FIRST park in the current streak, not at its
+/// creation: a job that sat behind other work for hours and only now reached
+/// the provider must still get its own window of waiting, and a job waiting out
+/// one long daily window must not be failed for having waited it. The streak —
+/// not the job's lifetime — is what a park extends.
+const QUOTA_PARK_HORIZON_MS: i64 = 6 * 60 * 60 * 1000;
 
-/// How long one more attempt should let the provider's window pass before it is
-/// worth making.
+/// How many parks one streak may contain, whatever their lengths.
 ///
-/// A provider that states its reset is taken at its word. One that only says
-/// "later" — a 429 with no readable hint, or a chain that ran out of providers
-/// it could reach — steps back geometrically, so the window has a chance to
-/// reopen instead of burning every attempt in milliseconds. Anything else (a
-/// timeout, a dead provider) is retried at once: nothing asked us to wait.
-fn provider_wait(error: &image_generation::ImageError, attempts: u32) -> Option<Duration> {
-    use image_generation::ImageError;
+/// The horizon above is the real bound; this one exists because a provider can
+/// hand back windows so short that the horizon would allow thousands of
+/// submissions inside it (a one-second hint packs a wall of requests into an
+/// hour). With the default ten-minute window a job uses roughly 36 parks before
+/// the horizon, so this only fires when a key is refused far past any window a
+/// provider actually meant — which is the permanently dead key the horizon was
+/// supposed to catch.
+const MAX_QUOTA_PARKS: u32 = 40;
+
+/// The window assumed when a provider refuses a request without naming one.
+///
+/// A Gemini 429 often arrives with no RetryInfo and no Retry-After, and the
+/// refusal is still a refusal: nothing was generated. A geometric backoff
+/// cannot serve here — a park hands its attempt back, so `2s × attempt` would
+/// never grow and would re-ask the provider every two seconds, which is exactly
+/// the hammering that earns longer bans. Wait out the smallest window worth
+/// waiting for instead, then try again for real.
+const DEFAULT_QUOTA_WAIT_SECONDS: u64 = 10 * 60;
+
+/// How far behind a provider's reset a job may be spread. The window itself is
+/// exact (one provider statement); the jobs waiting on it must not all become
+/// claimable in the same tick, or the queue drains into the provider as a burst
+/// and the first few 429s shut the window again.
+const QUOTA_WINDOW_JITTER_MS: i64 = 120_000;
+
+/// Stable per-job offset in `0..=QUOTA_WINDOW_JITTER_MS`. Deterministic from the
+/// job id, so a job wakes the same way across restarts and a test can predict it.
+fn quota_jitter_ms(seed: &str) -> i64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut hasher);
+    (hasher.finish() % (QUOTA_WINDOW_JITTER_MS as u64 + 1)) as i64
+}
+
+/// The wait a *refused* request is parked behind, if the provider refused it.
+///
+/// A 429, a quota window, or a failover chain whose trail contains a
+/// rate-limited leg all mean the same thing: nothing was generated, so the job
+/// parks, its attempt budget untouched (see [`QUOTA_PARK_HORIZON_MS`] and
+/// [`MAX_QUOTA_PARKS`] for the bounds). A provider that states its reset is taken at its word; one that does
+/// not gets [`DEFAULT_QUOTA_WAIT_SECONDS`], because a shut window is still a
+/// window and retrying into it is how a job ends up failing every attempt
+/// without ever running once.
+fn quota_wait(error: &image_generation::ImageError) -> Option<Duration> {
     if let Some(seconds) = error.retry_after_seconds() {
         return Some(Duration::from_secs(seconds));
     }
-    // No hint, but the provider is out of patience for now: a bare 429, or a
-    // chain that ran out of providers it could reach.
-    (error.rate_limited() || matches!(error, ImageError::FailoverExhausted { .. }))
-        .then(|| Duration::from_secs(2 * u64::from(attempts)))
+    let refused = match error {
+        // The chain's terminal leg is whatever fell last (an offline local
+        // fallback, say) and says nothing about quota; the trail is the only
+        // place that remembers a leg was turned away by a 429.
+        image_generation::ImageError::FailoverExhausted { failures, .. } => failures
+            .iter()
+            .any(|failure| failure.kind == crate::providers::ProviderFailureKind::RateLimited),
+        other => other.rate_limited(),
+    };
+    refused.then(|| Duration::from_secs(DEFAULT_QUOTA_WAIT_SECONDS))
+}
+
+/// A provider's own statement that its quota window is shut until `resume_at`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderQuotaWindow {
+    pub provider_id: String,
+    pub resume_at_ms: i64,
+    pub message: String,
+    pub recorded_at_ms: i64,
+}
+
+fn window_for(
+    conn: &rusqlite::Connection,
+    provider_id: &str,
+) -> Result<Option<ProviderQuotaWindow>, JobError> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            "SELECT provider_id, resume_at_ms, message, recorded_at_ms FROM provider_quota_windows WHERE provider_id=?1",
+            [provider_id],
+            |row| {
+                Ok(ProviderQuotaWindow {
+                    provider_id: row.get(0)?,
+                    resume_at_ms: row.get(1)?,
+                    message: row.get(2)?,
+                    recorded_at_ms: row.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Every provider whose stated window has not reopened yet.
+pub fn closed_provider_windows(
+    project: &ProjectState,
+) -> Result<Vec<ProviderQuotaWindow>, JobError> {
+    let db = project.db.lock().unwrap();
+    let now = now_ms();
+    let mut statement = db.prepare(
+        "SELECT provider_id, resume_at_ms, message, recorded_at_ms FROM provider_quota_windows WHERE resume_at_ms > ?1 ORDER BY provider_id",
+    )?;
+    let rows = statement.query_map([now], |row| {
+        Ok(ProviderQuotaWindow {
+            provider_id: row.get(0)?,
+            resume_at_ms: row.get(1)?,
+            message: row.get(2)?,
+            recorded_at_ms: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// A window only ever moves forward: a longer statement from the same provider
+/// wins, a shorter one can never reopen a window that is already shut.
+fn record_provider_window(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: &str,
+    resume_at_ms: i64,
+    message: &str,
+    now: i64,
+) -> Result<(), JobError> {
+    tx.execute(
+        "INSERT INTO provider_quota_windows (provider_id, resume_at_ms, message, recorded_at_ms)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(provider_id) DO UPDATE SET
+             resume_at_ms = MAX(provider_quota_windows.resume_at_ms, excluded.resume_at_ms),
+             message = CASE WHEN excluded.resume_at_ms >= provider_quota_windows.resume_at_ms
+                            THEN excluded.message ELSE provider_quota_windows.message END,
+             recorded_at_ms = excluded.recorded_at_ms",
+        params![provider_id, resume_at_ms, message, now],
+    )?;
+    Ok(())
+}
+
+/// The providers a refusal came from: the job's own provider plus every leg the
+/// chain abandoned with a 429. A limit without a provider id (nothing ran) is
+/// not a statement about a provider and records nothing.
+fn refused_providers(
+    job_type: &str,
+    payload_json: &str,
+    failures: &[crate::providers::ProviderFailure],
+) -> Vec<String> {
+    let mut refused = Vec::new();
+    if let Some(provider) = payload_provider_id(job_type, payload_json) {
+        refused.push(provider);
+    }
+    for failure in failures
+        .iter()
+        .filter(|failure| failure.kind == crate::providers::ProviderFailureKind::RateLimited)
+    {
+        if !refused.contains(&failure.provider_id) {
+            refused.push(failure.provider_id.clone());
+        }
+    }
+    refused
+}
+
+fn payload_provider_id(job_type: &str, payload_json: &str) -> Option<String> {
+    parse_payload(job_type, 1, payload_json)
+        .ok()?
+        .provider_id()
+        .map(str::to_owned)
+}
+
+/// The code a job that is only waiting on a provider window shows.
+fn waiting_code_for(job_type: &str) -> &'static str {
+    match job_type {
+        IMAGE_GENERATION_JOB_TYPE => "IMAGE_QUOTA_WAITING",
+        VIDEO_GENERATION_JOB_TYPE => "VIDEO_QUOTA_WAITING",
+        _ => "PROVIDER_QUOTA_WAITING",
+    }
+}
+
+/// The video twin of [`quota_wait`]: a provider that refused the request did no
+/// work, so its wait is a park and the attempt comes back.
+fn video_quota_wait(error: &video_generation::VideoError) -> Option<Duration> {
+    if let Some(seconds) = error.retry_after_seconds() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let refused = match error {
+        // The chain's terminal leg is whatever fell last; only the trail
+        // remembers a leg was turned away by a 429.
+        video_generation::VideoError::FailoverExhausted { failures, .. } => failures
+            .iter()
+            .any(|failure| failure.kind == crate::providers::ProviderFailureKind::RateLimited),
+        other => other.rate_limited(),
+    };
+    refused.then(|| Duration::from_secs(DEFAULT_QUOTA_WAIT_SECONDS))
+}
+
+/// The wait before spending another attempt on a chain that fell apart without
+/// a refusal and without naming a reset: it steps back geometrically, so the
+/// window has a chance to reopen instead of burning every attempt in
+/// milliseconds. Anything else (a timeout, a dead provider) is retried at once —
+/// nothing asked us to wait.
+fn provider_wait(error: &image_generation::ImageError, attempts: u32) -> Option<Duration> {
+    matches!(
+        error,
+        image_generation::ImageError::FailoverExhausted { .. }
+    )
+    .then(|| Duration::from_secs(2 * u64::from(attempts)))
+}
+
+/// Park a running job behind a provider's quota window, or report the shut
+/// provider once the wait has gone on too long.
+///
+/// Both image and video refusals land here: the attempt the claim spent comes
+/// back (no generation ran), the row stays `queued` carrying the provider's own
+/// message, and `claim` refuses it until the window reopens. Waiting is bounded
+/// by the streak the job is on — its first park's clock and
+/// [`MAX_QUOTA_PARKS`] cycles — and not by the attempt budget, so a permanently
+/// shut key reports `expired_code` instead of leaving a phantom queue entry,
+/// while a job that parks once for a daily window and then runs finishes.
+fn park_for_quota(
+    tx: &rusqlite::Transaction<'_>,
+    job: &ClaimedJob,
+    now: i64,
+    wait: Duration,
+    expired_code: &str,
+    message: &str,
+    refused: &[String],
+) -> Result<(), JobError> {
+    // The waiting code follows from the job type, so the two codes a park uses
+    // cannot drift apart at a call site.
+    let waiting_code = waiting_code_for(&job.job_type);
+    // The streak, read from the row: how many parks this job has already been
+    // through and when the first of them was scheduled. Creation time says
+    // nothing about waiting — a job queued for a day before its first attempt
+    // used to be expired by its first 429.
+    let (parks, streak_since): (u32, Option<i64>) = tx.query_row(
+        "SELECT quota_parks, quota_park_since_ms FROM jobs WHERE job_id=?1",
+        [&job.job_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let streak_since = streak_since.unwrap_or(now);
+    if parks >= MAX_QUOTA_PARKS || streak_since < now - QUOTA_PARK_HORIZON_MS {
+        transition(
+            tx,
+            &job.job_id,
+            "running",
+            "failed",
+            "failed",
+            Some(message),
+            Some((expired_code, message, true)),
+            None,
+        )?;
+        return Ok(());
+    }
+    let resume_at = now + wait.as_millis() as i64;
+    // The window is the provider's, not this job's: every job aimed at it has
+    // to wait, or the rest of the queue submits into the same closed quota and
+    // burns an attempt each.
+    for provider in refused {
+        record_provider_window(tx, provider, resume_at, message, now)?;
+    }
+    transition(
+        tx,
+        &job.job_id,
+        "running",
+        "queued",
+        "auto_retry",
+        Some(message),
+        Some((waiting_code, message, true)),
+        Some(0),
+    )?;
+    // The window opens at `resume_at`; THIS job drifts up to the jitter behind
+    // it so the jobs that were refused alongside it do not all retry together.
+    tx.execute(
+        "UPDATE jobs SET not_before_ms=?1, attempt_count=MAX(attempt_count-1,0),\n                quota_parks=quota_parks+1, quota_park_since_ms=COALESCE(quota_park_since_ms, ?3)\n          WHERE job_id=?2",
+        params![resume_at + quota_jitter_ms(&job.job_id), &job.job_id, now],
+    )?;
+    Ok(())
 }
 
 fn finish_image_error(
@@ -2471,33 +3013,22 @@ fn finish_image_error(
     job: &ClaimedJob,
     error: &image_generation::ImageError,
 ) -> Result<(), JobError> {
-    // Wait for the quota window before the next attempt instead of re-queueing
-    // instantly: the provider's own hint is authoritative, so retrying earlier
-    // cannot succeed. Observed live: a Gemini 429 with a 38,447s RetryInfo delay
-    // burned all five attempts inside ~130 ms and surfaced as a bare network
-    // error.
-    let quota_wait = error.retry_after_seconds();
-    // A reset hours away is reported, not waited out: sitting on the worker that
-    // long would stall every queue behind it and outlive the job's lease. Such a
-    // job is parked behind its own reset instead (see the transition below).
-    let park = quota_wait.filter(|seconds| *seconds > MAX_HONORED_QUOTA_WAIT_SECONDS);
+    // Nothing here sleeps. A provider's reset is scheduled — written into the
+    // job's own `not_before_ms` — and the worker returns to the queue at once:
+    // one provider's quota must never hold every job behind it, and a sleeping
+    // worker leaves the row `running` with nobody renewing it.
+    let now = now_ms();
+    // A refusal is not an attempt: the park below gives back the attempt the
+    // claim spent, because no generation ran and a job must not be failed for a
+    // provider that was merely busy.
+    let park = quota_wait(error);
     let message = error.to_string();
-    let cancelled = {
-        let db = project.db.lock().unwrap();
-        db.query_row(
-            "SELECT cancellation_requested FROM jobs WHERE job_id=?1",
-            [&job.job_id],
-            |row| row.get::<_, bool>(0),
-        )?
+    let refused = match error {
+        image_generation::ImageError::FailoverExhausted { failures, .. } => {
+            refused_providers(&job.job_type, &job.payload_json, failures)
+        }
+        _ => refused_providers(&job.job_type, &job.payload_json, &[]),
     };
-    // Waiting is pointless for a cancelled job or one that is about to be parked,
-    // and no wait may happen while the database lock is held.
-    if !cancelled
-        && park.is_none()
-        && let Some(backoff) = provider_wait(error, job.attempt_count)
-    {
-        thread::sleep(backoff);
-    }
     let mut db = project.db.lock().unwrap();
     let tx = db.transaction()?;
     // Re-read: the user may have cancelled during the wait above, and a cancel
@@ -2524,30 +3055,15 @@ fn finish_image_error(
             None,
             None,
         )?;
-    } else if let Some(seconds) = park {
-        // Far enough that no thread may wait it out: park the job until the
-        // provider's own reset time. It stays queued carrying the quota message,
-        // and `claim` refuses it until the window reopens, so the retry is a
-        // real request against a restored quota instead of a failure the user
-        // must re-run.
-        //
-        // A spent attempt budget does not fail it: waiting for a daily window is
-        // not a failed generation, so the park refunds the attempt the claim
-        // spent and the job is tried again when the quota returns.
-        let resume_at = now_ms() + seconds as i64 * 1000;
-        transition(
+    } else if let Some(wait) = park {
+        park_for_quota(
             &tx,
-            &job.job_id,
-            "running",
-            "queued",
-            "auto_retry",
-            Some(&message),
-            Some(("IMAGE_QUOTA_WAITING", &message, true)),
-            Some(0),
-        )?;
-        tx.execute(
-            "UPDATE jobs SET not_before_ms=?1, attempt_count=MAX(attempt_count-1,0) WHERE job_id=?2",
-            params![resume_at, &job.job_id],
+            job,
+            now,
+            wait,
+            "IMAGE_QUOTA_EXPIRED",
+            &message,
+            &refused,
         )?;
     } else if error.retryable() && job.attempt_count < job.max_attempts {
         // A cropped generation must not repeat: the seed is baked into the
@@ -2584,14 +3100,22 @@ fn finish_image_error(
             Some(("IMAGE_PROVIDER_TRANSIENT", &message, true)),
             Some(0),
         )?;
+        // The provider's own hint (or the geometric step back) is the job's
+        // wait, not the worker's: `claim` refuses this row until it passes while
+        // every other queued job keeps being taken.
+        if let Some(wait) = provider_wait(error, job.attempt_count) {
+            tx.execute(
+                "UPDATE jobs SET not_before_ms=?1 WHERE job_id=?2",
+                params![now + wait.as_millis() as i64, &job.job_id],
+            )?;
+        }
     } else {
-        // A quota rejection is not attempt exhaustion: the key's window is shut,
-        // and the job stopped for that reason whatever the attempt count says.
-        // `IMAGE_RETRY_EXHAUSTED` would blame retries that never happened.
-        let code = match error {
-            image_generation::ImageError::QuotaExhausted { .. } => "IMAGE_QUOTA_EXHAUSTED",
-            _ if error.retryable() => "IMAGE_RETRY_EXHAUSTED",
-            _ => "IMAGE_PERMANENT",
+        // Quota never reaches here: a refusal is always a park, and the park is
+        // the only place that ends a quota wait (as `IMAGE_QUOTA_EXPIRED`).
+        let code = if error.retryable() {
+            "IMAGE_RETRY_EXHAUSTED"
+        } else {
+            "IMAGE_PERMANENT"
         };
         transition(
             &tx,
@@ -2644,9 +3168,20 @@ fn finish_video_error(
     // Structured trail: an exhausted chain persists every abandoned
     // provider as a provider_failed event before the terminal transition,
     // so per-provider failure metrics see the full chain.
-    if let video_generation::VideoError::FailoverExhausted { failures } = error {
+    if let video_generation::VideoError::FailoverExhausted { failures, .. } = error {
         record_provider_failures(&tx, &job.job_id, job.attempt_count, failures)?;
     }
+    // A refusal is not an attempt: no generation ran, so the park gives the
+    // attempt back and the job waits for the provider's window instead of
+    // failing into a manual retry.
+    let park = video_quota_wait(error);
+    let now = now_ms();
+    let refused = match error {
+        video_generation::VideoError::FailoverExhausted { failures, .. } => {
+            refused_providers(&job.job_type, &job.payload_json, failures)
+        }
+        _ => refused_providers(&job.job_type, &job.payload_json, &[]),
+    };
     if cancelled {
         transition(
             &tx,
@@ -2657,6 +3192,16 @@ fn finish_video_error(
             Some("cancelled during video generation"),
             None,
             None,
+        )?;
+    } else if let Some(wait) = park {
+        park_for_quota(
+            &tx,
+            job,
+            now,
+            wait,
+            "VIDEO_QUOTA_EXPIRED",
+            &error.to_string(),
+            &refused,
         )?;
     } else {
         let code = match error {
@@ -2672,6 +3217,8 @@ fn finish_video_error(
             video_generation::VideoError::FailoverExhausted { .. } => {
                 "VIDEO_PROVIDER_FAILOVER_EXHAUSTED"
             }
+            // Quota never reaches here: a refusal is always a park.
+            video_generation::VideoError::QuotaExhausted { .. } => "VIDEO_QUOTA_EXHAUSTED",
             video_generation::VideoError::Malformed(_) => "VIDEO_OUTPUT_MALFORMED",
             video_generation::VideoError::InvalidConfig(_) => "VIDEO_PROVIDER_CONFIG_INVALID",
             video_generation::VideoError::InvalidRequest(_) => "VIDEO_REQUEST_INVALID",
@@ -2746,14 +3293,13 @@ const RECOVERABLE_JOBS_SQL: &str = "SELECT job_id, job_type, cancellation_reques
 /// How long a running job's lease may go unrenewed before a *periodic* scan may
 /// retire it.
 ///
-/// The lease is `jobs.updated_at_ms` scoped by the `owner_token` that
-/// [`claim`] writes: claiming stamps it, [`heartbeat_job`] renews it every 5 s
-/// for the image leg and every 60 s while a Blender pass runs, and every
-/// progress write renews it too (the shared progress update, the Hunyuan
-/// progress bridge, the video drain). 15 minutes sits far past the slowest
-/// cadence the app ships — Hunyuan3D on a 4 GB card reports every couple of
-/// minutes and a cold model load is silent for minutes — while still bounding
-/// how long a genuinely dead worker's row can sit in `running`.
+/// The lease is `jobs.updated_at_ms` scoped by the `owner_token` that [`claim`]
+/// writes: claiming stamps it, and `with_lease_keepalive` renews it every 5 s
+/// for as long as the job body runs, whatever the leg is doing — a silent
+/// Blender pass or a cold Hunyuan model load included. Nothing else renews it,
+/// so this TTL only has to outlast a stall in the keeper, and it bounds how long
+/// a genuinely dead worker's row can sit in `running` before recovery requeues
+/// it.
 pub const LEASE_TTL_MS: i64 = 15 * 60_000;
 
 /// Retire every job a dead process left `running`.
@@ -3683,6 +4229,201 @@ mod tests {
             "SELECT (SELECT COUNT(*) FROM assets WHERE asset_id=?1),(SELECT COUNT(*) FROM asset_provenance WHERE generating_job_id=?1),(SELECT actual_seed FROM asset_provenance WHERE generating_job_id=?1)",
             [&job.job_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))).unwrap();
         assert_eq!((assets, provenance, seed), (1, 1, 0));
+
+        // The leg completes the row itself, in the same transaction as the asset
+        // rows; the worker's dispatch must not report it a second time (that
+        // second `running -> completed` finds no running row and fails the tick).
+        let (status, completions): (String, i64) =
+            project
+                .with_db(|db| {
+                    Ok((
+                db.query_row("SELECT status FROM jobs WHERE job_id=?1", [&job.job_id], |row| {
+                    row.get(0)
+                })?,
+                db.query_row(
+                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
+                    [&job.job_id],
+                    |row| row.get(0),
+                )?,
+            ))
+                })
+                .unwrap();
+        assert_eq!(
+            (status.as_str(), completions),
+            ("completed", 1),
+            "a successful 3D generation is completed exactly once"
+        );
+        // And the worker leaves that single completion alone.
+        assert!(!tick_with_configs(&project, "worker", TickInputs::default()).unwrap());
+        let completions_after: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
+                    [&job.job_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            completions_after, 1,
+            "the worker must not complete an already-completed row again"
+        );
+    }
+
+    /// Deleting a job, the retention sweep and a cancelled 3D attempt all drop
+    /// the row and leave the staging behind — a staged mesh the size of a small
+    /// game. The hourly sweep is what reclaims it, and it must be surgical: a
+    /// directory any row still points at, and anything that is not a job id,
+    /// stays exactly where it is.
+    #[test]
+    fn orphaned_job_staging_dirs_are_swept_and_referenced_ones_kept() {
+        let (_dir, project) = project();
+        let jobs_root = project.root.join(".nexora").join("jobs");
+        fs::create_dir_all(&jobs_root).unwrap();
+
+        let queued = insert_job(&project, JOB_TYPE, "{}".into(), 2).unwrap();
+        let running = insert_job(&project, JOB_TYPE, "{}".into(), 2).unwrap();
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET status='running', owner_token='worker' WHERE job_id=?1",
+                    [&running.job_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+
+        // The orphan: a staged 3D mesh with no row behind it.
+        let orphan = jobs_root.join(Uuid::now_v7().to_string());
+        let staged = orphan.join("hunyuan_generation");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("output.glb"), vec![0u8; 4096]).unwrap();
+
+        for job in [&queued, &running] {
+            fs::create_dir_all(jobs_root.join(&job.job_id)).unwrap();
+        }
+        let unrelated = jobs_root.join("not-a-job-id");
+        fs::create_dir_all(&unrelated).unwrap();
+        let stray = jobs_root.join("stray.txt");
+        fs::write(&stray, b"keep me").unwrap();
+
+        assert_eq!(sweep_orphan_job_dirs(&project).unwrap(), 1);
+        assert!(
+            !orphan.exists(),
+            "an unreferenced staging dir must be removed"
+        );
+        assert!(
+            jobs_root.join(&queued.job_id).exists(),
+            "a queued job still owns its staging"
+        );
+        assert!(
+            jobs_root.join(&running.job_id).exists(),
+            "a running job still owns its staging"
+        );
+        assert!(unrelated.exists(), "only job ids are candidates");
+        assert!(stray.exists(), "a stray file is not a staging dir");
+        assert_eq!(
+            sweep_orphan_job_dirs(&project).unwrap(),
+            0,
+            "a swept tree has nothing left to reclaim"
+        );
+    }
+
+    /// A stage whose body writes nothing for longer than the lease must survive
+    /// the autopilot scan: the keeper renews while the body runs, and the same
+    /// silence without a keeper is what the scan rightly retires.
+    fn silent_stage_keeps_its_lease(job_type: &str, payload_json: String, what: &str) {
+        let (_dir, project) = project();
+        let job = insert_job(&project, job_type, payload_json, 2).unwrap();
+        let mut db = project.db.lock().unwrap();
+        claim(&project, &mut db, "gpu-owner").unwrap().unwrap();
+        drop(db);
+
+        let start = now_ms();
+        let clock_value = std::sync::atomic::AtomicI64::new(start);
+        let clock = || clock_value.load(Ordering::Relaxed);
+        let retired = with_lease_keepalive_at(
+            &project,
+            &job.job_id,
+            "gpu-owner",
+            Duration::from_millis(50),
+            &clock,
+            || {
+                // The stage goes silent for more than a whole lease.
+                clock_value.store(start + LEASE_TTL_MS + 1_000, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(400));
+                // The scan runs while the stage is still busy.
+                let retired = recover_expired_at(&project, clock_value.load(Ordering::Relaxed))
+                    .expect("scan");
+                assert_eq!(retired, 0, "a running job must not be retired");
+                assert_eq!(
+                    get(&project, &job.job_id).unwrap().status,
+                    "running",
+                    "{what} is still in flight"
+                );
+                retired
+            },
+        );
+        assert_eq!(retired, 0);
+
+        // Control: the same silence *without* a keeper is genuinely expired, so
+        // the assertion above is testing the renewal and not a forgiving scan.
+        project
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE jobs SET updated_at_ms=?1 WHERE job_id=?2",
+                params![start, job.job_id],
+            )
+            .unwrap();
+        assert_eq!(
+            recover_expired_at(&project, clock_value.load(Ordering::Relaxed)).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_silent_3d_stage_keeps_its_lease_through_an_expiry_scan() {
+        let payload = Model3dJobPayload {
+            provider_id: "test.fixture.model3d".into(),
+            provider_version: "1".into(),
+            request: model_request(),
+        };
+        silent_stage_keeps_its_lease(
+            MODEL3D_GENERATION_JOB_TYPE,
+            serde_json::to_string(&payload).unwrap(),
+            "3D work",
+        );
+    }
+
+    /// The Hunyuan wait is the other place a job legitimately says nothing for
+    /// minutes: a cold model load blocks inside `start_or_resume` before the
+    /// first poll, and even once polling, progress is written only every 15 s.
+    /// Neither may be what keeps the job alive — the lease keeper is.
+    #[test]
+    fn a_silent_hunyuan_pass_keeps_its_lease() {
+        let payload = crate::hunyuan_generation::HunyuanJobPayload {
+            provider_id: "local.hunyuan".into(),
+            provider_version: "1".into(),
+            request: crate::hunyuan_generation::HunyuanGenerationRequest {
+                schema_version: 1,
+                mode: crate::hunyuan_generation::HunyuanMode::TextTo3d,
+                prompt: "neon car".into(),
+                negative_prompt: None,
+                source_asset_id: None,
+                profile: crate::hunyuan_generation::HUNYUAN_PROFILE_ID.into(),
+                quality: "standard".into(),
+                seed: None,
+                output_format: "glb".into(),
+                generate_texture: Some(true),
+            },
+        };
+        silent_stage_keeps_its_lease(
+            crate::hunyuan_generation::HUNYUAN_JOB_TYPE,
+            serde_json::to_string(&payload).unwrap(),
+            "Hunyuan generation",
+        );
     }
 
     #[test]
@@ -4942,10 +5683,14 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_429_backs_off_before_the_next_auto_retry() {
-        // Live failure this pins: a Gemini 429 burned all 5 attempts within
-        // a second, because auto-retry re-queued instantly. The fix sleeps
-        // 2s * attempt_count inside finish_image_error before the re-queue.
+    fn a_hintless_429_parks_for_a_default_window_instead_of_hammering() {
+        // Live failure this pins: a Gemini 429 that named no RetryInfo burned all
+        // 5 attempts within a second, because auto-retry re-queued instantly —
+        // and every one of them was spent on a request the provider refused to
+        // run. It parks now, carrying a full default window in the job's own
+        // `not_before_ms` (never on the worker thread) and handing its attempt
+        // back. The window is not geometric: with the attempt refunded it would
+        // never grow, and 2s re-asks are what earn longer bans.
         // Unit-level: drive finish_image_error directly (the HTTP-worker mock
         // races reqwest on Windows loopback and adds nothing to this check).
         let (_dir, project) = project();
@@ -4978,15 +5723,28 @@ mod tests {
         )
         .unwrap();
         assert!(
-            started.elapsed() >= Duration::from_secs(2),
-            "429 auto-retry slept less than the 2s backoff: {:?}",
+            started.elapsed() < Duration::from_secs(1),
+            "the worker must not sleep on a provider's backoff: {:?}",
             started.elapsed()
         );
         let first = get(&project, &job.job_id).unwrap();
         assert_eq!(first.status, "queued", "429 attempt 1 must auto-retry");
+        assert_eq!(first.error_code.as_deref(), Some("IMAGE_QUOTA_WAITING"));
         assert_eq!(
-            first.error_code.as_deref(),
-            Some("IMAGE_PROVIDER_TRANSIENT")
+            first.attempt_count, 0,
+            "a refused request must hand its attempt back"
+        );
+        let expected = DEFAULT_QUOTA_WAIT_SECONDS as i64 * 1000;
+        let backoff = first.not_before_ms.expect("a 429 must schedule its retry") - now_ms();
+        assert!(
+            (expected - 1_000..=expected + QUOTA_WINDOW_JITTER_MS).contains(&backoff),
+            "a hintless 429 should wait out the default window, not {backoff} ms"
+        );
+        assert!(
+            claim(&project, &mut project.db.lock().unwrap(), "other-worker")
+                .unwrap()
+                .is_none(),
+            "a scheduled retry is not claimable before its window"
         );
         // Non-429 transient errors keep the old instant-retry behaviour.
         project
@@ -5011,9 +5769,330 @@ mod tests {
         );
     }
 
+    /// The failure this exists for: a key in a short window (a 429 with a
+    /// one-minute reset) used to spend one attempt per window, so five busy
+    /// windows killed a job that never generated anything. A park refunds the
+    /// attempt, so the job keeps waiting for its window instead of dying with
+    /// `IMAGE_RETRY_EXHAUSTED`; the wall-clock horizon in
+    /// [`QUOTA_PARK_HORIZON_MS`] is what still bounds it.
+    #[test]
+    fn five_quota_windows_do_not_exhaust_a_jobs_attempts() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        for window in 1..=6 {
+            let claimed = claim_job(&project, "worker")
+                .unwrap()
+                .expect("the parked job is claimable again once its window opens");
+            assert_eq!(claimed.job_id, job.job_id);
+            assert_eq!(
+                claimed.attempt_count, 1,
+                "window {window} was not an attempt of real work"
+            );
+            finish_image_error(
+                &project,
+                &claimed,
+                &image_generation::ImageError::QuotaExhausted {
+                    retry_after_seconds: Some(30),
+                    message: "Gemini image quota exhausted: wait 30s".into(),
+                },
+            )
+            .unwrap();
+            let parked = get(&project, &job.job_id).unwrap();
+            assert_eq!(
+                parked.status, "queued",
+                "window {window} must park the job, not fail it"
+            );
+            assert_eq!(
+                parked.attempt_count, 0,
+                "window {window} refunds its attempt"
+            );
+            assert_eq!(parked.error_code.as_deref(), Some("IMAGE_QUOTA_WAITING"));
+            // The window opens; `claim` does this on its own clock. The
+            // provider's window is part of that clock: the queue honours it for
+            // every job aimed at the provider, so opening it here means the
+            // provider's statement has expired.
+            project
+                .with_db(|db| {
+                    db.execute(
+                        "UPDATE jobs SET not_before_ms=0 WHERE job_id=?1",
+                        [&job.job_id],
+                    )?;
+                    db.execute("DELETE FROM provider_quota_windows", [])
+                        .map(|_| ())
+                })
+                .unwrap();
+        }
+        // Still queued with a full budget after six windows, and the seventh
+        // claim is still the first attempt.
+        let last = claim_job(&project, "worker").unwrap().unwrap();
+        assert_eq!(last.attempt_count, 1);
+    }
+
+    /// Waiting is bounded by the streak, not by the attempt budget: a job whose
+    /// park streak has outlived the horizon reports the provider instead of
+    /// parking again, so a permanently shut key does not leave a phantom queue
+    /// entry forever.
+    #[test]
+    fn a_job_past_the_quota_horizon_reports_the_shut_provider_instead_of_waiting() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET quota_parks=1, quota_park_since_ms=?1 WHERE job_id=?2",
+                    params![now_ms() - QUOTA_PARK_HORIZON_MS - 1, &job.job_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        let claimed = claimed_image_job(&project, &job);
+        finish_image_error(
+            &project,
+            &claimed,
+            &image_generation::ImageError::QuotaExhausted {
+                retry_after_seconds: Some(60),
+                message: "Gemini image quota exhausted: wait 60s".into(),
+            },
+        )
+        .unwrap();
+        let row = get(&project, &job.job_id).unwrap();
+        assert_eq!(row.status, "failed");
+        assert_eq!(
+            row.error_code.as_deref(),
+            Some("IMAGE_QUOTA_EXPIRED"),
+            "the report must name the provider's state, not retry exhaustion"
+        );
+        assert!(row.retryable, "a reopened quota may be retried by hand");
+        assert!(
+            row.error_message
+                .unwrap_or_default()
+                .contains("quota exhausted")
+        );
+    }
+
+    /// One provider's quota must never hold the worker: the wait is scheduled
+    /// (`not_before_ms` plus the provider's window), so the claim returns at
+    /// once. The job behind waits on the same provider gate instead of
+    /// submitting into a closed window and spending an attempt.
+    #[test]
+    fn a_quota_wait_leaves_the_queue_moving() {
+        let (_dir, project) = project();
+        let waiting = image_job(&project);
+        let behind = image_job(&project);
+        let claimed = claim(&project, &mut project.db.lock().unwrap(), "worker")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            claimed.job_id, waiting.job_id,
+            "the first job is claimed first"
+        );
+
+        // A 30 s quota reset is a park like any other: nothing was generated,
+        // so the attempt comes back and only the job's own gate moves.
+        let started = Instant::now();
+        finish_image_error(
+            &project,
+            &claimed,
+            &image_generation::ImageError::QuotaExhausted {
+                retry_after_seconds: Some(30),
+                message: "Gemini image quota exhausted: wait 30s before the next attempt.".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "honouring a 30s reset must not block the worker: {:?}",
+            started.elapsed()
+        );
+
+        let scheduled = get(&project, &waiting.job_id).unwrap();
+        assert_eq!(scheduled.status, "queued");
+        assert_eq!(
+            scheduled.error_code.as_deref(),
+            Some("IMAGE_QUOTA_WAITING"),
+            "a quota wait is reported as one, whatever its length"
+        );
+        assert_eq!(
+            scheduled.attempt_count, 0,
+            "the claim's attempt is refunded, not spent on a wait"
+        );
+        let resume_in = scheduled.not_before_ms.expect("the retry is scheduled") - now_ms();
+        assert!(
+            (25_000..=31_000 + QUOTA_WINDOW_JITTER_MS).contains(&resume_in),
+            "the retry should resume in ~30s, not {resume_in} ms"
+        );
+
+        // The worker is free right away. The job behind is not submitted into
+        // the closed window: the provider's statement covers every job aimed at
+        // it, and no attempt is spent being told the same thing again.
+        let started_next = Instant::now();
+        let next = claim(&project, &mut project.db.lock().unwrap(), "worker").unwrap();
+        assert!(
+            next.is_none(),
+            "a closed provider window must not be submitted into"
+        );
+        assert!(started_next.elapsed() < Duration::from_secs(1));
+        let behind_row = get(&project, &behind.job_id).unwrap();
+        assert_eq!(behind_row.status, "queued");
+        assert_eq!(
+            behind_row.attempt_count, 0,
+            "the closed window costs the job behind no attempt"
+        );
+        assert_eq!(
+            behind_row.error_code.as_deref(),
+            Some("IMAGE_QUOTA_WAITING"),
+            "the job behind shows the same gate and reason"
+        );
+    }
+
     /// The terminal error belongs to the leg that ended the chain — an offline
     /// local fallback, which knows nothing about the cloud window. The hint has
     /// to travel with the exhaustion, or a daily quota becomes a failure.
+    #[test]
+    fn a_queued_job_behind_a_long_running_job_is_reported_with_its_position() {
+        let (_dir, project) = project();
+        let first = image_job(&project);
+        let claimed = claim_job(&project, "worker").unwrap().unwrap();
+        assert_eq!(claimed.job_id, first.job_id);
+        let second = image_job(&project);
+
+        let stall = stalled_queued(&project, Duration::ZERO)
+            .unwrap()
+            .expect("the queued job is reported while the first one runs");
+        assert_eq!(stall.job_id, second.job_id);
+        assert_eq!(stall.job_type, IMAGE_GENERATION_JOB_TYPE);
+        assert_eq!(stall.queue_position, 1, "one running job ahead of it");
+    }
+
+    #[test]
+    fn a_fresh_or_quota_parked_job_is_not_reported_as_stalled() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        // Fresh: nothing has waited long enough yet.
+        assert!(
+            stalled_queued(&project, Duration::from_secs(60))
+                .unwrap()
+                .is_none()
+        );
+        // Parked behind a provider window: not work, so not a stall.
+        project
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE jobs SET not_before_ms=?2 WHERE job_id=?1",
+                params![job.job_id, now_ms() + 600_000],
+            )
+            .unwrap();
+        assert!(
+            stalled_queued(&project, Duration::ZERO).unwrap().is_none(),
+            "a job behind a quota gate is waiting on purpose"
+        );
+    }
+
+    #[test]
+    fn only_the_image_and_video_legs_need_provider_snapshots() {
+        // The worker claims first and snapshots after, so this mapping is what
+        // keeps a 3D or code-agent job off the config locks entirely.
+        assert_eq!(config_need(IMAGE_GENERATION_JOB_TYPE), ConfigNeed::Image);
+        assert_eq!(config_need(VIDEO_GENERATION_JOB_TYPE), ConfigNeed::Video);
+        for other in ["model3d.processing", "hunyuan.generate", "code_agent"] {
+            assert_eq!(config_need(other), ConfigNeed::None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_job_is_claimable_before_any_provider_config_is_read() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        // No config, no registry, no failover chain: the claim is the jobs
+        // table alone, which is what lets it win against a chat request
+        // holding the provider locks.
+        let claimed = claim_job(&project, "worker")
+            .expect("claim")
+            .expect("a queued job is claimed without configs");
+        assert_eq!(claimed.job_id, job.job_id);
+        assert_eq!(claimed.job_type, IMAGE_GENERATION_JOB_TYPE);
+        assert_eq!(config_need(&claimed.job_type), ConfigNeed::Image);
+        // The job is ours now, so another worker sees nothing to claim.
+        assert!(
+            claim_job(&project, "other-worker")
+                .expect("second claim")
+                .is_none()
+        );
+    }
+
+    /// One refusal names a window for a provider. Every other queued job for
+    /// that provider must honour it: otherwise each of them submits into the
+    /// same closed quota and burns an attempt being told the same thing.
+    #[test]
+    fn a_closed_provider_window_stops_the_whole_queue_not_just_the_refused_job() {
+        let (_dir, project) = project();
+        image_job(&project);
+        // A real claim, so the job carries the payload (and provider) a worker
+        // would see when the refusal arrives.
+        let claimed = claim_job(&project, "worker")
+            .unwrap()
+            .expect("the queued job is claimable");
+        finish_image_error(
+            &project,
+            &claimed,
+            &image_generation::ImageError::QuotaExhausted {
+                retry_after_seconds: Some(38_447),
+                message: "Gemini image quota exhausted (HTTP 429 for this API key)".into(),
+            },
+        )
+        .unwrap();
+
+        // The statement is recorded once, per provider, with the reset time.
+        let windows = closed_provider_windows(&project).unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].provider_id, "local.a1111");
+        assert!(windows[0].resume_at_ms > now_ms() + 38_000_000);
+
+        // A second job for the same provider is neither claimed nor charged an
+        // attempt; it waits behind the same gate and says so.
+        let waiting = image_job(&project);
+        let claimed_second = claim_job(&project, "worker-2").unwrap();
+        assert!(
+            claimed_second.is_none(),
+            "a closed provider window must not be submitted into"
+        );
+        let row = get(&project, &waiting.job_id).unwrap();
+        assert_eq!(row.status, "queued");
+        assert_eq!(row.attempt_count, 0, "nothing ran, nothing is spent");
+        assert_eq!(row.error_code.as_deref(), Some("IMAGE_QUOTA_WAITING"));
+        assert!(row.error_message.unwrap().contains("quota"));
+        let gate = row.not_before_ms.expect("the wait is scheduled on the row");
+        let expected = now_ms() + 38_447_000;
+        assert!(
+            (expected - 5_000..=expected + QUOTA_WINDOW_JITTER_MS + 5_000).contains(&gate),
+            "{gate}"
+        );
+    }
+
+    /// A provider window is one instant; the jobs waiting on it must not all
+    /// become claimable in the same tick, or the queue drains into the provider
+    /// as a burst and the next few 429s shut the window again.
+    #[test]
+    fn jobs_behind_one_window_wake_spread_apart() {
+        let offsets: Vec<i64> = (0..6)
+            .map(|index| quota_jitter_ms(&format!("job-{index}")))
+            .collect();
+        assert!(
+            offsets
+                .iter()
+                .all(|offset| (0..=QUOTA_WINDOW_JITTER_MS).contains(offset)),
+            "jitter must stay inside the window: {offsets:?}"
+        );
+        assert!(
+            offsets.iter().any(|offset| *offset > 0),
+            "a fixed offset would recreate the same-instant herd: {offsets:?}"
+        );
+        // Deterministic: the same job wakes the same way across restarts.
+        assert_eq!(quota_jitter_ms("job-1"), quota_jitter_ms("job-1"));
+    }
+
     #[test]
     fn a_failover_chain_that_ends_in_a_quota_wait_parks_the_job() {
         let (_dir, project) = project();
@@ -5033,14 +6112,27 @@ mod tests {
         let parked = get(&project, &job.job_id).unwrap();
         assert_eq!(parked.status, "queued");
         assert_eq!(parked.error_code.as_deref(), Some("IMAGE_QUOTA_WAITING"));
+        // The gate is the reset the chain carried — a 10h window, not the
+        // default park and certainly not a failed job.
+        let gate = parked.not_before_ms.expect("the park sets a window") - now_ms();
+        let expected = 38_447_i64 * 1000;
+        assert!(
+            (expected - 2_000..=expected + QUOTA_WINDOW_JITTER_MS).contains(&gate),
+            "the chain's stated reset was not honoured: {gate} ms"
+        );
+        assert_eq!(
+            parked.attempt_count, 0,
+            "no generation ran, no attempt spent"
+        );
     }
 
     #[test]
-    fn quota_rejection_honors_the_provider_delay_instead_of_burning_attempts() {
+    fn quota_rejection_schedules_the_provider_delay_instead_of_burning_attempts() {
         // Live failure this pins: a Gemini 429 whose RetryInfo asked for 38,447s
         // burned all five attempts inside ~130 ms and surfaced as a network
-        // error. A hint the worker can wait out is waited out exactly; a reset
-        // hours away parks the job behind that reset instead of failing it.
+        // error. The hint is written into the job's `not_before_ms` exactly,
+        // whether it is one second or ten hours, and the wait refunds the
+        // attempt instead of spending it. Neither waits on the worker.
         let (_dir, project) = project();
         let job = image_job(&project);
         let claimed = claimed_image_job(&project, &job);
@@ -5055,11 +6147,28 @@ mod tests {
         )
         .unwrap();
         assert!(
-            started.elapsed() >= Duration::from_secs(1),
-            "the provider's 1s delay was not respected: {:?}",
+            started.elapsed() < Duration::from_secs(1),
+            "the provider's 1s delay must be scheduled, not slept: {:?}",
             started.elapsed()
         );
-        assert_eq!(get(&project, &job.job_id).unwrap().status, "queued");
+        let scheduled = get(&project, &job.job_id).unwrap();
+        assert_eq!(scheduled.status, "queued");
+        assert_eq!(scheduled.error_code.as_deref(), Some("IMAGE_QUOTA_WAITING"));
+        assert_eq!(
+            scheduled.attempt_count, 0,
+            "a one-second quota window is no more an attempt than a ten-hour one"
+        );
+        let resume_in = scheduled.not_before_ms.expect("the 1s hint is scheduled") - now_ms();
+        assert!(
+            (0..=1_500 + QUOTA_WINDOW_JITTER_MS).contains(&resume_in),
+            "the provider's 1s delay was not respected: {resume_in} ms"
+        );
+        assert!(
+            claim(&project, &mut project.db.lock().unwrap(), "other-worker")
+                .unwrap()
+                .is_none(),
+            "the delayed retry must not be claimable early"
+        );
 
         let far = image_job(&project);
         let claimed = claimed_image_job(&project, &far);
@@ -5087,11 +6196,12 @@ mod tests {
                 )
             })
             .unwrap();
-        // Exactly the provider's window, allowing for the few ms between the
-        // park and this read.
+        // The provider's window, plus this job's share of the spread that keeps
+        // the queue from retrying in one burst, allowing for the few ms between
+        // the park and this read.
         let wait_ms = gate - now_ms();
         assert!(
-            (38_447_000 - 5_000..=38_447_000 + 5_000).contains(&wait_ms),
+            (38_447_000 - 5_000..=38_447_000 + QUOTA_WINDOW_JITTER_MS + 5_000).contains(&wait_ms),
             "the job must wait the provider's window, got {wait_ms}ms"
         );
         // The gate is only useful to a user if the row exposes it: the UI reads
@@ -5144,21 +6254,106 @@ mod tests {
     /// used to fall through with no wait at all, which is how five attempts once
     /// burned in ~130 ms; it now steps back like any other "later".
     #[test]
-    fn provider_wait_takes_the_hint_and_steps_back_without_one() {
+    fn quota_wait_takes_a_stated_reset_and_assumes_a_default_without_one() {
+        let default = Duration::from_secs(DEFAULT_QUOTA_WAIT_SECONDS);
         let hintless = image_generation::ImageError::QuotaExhausted {
             retry_after_seconds: None,
             message: "quota".into(),
         };
-        assert_eq!(provider_wait(&hintless, 3), Some(Duration::from_secs(6)));
+        assert_eq!(quota_wait(&hintless), Some(default));
         assert_eq!(
-            provider_wait(&image_generation::ImageError::Server(429), 2),
-            Some(Duration::from_secs(4))
+            quota_wait(&image_generation::ImageError::Server(429)),
+            Some(default),
+            "a bare 429 is still a shut window"
         );
         assert_eq!(
-            provider_wait(&far_quota_error(), 3),
+            quota_wait(&far_quota_error()),
             Some(Duration::from_secs(38_447)),
             "a stated hint is used verbatim"
         );
+        // The chain's terminal leg is whatever fell last; only the trail knows a
+        // leg was turned away by a 429.
+        let rate_limited_leg = crate::providers::ProviderFailure {
+            provider_id: "cloud.gemini".into(),
+            label: "cloud.gemini".into(),
+            kind: crate::providers::ProviderFailureKind::RateLimited,
+            detail: "429 rate limited".into(),
+        };
+        assert_eq!(
+            quota_wait(&image_generation::ImageError::FailoverExhausted {
+                failures: vec![rate_limited_leg],
+                retry_after_seconds: None,
+            }),
+            Some(default),
+            "a chain that fell to a 429 parks even when no leg named a reset"
+        );
+        assert_eq!(
+            quota_wait(&image_generation::ImageError::FailoverExhausted {
+                failures: vec![],
+                retry_after_seconds: None,
+            }),
+            None,
+            "a chain that was never refused spends an attempt rather than parking"
+        );
+        // Nothing was refused: these are not waits, they are retries.
+        assert_eq!(quota_wait(&image_generation::ImageError::Timeout), None);
+        assert_eq!(quota_wait(&image_generation::ImageError::Server(500)), None);
+    }
+
+    /// The reported failure: a Gemini 429 with no RetryInfo inside a failover
+    /// chain. The chain's terminal leg is the offline local fallback, which knows
+    /// nothing about quota, so the error names no reset — and the job used to
+    /// retry geometrically until `IMAGE_RETRY_EXHAUSTED`, on five attempts that
+    /// never ran. It parks for the default window instead, attempt intact.
+    #[test]
+    fn a_chain_that_fell_to_a_hintless_429_parks_instead_of_exhausting_attempts() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        let claimed = claimed_image_job(&project, &job);
+        finish_image_error(
+            &project,
+            &claimed,
+            &image_generation::ImageError::FailoverExhausted {
+                failures: vec![
+                    crate::providers::ProviderFailure {
+                        provider_id: "cloud.gemini".into(),
+                        label: "cloud.gemini".into(),
+                        kind: crate::providers::ProviderFailureKind::RateLimited,
+                        detail: "429 rate limited".into(),
+                    },
+                    crate::providers::ProviderFailure {
+                        provider_id: "local.a1111".into(),
+                        label: "local.a1111 (offline fallback)".into(),
+                        kind: crate::providers::ProviderFailureKind::Terminal,
+                        detail: "image provider unavailable".into(),
+                    },
+                ],
+                retry_after_seconds: None,
+            },
+        )
+        .unwrap();
+        let parked = get(&project, &job.job_id).unwrap();
+        assert_eq!(parked.status, "queued", "a refused chain must not fail");
+        assert_eq!(parked.error_code.as_deref(), Some("IMAGE_QUOTA_WAITING"));
+        assert_eq!(
+            parked.attempt_count, 0,
+            "no generation ran, no attempt spent"
+        );
+        let message = parked.error_message.clone().unwrap_or_default();
+        assert!(
+            message.contains("429 rate limited") && message.contains("cloud.gemini"),
+            "the trail keeps the honest per-provider reason: {message}"
+        );
+        let expected = DEFAULT_QUOTA_WAIT_SECONDS as i64 * 1000;
+        let gate = parked.not_before_ms.expect("the park sets a window") - now_ms();
+        assert!(
+            (expected - 1_000..=expected + QUOTA_WINDOW_JITTER_MS).contains(&gate),
+            "the default window was not applied: {gate} ms"
+        );
+    }
+
+    #[test]
+    fn provider_wait_only_backs_off_a_chain_that_named_no_reset() {
         assert_eq!(
             provider_wait(
                 &image_generation::ImageError::FailoverExhausted {
@@ -5170,7 +6365,6 @@ mod tests {
             Some(Duration::from_secs(4)),
             "a chain that ran out of providers still lets the window reopen"
         );
-        // Nothing asked us to wait: retry at once.
         assert_eq!(
             provider_wait(&image_generation::ImageError::Timeout, 2),
             None
@@ -5277,6 +6471,284 @@ mod tests {
         claimed
     }
 
+    /// A rate-limited video job used to fail outright and wait for a human to
+    /// press Retry. It parks now: the provider's own reset is the gate, the
+    /// attempt comes back (nothing was generated), and the row keeps the honest
+    /// quota message. The failover chain still runs first — only an exhausted
+    /// chain reaches this.
+    #[test]
+    fn a_rate_limited_video_job_parks_behind_the_providers_reset() {
+        let (_dir, project) = project();
+        let job = video_job(&project);
+        let claimed = claimed_video_job(&project, &job);
+        finish_video_error(
+            &project,
+            &claimed,
+            &video_generation::VideoError::QuotaExhausted {
+                retry_after_seconds: Some(45),
+                message: "video provider quota exhausted (HTTP 429).".into(),
+            },
+        )
+        .unwrap();
+        let parked = get(&project, &job.job_id).unwrap();
+        assert_eq!(parked.status, "queued", "a refusal must not fail the job");
+        assert_eq!(parked.error_code.as_deref(), Some("VIDEO_QUOTA_WAITING"));
+        assert_eq!(
+            parked.attempt_count, 0,
+            "no generation ran, no attempt spent"
+        );
+        let gate = parked.not_before_ms.expect("the park sets a window") - now_ms();
+        assert!(
+            (44_000..=45_000 + QUOTA_WINDOW_JITTER_MS).contains(&gate),
+            "the provider's 45s reset was not honoured: {gate} ms"
+        );
+        // Nothing due yet is not work yet: the queue moves on without it.
+        assert!(
+            claim(&project, &mut project.db.lock().unwrap(), "other-worker")
+                .unwrap()
+                .is_none(),
+            "a parked video job is not claimable before its window"
+        );
+    }
+
+    /// The bound this streak exists for: a key that is dead, not busy. Every
+    /// park hands its attempt back, so the attempt budget alone never ends the
+    /// job; the streak does, after [`MAX_QUOTA_PARKS`] refusals with no work
+    /// between them.
+    #[test]
+    fn a_permanently_dead_key_stops_after_the_park_cycles() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        let refusal = || image_generation::ImageError::QuotaExhausted {
+            retry_after_seconds: Some(60),
+            message: "Gemini image quota exhausted: wait 60s".into(),
+        };
+        for cycle in 1..=MAX_QUOTA_PARKS {
+            let claimed = claim_job(&project, "worker")
+                .unwrap()
+                .expect("a parked job is claimable once its window opens");
+            assert_eq!(claimed.job_id, job.job_id);
+            finish_image_error(&project, &claimed, &refusal()).unwrap();
+            let parked = get(&project, &job.job_id).unwrap();
+            assert_eq!(parked.status, "queued", "cycle {cycle} must park");
+            assert_eq!(
+                parked.attempt_count, 0,
+                "cycle {cycle} refunds its attempt"
+            );
+            // The window opens; the provider's statement expires with it.
+            project
+                .with_db(|db| {
+                    db.execute(
+                        "UPDATE jobs SET not_before_ms=0 WHERE job_id=?1",
+                        [&job.job_id],
+                    )?;
+                    db.execute("DELETE FROM provider_quota_windows", [])
+                        .map(|_| ())
+                })
+                .unwrap();
+        }
+        let claimed = claim_job(&project, "worker").unwrap().unwrap();
+        finish_image_error(&project, &claimed, &refusal()).unwrap();
+        let row = get(&project, &job.job_id).unwrap();
+        assert_eq!(row.status, "failed", "the spent streak must end the job");
+        assert_eq!(row.error_code.as_deref(), Some("IMAGE_QUOTA_EXPIRED"));
+        assert!(row.retryable, "a reopened quota may still be retried by hand");
+    }
+
+    /// A daily-quota job must still finish on its own: the first park of a
+    /// streak is always allowed, however far past the horizon its reset lies and
+    /// however old the job is, because waiting is measured from the park rather
+    /// than from creation. When the window opens the job is claimable again with
+    /// the budget a real generation needs.
+    #[test]
+    fn a_daily_quota_window_is_waited_out_rather_than_reported() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        // Queued long before this attempt: the job's age is not waiting.
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET created_at_ms=?1 WHERE job_id=?2",
+                    params![now_ms() - QUOTA_PARK_HORIZON_MS * 4, &job.job_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        let claimed = claimed_image_job(&project, &job);
+        let day_ms = 20 * 60 * 60 * 1000;
+        finish_image_error(
+            &project,
+            &claimed,
+            &image_generation::ImageError::QuotaExhausted {
+                retry_after_seconds: Some((day_ms / 1000) as u64),
+                message: "Gemini image quota exhausted: reset in 20h".into(),
+            },
+        )
+        .unwrap();
+        let parked = get(&project, &job.job_id).unwrap();
+        assert_eq!(
+            parked.status, "queued",
+            "a daily window is waited out, not failed"
+        );
+        assert_eq!(parked.error_code.as_deref(), Some("IMAGE_QUOTA_WAITING"));
+        assert_eq!(parked.attempt_count, 0, "waiting is not an attempt");
+        let gate = parked.not_before_ms.expect("the park sets a window") - now_ms();
+        assert!(
+            (day_ms - 1_000..=day_ms + QUOTA_WINDOW_JITTER_MS).contains(&gate),
+            "the provider's own reset is the wait, not {gate} ms"
+        );
+        // The window opens: the job resumes by itself, with its budget intact.
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET not_before_ms=0 WHERE job_id=?1",
+                    [&job.job_id],
+                )?;
+                db.execute("DELETE FROM provider_quota_windows", [])
+                    .map(|_| ())
+            })
+            .unwrap();
+        let resumed = claim_job(&project, "worker")
+            .unwrap()
+            .expect("the job resumes once its window opens");
+        assert_eq!(resumed.job_id, job.job_id);
+        assert_eq!(resumed.attempt_count, 1, "the wait handed its attempt back");
+    }
+
+    /// A manual retry is a fresh decision to wait, so it starts the streak over
+    /// instead of resuming a bound the job already spent.
+    #[test]
+    fn a_manual_retry_starts_the_park_streak_over() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        project
+            .with_db(|db| {
+                // `retry` only accepts a job whose max_attempts is below the
+                // ceiling, which is how a job with budget left is built.
+                db.execute(
+                    "UPDATE jobs SET status='failed', retryable=1, max_attempts=2, quota_parks=?1, quota_park_since_ms=?2 WHERE job_id=?3",
+                    params![
+                        MAX_QUOTA_PARKS,
+                        now_ms() - QUOTA_PARK_HORIZON_MS * 2,
+                        &job.job_id
+                    ],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        retry(&project, &job.job_id).unwrap();
+        let (parks, since): (u32, Option<i64>) = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT quota_parks, quota_park_since_ms FROM jobs WHERE job_id=?1",
+                    [&job.job_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            (parks, since),
+            (0, None),
+            "a manual retry clears the spent streak"
+        );
+        // And the requeued job parks again instead of failing on the old streak.
+        let claimed = claim_job(&project, "worker").unwrap().unwrap();
+        finish_image_error(
+            &project,
+            &claimed,
+            &image_generation::ImageError::QuotaExhausted {
+                retry_after_seconds: Some(60),
+                message: "Gemini image quota exhausted: wait 60s".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(get(&project, &job.job_id).unwrap().status, "queued");
+    }
+
+    /// The same treatment for a silent 429, and for a chain that fell to a 429
+    /// without any leg naming a reset: the default window, not a spent attempt.
+    #[test]
+    fn hintless_video_refusals_park_for_the_default_window() {
+        let (_dir, project) = project();
+        for (index, error) in [
+            video_generation::VideoError::QuotaExhausted {
+                retry_after_seconds: None,
+                message: "video provider quota exhausted (HTTP 429).".into(),
+            },
+            video_generation::VideoError::FailoverExhausted {
+                failures: vec![crate::providers::ProviderFailure {
+                    provider_id: "local.comfyui".into(),
+                    label: "local.comfyui".into(),
+                    kind: crate::providers::ProviderFailureKind::RateLimited,
+                    detail: "429 rate limited".into(),
+                }],
+                retry_after_seconds: None,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let job = video_job(&project);
+            let claimed = claimed_video_job(&project, &job);
+            finish_video_error(&project, &claimed, &error).unwrap();
+            let parked = get(&project, &job.job_id).unwrap();
+            assert_eq!(parked.status, "queued", "case {index} must park");
+            assert_eq!(parked.error_code.as_deref(), Some("VIDEO_QUOTA_WAITING"));
+            assert_eq!(parked.attempt_count, 0, "case {index} refunds its attempt");
+            let expected = DEFAULT_QUOTA_WAIT_SECONDS as i64 * 1000;
+            let gate = parked.not_before_ms.expect("the park sets a window") - now_ms();
+            assert!(
+                (expected - 1_000..=expected + QUOTA_WINDOW_JITTER_MS).contains(&gate),
+                "case {index} did not get the default window: {gate} ms"
+            );
+        }
+    }
+
+    /// Waiting is bounded by the streak, not the attempt budget: a video job
+    /// whose park streak outlived the horizon reports the shut provider instead
+    /// of parking forever.
+    #[test]
+    fn a_video_job_past_the_quota_horizon_reports_the_shut_provider() {
+        let (_dir, project) = project();
+        let job = video_job(&project);
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET quota_parks=1, quota_park_since_ms=?1 WHERE job_id=?2",
+                    params![now_ms() - QUOTA_PARK_HORIZON_MS - 1, &job.job_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        let claimed = claimed_video_job(&project, &job);
+        finish_video_error(
+            &project,
+            &claimed,
+            &video_generation::VideoError::QuotaExhausted {
+                retry_after_seconds: Some(60),
+                message: "video provider quota exhausted (HTTP 429).".into(),
+            },
+        )
+        .unwrap();
+        let row = get(&project, &job.job_id).unwrap();
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.error_code.as_deref(), Some("VIDEO_QUOTA_EXPIRED"));
+        assert!(row.retryable, "a reopened quota may be retried by hand");
+    }
+
+    /// A non-refusal video failure keeps the old behaviour: it fails with the
+    /// provider's code, because an attempt that ran and broke is an attempt.
+    #[test]
+    fn a_timed_out_video_job_still_fails_with_its_provider_code() {
+        let (_dir, project) = project();
+        let job = video_job(&project);
+        let claimed = claimed_video_job(&project, &job);
+        finish_video_error(&project, &claimed, &video_generation::VideoError::Timeout).unwrap();
+        let row = get(&project, &job.job_id).unwrap();
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.error_code.as_deref(), Some("VIDEO_PROVIDER_TIMEOUT"));
+    }
+
     #[test]
     fn streamed_video_progress_is_monotonic_coalesced_and_silent() {
         // The ComfyUI queue stream writes `jobs.progress` directly: queued
@@ -5351,6 +6823,7 @@ mod tests {
             &claimed,
             &video_generation::VideoError::FailoverExhausted {
                 failures: failures.clone(),
+                retry_after_seconds: None,
             },
         )
         .unwrap();
@@ -5367,9 +6840,13 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(records, failures);
+        // The chain's first leg was a 429 and no leg named a reset, so the job
+        // parks behind the default window instead of failing: the trail is
+        // still recorded and shown, but the row stays claimable for the retry.
+        assert_eq!(details.job.status, "queued");
         assert_eq!(
             details.job.error_code.as_deref(),
-            Some("VIDEO_PROVIDER_FAILOVER_EXHAUSTED")
+            Some("VIDEO_QUOTA_WAITING")
         );
         assert_eq!(
             details.job.error_message.as_deref(),
@@ -6282,6 +7759,126 @@ mod tests {
         assert_eq!(src_status, "ready_for_review");
 
         drop(dir);
+    }
+
+    /// The Blender leg writes no status itself (the adapter only runs the pass
+    /// and returns its report), so the worker's transition is the row's only
+    /// completion. Drive the real worker and count: two completions would mean a
+    /// second writer, which is exactly the hunyuan bug — the worker would then
+    /// fail its own transition after the module already completed the row.
+    #[test]
+    fn the_worker_completes_a_blender_pass_exactly_once() {
+        let (_dir, project) = project();
+        let source_id = Uuid::now_v7().to_string();
+        let masters = project.root.join("assets").join("masters");
+        std::fs::create_dir_all(&masters).unwrap();
+        let master = masters.join(format!("{source_id}.glb"));
+        std::fs::write(&master, b"glb-source-bytes").unwrap();
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO assets (asset_id, project_id, original_filename, managed_master_path, file_size, checksum, imported_at_ms, status, source_type, media_kind, media_container, media_format, validation_level, model_metadata_schema_version, model_metadata_json, processing_status) VALUES (?1, ?2, 'raw.glb', ?3, 15, 'abc', 1, 'ready', 'imported', 'model3d', 'GLB', 'glTF 2.0', 'structural', 1, '{}', 'raw')",
+                    rusqlite::params![source_id, project.manifest.project_id, master.to_string_lossy()],
+                )
+            })
+            .unwrap();
+
+        let registry = ProviderRegistry::phase8(false, false).unwrap();
+        let snapshot = crate::providers::tests::snapshot(Some(16_000), Some(50_000), None);
+        let created = create_model3d_processing(
+            &project,
+            &registry,
+            &snapshot,
+            CreateModel3dProcessingJobInput {
+                schema_version: 1,
+                source_asset_id: source_id.clone(),
+                profile: "generic".into(),
+                quality: "master".into(),
+                provider_id: None,
+            },
+        )
+        .unwrap();
+        let job_id = created.job.job_id.clone();
+        let out_dir = project
+            .root
+            .join(".nexora")
+            .join("jobs")
+            .join(&job_id)
+            .join("model3d_processing");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let processed_master = out_dir.join("clean_master.glb");
+        std::fs::write(&processed_master, b"glb-processed-bytes").unwrap();
+        // What the pass would hand back; the worker's own code persists it and
+        // moves the row.
+        crate::blender_adapter::stub_next_processing_run(Ok(
+            crate::model3d_processing::Model3dProcessingResult {
+                job_id: job_id.clone(),
+                status: "READY_FOR_REVIEW".into(),
+                asset_ids: Vec::new(),
+                processing_stage: Some("completed".into()),
+                progress: 100,
+                output_master_path: Some(processed_master.to_string_lossy().to_string()),
+                lod0_path: None,
+                lod1_path: None,
+                lod2_path: None,
+                vehicle_analysis_path: None,
+                material_status: Some("standard_pbr".into()),
+                pre_analysis_report: None,
+                post_analysis_report: None,
+                pbr_stats: serde_json::Value::Null,
+                error_code: None,
+                error_message: None,
+            },
+        ));
+
+        assert!(
+            tick_with_configs(&project, "worker", TickInputs::default())
+                .expect("the worker must finish without an illegal transition"),
+            "the queued pass must be claimed and run"
+        );
+        let (status, completions, error_code): (String, i64, Option<String>) = project
+            .with_db(|db| {
+                Ok((
+                    db.query_row(
+                        "SELECT status FROM jobs WHERE job_id=?1",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                    db.query_row(
+                        "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                    db.query_row(
+                        "SELECT error_code FROM jobs WHERE job_id=?1",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(
+            (status.as_str(), completions, error_code.is_none()),
+            ("completed", 1, true),
+            "a finished Blender pass is completed exactly once"
+        );
+
+        // The row is done, so a second tick has nothing to claim — and must not
+        // re-report the completion the worker already wrote.
+        assert!(
+            !tick_with_configs(&project, "worker", TickInputs::default()).unwrap(),
+            "a completed pass must not be claimed again"
+        );
+        let completions_after: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
+                    [&job_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(completions_after, 1, "no second completion may be written");
     }
 }
 
