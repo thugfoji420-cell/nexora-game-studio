@@ -14,7 +14,10 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-export const CDP_URL = process.env.E2E_CDP_URL || "http://127.0.0.1:9222";
+// The suite always launches its own instance. The developer's own app commonly
+// holds 9222 (it was opened with the debug port for devtools), so the private
+// instance gets a port of its own; E2E_CDP_URL overrides it.
+export const CDP_URL = process.env.E2E_CDP_URL || "http://127.0.0.1:9344";
 export const OUT_DIR = process.env.E2E_OUT_DIR || "test-results/e2e";
 
 const APP_RELATIVE_EXE = path.join(
@@ -23,11 +26,88 @@ const APP_RELATIVE_EXE = path.join(
   "nexora-game-studio.exe"
 );
 
+/** The release binary built from THIS tree (what `npm run tauri build` leaves). */
+export function workspaceAppExe() {
+  return path.resolve("src-tauri", "target", "release", "nexora-game-studio.exe");
+}
+
+export function installedAppExe() {
+  return path.join(process.env.LOCALAPPDATA || "", APP_RELATIVE_EXE);
+}
+
+/**
+ * Which binary the suite drives.
+ *
+ * An explicitly passed path (E2E_APP_EXE / --app) wins, then the release binary
+ * in this tree, and only then the installed copy: the installed exe can be weeks
+ * old, and a green run against it says nothing about the code under test.
+ */
 export function appExePath() {
-  return (
-    process.env.E2E_APP_EXE ||
-    path.join(process.env.LOCALAPPDATA || "", APP_RELATIVE_EXE)
-  );
+  if (process.env.E2E_APP_EXE) return path.resolve(process.env.E2E_APP_EXE);
+  const built = workspaceAppExe();
+  if (fs.existsSync(built)) return built;
+  return installedAppExe();
+}
+
+/** Newest mtime among the tree's sources (Rust, React, configs). */
+export function newestSourceMs(root = process.cwd()) {
+  const roots = ["src", path.join("src-tauri", "src")];
+  const configs = [
+    path.join("src-tauri", "Cargo.toml"),
+    path.join("src-tauri", "tauri.conf.json"),
+    "package.json",
+  ];
+  let newest = { mtime: 0, file: null };
+  // `newest` is updated through this closure, never through a parameter: a
+  // `walk(dir, acc)` that reassigns its `acc` argument leaves the caller's
+  // object untouched, so the recursion records nothing. That bug made this
+  // function report only the config files as "the newest source", and the
+  // freshness gate then waved through a binary weeks older than the Rust code
+  // it was supposed to be proving.
+  const consider = (file) => {
+    const mtime = fs.statSync(file).mtimeMs;
+    if (mtime > newest.mtime) newest = { mtime, file };
+  };
+  const walk = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (/\.(rs|ts|tsx|css|json)$/.test(entry.name)) {
+        consider(full);
+      }
+    }
+  };
+  for (const dir of roots) walk(path.join(root, dir));
+  for (const file of configs) {
+    const full = path.join(root, file);
+    if (fs.existsSync(full)) consider(full);
+  }
+  return newest;
+}
+
+/**
+ * Is this binary built from the current tree?
+ *
+ * The release gate is only meaningful if the exe post-dates the sources it is
+ * supposed to prove. Pure (mtimes in, verdict out) so the rule is unit-tested;
+ * `ensureApp` uses it to refuse a stale binary instead of going green on it.
+ */
+export function buildFreshness({ exeMtime, newestSource, exe = "", source = "" }) {
+  if (!exeMtime) return { fresh: false, reason: `app not found${exe ? ` at ${exe}` : ""}` };
+  if (!newestSource) return { fresh: true, reason: "no sources found to compare" };
+  if (exeMtime < newestSource) {
+    const behind = Math.round((newestSource - exeMtime) / 1000);
+    return {
+      fresh: false,
+      reason:
+        `the app is older than the tree by ${behind}s ` +
+        `(newest source: ${source || "unknown"}); rebuild with --build, ` +
+        `or set E2E_ALLOW_STALE_APP=1 to run against it anyway`,
+    };
+  }
+  return { fresh: true, reason: "the app post-dates the newest source" };
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -49,38 +129,192 @@ async function cdpUp() {
  * installed exe with the WebView2 debugging flag and polls until ready.
  * Returns { startedByUs, stop() } — stop() kills only what we started.
  */
-export async function ensureApp() {
-  if (await cdpUp()) {
-    return { startedByUs: false, stop: async () => {} };
+/** Is the DEBUG PORT serving the desktop app itself?
+ *
+ *  A WebView2 left behind by a previous launch keeps the port and answers
+ *  /json/version with about:blank, which made the suite "attach" to nothing and
+ *  then quietly skip. The app's release build loads http://tauri.localhost, so
+ *  the target list is the honest test. */
+async function appTargetUp() {
+  try {
+    const res = await fetch(`${CDP_URL}/json/list`, {
+      signal: AbortSignal.timeout(2000),
+    });
+    const targets = await res.json();
+    return targets.some((target) => /tauri\.localhost/.test(target.url ?? ""));
+  } catch {
+    return false;
   }
+}
+
+/** Close leftover WebView2 processes belonging to the app (matched by their
+ *  own user-data directory, so another WebView2 app is never touched). They
+ *  survive `taskkill` of the app and hold its debugging port. */
+export function clearStaleAppWebview(userDataDir) {
+  // Scoped to ONE WebView2 user-data directory: the suite may clear litter from
+  // the profile it owns, never the webviews of an app the developer is using.
+  if (process.platform !== "win32" || !userDataDir) return;
+  const pattern = String(userDataDir).replace(/'/g, "''");
+  spawnSync(
+    "powershell",
+    [
+      "-NoProfile",
+      "-Command",
+      "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | " +
+        `Where-Object { $_.CommandLine -like '*${pattern}*' } | ` +
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+    ],
+    { stdio: "ignore" },
+  );
+}
+
+export class E2EAppRefused extends Error {}
+
+/**
+ * Never join a CDP endpoint this run did not open.
+ *
+ * Attaching to the app the developer already has open drives test prompts into
+ * their real conversation and their real project, so a busy port is refused
+ * (with the reason spelled out) instead of joined: the suite always launches
+ * its own instance, with its own data root and WebView2 profile.
+ */
+export function attachDecision({ cdpUp: up }) {
+  return up ? "refuse" : "launch";
+}
+
+/** Config files a private instance may start from.
+ *
+ * A fresh data root has no providers configured, so the generation stages would
+ * fail for lack of configuration instead of for the code under test. These are
+ * copied once from the developer's profile into this run's own directory under
+ * test-results/ (git-ignored). chat_history.db is deliberately NOT copied: no
+ * restored conversation may satisfy an assertion meant for this run.
+ */
+export const SEEDED_CONFIG_FILES = [
+  "llm_config.json",
+  "model-catalog.json",
+  path.join("config", "image-provider.v1.json"),
+  path.join("config", "video-provider.v1.json"),
+  path.join("config", "settings.json"),
+];
+
+/** Copy missing config files from the developer's profile into `dataDir`.
+ *  Returns how many were copied. Never overwrites the run's own state. */
+export function seedAppData(dataDir, developerRoot = process.env.LOCALAPPDATA) {
+  if (!dataDir || !developerRoot) return 0;
+  const source = path.join(developerRoot, "com.nexora.gamestudio");
+  let copied = 0;
+  for (const relative of SEEDED_CONFIG_FILES) {
+    const from = path.join(source, relative);
+    const to = path.join(dataDir, relative);
+    if (!fs.existsSync(from) || fs.existsSync(to)) continue;
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.copyFileSync(from, to);
+    copied += 1;
+  }
+  return copied;
+}
+
+/**
+ * Make sure a debuggable app instance is reachable on CDP_URL — always one this
+ * run started itself, with NEXORA_DATA_DIR and a WebView2 profile of its own, so
+ * its conversation, config and project library are not the developer's.
+ *
+ * A port another instance already holds is refused (see attachDecision) rather
+ * than joined: joining would type test prompts into whatever session is open.
+ * Returns { startedByUs, profileDir, dataDir, stop() }; stop() kills only what
+ * we started.
+ */
+export async function ensureApp() {
+  const up = await cdpUp();
+  if (attachDecision({ cdpUp: up }) === "refuse") {
+    // Deliberately does NOT clear anything: that instance is the developer's,
+    // and killing its webview would lose the session this refusal protects.
+    throw new E2EAppRefused(
+      `CDP at ${CDP_URL} is already held by an instance this run did not start.\n` +
+        "The suite never attaches: test prompts would land in that window's real\n" +
+        "conversation and project.\n" +
+        "Close that instance, or point the suite at a free port with\n" +
+        "  E2E_CDP_URL=http://127.0.0.1:9444\n" +
+        "Nothing was run and nothing on that port was touched."
+    );
+  }
+
   const exe = appExePath();
   if (!fs.existsSync(exe)) {
     throw new Error(
-      `Nexora app not found at ${exe} — install it or set E2E_APP_EXE`
+      `Nexora app not found at ${exe} — build it (--build), install it, or pass --app <path>`
     );
   }
-  const port = new URL(CDP_URL).port || "9222";
+  const exeMtime = fs.statSync(exe).mtimeMs;
+  const newest = newestSourceMs();
+  const freshness = buildFreshness({
+    exeMtime,
+    newestSource: newest.mtime,
+    exe,
+    source: newest.file ?? "",
+  });
+  console.log(
+    `e2e: app ${exe} (built ${new Date(exeMtime).toISOString()}) — ${freshness.reason}`
+  );
+  if (!freshness.fresh && process.env.E2E_ALLOW_STALE_APP !== "1") {
+    throw new E2EAppRefused(
+      `refusing to test a stale binary: ${freshness.reason}.\n` +
+        "A green run against it would not describe the current tree."
+    );
+  }
+  const port = new URL(CDP_URL).port || "9344";
+  const profileDir = path.resolve(process.env.E2E_PROFILE_DIR || path.join(OUT_DIR, "profile"));
+  // NEXORA_DATA_DIR is the app's own override for config, logs, history and
+  // provider config; LOCALAPPDATA cannot do it (dirs reads the Windows known
+  // folder from the registry) and overriding it would also break Blender and
+  // runtime discovery, which look the app up through LOCALAPPDATA.
+  const dataDir = path.join(profileDir, "data");
+  const webview2 = path.join(profileDir, "webview2");
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(webview2, { recursive: true });
+  // Litter from an earlier run of this suite: its webviews outlive a killed app
+  // and hold the debugging port. Only this profile's are cleared.
+  clearStaleAppWebview(webview2);
+  const seeded = seedAppData(dataDir);
+  console.log(`e2e: launching a private instance, profile ${profileDir}`);
+  if (seeded) console.log(`e2e: seeded ${seeded} config file(s) from the developer profile`);
   const child = spawn(exe, [], {
     detached: true,
     stdio: "ignore",
     env: {
       ...process.env,
+      // Private state: no history to match against and no prompts in the
+      // developer's thread.
+      NEXORA_DATA_DIR: dataDir,
+      WEBVIEW2_USER_DATA_FOLDER: webview2,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
     },
   });
   child.unref();
+  // Wait for the app's own page, not just the port: WebView2 opens the debug
+  // socket before it navigates, so an early return hands `connectPage` an
+  // about:blank target and the whole suite reports itself skipped.
   for (let i = 0; i < 45; i += 1) {
-    if (await cdpUp()) {
+    if (await appTargetUp()) {
       return {
         startedByUs: true,
+        profileDir,
+        dataDir,
+        webview2Dir: webview2,
+        exePath: exe,
+        exeMtime,
         stop: async () => {
           spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"]);
+          // Its webviews can outlive the app and keep the port; clear this
+          // profile's only, so the next run starts from a free port.
+          clearStaleAppWebview(webview2);
         },
       };
     }
     await sleep(1000);
   }
-  throw new Error(`app launched but CDP ${CDP_URL} never came up`);
+  throw new Error(`app launched but no Nexora page appeared on ${CDP_URL}`);
 }
 
 /** Connect over CDP and return the Tauri app page.
@@ -97,18 +331,25 @@ export async function ensureApp() {
  * always exposes Tauri's IPC bridge, so that is the definitive test. */
 export async function connectPage(chromium) {
   const browser = await chromium.connectOverCDP(CDP_URL);
-  const pages = browser.contexts().flatMap((c) => c.pages());
   const isApp = async (page) =>
     /tauri\.localhost/.test(page.url()) ||
     (await page
       .evaluate(() => Boolean(window.__TAURI_INTERNALS__))
       .catch(() => false));
   let page = null;
-  for (const candidate of pages) {
-    if (await isApp(candidate)) {
-      page = candidate;
-      break;
+  let pages = [];
+  // The debug socket exists before the webview navigates, so a fresh launch can
+  // be seen as about:blank for a moment. Wait for the app's page instead of
+  // reporting the run as skipped.
+  for (let attempt = 0; attempt < 40 && !page; attempt += 1) {
+    pages = browser.contexts().flatMap((c) => c.pages());
+    for (const candidate of pages) {
+      if (await isApp(candidate)) {
+        page = candidate;
+        break;
+      }
     }
+    if (!page) await sleep(500);
   }
   if (!page) {
     await browser.close().catch(() => {});
@@ -146,9 +387,8 @@ export const logIdle = (page, ms) =>
  * the UI's in-progress markers ('Working…', 'Thinking…'), and the log text is
  * unchanged across two consecutive reads 2.5s apart. aria-busy alone is not
  * enough — it covers streaming but not the interpretation/thinking phases.
- * Returns true when settled, false on timeout. `sendAndWait` treats that false as
- * a failure: a timeout means the reply is still streaming (or parked on an
- * in-progress marker), not that it is done.
+ * Returns true when settled, false on timeout: a timeout means the reply is
+ * still streaming (or parked on an in-progress marker), not that it is done.
  */
 export async function waitForSettle(page, timeoutMs = 300_000) {
   const deadline = Date.now() + timeoutMs;
@@ -174,21 +414,6 @@ export async function waitForSettle(page, timeoutMs = 300_000) {
 }
 
 /**
- * Send one prompt and wait for the reply to settle. Returns the text added to
- * the conversation by this send (before/after diff — history on mount is
- * ignored). Retries once when the reply comes back empty (transient LLM hiccup).
- *
- * Throws when the reply never settles within `idleTimeout`: an unsettled log is
- * still streaming, and returning its partial text let a stage pass on the app's
- * own "Working… / Thinking…" placeholder.
- */
-export async function sendAndWait(page, prompt, options = {}) {
-  const result = await sendAndSettle(page, prompt, options);
-  if (!result.settled) throw new Error(unsettledMessage(result));
-  return result.text;
-}
-
-/**
  * The one sentence a settle failure is reported with, so the strict sender's
  * error, an artifact stage's verdict and a stage's own check cannot word the
  * same outcome three different ways.
@@ -201,7 +426,7 @@ export function unsettledMessage({ timeoutMs, tail = "", note = "" }) {
 }
 
 /**
- * `sendAndWait`'s tolerant twin: a settle timeout is reported, not thrown.
+ * A settle timeout is reported here, not thrown.
  *
  * Stages whose assertion is a backend artifact (a file on disk, a job row, an
  * asset) must still run their own check when the conversation never goes quiet,
@@ -213,20 +438,15 @@ export function unsettledMessage({ timeoutMs, tail = "", note = "" }) {
  * {@link artifactStageVerdict} and {@link unsettledMessage} expect.
  */
 export async function sendAndSettle(page, prompt, { idleTimeout = 300_000 } = {}) {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const result = await sendOnce(page, prompt, idleTimeout);
-    // A still-streaming log is not retried: the reply landed, it just has not
-    // finished, and sending again would append a second exchange. An empty
-    // settled reply is retried once (transient LLM hiccup).
-    if (!result.settled || result.text.trim()) return result;
-  }
-  return { text: "", settled: true, tail: "", timeoutMs: idleTimeout };
+  const first = await sendOnce(page, prompt, idleTimeout);
+  // A still-streaming log is not retried: the reply landed, it just has not
+  // finished, and sending again would append a second exchange. An empty
+  // settled reply is retried once (transient LLM hiccup).
+  if (!first.settled || first.text.trim()) return first;
+  return sendOnce(page, prompt, idleTimeout);
 }
 
-/**
- * One send, reported instead of thrown. Shared by the strict and tolerant
- * senders so their phase A/B handling cannot drift apart.
- */
+/** One send, reported instead of thrown. */
 async function sendOnce(page, prompt, idleTimeout) {
   await page.keyboard.press("Escape").catch(() => {});
   // Finish any in-flight work first (best effort — never throws).
@@ -288,7 +508,8 @@ export function artifactStageVerdict(artifact, settle) {
   // sees first; the timeout only ever adds context. A green artifact is called
   // out explicitly, because "stage red, artifact fine" means the chat hung.
   const note = artifact.ok ? " (the artifact itself was green)" : "";
-  return { ok: false, detail: `${artifact.detail} · ${unsettledMessage({ ...settle, note })}` };
+  const { timeoutMs, tail } = settle;
+  return { ok: false, detail: `${artifact.detail} · ${unsettledMessage({ timeoutMs, tail, note })}` };
 }
 
 /**
@@ -311,6 +532,29 @@ export function artifactStageVerdict(artifact, settle) {
  * Returns { state, samples, progress, stages, timedOut, elapsedMs }:
  * `stages` is every distinct stage seen, in first-seen order.
  */
+/**
+ * Wait for a ready-asset card *beyond* the ones already in the conversation.
+ *
+ * A restored history holds Ready/Approve cards from earlier sessions, so
+ * "a ready card exists" is not evidence this prompt produced one. The count is
+ * read before the send and re-read here until it grows; a run that adds nothing
+ * times out and reports false, which is what the stage must go red on.
+ *
+ * `now` and `sleep` are injectable so the rule is unit-testable without a page.
+ */
+export async function waitForNewReadyCard(
+  countCards,
+  before,
+  { timeoutMs = 300_000, intervalMs = 5_000, now = Date.now, sleep = sleepFor } = {},
+) {
+  const deadline = now() + timeoutMs;
+  for (;;) {
+    if ((await countCards()) > before) return true;
+    if (now() >= deadline) return false;
+    await sleep(intervalMs);
+  }
+}
+
 export async function waitForJobProgress({
   read,
   isDone = (state) => Boolean(state),
@@ -443,28 +687,85 @@ export function staleCardVerdict({ staleNotices, buttonTexts }) {
   };
 }
 
-/** Open the existing test project; waits on the actual state change. */
+/** Open the requested project; waits on the CURRENT PROJECT panel.
+ *
+ * "Some project is open" is not the same thing: a fresh data root auto-opens
+ * Nexora Scratch at startup, and the old check then returned true with the real
+ * fixture never opened — so every DB assertion read a project the app was not
+ * writing. The panel's `<code>` IS the open root, so that is what is compared.
+ */
 export async function openProject(page, projectRoot) {
-  await page.evaluate(() => (window.location.hash = "projects"));
-  await page.waitForTimeout(1500);
-  let body = await bodyText(page);
-  if (/No project open/i.test(body)) {
-    await page
-      .locator('input[placeholder="Choose an existing Nexora project folder"]')
-      .first()
-      .fill(projectRoot);
-    await page.getByRole("button", { name: /open project/i }).first().click();
+  // Same root written two ways (drive-relative, backslashes, trailing slash) is
+  // still the same project; only the path's identity is compared.
+  const normalize = (value) =>
+    path
+      .resolve(value)
+      .replace(/[\\/]+/g, "/")
+      .replace(/\/+$/, "")
+      .toLowerCase();
+  const wanted = normalize(projectRoot);
+  // Ask the app for its open project, not the page: opening a project navigates
+  // to a workspace, so the Projects panel (and its CURRENT PROJECT <code>) is
+  // already unmounted by the time the open finishes.
+  const openRoot = () =>
+    page
+      .evaluate(async () => {
+        const invoke = window.__TAURI_INTERNALS__?.invoke;
+        if (!invoke) return null;
+        try {
+          const project = await invoke("get_current_project");
+          return project?.root ?? null;
+        } catch {
+          return null;
+        }
+      })
+      .catch(() => null);
+  const isOpen = async () => {
+    const root = await openRoot();
+    return Boolean(root) && normalize(root) === wanted;
+  };
+  if (await isOpen()) return true;
+
+  // Engine initialization owns the window until it settles, and every route is
+  // blank behind it — including the project form. Its own "Continue to studio"
+  // affordance is what a person clicks (engines keep warming in the background).
+  const splash = page.getByRole("button", { name: /Continue to studio/i });
+  if (await splash.count().catch(() => 0)) {
+    await splash.first().click({ timeout: 10_000 }).catch(() => {});
     await page
       .waitForFunction(
-        () => !/No project open/i.test(document.body.innerText),
+        () => !/SYSTEM INITIALIZATION/i.test(document.body.innerText),
         null,
-        { timeout: 45_000 }
+        { timeout: 30_000 },
       )
       .catch(() => {});
-    await page.waitForTimeout(1500);
-    body = await bodyText(page);
   }
-  return !/No project open/i.test(body);
+
+  await page.evaluate(() => (window.location.hash = "projects"));
+  // The app opens the path through its own process CWD, so it must be absolute.
+  // Scoped to the form: the sidebar's "Open Project" nav matches the same name,
+  // and clicking that navigates instead of submitting the path.
+  const openForm = page
+    .locator("form.project-action-card")
+    .filter({ has: page.locator('input[placeholder="Choose an existing Nexora project folder"]') })
+    .first();
+  const field = openForm.locator('input[placeholder="Choose an existing Nexora project folder"]');
+  await field.waitFor({ state: "visible", timeout: 30_000 }).catch(() => {});
+  if (await field.count()) {
+    await field.fill(path.resolve(projectRoot));
+    await openForm
+      .getByRole("button", { name: /open project/i })
+      .click({ timeout: 15_000 })
+      .catch(() => {});
+  }
+  // Opening scans the project's assets, so the wait is on the app's own state,
+  // generously bounded, rather than on a fixed delay.
+  const deadline = Date.now() + 180_000;
+  while (Date.now() < deadline) {
+    if (await isOpen()) return true;
+    await sleep(500);
+  }
+  return false;
 }
 
 /**

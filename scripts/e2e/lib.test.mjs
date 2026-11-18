@@ -3,14 +3,21 @@
 // are injected so the polling rules are pinned without a database or a real
 // 30-minute chain.
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  attachDecision,
+  buildFreshness,
+  newestSourceMs,
   artifactStageVerdict,
   codeMilestoneVerdict,
   glbInspect,
   staleCardVerdict,
   unsettledMessage,
   waitForJobProgress,
+  waitForNewReadyCard,
 } from "./lib.mjs";
 
 /** A deterministic clock: `sleep(ms)` advances it, nothing else does. */
@@ -298,6 +305,107 @@ describe("unsettledMessage (one wording for a settle failure)", () => {
     expect(unsettledMessage({ timeoutMs: 300_000, tail: "Working…" })).toBe(
       `chat did not settle within 300000ms (still streaming) — log tail: ${JSON.stringify("Working…")}`,
     );
+  });
+});
+
+describe("buildFreshness (a green run must describe this tree)", () => {
+  it("refuses a binary older than the newest source", () => {
+    const verdict = buildFreshness({
+      exeMtime: 1_000,
+      newestSource: 91_000,
+      exe: "app.exe",
+      source: "src-tauri/src/jobs.rs",
+    });
+    expect(verdict.fresh).toBe(false);
+    expect(verdict.reason).toContain("90s");
+    expect(verdict.reason).toContain("src-tauri/src/jobs.rs");
+    expect(verdict.reason).toContain("E2E_ALLOW_STALE_APP=1");
+  });
+
+  it("accepts a binary built after the newest source", () => {
+    expect(buildFreshness({ exeMtime: 91_000, newestSource: 90_000 }).fresh).toBe(true);
+  });
+
+  it("treats a missing binary as stale, not as fresh", () => {
+    expect(buildFreshness({ exeMtime: 0, newestSource: 90_000, exe: "x.exe" }).fresh).toBe(false);
+  });
+
+  it("finds the newest file inside the source trees, not just the configs", () => {
+    // The recursion used to record nothing (an accumulator passed by value), so
+    // a 09:02 binary looked newer than a 10:30 Rust edit and the gate passed a
+    // build that could not contain it.
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "e2e-freshness-"));
+    const write = (relative, secondsAgo) => {
+      const full = path.join(root, relative);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, "// x\n");
+      const when = new Date(Date.now() - secondsAgo * 1000);
+      fs.utimesSync(full, when, when);
+      return full;
+    };
+    try {
+      write("package.json", 900);
+      write(path.join("src", "App.tsx"), 600);
+      const newest = write(path.join("src-tauri", "src", "jobs.rs"), 60);
+      expect(newestSourceMs(root).file).toBe(newest);
+      // The gate then refuses a binary older than that file, naming it.
+      const verdict = buildFreshness({
+        exeMtime: Date.now() - 5 * 60_000,
+        newestSource: newestSourceMs(root).mtime,
+        exe: "app.exe",
+        source: newestSourceMs(root).file,
+      });
+      expect(verdict.fresh).toBe(false);
+      expect(verdict.reason).toContain("jobs.rs");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("attachDecision (always launch; never join a foreign instance)", () => {
+  it("refuses a port another instance already holds", () => {
+    expect(attachDecision({ cdpUp: true })).toBe("refuse");
+  });
+
+  it("launches its own private instance when the port is free", () => {
+    expect(attachDecision({ cdpUp: false })).toBe("launch");
+  });
+});
+
+describe("waitForNewReadyCard (a green needs a card from THIS send)", () => {
+  it("turns true only once the count grows past the history", async () => {
+    const clock = fakeClock();
+    let cards = 3;
+    let reads = 0;
+    const appeared = await waitForNewReadyCard(
+      async () => {
+        reads += 1;
+        if (reads === 3) cards += 1;
+        return cards;
+      },
+      3,
+      { timeoutMs: 60_000, intervalMs: 5_000, now: clock.now, sleep: clock.sleep },
+    );
+    expect(appeared).toBe(true);
+    expect(reads).toBe(3);
+  });
+
+  it("fails when the conversation only holds cards from history", async () => {
+    const clock = fakeClock();
+    let reads = 0;
+    const appeared = await waitForNewReadyCard(
+      async () => {
+        reads += 1;
+        return 3;
+      },
+      3,
+      { timeoutMs: 20_000, intervalMs: 5_000, now: clock.now, sleep: clock.sleep },
+    );
+    expect(appeared).toBe(false);
+    // Polled until the deadline rather than trusting a stale count.
+    expect(reads).toBeGreaterThan(1);
+    expect(clock.elapsed()).toBeGreaterThanOrEqual(20_000);
   });
 });
 

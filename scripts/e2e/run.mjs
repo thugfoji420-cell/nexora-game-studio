@@ -7,29 +7,42 @@
 //   npm run test:e2e -- --only "never writes"   run one stage by name substring
 //   npm run test:e2e -- --junit out.xml   write the JUnit report there
 //   npm run test:e2e -- --require-app     fail (not skip) when no app is reachable
+//   npm run test:e2e -- --build           rebuild + reinstall the app first, so
+//                                         the stages run against THIS checkout
+//                                         instead of whatever is installed
 //
-// Env: E2E_APP_EXE, E2E_CDP_URL, E2E_PROJECT_ROOT, E2E_OUT_DIR, E2E_JUNIT_PATH.
+// Env: E2E_APP_EXE (or --app <path>), E2E_CDP_URL, E2E_PROJECT_ROOT, E2E_OUT_DIR,
+//      E2E_JUNIT_PATH, E2E_ALLOW_STALE_APP, E2E_PROFILE_DIR.
+// The suite drives src-tauri/target/release/nexora-game-studio.exe when it exists
+// and refuses a binary older than the newest source unless E2E_ALLOW_STALE_APP=1.
 //
 // Every run writes a JUnit report (default <OUT_DIR>/junit.xml) so `npm run ci`
 // and CI can consume the outcome. A host with no Nexora app to attach to or
 // launch — a plain Linux CI runner — reports every stage as <skipped> and exits
 // 0, which is the honest result: nothing was verified, nothing failed.
 //
-// The suite attaches to a running app over CDP when one is up, otherwise it
-// launches the installed exe itself. Assertions are outcome-based (text the
-// UI must reach, files on disk, rows in the project DB) — never fixed sleeps.
+// The suite ALWAYS launches its own instance: NEXORA_DATA_DIR and a WebView2
+// profile under the output dir, a private copy of the fixture project, and port
+// 9344 (the developer's own app usually holds 9222). A port another instance
+// already holds is refused with an explanation, never attached to — attaching is
+// what used to drive test prompts into the developer's live session.
+// Assertions are outcome-based (text the UI must reach, files on disk, rows in
+// the project DB) — never fixed sleeps.
 
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import {
   CDP_URL,
+  appExePath,
   OUT_DIR,
   artifactStageVerdict,
   bodyText,
   codeMilestoneVerdict,
   connectPage,
   ensureApp,
+  E2EAppRefused,
   glbInspect,
   logIdle,
   staleCardVerdict,
@@ -37,23 +50,35 @@ import {
   readLatestCodeRun,
   readPlayerController,
   sendAndSettle,
-  sendAndWait,
   shot,
   sleepFor,
   unsettledMessage,
+  waitForNewReadyCard,
   waitForJobProgress,
 } from "./lib.mjs";
 import { renderJUnit } from "./junit.mjs";
 
-const PROJECT_ROOT =
+let PROJECT_ROOT =
   process.env.E2E_PROJECT_ROOT ||
   "C:\\Users\\Mak Tech\\nexora-e2e\\E2E Test Game";
 
 const args = process.argv.slice(2);
+const appFlag = (() => {
+  const index = args.indexOf("--app");
+  if (index < 0) return null;
+  const value = args[index + 1];
+  if (!value || value.startsWith("--")) {
+    console.error("--app needs a path to a Nexora executable");
+    process.exit(2);
+  }
+  return value;
+})();
+if (appFlag) process.env.E2E_APP_EXE = appFlag;
 const FAST = args.includes("--fast");
 const KEEP_APP = args.includes("--keep-app");
 const ONLY = args.includes("--only") ? args[args.indexOf("--only") + 1] : null;
 const REQUIRE_APP = args.includes("--require-app");
+const BUILD = args.includes("--build");
 const JUNIT_PATH =
   (args.includes("--junit") ? args[args.indexOf("--junit") + 1] : null) ||
   process.env.E2E_JUNIT_PATH ||
@@ -71,11 +96,88 @@ if (args.includes("--help")) {
   process.exit(0);
 }
 
-/** The app's saved LLM config — the file a startup save would rewrite. */
-function llmConfigPath() {
-  const base = process.env.LOCALAPPDATA;
-  if (!base) return null;
-  const file = path.join(base, "com.nexora.gamestudio", "llm_config.json");
+/** Rebuild and reinstall the desktop app so the stages drive this checkout.
+ *
+ *  Without this the suite attaches to whatever install is on the machine, which
+ *  is how a session's fixes went unverified while the October build answered
+ *  every assertion. Windows only: the installer is the app's own NSIS/MSI
+ *  bundle. Returns the installed exe's timestamp so the run can prove the
+ *  binary it drove is newer than the build it asked for.
+ *
+ *  A running instance is closed first: it holds the CDP port the suite would
+ *  otherwise attach to (the old build) and the files the installer replaces. */
+function buildAndInstall() {
+  if (process.platform !== "win32") {
+    return { ok: false, detail: "build+install is Windows-only" };
+  }
+  const startedAt = Date.now();
+  console.log("build: closing any running Nexora instance");
+  spawnSync("taskkill", ["/IM", "nexora-game-studio.exe", "/T", "/F"], {
+    stdio: "ignore",
+  });
+
+  console.log("build: npm run tauri build (this takes several minutes)");
+  const built = spawnSync("npm", ["run", "tauri", "build"], {
+    cwd: process.cwd(),
+    stdio: "inherit",
+    shell: true,
+  });
+  if (built.status !== 0) {
+    return { ok: false, detail: `tauri build failed (exit ${built.status})` };
+  }
+
+  const bundleDir = path.join("src-tauri", "target", "release", "bundle");
+  const newestIn = (dir, suffix) => {
+    const full = path.join(bundleDir, dir);
+    if (!fs.existsSync(full)) return null;
+    return (
+      fs
+        .readdirSync(full)
+        .filter((name) => name.endsWith(suffix))
+        .map((name) => {
+          const file = path.join(full, name);
+          return { file, mtime: fs.statSync(file).mtimeMs };
+        })
+        .sort((a, b) => b.mtime - a.mtime)[0] ?? null
+    );
+  };
+  const installer = newestIn("nsis", "-setup.exe") ?? newestIn("msi", ".msi");
+  if (!installer) {
+    return { ok: false, detail: "no NSIS or MSI installer was produced" };
+  }
+
+  console.log(`build: installing ${installer.file}`);
+  const installed = installer.file.endsWith(".msi")
+    ? spawnSync("msiexec", ["/i", path.resolve(installer.file), "/qn"], { stdio: "inherit" })
+    : spawnSync(installer.file, ["/S"], { stdio: "inherit" });
+  if (installed.status !== 0) {
+    return { ok: false, detail: `installer failed (exit ${installed.status})` };
+  }
+
+  const exe = appExePath();
+  if (!fs.existsSync(exe)) {
+    return { ok: false, detail: `installed app not found at ${exe}` };
+  }
+  const exeMtime = fs.statSync(exe).mtimeMs;
+  if (exeMtime < startedAt - 120_000) {
+    // A minute of slack covers clock/rounding; an October binary is hours old.
+    return {
+      ok: false,
+      detail: `installed exe is older than this build (${new Date(exeMtime).toISOString()})`,
+    };
+  }
+  return { ok: true, detail: `rebuilt and installed ${path.basename(exe)} (${new Date(exeMtime).toISOString()})` };
+}
+
+/** The app's saved LLM config — the file a startup save would rewrite.
+ *
+ * Read from the private instance's data root (NEXORA_DATA_DIR): that is the file
+ * THIS run's app loads and would write, while the developer's profile holds
+ * their own config and stays out of the assertion.
+ */
+function llmConfigPath(dataDir) {
+  if (!dataDir) return null;
+  const file = path.join(dataDir, "llm_config.json");
   return fs.existsSync(file) ? file : null;
 }
 
@@ -85,7 +187,9 @@ function configSnapshot(file) {
   return { size: stat.size, mtimeMs: stat.mtimeMs };
 }
 
-fs.rmSync(OUT_DIR, { recursive: true, force: true });
+// A webview from an earlier run can still hold files under the output dir for a
+// moment after its app is killed; retry instead of failing the whole run.
+fs.rmSync(OUT_DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
 fs.mkdirSync(OUT_DIR, { recursive: true });
 const startedAtMs = Date.now();
 const results = [];
@@ -112,7 +216,7 @@ function writeJUnit() {
 
 /** The fixture project's database — the asset flow's source of truth
  *  (approvals, provenance, and the two job queues it waits on). */
-const PROJECT_DB = path.join(PROJECT_ROOT, "nexora.db");
+let PROJECT_DB = path.join(PROJECT_ROOT, "nexora.db");
 
 /** Read rows from the fixture project's DB (read-only, one connection per
  *  poll — the app owns the write side). */
@@ -147,8 +251,8 @@ const readyConceptCards = (page) =>
 
 /**
  * Send the concept prompt and wait for its image job — the queue, not the reply
- * text. `onSettle` receives the send result so a stage that asserts a backend
- * artifact can record a settle timeout instead of losing to it.
+ * text. `onSettle` hands the send result to the caller before the job wait, so
+ * a settle timeout is recorded instead of aborting the stage.
  */
 async function generateConceptImage(page, onSettle) {
   const since = Date.now();
@@ -213,34 +317,66 @@ async function approveConcept(page, card, assetId) {
   return !approval.timedOut;
 }
 
-/**
- * An approved, un-delivered IMAGE asset whose chat card the restored history
- * actually shows — the asset the stale-card stage deletes.
+/** Asset ids whose cards the restored chat actually renders.
  *
- * The stage must not borrow whatever the asset-flow stage left behind:
- * `--only "stale card"` runs against a project whose image assets may all be
- * gone, so when no approved candidate is on screen this makes and approves one
- * through the queue before the stage touches the UI.
+ *  Read from the DOM, after waiting for the cards to mount: a card is the only
+ *  thing a stage can click, so the visible ids are the ones the DB gets asked
+ *  about — not the other way round.
  */
-async function approvedImageCardForDeletion(page) {
+async function visibleCardAssetIds(page, timeoutMs = 60_000) {
+  await page
+    .waitForFunction(() => document.querySelectorAll(".studio-chat-card").length > 0, null, {
+      timeout: timeoutMs,
+    })
+    .catch(() => {});
+  return page.evaluate(() =>
+    Array.from(document.querySelectorAll(".studio-chat-card code"))
+      .map((el) => (el.textContent ?? "").replace(/…$/, "").trim())
+      .filter(Boolean),
+  );
+}
+
+/**
+ * The asset behind a chat card the restored history actually shows — the asset
+ * the stale-card stage deletes.
+ *
+ * The lookup is CARD-FIRST for a reason the previous DB-first order could not
+ * survive: the chat history lives in the run's private data root and starts
+ * empty, while the project DB carries the fixture's older approved rows, whose
+ * cards were never rendered here. And the single card a run creates re-binds to
+ * the 3D asset when "Continue to 3D" completes (`kind: "model3d"`), so the
+ * concept image's id leaves the DOM as well. Asking the DB "which approved
+ * images are there?" and hoping one is on screen always fell through to a new
+ * generation — which needs provider quota the run may not have. Asking the DOM
+ * "which cards are here?" and resolving those ids always finds the card that
+ * exists. An approved image card is still preferred when there is a choice.
+ *
+ * `--only "stale card"` on a chat with no cards at all still generates one, so
+ * the stage stays self-contained.
+ */
+async function approvedImageCardForDeletion(page, onSettle) {
   await page.evaluate(() => (window.location.hash = "studio-chat"));
-  await logIdle(page, 60_000).catch(() => {});
-  await sleepFor(2000);
-  const shown = new Set(
-    (await page.locator(".studio-chat-card code").allInnerTexts()).map((text) =>
-      text.replace(/…$/, ""),
-    ),
-  );
-  const approved = await projectDb(
-    "SELECT a.asset_id FROM assets a JOIN asset_approvals ap ON ap.asset_id = a.asset_id " +
-      "WHERE ap.status = 'approved' AND a.media_kind = 'image' " +
-      "AND NOT EXISTS (SELECT 1 FROM unity_deliveries u WHERE u.asset_id = a.asset_id) " +
-      "ORDER BY ap.approved_at_ms DESC",
-  );
-  const existing = approved.find((row) => shown.has(row.asset_id.slice(0, 13)));
+  const shown = await visibleCardAssetIds(page);
+  const candidates = [];
+  for (const id of shown) {
+    const [row] = await projectDb(
+      `SELECT a.asset_id, a.media_kind,
+              EXISTS(SELECT 1 FROM asset_approvals ap
+                      WHERE ap.asset_id = a.asset_id AND ap.status = 'approved') AS approved,
+              EXISTS(SELECT 1 FROM unity_deliveries u WHERE u.asset_id = a.asset_id) AS delivered
+         FROM assets a
+        WHERE a.asset_id LIKE ?`,
+      [`${id}%`],
+    );
+    if (row && !row.delivered) candidates.push(row);
+  }
+  const existing =
+    candidates.find((row) => row.approved && row.media_kind === "image") ??
+    candidates.find((row) => row.approved) ??
+    candidates[0];
   if (existing) return { ok: true, assetId: existing.asset_id };
 
-  const generated = await generateConceptImage(page);
+  const generated = await generateConceptImage(page, onSettle);
   if (!generated.ok) return generated;
   const resolved = await resolveReadyCard(page);
   if (!resolved) return { ok: false, detail: "the stage's own concept image has no ready card" };
@@ -283,8 +419,10 @@ const stages = [
   {
     name: "startup: mounting the chat never writes llm_config.json",
     run: async (page) => {
-      const file = llmConfigPath();
-      if (!file) return { ok: true, detail: "skipped: no llm_config.json on this host" };
+      const file = llmConfigPath(app?.dataDir);
+      if (!file) {
+        return { ok: true, detail: "skipped: no llm_config.json in the private data root" };
+      }
       const mountFinished = () =>
         page.waitForFunction(
           () => {
@@ -333,7 +471,9 @@ const stages = [
     run: async (page) => {
       await page.evaluate(() => (window.location.hash = "studio-chat"));
       await page.waitForTimeout(800);
-      const added = await sendAndWait(page, prompt);
+      const sent = await sendAndSettle(page, prompt);
+      if (!sent.settled) throw new Error(unsettledMessage(sent));
+      const added = sent.text;
       const ok = added.trim().length > 0 && !pipelineAckRe.test(added);
       return { ok, detail: JSON.stringify(added.trim().slice(0, 160)) };
     },
@@ -347,22 +487,30 @@ const stages = [
       // The reply text is not this stage's assertion, so a settle timeout must
       // not abort before the card is looked for — it fails the stage, but the
       // artifact keeps its own verdict (see artifactStageVerdict).
+      //
+      // Scoped to THIS prompt, the way sendAndSettle diffs the log: a restored
+      // history already holds Ready/Approve cards, so scanning the whole log
+      // reported green seconds after the send without this run producing one.
+      const readyCards = page
+        .locator(".studio-chat-card")
+        .filter({ hasText: /Ready ·|Approve/ });
+      const cardsBefore = await readyCards.count();
       const chat = await sendAndSettle(page, "make a neon sports car concept art only", {
         idleTimeout: 300_000,
       });
-      // Outcome-based: the pipeline's finished-asset card, not the ack text.
-      const ready = await page
-        .waitForFunction(
-          () => /(Ready ·|Approve)/.test(document.querySelector('[role="log"]').innerText),
-          null,
-          { timeout: 300_000 }
-        )
-        .then(() => true)
-        .catch(() => false);
+      // Outcome-based: a finished-asset card beyond the ones already on screen.
+      // Counting (rather than waiting for `> 0`) is what scopes the assertion to
+      // the exchange just sent: history alone leaves the count unchanged.
+      const appeared = await waitForNewReadyCard(() => readyCards.count(), cardsBefore, {
+        timeoutMs: 300_000,
+      });
+      const cardsAfter = await readyCards.count();
       return artifactStageVerdict(
         {
-          ok: ready,
-          detail: ready ? "asset card with Approve action appeared" : "no ready-asset card within 5 min",
+          ok: appeared,
+          detail: appeared
+            ? `a new ready-asset card appeared for this prompt (${cardsBefore} → ${cardsAfter})`
+            : `no NEW ready-asset card within 5 min (still ${cardsBefore} from history)`,
         },
         chat,
       );
@@ -565,6 +713,28 @@ const stages = [
       );
       check("provenance links the new 3D asset to the concept", Boolean(child), child?.asset_id ?? "no child asset row");
 
+      // 4b) One generation, one asset row: the adopt-instead-of-mint rule.
+      //
+      // A retry — or a stale worker that keeps running after autopilot requeued
+      // its job — must ADOPT the committed master instead of minting a second
+      // asset for the same job. The unit tests pin that race inside the commit;
+      // this proves the same rule end to end, on the job this run actually ran,
+      // by reading what the project DB recorded for it.
+      if (generation.state?.job_id) {
+        const [minted] = await projectDb(
+          `SELECT COUNT(DISTINCT p.asset_id) AS assets, COUNT(*) AS provenance_rows
+             FROM asset_provenance p
+             JOIN assets a ON a.asset_id = p.asset_id
+            WHERE p.generating_job_id = ?`,
+          [generation.state.job_id],
+        );
+        check(
+          "one generation minted exactly one asset row",
+          minted?.assets === 1 && minted?.provenance_rows === 1,
+          `job ${generation.state.job_id.slice(0, 13)}… → ${minted?.assets ?? 0} asset row(s), ${minted?.provenance_rows ?? 0} provenance row(s)`,
+        );
+      }
+
       // 5) The Blender pass, also waited on through the job queue. Linkage is
       //    subtle: the processing job's source_asset_id is the generated 3D
       //    child, never the source image.
@@ -572,7 +742,7 @@ const stages = [
         ? await waitForJobProgress({
             read: () =>
               projectDb(
-                `SELECT processing_stage AS stage, progress, error_code, error_message,
+                `SELECT job_id, processing_stage AS stage, progress, error_code, error_message,
                         completed_at_ms, output_master_path, lod0_path, lod1_path, lod2_path
                    FROM model3d_processing_jobs
                   WHERE source_asset_id = ?
@@ -650,36 +820,63 @@ const stages = [
           : "no LOD paths recorded (this profile does not emit them)",
       );
 
-      // 7) The card follows the chain: it re-binds to the final processed asset
-      //    and reports the finished model. The success text alone is not proof
-      //    — an older run leaves the same text in this history — so the card's
-      //    asset id must be one this run created.
-      const successCards = page
-        .locator(".studio-chat-card")
-        .filter({ hasText: "3D asset created from the concept" });
+      // 7) The card follows the chain: it re-binds to the FINAL processed asset
+      //    and reports the finished model.
+      //
+      //    The wait follows backend truth, not a stopwatch: the processing job's
+      //    own row and the asset row it generated decide whether a card is owed,
+      //    and then the card is waited for by identity. A slow but healthy chain
+      //    therefore still gets its card, while an incomplete one is reported as
+      //    the backend failure it is instead of "no card". The previous 2-minute
+      //    poll also could not pass at all here: "Continue to 3D" leaves the app
+      //    on the generator route, where no `.studio-chat-card` exists, and it
+      //    identified the card by "imported recently" rather than by the asset
+      //    the processing job actually produced.
+      const chainComplete = Boolean(
+        child &&
+          processing &&
+          !processing.timedOut &&
+          !processing.state?.error_code &&
+          processing.state?.output_master_path,
+      );
+      // Provenance names the asset a job generated, so the processed master's id
+      // comes from the database — never from a card that merely looks new.
+      const [processed] = processing?.state?.job_id
+        ? await projectDb(
+            "SELECT asset_id FROM asset_provenance WHERE generating_job_id = ? ORDER BY asset_id LIMIT 1",
+            [processing.state.job_id],
+          )
+        : [];
+      const processedAssetId = processed?.asset_id ?? null;
       let card3d = null;
-      let card3dAssetId = null;
-      const cardDeadline = Date.now() + 120_000;
-      while (!card3d && Date.now() < cardDeadline) {
-        const count = await successCards.count();
-        for (let i = count - 1; i >= 0 && !card3d; i -= 1) {
-          const card = successCards.nth(i);
-          const id = (await card.locator("code").first().innerText().catch(() => ""))
-            .replace(/[…\.]/g, "")
-            .trim();
-          if (!id) continue;
-          const [row] = await projectDb(
-            "SELECT asset_id, imported_at_ms FROM assets WHERE asset_id LIKE ?",
-            [`${id}%`],
-          );
-          if (row && row.imported_at_ms >= startedAtMs - 5_000) {
-            card3d = card;
-            card3dAssetId = row.asset_id;
-          }
-        }
-        if (!card3d) await sleepFor(5_000);
+      if (chainComplete && processedAssetId) {
+        // The chain finished, so the chat has to be mounted again before its
+        // cards can exist at all.
+        await page.evaluate(() => (window.location.hash = "studio-chat"));
+        const cardForProcessed = page
+          .locator(".studio-chat-card")
+          .filter({ hasText: processedAssetId.slice(0, 13) })
+          .first();
+        // A state wait: the card renders as soon as the restored history is
+        // mounted. The timeout is only a safety valve for a wedged app, not the
+        // window in which a healthy chain has to finish.
+        const rendered = await cardForProcessed
+          .waitFor({ state: "visible", timeout: 300_000 })
+          .then(() => true)
+          .catch(() => false);
+        if (rendered) card3d = cardForProcessed;
       }
-      check("chat card reports the created 3D asset", Boolean(card3d), card3dAssetId ?? "no success card for an asset this run created");
+      check(
+        "chat card reports the created 3D asset",
+        Boolean(card3d),
+        card3d
+          ? `${processedAssetId.slice(0, 13)}… (processing job ${processing.state.job_id.slice(0, 8)}…)`
+          : chainComplete
+            ? processedAssetId
+              ? `no card for processed asset ${processedAssetId.slice(0, 13)}… after the chain completed`
+              : `the processing job recorded no asset row (job ${processing.state?.job_id ?? "?"})`
+            : `the chain did not complete (${processing?.state?.error_code ?? processing?.state?.stage ?? generation.state?.status ?? "no processing job"})`,
+      );
 
       // 8) Approve the 3D asset on that card.
       const approve3d = card3d ? card3d.locator('button:has-text("✅ Approve")') : null;
@@ -688,7 +885,7 @@ const stages = [
       const approval3d = hasApprove3d
         ? await waitForJobProgress({
             read: () =>
-              projectDb("SELECT status FROM asset_approvals WHERE asset_id = ?", [card3dAssetId]).then(
+              projectDb("SELECT status FROM asset_approvals WHERE asset_id = ?", [processedAssetId]).then(
                 (rows) => rows[0] ?? null,
               ),
             isDone: (row) => row.status === "approved",
@@ -730,7 +927,15 @@ const stages = [
       // the asset-flow stage having left an approved image behind — which is
       // why `--only "stale card"` failed before touching the UI on a project
       // whose assets are all model3d.
-      const candidate = await approvedImageCardForDeletion(page);
+      //
+      // Same treatment as the other artifact stages: the send is tolerant, and
+      // a settle timeout becomes its own failing check instead of an abort
+      // that hides what the DB and the card actually say.
+      const checks = [];
+      const check = (name, ok, detail = "") => checks.push({ name, ok, detail });
+      const candidate = await approvedImageCardForDeletion(page, (chat) =>
+        check("concept prompt settled", chat.settled, chat.settled ? "" : unsettledMessage(chat)),
+      );
       if (!candidate.ok) return { ok: false, detail: candidate.detail };
       const assetId = candidate.assetId;
       const shortId = assetId.slice(0, 13);
@@ -751,47 +956,35 @@ const stages = [
       //    confirm as a Playwright dialog, so the handler is belt-and-braces
       //    (it is accepted if it does fire) and never the condition for success.
       await page.evaluate(() => (window.location.hash = "assets"));
-      await page
-        .locator(".asset-list-item")
-        .first()
-        .waitFor({ state: "visible", timeout: 30_000 })
-        .catch(() => {});
-      await page.waitForTimeout(1500);
       // Deleting asks `window.confirm`, which WebView2 does not surface to CDP as
       // a dialog, so accept it in-page — otherwise the click returns false and
       // the stage measures the dialog instead of the delete.
       await page.evaluate(() => {
         window.confirm = () => true;
       });
-      // The list selects an asset by its filename; the detail pane owns the
-      // single Delete button for the SELECTED asset — so wait for the selection
-      // to render (its heading is this asset's filename) before clicking. A
-      // click that lands while the list is still re-rendering clears the
-      // selection again, and the Delete button then belongs to nothing.
+      // The list labels rows by filename, and generated files share them
+      // ("processed-model.glb" x5 in a fixture copy), so the row must be chosen
+      // by IDENTITY: click a row, read the Asset ID its detail pane shows, and
+      // only delete when that id is this asset.
       const [named] = await projectDb("SELECT original_filename FROM assets WHERE asset_id = ?", [assetId]);
       const label = named?.original_filename ?? shortId;
-      const rowFound = await page
-        .locator(".asset-list-item")
-        .filter({ hasText: label })
-        .first()
-        .click({ timeout: 30_000 })
-        .then(() => true)
-        .catch(() => false);
-      if (!rowFound) {
-        return { ok: false, detail: `asset ${shortId}… is not listed on the Assets page` };
+      const rows = page.locator(".asset-list-item").filter({ hasText: label });
+      // Wait for the library to render this row before counting (the page loads
+      // its list asynchronously after the route change).
+      await rows.first().waitFor({ state: "visible", timeout: 30_000 }).catch(() => {});
+      const rowCount = await rows.count();
+      let selected = false;
+      for (let i = 0; i < rowCount && !selected; i += 1) {
+        await rows.nth(i).click({ timeout: 15_000 }).catch(() => {});
+        const shownId = await page
+          .locator(".asset-detail .metadata-value--mono")
+          .first()
+          .innerText({ timeout: 10_000 })
+          .catch(() => "");
+        selected = shownId.trim() === assetId;
       }
-      const detailReady = await page
-        .locator(".asset-detail h3")
-        .filter({ hasText: label })
-        .first()
-        .waitFor({ state: "visible", timeout: 30_000 })
-        .then(() => true)
-        .catch(() => false);
-      if (!detailReady) {
-        return {
-          ok: false,
-          detail: `selecting ${shortId}… never opened its detail pane on the Assets page`,
-        };
+      if (!selected) {
+        return { ok: false, detail: `asset ${shortId}… is not listed on the Assets page` };
       }
       await page.locator(".asset-detail__delete").first().click({ timeout: 15_000 });
       // waitForJobProgress only checks isDone for a present row, so a deleted
@@ -817,8 +1010,6 @@ const stages = [
       await page.evaluate(() => (window.location.hash = "studio-chat"));
       await page.reload();
       await page.evaluate(() => (window.location.hash = "studio-chat"));
-      await logIdle(page, 60_000).catch(() => {});
-      await sleepFor(2000);
 
       // 4) The restored card must keep only the stale notice: no Approve,
       //    no Continue to 3D / Make a 3D asset, no Send to Unity.
@@ -826,6 +1017,27 @@ const stages = [
         .locator(".studio-chat-card")
         .filter({ hasText: shortId })
         .first();
+      // Wait on the card's own resolved state instead of a delay: either the
+      // stale notice is on it, or a forbidden action survived (the failure this
+      // stage exists for). Both mean the restore has decided; a timeout means
+      // neither ever rendered, and the verdict below reports exactly that.
+      const resolved = await page
+        .waitForFunction(
+          (id) => {
+            const element = Array.from(document.querySelectorAll(".studio-chat-card")).find(
+              (candidate) => (candidate.textContent ?? "").includes(id),
+            );
+            if (!element) return false;
+            if (element.querySelector(".studio-chat-card__stale")) return true;
+            return Array.from(element.querySelectorAll("button")).some((button) =>
+              /Approve|Continue to 3D|Make a 3D asset|Send to Unity/.test(button.innerText),
+            );
+          },
+          shortId,
+          { timeout: 30_000 },
+        )
+        .then(() => true)
+        .catch(() => false);
       const stillThere = (await card.count()) > 0;
       if (!stillThere) {
         return { ok: false, detail: `card for deleted asset ${shortId}… was dropped instead of kept with a notice` };
@@ -834,11 +1046,18 @@ const stages = [
         staleNotices: await card.locator(".studio-chat-card__stale").count(),
         buttonTexts: await card.locator("button").allInnerTexts(),
       });
+      // The card/DB verdict leads; any failed check (a settle timeout) is
+      // appended beside it, so the stage reports both instead of only one.
+      const failed = checks.filter((entry) => !entry.ok);
       return {
-        ok: verdictStale.ok,
-        detail: verdictStale.ok
-          ? `${shortId}… deleted; restored card shows the stale notice with no actions`
-          : `stale notice missing or forbidden actions ${JSON.stringify(verdictStale.forbidden)}`,
+        ok: verdictStale.ok && failed.length === 0,
+        detail: [
+          verdictStale.ok
+            ? `${shortId}… deleted; restored card shows the stale notice with no actions`
+            : `stale notice missing or forbidden actions ${JSON.stringify(verdictStale.forbidden)}` +
+              (resolved ? "" : " (the restored card never reached a decision in 30s)"),
+          ...failed.map((entry) => `✗ ${entry.name}${entry.detail ? `: ${entry.detail}` : ""}`),
+        ].join(" · "),
       };
     },
   },
@@ -849,17 +1068,60 @@ const stages = [
 // skip, not a failure — every stage is reported as skipped (never as a pass)
 // and the run exits 0 so `npm run ci` is usable off the desktop.
 let app = null;
+/** The fixture is copied for runs that own the app.
+ *
+ *  The conversation, chat history and job rows all live in the project DB, so a
+ *  shared fixture restores the previous run's thread — "a new card from this
+ *  prompt" could then be satisfied by an old one, and the run would keep editing
+ *  the fixture other runs read. The copy is per run and thrown away with it.
+ */
+function privateProject(source) {
+  // Absolute on purpose: the app opens the path through its own process CWD,
+  // so a relative path would resolve somewhere else entirely.
+  if (process.env.E2E_PRIVATE_PROJECT === "0") return path.resolve(source);
+  const target = path.resolve(OUT_DIR, "projects", path.basename(source));
+  fs.rmSync(target, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.cpSync(source, target, { recursive: true });
+  console.log(`e2e: private project ${target}`);
+  return target;
+}
+
 let browser = null;
 let page = null;
 let appError = "";
+if (BUILD) {
+  const build = buildAndInstall();
+  if (!build.ok) {
+    // The stages would otherwise quietly drive the old binary, which is the
+    // failure this flag exists to prevent.
+    appError = `--build failed: ${build.detail}`;
+  } else {
+    console.log(`build: ${build.detail}`);
+  }
+}
 try {
+  if (appError) throw new Error(appError);
   app = await ensureApp();
+  // The instance is always run-owned now, so the fixture is always a run-owned
+  // copy: the shared one restores the previous run's thread and cards.
+  PROJECT_ROOT = privateProject(PROJECT_ROOT);
+  PROJECT_DB = path.join(PROJECT_ROOT, "nexora.db");
   ({ browser, page } = await connectPage(chromium));
 } catch (err) {
+  if (err instanceof E2EAppRefused) {
+    console.error(`
+=== e2e: REFUSED — nothing was run ===
+${err.message}
+`);
+    process.exit(2);
+  }
   appError = String(err?.message ?? err).slice(0, 300);
 }
 
 if (!page) {
+  // Do not leave a private instance running when nothing could be verified.
+  await app?.stop?.();
   const reason = `no Nexora app available (${appError || "unknown reason"})`;
   for (const stage of stages) {
     if (ONLY && !stage.name.includes(ONLY)) continue;
