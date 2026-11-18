@@ -21,6 +21,7 @@ import {
   availabilityLabel,
   refreshHardwareSnapshot,
   refreshProviderHealth,
+  startRuntime,
   RuntimeState,
   RuntimeStatus,
 } from "../services/providers";
@@ -180,6 +181,19 @@ export function ProvidersPage() {
     }
   };
 
+  // An explicit start: for a demand-started engine this is the manual warm-up,
+  // and for a refused one it is the retry that re-runs the resource preflight.
+  const handleStartEngine = async (runtimeId: string) => {
+    setError("");
+    try {
+      await startRuntime(runtimeId);
+      setMessage(`Starting ${runtimeId}…`);
+      await loadRuntimes();
+    } catch (nextError) {
+      setError(presentError(nextError));
+    }
+  };
+
   const handleInitialize = async () => {
     setInitializing(true);
     setError("");
@@ -204,6 +218,27 @@ export function ProvidersPage() {
   const blender = runtimes.find(r => r.config.runtimeId === "blender");
 
   const a1111Status = getEngineStatus(a1111);
+  // Demand-start states are spelled out: an installed engine that is not
+  // running is IDLE (the first image job starts it), and a preflight denial
+  // reads as its own state instead of a generic "needs attention".
+  const a1111Refused = a1111?.status === "failed"
+    && /not enough (committed|free physical)/i.test(a1111.error ?? "");
+  // "Installed" is the registry's own discovery result, not an inference from
+  // an error string: an absent install must keep reading as unavailable.
+  const a1111Installed = providers.some(
+    (provider) => provider.manifest.providerId === "local.a1111" && provider.demandStart,
+  );
+  const a1111Idle = a1111Installed
+    && (a1111?.status === "unavailable" || a1111?.status === "stopped" || a1111?.status === "notConfigured");
+  const a1111Label = a1111Refused
+    ? "Resource refused"
+    : a1111?.status === "ready"
+      ? "Ready"
+      : a1111?.status === "starting"
+        ? "Starting…"
+        : a1111Idle
+          ? "Idle — starts on demand"
+          : "Unavailable";
   const hunyuanStatus = getEngineStatus(hunyuan);
   const blenderStatus = getEngineStatus(blender);
 
@@ -289,7 +324,7 @@ export function ProvidersPage() {
                 <p>Image Generation</p>
               </div>
               <span className={`badge ${getStatusClass(a1111Status)}`}>
-                {getStatusLabel(a1111Status)}
+                {a1111Label}
               </span>
             </div>
             <div className="engine-card__details">
@@ -300,8 +335,8 @@ export function ProvidersPage() {
             {a1111?.error && (
               <div className="engine-card__error">
                 <p>{a1111.error}</p>
-                <button className="btn btn--sm btn--secondary" onClick={() => void handleInitialize()}>
-                  Retry
+                <button className="btn btn--sm btn--secondary" onClick={() => void handleStartEngine("automatic1111")}>
+                  Retry start
                 </button>
               </div>
             )}

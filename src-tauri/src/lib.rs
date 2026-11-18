@@ -1999,7 +1999,33 @@ fn list_providers(capability: Option<Capability>, state: State<'_, AppState>) ->
         .lock()
         .unwrap()
         .list(capability, &snapshot);
-    gate_availability(&state, views)
+    gate_availability(&state, mark_demand_startable(views))
+}
+
+/// Is this provider's engine installed-but-idle, i.e. eligible to be started
+/// by the next job rather than removed from the picker?
+///
+/// Only the local image engine qualifies today: `installed` comes from the
+/// same filesystem discovery that enables local generation, and an engine that
+/// is already healthy needs no such marker. Health is never rewritten — the
+/// flag says *a job will start it*, which is what a picker needs to know.
+fn is_demand_startable(installed: bool, provider_id: &str, health: providers::HealthState) -> bool {
+    installed
+        && provider_id == image_generation::PROVIDER_ID
+        && !matches!(
+            health,
+            providers::HealthState::Healthy | providers::HealthState::Degraded
+        )
+}
+
+/// Stamp [`ProviderView::demand_start`] on the views leaving the command layer.
+fn mark_demand_startable(mut views: Vec<ProviderView>) -> Vec<ProviderView> {
+    let installed = RuntimeManager::discover_a1111().is_some();
+    for view in &mut views {
+        view.demand_start =
+            is_demand_startable(installed, &view.manifest.provider_id, view.health.state);
+    }
+    views
 }
 
 /// The Phase 2 ladder is opt-in: with the flag off every view goes out with
@@ -2460,11 +2486,12 @@ fn save_image_provider_config(
 #[tauri::command]
 fn list_image_generation_providers(state: State<'_, AppState>) -> Vec<ProviderView> {
     let snapshot = current_hardware_snapshot(&state);
-    state
+    let views = state
         .provider_registry
         .lock()
         .unwrap()
-        .list(Some(Capability::TextToImage), &snapshot)
+        .list(Some(Capability::TextToImage), &snapshot);
+    mark_demand_startable(views)
         .into_iter()
         .filter(|view| {
             view.manifest.provider_id == image_generation::PROVIDER_ID
@@ -2731,6 +2758,152 @@ mod startup_activation_tests {
         let mut video = video_generation::VideoProviderConfig::default();
         auto_enable_local_generation(&mut image, &mut video, false, false);
         assert!(!image.enabled && !video.enabled);
+    }
+
+    /// Regression for the Phase 2A.2 finding: entering the studio (chat mount →
+    /// autopilot models scan) was enough to start A1111.
+    #[test]
+    fn routine_autopilot_scan_never_starts_an_idle_demand_engine() {
+        // A: installed, idle, no job: a scan must leave it alone.
+        assert_eq!(
+            autopilot_heal_verdict(true, false, false),
+            AutopilotHeal::SkipIdleDemand
+        );
+        // A job that needs this engine makes recovery legitimate.
+        assert_eq!(
+            autopilot_heal_verdict(true, false, true),
+            AutopilotHeal::Heal
+        );
+        // A tracked child is loading or serving: never restart it.
+        assert_eq!(
+            autopilot_heal_verdict(true, true, false),
+            AutopilotHeal::SkipAlive
+        );
+        assert_eq!(
+            autopilot_heal_verdict(true, true, true),
+            AutopilotHeal::SkipAlive
+        );
+        // Non-demand runtimes keep the old recovery behavior.
+        assert_eq!(
+            autopilot_heal_verdict(false, false, false),
+            AutopilotHeal::Heal
+        );
+        // The other heavy engines are demand-started too, so the same rule
+        // applies to them; no policy change was made for either.
+        assert!(crate::resource_guard::is_demand_started("hunyuan3d"));
+        assert!(crate::resource_guard::is_demand_started("comfyui"));
+    }
+
+    /// B-I: recovery is authorized only by a job that names the engine.
+    #[test]
+    fn autopilot_recovery_is_authorized_only_by_the_job_that_needs_it() {
+        let engines = |providers: &[&str]| {
+            let ids: Vec<String> = providers.iter().map(|id| id.to_string()).collect();
+            engines_for_active_providers(&ids)
+        };
+        let verdict_for = |engine: &str, active: &[String]| {
+            autopilot_heal_verdict(true, false, active.iter().any(|e| e == engine))
+        };
+
+        // B: a ComfyUI video job must not authorize A1111.
+        let comfy_job = engines(&["local.comfyui"]);
+        assert_eq!(comfy_job, vec!["comfyui".to_string()]);
+        assert_eq!(
+            verdict_for("automatic1111", &comfy_job),
+            AutopilotHeal::SkipIdleDemand
+        );
+
+        // C: a Hunyuan3D job must not authorize A1111.
+        let hunyuan_job = engines(&["local.hunyuan"]);
+        assert_eq!(hunyuan_job, vec!["hunyuan3d".to_string()]);
+        assert_eq!(
+            verdict_for("automatic1111", &hunyuan_job),
+            AutopilotHeal::SkipIdleDemand
+        );
+
+        // D: an A1111 image job may authorize A1111.
+        let image_job = engines(&["local.a1111"]);
+        assert_eq!(
+            verdict_for("automatic1111", &image_job),
+            AutopilotHeal::Heal
+        );
+
+        // E: that same image job must not authorize Hunyuan3D.
+        assert_eq!(
+            verdict_for("hunyuan3d", &image_job),
+            AutopilotHeal::SkipIdleDemand
+        );
+
+        // F: a Hunyuan3D job must not authorize ComfyUI.
+        assert_eq!(
+            verdict_for("comfyui", &hunyuan_job),
+            AutopilotHeal::SkipIdleDemand
+        );
+
+        // G: unknown, remote or unnamed providers fail closed.
+        let unmapped = engines(&["cloud.openai", "a1111", ""]);
+        assert!(unmapped.is_empty(), "{unmapped:?}");
+        assert_eq!(
+            verdict_for("automatic1111", &unmapped),
+            AutopilotHeal::SkipIdleDemand
+        );
+        assert_eq!(
+            verdict_for("hunyuan3d", &unmapped),
+            AutopilotHeal::SkipIdleDemand
+        );
+
+        // I: several jobs authorize only their own engines, deduplicated.
+        let mixed = engines(&["local.a1111", "local.comfyui", "local.comfyui.backup"]);
+        assert_eq!(
+            mixed,
+            vec!["automatic1111".to_string(), "comfyui".to_string()]
+        );
+        assert_eq!(verdict_for("automatic1111", &mixed), AutopilotHeal::Heal);
+        assert_eq!(verdict_for("comfyui", &mixed), AutopilotHeal::Heal);
+        assert_eq!(
+            verdict_for("hunyuan3d", &mixed),
+            AutopilotHeal::SkipIdleDemand
+        );
+
+        // J: a tracked child is protected whatever the jobs say.
+        assert_eq!(
+            autopilot_heal_verdict(true, true, true),
+            AutopilotHeal::SkipAlive
+        );
+    }
+
+    #[test]
+    fn only_an_installed_idle_local_engine_is_marked_demand_startable() {
+        use providers::HealthState;
+        // Installed and not answering: the picker keeps it, a job starts it.
+        assert!(is_demand_startable(
+            true,
+            image_generation::PROVIDER_ID,
+            HealthState::Unavailable
+        ));
+        // Already answering: nothing to demand-start.
+        assert!(!is_demand_startable(
+            true,
+            image_generation::PROVIDER_ID,
+            HealthState::Healthy
+        ));
+        assert!(!is_demand_startable(
+            true,
+            image_generation::PROVIDER_ID,
+            HealthState::Degraded
+        ));
+        // Not installed: it must keep reading as unavailable/uninstalled.
+        assert!(!is_demand_startable(
+            false,
+            image_generation::PROVIDER_ID,
+            HealthState::Unavailable
+        ));
+        // Other providers are untouched by this flag.
+        assert!(!is_demand_startable(
+            true,
+            image_generation::CLOUD_PROVIDER_ID,
+            HealthState::Unavailable
+        ));
     }
 
     #[test]
@@ -3732,10 +3905,77 @@ fn log_autopilot_outcome(state: &AppState, outcome: &autopilot::AutopilotOutcome
     }
 }
 
+/// Verdict for one routine autopilot engine-health scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutopilotHeal {
+    Heal,
+    /// A tracked child is alive (loading or serving): never restart it.
+    SkipAlive,
+    /// A demand-started engine nobody asked for: an idle scan must not launch it.
+    SkipIdleDemand,
+}
+
+/// Should a routine autopilot scan restart this runtime?
+///
+/// This mirrors the watchdog's demand-start rule (`runtime_manager`
+/// `run_watchdog`): a heavy engine that Nexora never started for a job is not
+/// recovery material, it is simply idle. Opening the studio, a chat mount or a
+/// models scan must never reserve 18 GiB of commit for A1111 — only work that
+/// names *this* engine (`engine_has_work`) or a child Nexora is still tracking
+/// may be healed. Ownership is proved by a live child, never by the flag alone.
+fn autopilot_heal_verdict(
+    demand_started: bool,
+    owns_live_child: bool,
+    engine_has_work: bool,
+) -> AutopilotHeal {
+    if owns_live_child {
+        return AutopilotHeal::SkipAlive;
+    }
+    if demand_started && !engine_has_work {
+        return AutopilotHeal::SkipIdleDemand;
+    }
+    AutopilotHeal::Heal
+}
+
+/// Resolve the engines that in-flight jobs genuinely need, through each job's
+/// own provider id. A job that names an engine we cannot map — remote, unknown
+/// or blank — resolves to nothing, so it can never authorize a start.
+fn engines_for_active_providers(provider_ids: &[String]) -> Vec<String> {
+    let mut engines: Vec<String> = provider_ids
+        .iter()
+        .filter_map(|provider_id| providers::engine_runtime_id(provider_id))
+        .collect();
+    engines.sort();
+    engines.dedup();
+    engines
+}
+
+/// Engines with real work in flight for the open project.
+///
+/// Read from the job store, not from a global activity flag: a video job holding
+/// ComfyUI must not authorize A1111, and a Hunyuan3D job must not authorize
+/// ComfyUI. An unreadable job store authorizes nothing (fail closed).
+fn engines_with_active_work(state: &AppState) -> Vec<String> {
+    let project = state.current_project.lock().unwrap().clone();
+    let Some(project) = project else {
+        return Vec::new();
+    };
+    match jobs::active_provider_ids(&project) {
+        Ok(provider_ids) => engines_for_active_providers(&provider_ids),
+        Err(error) => {
+            tracing::warn!(?error, "autopilot engine heal: active jobs unreadable");
+            Vec::new()
+        }
+    }
+}
+
 /// Engine-health task: probe every registered engine; a down auto-start
 /// long-running service is restarted and re-probed (one green/red chip each).
 async fn autopilot_heal_engines(state: &AppState) -> Vec<autopilot::AutopilotOutcome> {
     let runtime_manager = (*state.runtime_manager.lock().unwrap()).clone();
+    // Engine-scoped, computed once per scan: only a job that names an engine
+    // may authorize that engine's recovery.
+    let active_engines = engines_with_active_work(state);
     let mut outcomes = Vec::new();
     for runtime in runtime_manager.list_runtimes().await {
         let name = runtime.config.display_name.clone();
@@ -3775,6 +4015,35 @@ async fn autopilot_heal_engines(state: &AppState) -> Vec<autopilot::AutopilotOut
                 ),
             });
             continue;
+        }
+        // Demand-start policy, same as the watchdog: only a job that needs
+        // this exact engine, or a child Nexora is still tracking, makes a heavy
+        // engine recoverable here.
+        let verdict = autopilot_heal_verdict(
+            crate::resource_guard::is_demand_started(&id),
+            runtime_manager.owns_live_child(&id).await,
+            active_engines.iter().any(|engine| engine == &id),
+        );
+        match verdict {
+            AutopilotHeal::SkipAlive => {
+                outcomes.push(autopilot::AutopilotOutcome {
+                    task_id: "engines".into(),
+                    title: name,
+                    status: autopilot::TaskStatus::Skipped,
+                    detail: "process alive — leaving it to finish starting".into(),
+                });
+                continue;
+            }
+            AutopilotHeal::SkipIdleDemand => {
+                outcomes.push(autopilot::AutopilotOutcome {
+                    task_id: "engines".into(),
+                    title: name,
+                    status: autopilot::TaskStatus::Skipped,
+                    detail: "idle — starts on demand with the first job".into(),
+                });
+                continue;
+            }
+            AutopilotHeal::Heal => {}
         }
         // Heal: one clean restart (stop first so a wedged process is not
         // left holding the port), then re-probe the health endpoint.
@@ -4095,6 +4364,17 @@ async fn initialize_runtimes(
     // row from process start order. Bounded by the probe's own timeout.
     let config = state.image_provider_config.lock().unwrap().clone();
     let health = image_generation::health_for(&config, image_generation::PROVIDER_ID);
+    // A1111 is demand-started, so "not answering" after initialization is the
+    // expected state for an installed engine. Say so instead of reporting a
+    // bare connection error; an absent install still reads as unavailable.
+    let installed = RuntimeManager::discover_a1111().is_some();
+    let detail = match (&health, installed) {
+        (Ok(()), _) => None,
+        (Err(error), true) => Some(format!(
+            "Engine installed but idle — starts on the first image job ({error})"
+        )),
+        (Err(error), false) => Some(error.to_string()),
+    };
     let _ = state
         .provider_registry
         .lock()
@@ -4106,7 +4386,7 @@ async fn initialize_runtimes(
             } else {
                 providers::HealthState::Unavailable
             },
-            health.as_ref().err().map(ToString::to_string),
+            detail,
         );
     Ok(results)
 }

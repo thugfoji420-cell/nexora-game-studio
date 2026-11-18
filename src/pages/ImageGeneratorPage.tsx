@@ -10,6 +10,7 @@ import {
   getImageGenerationResult,
   getImageProviderConfig,
   imageProviderWarnings,
+  isDemandStartIdle,
   listImageCheckpoints,
   listImageGenerationProviders,
   presentImageGenerationError,
@@ -439,12 +440,23 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
   const selectedIsCloud     = Boolean(selectedProvider && selectedProvider.manifest.classification !== "local");
   const unavailableProvider = providers.find(({ manifest }) => manifest.providerId === "local.a1111") ?? providers[0];
   const runtimeReady        = a1111Runtime?.status === "ready";
+  const runtimeStarting     = a1111Runtime?.status === "starting";
+  // A1111 is demand-started: an installed-but-idle engine is a valid target, its
+  // job starts it. A preflight refusal is the one state that must block, with
+  // the engine's own explanation shown instead of a generic "not ready".
+  const runtimeRefusal      = a1111Runtime?.status === "failed"
+    && /not enough (committed|free physical)/i.test(a1111Runtime.error ?? "");
+  // While the tracked child is loading the engine is STARTING, not idle: the
+  // idle copy would hide the real work in progress.
+  const demandStartIdle     = isDemandStartIdle(selectedProvider) && !runtimeStarting;
   // Readiness is per provider: the A1111 runtime only gates the local engine,
   // a cloud job needs the key that will pay for it.
   const providerReady       = Boolean(
     selectedProvider
     && usableProviders.includes(selectedProvider)
-    && (selectedIsCloud ? keyAvailable : config.enabled && runtimeReady),
+    && (selectedIsCloud
+      ? keyAvailable
+      : config.enabled && (runtimeReady || (demandStartIdle && !runtimeRefusal))),
   );
 
   const runtimePresented = a1111Runtime ? runtimePresentation(a1111Runtime.status) : null;
@@ -703,7 +715,9 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
                 {usableProviders.map((p) => (
                   <option key={p.manifest.providerId} value={p.manifest.providerId}>
                     {p.manifest.classification === "local"
-                      ? p.manifest.displayName
+                      ? isDemandStartIdle(p)
+                        ? `${p.manifest.displayName} — IDLE, starts on first image job`
+                        : p.manifest.displayName
                       : `${p.manifest.displayName} — cloud, uses your API key`}
                   </option>
                 ))}
@@ -1071,14 +1085,31 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
               Image generation is disabled. Enable and check the provider before generating.
             </div>
           )}
-          {config.enabled && !runtimeReady && (
+          {config.enabled && runtimeRefusal && (
             <div className="image-provider-state image-provider-state--warning">
-              Automatic1111 runtime is not ready. Status: {runtimePresented?.label ?? "Unknown"}.
-              Open <button
+              <strong>RESOURCE REFUSED</strong> — {a1111Runtime?.error}
+            </div>
+          )}
+          {config.enabled && !runtimeReady && !runtimeRefusal && runtimeStarting && (
+            <div className="image-provider-state">
+              <strong>STARTING</strong> — Automatic1111 is loading (about 30 seconds). Its child process
+              is alive; generation unlocks once the health check passes.
+            </div>
+          )}
+          {config.enabled && !runtimeReady && !runtimeRefusal && demandStartIdle && (
+            <div className="image-provider-state">
+              <strong>IDLE</strong> — Automatic1111 is installed and starts on the first image job
+              (about 30 seconds). It is not loaded while idle, so it does not hold memory.
+            </div>
+          )}
+          {config.enabled && !runtimeReady && !runtimeRefusal && !runtimeStarting && !demandStartIdle && (
+            <div className="image-provider-state image-provider-state--warning">
+              <strong>UNAVAILABLE</strong> — Automatic1111 runtime is not ready. Status:{" "}
+              {runtimePresented?.label ?? "Unknown"}. Open <button
                 className="btn btn--ghost"
                 type="button"
                 onClick={() => { window.location.hash = "providers"; }}
-              >Providers</button> to initialize the runtime.
+              >Providers</button> to check the engine.
             </div>
           )}
           {unavailableProvider?.health.detail && (

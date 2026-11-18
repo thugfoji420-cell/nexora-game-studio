@@ -16,6 +16,7 @@ import {
   imageProviderBlocker,
   imageProviderWarnings,
   initialVariant,
+  isDemandStartIdle,
   isUsableImageProvider,
   listImageGenerationProviders,
   presentImageGenerationError,
@@ -29,10 +30,11 @@ import {
 
 const request = (overrides: Partial<ImageGenerationRequest> = {}): ImageGenerationRequest => ({ schemaVersion: 1, prompt: "A castle", negativePrompt: null, width: 512, height: 512, seed: null, steps: 20, guidance: 7, outputCount: 1, ...overrides });
 const config: ImageProviderConfig = { schemaVersion: 1, enabled: true, providerId: "local.a1111", baseUrl: "http://127.0.0.1:7860", timeoutSeconds: 60 };
-const provider = (overrides: Partial<ProviderView["manifest"]> = {}, view: Partial<Pick<ProviderView, "health" | "fit">> = {}): ProviderView => ({
+const provider = (overrides: Partial<ProviderView["manifest"]> = {}, view: Partial<Pick<ProviderView, "health" | "fit" | "demandStart">> = {}): ProviderView => ({
   manifest: { schemaVersion: 1, providerId: "local.a1111", displayName: "Automatic1111", version: "1", providerType: "imageGeneration", executionMode: "localHttp", classification: "local", nature: "real", enabled: true, capabilities: ["text_to_image"], healthCheck: "localHttp", requirements: { minRamMib: null, recommendedRamMib: null, minVramMib: null, recommendedVramMib: null, gpuRequired: false, supportedGpuVendors: [], cpuFallback: false, minDiskMib: null, exclusive: false, resourceClass: "standard" }, license: { status: "unknown", name: null, modelLicense: null, commercialUseAllowed: null, sourceReference: null }, permissions: [], ...overrides },
   health: view.health ?? { providerId: "local.a1111", state: "healthy", checkedAt: "now", detail: null },
   fit: view.fit ?? { status: "compatible", reasonCodes: [] },
+  demandStart: view.demandStart,
   license: { status: "unknown", name: null, modelLicense: null, commercialUseAllowed: null, sourceReference: null },
 });
 const job = (overrides: Partial<JobInfo> = {}): JobInfo => ({ jobId: "job-1", jobType: "image.generation", status: "running", createdAtMs: 1, updatedAtMs: 1, startedAtMs: 1, completedAtMs: null, progress: 10, attemptCount: 1, maxAttempts: 1, errorCode: null, errorMessage: null, cancellationRequested: false, payloadVersion: 1, retryable: false, ...overrides });
@@ -79,7 +81,8 @@ describe("image generation service", () => {
     // Local stays first even with a configured key; the cloud entry is an
     // option, not a new default.
     expect(selectableImageProviders([local, cloud], { keyAvailable: true })[0]).toBe(local);
-    // A cold local engine drops out, leaving the keyed cloud provider selectable.
+    // An engine that is not installed drops out, leaving the keyed cloud
+    // provider selectable (an installed-but-idle one stays — see below).
     const cold = provider(
       {},
       { health: { providerId: "local.a1111", state: "unavailable", checkedAt: "now", detail: "engine offline" } },
@@ -97,6 +100,39 @@ describe("image generation service", () => {
       chatImageProvider([provider({ enabled: false }), comfy]).providerId,
     ).toBe("local.comfy");
     expect(chatImageProvider([]).providerId).toBeNull();
+  });
+
+  it("keeps an installed-but-idle local engine selectable and demand-started", () => {
+    const idle = provider(
+      {},
+      {
+        health: { providerId: "local.a1111", state: "unavailable", checkedAt: "now", detail: "Engine installed but idle — starts on the first image job" },
+        demandStart: true,
+      },
+    );
+    expect(isDemandStartIdle(idle)).toBe(true);
+    expect(isUsableImageProvider(idle)).toBe(true);
+    expect(imageProviderBlocker(idle)).toBeNull();
+    expect(chatImageProvider([idle]).providerId).toBe("local.a1111");
+    expect(usableImageProviders([idle])).toEqual([idle]);
+    // Nothing to switch away from: the local engine can take the job itself.
+    const cloud = provider({
+      providerId: "cloud.gemini",
+      displayName: "Gemini (Nano Banana)",
+      classification: "remote",
+      executionMode: "remoteApi",
+    });
+    expect(cloudSwitchPrompt([idle, cloud], { keyAvailable: true })).toBeNull();
+    // Not installed: still out of the picker, with the reason spelled out.
+    const absent = provider(
+      {},
+      { health: { providerId: "local.a1111", state: "unavailable", checkedAt: "now", detail: "engine offline" } },
+    );
+    expect(isDemandStartIdle(absent)).toBe(false);
+    expect(isUsableImageProvider(absent)).toBe(false);
+    expect(imageProviderBlocker(absent)).toBe("Automatic1111 is unavailable (engine offline)");
+    // A running engine is READY, not idle demand-start.
+    expect(isDemandStartIdle(provider({}, { demandStart: true }))).toBe(false);
   });
 
   it("asks before a cold local engine hands the job to the cloud", () => {

@@ -109,6 +109,12 @@ export interface ProviderView {
   fit: ProviderFit;
   /** Only present when the capability-status flag is on. */
   availability?: ProviderAvailability;
+  /**
+   * The engine is installed but idle: the next job that asks for it starts it
+   * on demand. Health stays truthful, so this — not a fake "healthy" — is what
+   * keeps an idle local engine in the picker.
+   */
+  demandStart?: boolean;
 }
 
 export interface GpuSnapshot {

@@ -63,13 +63,26 @@ export const validateImageProviderConfig = (config: ImageProviderConfig): string
   return errors;
 };
 
+/** Is this provider's engine answering right now? */
+const engineAnswered = (provider: ProviderView): boolean =>
+  provider.health.state === "healthy" || provider.health.state === "degraded";
+
+/** Installed-but-idle local engine: shown as IDLE, starts on the first job.
+ *
+ *  `demandStart` is set by the backend from real install discovery, so this is
+ *  not a guess and never rewrites health — the engine genuinely is not
+ *  answering, it just will once a job asks for it. */
+export const isDemandStartIdle = (provider: ProviderView | undefined): boolean =>
+  provider !== undefined && provider.demandStart === true && !engineAnswered(provider);
+
 export const isUsableImageProvider = (provider: ProviderView): boolean =>
   provider.manifest.enabled
   && provider.manifest.nature === "real"
   && provider.manifest.classification === "local"
   && provider.manifest.executionMode === "localHttp"
   && provider.manifest.capabilities.includes("text_to_image")
-  && (provider.health.state === "healthy" || provider.health.state === "degraded")
+  // An idle installed engine is selectable: its job starts it on demand.
+  && (engineAnswered(provider) || provider.demandStart === true)
   && (provider.fit.status === "compatible" || provider.fit.status === "compatible_with_warning");
 
 export const usableImageProviders = (providers: ProviderView[]): ProviderView[] => providers.filter(isUsableImageProvider);
@@ -100,7 +113,9 @@ export const imageProviderBlocker = (provider: ProviderView): string | null => {
   if (!manifest.capabilities.includes("text_to_image")) {
     return `${manifest.displayName} cannot generate images (capabilities: ${manifest.capabilities.join(", ") || "none"})`;
   }
-  if (health.state !== "healthy" && health.state !== "degraded") {
+  // An installed engine that is merely idle can take the job — starting it is
+  // this app's job, not a blocker the user has to clear first.
+  if (!engineAnswered(provider) && provider.demandStart !== true) {
     return `${manifest.displayName} is ${health.state}${health.detail ? ` (${health.detail})` : ""}`;
   }
   if (fit.status === "incompatible") {

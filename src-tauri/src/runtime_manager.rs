@@ -25,6 +25,28 @@ pub enum RuntimeType {
     Comfyui,
 }
 
+/// How long a child Nexora spawned may take to answer its health endpoint
+/// before the start is called a genuine failure. A1111 spends ~25-40 s loading
+/// a checkpoint and Hunyuan3D can take longer; this is a stuck-start deadline,
+/// not a performance target.
+pub const ENGINE_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// What a failing health probe means while Nexora's own child is still alive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingStart {
+    /// Still loading: the runtime stays STARTING and shows no error.
+    Starting,
+    /// The child outlived every reasonable startup window.
+    TimedOut,
+}
+
+fn pending_start_outcome(elapsed: Option<Duration>, timeout: Duration) -> PendingStart {
+    match elapsed {
+        Some(elapsed) if elapsed >= timeout => PendingStart::TimedOut,
+        _ => PendingStart::Starting,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeStatus {
@@ -363,8 +385,9 @@ impl RuntimeManager {
             tokio::time::sleep(interval).await;
             // Idle demand-started engines are released after the configured
             // timeout, but only while no job or GPU generation is running.
-            // A1111 is the default image engine and stays warm; the heavier
-            // Hunyuan3D/ComfyUI processes are what an idle policy can free.
+            // A1111 is demand-started like Hunyuan3D/ComfyUI, so the same
+            // policy may free it — ownership, no work in flight and the
+            // user's timeout all still have to hold.
             if let Some(timeout) = self.idle_timeout {
                 let work_active = crate::gpu_guard::work_active();
                 if !work_active {
@@ -427,11 +450,11 @@ impl RuntimeManager {
                 }
                 let config = match self.get_runtime(&runtime_id).await {
                     Ok(state) => {
-                        // A demand-started engine Nexora never launched must
-                        // not be started by the watchdog: opening the app is
-                        // not a reason to reserve 32 GiB for Hunyuan3D. Once a
-                        // job starts it, the runtime is owned and recovery
-                        // resumes.
+                        // A demand-started engine (A1111/Hunyuan3D/ComfyUI)
+                        // Nexora never launched must not be started by the
+                        // watchdog: opening the app is not a reason to reserve
+                        // its commit. Once a job starts it, the runtime is owned
+                        // and recovery resumes.
                         if resource_guard::is_demand_started(&runtime_id)
                             && !state.started_by_nexora
                             && state.status != RuntimeStatus::Ready
@@ -551,15 +574,50 @@ impl RuntimeManager {
             }
             Err(e) => {
                 let err_str = e.to_string();
-                self.emit_init_log(
-                    "error",
-                    &format!("{} health check failed: {}", config.display_name, err_str),
-                    Some(runtime_id),
-                );
-                if err_str.contains("timeout") || err_str.contains("connection") {
-                    (RuntimeStatus::Unavailable, Some(err_str))
+                // A child Nexora spawned and is still tracking is loading, not
+                // broken: A1111 needs ~25-40 s and Hunyuan3D longer before its
+                // port answers. Reporting Failed here is what turned a normal
+                // startup into "Engine Failed" on the Providers/Image pages.
+                if self.has_live_child(runtime_id).await {
+                    let elapsed = self.await_tracked_startup(runtime_id).await;
+                    match pending_start_outcome(elapsed, ENGINE_STARTUP_TIMEOUT) {
+                        PendingStart::Starting => {
+                            self.emit_init_log(
+                                "info",
+                                &format!(
+                                    "{} is still starting (probe pending: {})",
+                                    config.display_name, err_str
+                                ),
+                                Some(runtime_id),
+                            );
+                            self.update_runtime_state(runtime_id, |state| {
+                                state.status = RuntimeStatus::Starting;
+                                state.last_health_check = Some(Utc::now());
+                                state.error = None;
+                            })
+                            .await?;
+                            return Ok(RuntimeStatus::Starting);
+                        }
+                        PendingStart::TimedOut => {
+                            let message = format!(
+                                "startup timed out after {}s: {err_str}",
+                                ENGINE_STARTUP_TIMEOUT.as_secs()
+                            );
+                            self.emit_init_log("error", &message, Some(runtime_id));
+                            (RuntimeStatus::Failed, Some(message))
+                        }
+                    }
                 } else {
-                    (RuntimeStatus::Failed, Some(err_str))
+                    self.emit_init_log(
+                        "error",
+                        &format!("{} health check failed: {}", config.display_name, err_str),
+                        Some(runtime_id),
+                    );
+                    if err_str.contains("timeout") || err_str.contains("connection") {
+                        (RuntimeStatus::Unavailable, Some(err_str))
+                    } else {
+                        (RuntimeStatus::Failed, Some(err_str))
+                    }
                 }
             }
         };
@@ -572,6 +630,37 @@ impl RuntimeManager {
         .await?;
 
         Ok(new_status)
+    }
+
+    /// How long a probed runtime has been in its current start attempt, with a
+    /// timestamp stamped on first observation so a start cannot be pending
+    /// forever without a deadline.
+    async fn await_tracked_startup(&self, runtime_id: &str) -> Option<Duration> {
+        let state = self.get_runtime(runtime_id).await.ok()?;
+        if state.started_by_nexora {
+            let started = state.startup_timestamp.unwrap_or_else(Utc::now);
+            if state.startup_timestamp.is_none() {
+                let _ = self
+                    .update_runtime_state(runtime_id, |state| {
+                        state.startup_timestamp = Some(started);
+                    })
+                    .await;
+            }
+            return (Utc::now() - started).to_std().ok();
+        }
+        None
+    }
+
+    /// True when Nexora started this engine and its child process is still
+    /// alive. Liveness is checked, never the ownership flag alone: a persisted
+    /// `started_by_nexora` whose process is gone says nothing.
+    pub async fn owns_live_child(&self, runtime_id: &str) -> bool {
+        let owned = self
+            .get_runtime(runtime_id)
+            .await
+            .map(|state| state.started_by_nexora)
+            .unwrap_or(false);
+        owned && self.has_live_child(runtime_id).await
     }
 
     async fn check_a1111_health(&self, config: &RuntimeConfig) -> Result<(), RuntimeError> {
@@ -1111,22 +1200,36 @@ impl RuntimeManager {
             }
 
             // Heavy engines are demand-started: opening the app is not a
-            // reason to reserve 32 GiB of commit for Hunyuan3D or 8 GiB for
-            // ComfyUI. Their jobs start them through the healer, which still
-            // runs the resource preflight. An already-running service is
+            // reason to reserve 18 GiB of commit for A1111, 32 GiB for
+            // Hunyuan3D or 8 GiB for ComfyUI. Their jobs start them through
+            // the healer, which still runs the resource preflight. An already-running service is
             // adopted so an external launch is not duplicated.
             if resource_guard::is_demand_started(&runtime_id) {
-                let status = self
+                let probed = self
                     .check_health(&runtime_id)
                     .await
                     .unwrap_or(RuntimeStatus::Failed);
-                if status == RuntimeStatus::Ready {
+                // Not running is the normal state for a demand-started engine.
+                // Reporting `Failed` here made an idle-but-installed engine
+                // look broken at every launch (and lit up the Providers page
+                // with a Retry banner nobody could fix by retrying). Only a
+                // probe that actually reached the service may report Ready.
+                let status = if probed == RuntimeStatus::Ready {
                     self.update_runtime_state(&runtime_id, |state| {
                         state.started_by_nexora = false;
                     })
                     .await
                     .ok();
-                }
+                    RuntimeStatus::Ready
+                } else {
+                    self.update_runtime_state(&runtime_id, |state| {
+                        state.status = RuntimeStatus::Unavailable;
+                        state.error = None;
+                    })
+                    .await
+                    .ok();
+                    RuntimeStatus::Unavailable
+                };
                 self.emit_init_log(
                     "info",
                     &format!(
@@ -1488,5 +1591,138 @@ mod tests {
         assert_eq!(config.runtime_id, "blender");
         assert_eq!(config.kind, RuntimeKind::OnDemandExecutable);
         assert!(!config.auto_start);
+    }
+
+    #[test]
+    fn a_tracked_start_stays_pending_until_its_deadline() {
+        let timeout = Duration::from_secs(300);
+        assert_eq!(pending_start_outcome(None, timeout), PendingStart::Starting);
+        assert_eq!(
+            pending_start_outcome(Some(Duration::from_secs(20)), timeout),
+            PendingStart::Starting
+        );
+        assert_eq!(
+            pending_start_outcome(Some(timeout), timeout),
+            PendingStart::TimedOut
+        );
+    }
+
+    /// A failed probe while Nexora's own child is alive is a start in progress,
+    /// not a failure — and it must not stay pending forever.
+    #[tokio::test]
+    async fn a_live_tracked_child_reports_starting_then_times_out() {
+        let manager = RuntimeManager::new();
+        manager
+            .register_runtime(RuntimeConfig {
+                runtime_id: "automatic1111".to_string(),
+                display_name: "Automatic1111".to_string(),
+                runtime_type: RuntimeType::Automatic1111,
+                kind: RuntimeKind::LongRunningService,
+                install_path: None,
+                launcher_path: None,
+                base_url: Some("http://127.0.0.1:1".to_string()),
+                health_endpoint: Some("/sdapi/v1/options".to_string()),
+                auto_start: true,
+                startup_args: vec![],
+                working_directory: None,
+                environment: HashMap::new(),
+            })
+            .await
+            .unwrap();
+        // A real child, tracked exactly the way start_runtime tracks one.
+        let child = Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        manager
+            .child_processes
+            .lock()
+            .await
+            .insert("automatic1111".to_string(), child);
+        manager
+            .update_runtime_state("automatic1111", |state| {
+                state.status = RuntimeStatus::Starting;
+                state.started_by_nexora = true;
+                state.startup_timestamp = Some(Utc::now());
+            })
+            .await
+            .unwrap();
+
+        // Probe fails (closed port) but the child is alive → STARTING, no error.
+        let status = manager.check_health("automatic1111").await.unwrap();
+        assert_eq!(status, RuntimeStatus::Starting);
+        let state = manager.get_runtime("automatic1111").await.unwrap();
+        assert_eq!(state.status, RuntimeStatus::Starting);
+        assert!(state.error.is_none());
+        assert!(manager.owns_live_child("automatic1111").await);
+
+        // Past the deadline the same probe is a genuine failure.
+        manager
+            .update_runtime_state("automatic1111", |state| {
+                state.startup_timestamp = Some(Utc::now() - chrono::Duration::seconds(400));
+            })
+            .await
+            .unwrap();
+        let status = manager.check_health("automatic1111").await.unwrap();
+        assert_eq!(status, RuntimeStatus::Failed);
+        let state = manager.get_runtime("automatic1111").await.unwrap();
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("timed out")
+        );
+
+        if let Some(mut child) = manager.child_processes.lock().await.remove("automatic1111") {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// Initialization may probe a demand-started engine, never launch it.
+    ///
+    /// The config here is exactly what the app registers for A1111 (auto-start
+    /// on, long-running service, discovered launcher) except that the endpoint
+    /// is a closed port, so the health probe fails for a well-understood
+    /// reason instead of because the machine happens to lack the install.
+    #[tokio::test]
+    async fn initialization_probes_a1111_without_spawning_it() {
+        let manager = RuntimeManager::new();
+        manager
+            .register_runtime(RuntimeConfig {
+                runtime_id: "automatic1111".to_string(),
+                display_name: "Automatic1111".to_string(),
+                runtime_type: RuntimeType::Automatic1111,
+                kind: RuntimeKind::LongRunningService,
+                install_path: None,
+                launcher_path: Some("C:/does/not/exist/webui.bat".to_string()),
+                base_url: Some("http://127.0.0.1:1".to_string()),
+                health_endpoint: Some("/sdapi/v1/options".to_string()),
+                auto_start: true,
+                startup_args: vec![],
+                working_directory: None,
+                environment: HashMap::new(),
+            })
+            .await
+            .unwrap();
+
+        let results = manager.initialize_all().await;
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "automatic1111");
+        // Never READY: the health probe failed and nothing was started.
+        assert_ne!(results[0].1, RuntimeStatus::Ready);
+        // Not FAILED either: an engine that is simply not running yet is
+        // unavailable (idle), which is the state the UI must show.
+        assert_eq!(results[0].1, RuntimeStatus::Unavailable);
+        assert!(manager.child_processes.lock().await.is_empty());
+        let state = manager.get_runtime("automatic1111").await.unwrap();
+        assert!(state.process_id.is_none());
+        assert!(!state.started_by_nexora);
+        assert_eq!(state.status, RuntimeStatus::Unavailable);
+        assert!(state.error.is_none());
     }
 }

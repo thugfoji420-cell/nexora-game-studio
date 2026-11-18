@@ -81,9 +81,15 @@ pub fn demand_for(runtime_id: &str) -> Option<EngineDemand> {
 }
 
 /// Engines that are started only for a job that needs them, never just because
-/// the app opened. A1111 is the default image engine and may auto-start.
+/// the app opened.
+///
+/// A1111 belongs here too: it is the default image engine, and the Phase 2A
+/// launch measurement showed its model load can consume an entire 16 GB
+/// machine's remaining commit. The first image job starts it through the
+/// engine healer (or the job-creation readiness wait), which still runs the
+/// resource preflight below.
 pub fn is_demand_started(runtime_id: &str) -> bool {
-    matches!(runtime_id, "hunyuan3d" | "comfyui")
+    matches!(runtime_id, "automatic1111" | "hunyuan3d" | "comfyui")
 }
 
 /// Startup policy: only an engine that is already healthy may stay up at app
@@ -311,19 +317,22 @@ mod tests {
     }
 
     #[test]
-    fn heavy_engines_are_demand_started_a1111_is_not() {
+    fn every_heavy_engine_is_demand_started() {
         assert!(is_demand_started("hunyuan3d"));
         assert!(is_demand_started("comfyui"));
-        assert!(!is_demand_started("automatic1111"));
+        // A1111 no longer reserves its ~18 GiB at app start: a job starts it.
+        assert!(is_demand_started("automatic1111"));
+        assert!(!is_demand_started("blender"));
     }
 
     #[test]
     fn initialization_never_launches_demand_engines() {
         assert!(!may_start_at_initialization("comfyui", false));
         assert!(!may_start_at_initialization("hunyuan3d", false));
+        assert!(!may_start_at_initialization("automatic1111", false));
         // Already running (manual start) is adopted, not duplicated.
         assert!(may_start_at_initialization("comfyui", true));
-        assert!(may_start_at_initialization("automatic1111", false));
+        assert!(may_start_at_initialization("automatic1111", true));
     }
 
     #[test]

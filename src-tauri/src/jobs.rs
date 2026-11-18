@@ -3455,6 +3455,46 @@ fn recover_expired_at(project: &ProjectState, now: i64) -> Result<usize, JobErro
     recover_with(project, Some(now - LEASE_TTL_MS))
 }
 
+/// Provider ids of jobs that are genuinely in flight right now.
+///
+/// `running` alone is not proof of work: a crashed worker leaves its row
+/// `running` until a recovery pass retires it, so the lease is checked exactly
+/// the way [`recover_expired`] checks it. Queued, quota-parked and terminal
+/// rows are waiting or history, never work in flight, and a payload that cannot
+/// be read cannot prove which engine it needs — such rows contribute nothing
+/// (fail closed).
+///
+/// Engine recovery is authorized per engine from this list: an idle engine may
+/// only be started for a job that actually names it.
+pub fn active_provider_ids(project: &ProjectState) -> Result<Vec<String>, JobError> {
+    active_provider_ids_at(project, now_ms())
+}
+
+/// [`active_provider_ids`] with an injectable clock, so the lease boundary is
+/// testable without waiting out a real TTL.
+fn active_provider_ids_at(project: &ProjectState, now: i64) -> Result<Vec<String>, JobError> {
+    let db = project.db.lock().unwrap();
+    let mut statement = db.prepare(
+        "SELECT job_type, payload_version, payload_json FROM jobs WHERE status='running' AND updated_at_ms > ?1",
+    )?;
+    let mut rows = statement.query(params![now - LEASE_TTL_MS])?;
+    let mut providers: Vec<String> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let job_type: String = row.get(0)?;
+        let payload_version: u32 = row.get(1)?;
+        let payload_json: String = row.get(2)?;
+        let provider_id = parse_payload(&job_type, payload_version, &payload_json)
+            .ok()
+            .and_then(|payload| payload.provider_id().map(str::to_string));
+        if let Some(provider_id) = provider_id {
+            providers.push(provider_id);
+        }
+    }
+    providers.sort();
+    providers.dedup();
+    Ok(providers)
+}
+
 /// Payloads whose *interruption* deserves another attempt.
 ///
 /// The diagnostic delay is an explicit retryable-failure fixture. The two 3D
@@ -5281,6 +5321,43 @@ mod tests {
         )
         .unwrap()
         .job
+    }
+
+    #[test]
+    fn only_a_fresh_running_job_names_an_engine() {
+        let (_dir, project) = project();
+        let running_image = image_job(&project);
+        let stale_video = video_job(&project);
+        let queued_image = image_job(&project);
+        let finished_image = image_job(&project);
+        let now = 5_000 + LEASE_TTL_MS;
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET status='running', updated_at_ms=?1 WHERE job_id=?2",
+                    params![5_001, running_image.job_id],
+                )?;
+                // A crashed worker's row: still `running`, lease long expired.
+                db.execute(
+                    "UPDATE jobs SET status='running', updated_at_ms=?1 WHERE job_id=?2",
+                    params![1_000, stale_video.job_id],
+                )?;
+                db.execute(
+                    "UPDATE jobs SET status='queued', updated_at_ms=?1 WHERE job_id=?2",
+                    params![5_001, queued_image.job_id],
+                )?;
+                db.execute(
+                    "UPDATE jobs SET status='completed', updated_at_ms=?1 WHERE job_id=?2",
+                    params![5_001, finished_image.job_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            active_provider_ids_at(&project, now).unwrap(),
+            vec!["local.a1111".to_string()]
+        );
     }
 
     fn video_job(project: &ProjectState) -> JobInfo {

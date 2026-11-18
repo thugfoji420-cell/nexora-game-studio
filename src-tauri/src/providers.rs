@@ -420,6 +420,12 @@ pub struct ProviderView {
     /// clients that predate it see exactly the old payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub availability: Option<Availability>,
+    /// The engine behind this provider is installed but idle: the next job
+    /// that asks for it starts it on demand. `health` stays truthful (the
+    /// service is not answering), so this is the flag that keeps an idle local
+    /// engine selectable instead of pretending it is healthy.
+    #[serde(default)]
+    pub demand_start: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -1177,6 +1183,9 @@ fn provider_view(provider: &RegisteredProvider, snapshot: &HardwareSnapshot) -> 
         license: provider.manifest.license.clone(),
         fit: compatibility(&provider.manifest.requirements, snapshot),
         availability: Some(provider.availability.clone()),
+        // Set by the command layer, which is the only place that knows whether
+        // the engine is installed on this machine.
+        demand_start: false,
     }
 }
 
@@ -1346,14 +1355,18 @@ pub struct ProviderFailure {
 pub type EngineHealer = dyn Fn(&str) -> bool + Send + Sync;
 
 /// Map a local provider id to its runtime-manager id: "local.a1111" ->
-/// "automatic1111", "local.comfyui.backup" -> "comfyui". Remote providers
-/// have no engine to heal and yield None.
+/// "automatic1111", "local.comfyui.backup" -> "comfyui", "local.hunyuan" ->
+/// "hunyuan3d". Remote providers have no engine to heal and yield None.
 pub fn engine_runtime_id(provider_id: &str) -> Option<String> {
     let name = provider_id.strip_prefix("local.")?;
     let base = name.split('.').next().unwrap_or(name);
     Some(
         match base {
             "a1111" => "automatic1111",
+            // The provider is named for the service; the runtime for the
+            // installed engine. Without this arm a Hunyuan3D job would name a
+            // runtime that does not exist and could never authorize recovery.
+            "hunyuan" => "hunyuan3d",
             other => other,
         }
         .to_string(),
@@ -1787,6 +1800,34 @@ pub(crate) mod tests {
 
     fn valid_json() -> String {
         serde_json::to_string(&mock_basic()).unwrap()
+    }
+
+    #[test]
+    fn local_providers_map_to_their_runtime_engine() {
+        assert_eq!(
+            engine_runtime_id("local.a1111").as_deref(),
+            Some("automatic1111")
+        );
+        assert_eq!(
+            engine_runtime_id("local.comfyui").as_deref(),
+            Some("comfyui")
+        );
+        assert_eq!(
+            engine_runtime_id("local.comfyui.backup").as_deref(),
+            Some("comfyui")
+        );
+        assert_eq!(
+            engine_runtime_id("local.hunyuan").as_deref(),
+            Some("hunyuan3d")
+        );
+        assert_eq!(
+            engine_runtime_id("local.blender").as_deref(),
+            Some("blender")
+        );
+        // A provider with no local engine authorizes nothing.
+        assert_eq!(engine_runtime_id("cloud.openai"), None);
+        assert_eq!(engine_runtime_id("a1111"), None);
+        assert_eq!(engine_runtime_id(""), None);
     }
 
     #[test]
