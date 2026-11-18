@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -12,6 +12,21 @@ pub const HARDWARE_SCHEMA_VERSION: u32 = 1;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PROBE_OUTPUT: usize = 256 * 1024;
 const MIB: u64 = 1024 * 1024;
+
+/// How long a snapshot may serve IPC reads before it is probed again. Hardware
+/// does not change between two page loads; re-running a ~1.5 s PowerShell
+/// probe on every read made the UI wait for facts it already had.
+pub const HARDWARE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Environment variable carrying the active project path into the PowerShell
+/// probe.
+///
+/// It is deliberately NOT a trailing positional argument: with `-Command`,
+/// PowerShell re-parses every argument after the script into the pipeline, so
+/// `ConvertTo-Json` received the path as a stray positional parameter and the
+/// whole probe exited non-zero — leaving CPU/RAM reading "Unknown" whenever a
+/// project was open. An environment variable cannot be re-parsed.
+pub const PROJECT_PATH_ENV: &str = "NEXORA_HARDWARE_PROJECT";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,10 +68,19 @@ pub struct HardwareSnapshot {
     pub cpu_physical_count: Option<u32>,
     pub ram_total_mib: Option<u64>,
     pub gpus: Vec<GpuSnapshot>,
+    /// True when the last probe could actually enumerate GPUs — including a
+    /// genuine zero-device answer. An empty `gpus` list with this false means
+    /// "unknown", not "none", so a merge keeps the previous valid readings.
+    /// Absent in older payloads (`false`), which is the conservative default.
+    #[serde(default)]
+    pub gpu_probe_confirmed: bool,
     pub active_project_disk_free_mib: Option<u64>,
     pub captured_at: DateTime<Utc>,
     pub sources: Vec<HardwareSource>,
     pub confidence: Confidence,
+    /// Actionable probe failures for the UI. Empty when every probe answered.
+    #[serde(default)]
+    pub probe_errors: Vec<String>,
 }
 
 impl HardwareSnapshot {
@@ -72,6 +96,7 @@ impl HardwareSnapshot {
             cpu_physical_count: None,
             ram_total_mib: None,
             gpus: Vec::new(),
+            gpu_probe_confirmed: false,
             active_project_disk_free_mib: None,
             captured_at: Utc::now(),
             sources: vec![HardwareSource {
@@ -79,6 +104,7 @@ impl HardwareSnapshot {
                 confidence: Confidence::Medium,
             }],
             confidence: Confidence::Unknown,
+            probe_errors: Vec::new(),
         }
     }
 }
@@ -107,7 +133,7 @@ struct CimGpu {
 
 const WINDOWS_PROBE_SCRIPT: &str = r#"
 $ErrorActionPreference='Stop'
-$projectPath=$args[0]
+$projectPath=$env:NEXORA_HARDWARE_PROJECT
 $cpu=@(Get-CimInstance Win32_Processor)
 $cs=Get-CimInstance Win32_ComputerSystem
 $os=Get-CimInstance Win32_OperatingSystem
@@ -117,52 +143,123 @@ if ($projectPath) { $root=[System.IO.Path]::GetPathRoot($projectPath); if ($root
 [pscustomobject]@{ OsCaption=$os.Caption; CpuModel=($cpu | Select-Object -First 1).Name; LogicalCount=[uint64](($cpu | Measure-Object NumberOfLogicalProcessors -Sum).Sum); PhysicalCount=[uint64](($cpu | Measure-Object NumberOfCores -Sum).Sum); RamBytes=[uint64]$cs.TotalPhysicalMemory; DiskFreeBytes=$diskFree; Gpus=$gpu } | ConvertTo-Json -Depth 4 -Compress
 "#;
 
+fn windows_probe_args() -> [&'static str; 7] {
+    [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        WINDOWS_PROBE_SCRIPT,
+    ]
+}
+
+fn probe_environment(project: Option<&Path>) -> Vec<(&'static str, String)> {
+    match project {
+        Some(path) => vec![(PROJECT_PATH_ENV, path.to_string_lossy().into_owned())],
+        None => Vec::new(),
+    }
+}
+
 pub fn detect(active_project: Option<&Path>) -> HardwareSnapshot {
     let mut snapshot = HardwareSnapshot::unknown();
+    let mut gpu_probe_confirmed = false;
     if cfg!(windows) {
-        let project = active_project
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let args = [
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            WINDOWS_PROBE_SCRIPT,
-            &project,
-        ];
-        if let Ok(output) = run_bounded("powershell.exe", &args, PROBE_TIMEOUT, MAX_PROBE_OUTPUT)
-            && output.status_success
-            && let Ok(cim) = parse_cim(&output.stdout)
-        {
-            apply_cim(&mut snapshot, cim);
+        let args = windows_probe_args();
+        let environment = probe_environment(active_project);
+        match run_bounded_with_env(
+            "powershell.exe",
+            &args,
+            &environment,
+            PROBE_TIMEOUT,
+            MAX_PROBE_OUTPUT,
+        ) {
+            Ok(output) if output.status_success => match parse_cim(&output.stdout) {
+                Ok(cim) => {
+                    apply_cim(&mut snapshot, cim);
+                    // A parsed CIM payload enumerated the adapters, so an empty
+                    // Gpus array is a genuine "none" — not an unavailable probe.
+                    gpu_probe_confirmed = true;
+                }
+                Err(error) => {
+                    let detail = format!("Windows CIM probe returned unreadable JSON: {error}");
+                    tracing::warn!(%detail, "hardware probe failed");
+                    snapshot.probe_errors.push(detail);
+                }
+            },
+            Ok(output) => {
+                let detail = format!(
+                    "Windows CIM probe exited with code {}: {}",
+                    output
+                        .status_code
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    describe_output(&output.stderr),
+                );
+                tracing::warn!(%detail, "hardware probe failed");
+                snapshot.probe_errors.push(detail);
+            }
+            Err(error) => {
+                let detail = format!("Windows CIM probe could not run: {error}");
+                tracing::warn!(%detail, "hardware probe failed");
+                snapshot.probe_errors.push(detail);
+            }
         }
 
+        // GPU detection is independent: it runs even when the CIM probe above
+        // failed, so a CPU/RAM outage never hides a healthy NVIDIA card.
         let nvidia_args = [
             "--query-gpu=name,driver_version,memory.total,memory.used,memory.free",
             "--format=csv,noheader,nounits",
         ];
-        if let Ok(output) = run_bounded(
+        match run_bounded(
             "nvidia-smi.exe",
             &nvidia_args,
             PROBE_TIMEOUT,
             MAX_PROBE_OUTPUT,
-        ) && output.status_success
-            && let Ok(gpus) = parse_nvidia_csv(&output.stdout)
-            && !gpus.is_empty()
-        {
-            merge_nvidia_readings(&mut snapshot.gpus, gpus);
-            snapshot.sources.push(HardwareSource {
-                name: "nvidia_smi".to_string(),
-                confidence: Confidence::High,
-            });
+        ) {
+            Ok(output) if output.status_success => match parse_nvidia_csv(&output.stdout) {
+                Ok(gpus) if !gpus.is_empty() => {
+                    merge_nvidia_readings(&mut snapshot.gpus, gpus);
+                    snapshot.sources.push(HardwareSource {
+                        name: "nvidia_smi".to_string(),
+                        confidence: Confidence::High,
+                    });
+                    gpu_probe_confirmed = true;
+                }
+                // A successful run with no rows confirms zero NVIDIA devices.
+                Ok(_) => gpu_probe_confirmed = true,
+                Err(error) => {
+                    let detail = format!("nvidia-smi output could not be parsed: {error}");
+                    tracing::warn!(%detail, "hardware probe failed");
+                    snapshot.probe_errors.push(detail);
+                }
+            },
+            // A machine without an NVIDIA driver has no nvidia-smi: normal.
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let detail = format!("nvidia-smi probe failed: {error}");
+                tracing::warn!(%detail, "hardware probe failed");
+                snapshot.probe_errors.push(detail);
+            }
         }
     }
+    snapshot.gpu_probe_confirmed = gpu_probe_confirmed;
     snapshot.captured_at = Utc::now();
     snapshot.confidence = aggregate_confidence(&snapshot);
     snapshot
+}
+
+fn describe_output(bytes: &[u8]) -> String {
+    let text = decode_command_output(bytes);
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        "no error output".to_string()
+    } else {
+        collapsed.chars().take(300).collect()
+    }
 }
 
 fn parse_cim(bytes: &[u8]) -> Result<CimSnapshot, String> {
@@ -353,8 +450,8 @@ fn aggregate_confidence(snapshot: &HardwareSnapshot) -> Confidence {
 
 struct ProcessOutput {
     status_success: bool,
+    status_code: Option<i32>,
     stdout: Vec<u8>,
-    #[allow(dead_code)]
     stderr: Vec<u8>,
 }
 
@@ -364,12 +461,25 @@ fn run_bounded(
     timeout: Duration,
     max_output: usize,
 ) -> io::Result<ProcessOutput> {
+    run_bounded_with_env(executable, args, &[], timeout, max_output)
+}
+
+fn run_bounded_with_env(
+    executable: &str,
+    args: &[&str],
+    environment: &[(&str, String)],
+    timeout: Duration,
+    max_output: usize,
+) -> io::Result<ProcessOutput> {
     let mut command = Command::new(executable);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in environment {
+        command.env(key, value);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -403,9 +513,138 @@ fn run_bounded(
         .map_err(|_| io::Error::other("hardware probe stderr reader panicked"))??;
     Ok(ProcessOutput {
         status_success: status.success(),
+        status_code: status.code(),
         stdout,
         stderr,
     })
+}
+
+/// Fold a fresh probe into the previous snapshot without letting a partial
+/// failure erase machine facts that were already known.
+///
+/// GPU data merges independently of the CPU/RAM probe: a CIM failure never
+/// clears an nvidia-smi reading. Project disk space is carried over only for a
+/// refresh of the *same* project, so switching projects cannot report the
+/// previous project's free space.
+pub fn merge(
+    previous: &HardwareSnapshot,
+    fresh: HardwareSnapshot,
+    same_project: bool,
+) -> HardwareSnapshot {
+    let mut merged = fresh;
+    if (merged.cpu_model.trim().is_empty() || merged.cpu_model == "unknown")
+        && previous.cpu_model != "unknown"
+        && !previous.cpu_model.trim().is_empty()
+    {
+        merged.cpu_model = previous.cpu_model.clone();
+    }
+    if merged.cpu_physical_count.is_none() {
+        merged.cpu_physical_count = previous.cpu_physical_count;
+    }
+    if merged.ram_total_mib.is_none() {
+        merged.ram_total_mib = previous.ram_total_mib;
+    }
+    // GPU provenance, never emptiness alone: a probe that completed and
+    // returned zero devices is authoritative and clears stale entries; only an
+    // unavailable probe preserves the previous list. CPU/RAM/disk failures are
+    // independent and cannot erase a confirmed or carried GPU list.
+    if merged.gpus.is_empty() && !merged.gpu_probe_confirmed {
+        merged.gpus = previous.gpus.clone();
+    }
+    if same_project && merged.active_project_disk_free_mib.is_none() {
+        merged.active_project_disk_free_mib = previous.active_project_disk_free_mib;
+    }
+    for source in &previous.sources {
+        if !merged
+            .sources
+            .iter()
+            .any(|existing| existing.name == source.name)
+        {
+            merged.sources.push(source.clone());
+        }
+    }
+    merged.confidence = aggregate_confidence(&merged);
+    merged
+}
+
+/// Cached hardware snapshot keyed by the active project root.
+///
+/// Hardware is machine-level, so a snapshot can serve reads for
+/// [`HARDWARE_REFRESH_INTERVAL`] without re-probing. The key is the project
+/// root because disk-free is project-specific: a different root forces a fresh
+/// probe instead of returning another project's disk figure.
+pub struct HardwareCache {
+    snapshot: HardwareSnapshot,
+    project_root: Option<PathBuf>,
+    refreshed_at: Instant,
+}
+
+impl HardwareCache {
+    pub fn new(snapshot: HardwareSnapshot, project_root: Option<PathBuf>) -> Self {
+        Self {
+            snapshot,
+            project_root,
+            refreshed_at: Instant::now(),
+        }
+    }
+
+    /// Snapshot for `project`, probing only when the cache is cold, expired or
+    /// held for a different project.
+    pub fn current(&mut self, project: Option<&Path>) -> HardwareSnapshot {
+        self.current_at(project, Instant::now(), detect)
+    }
+
+    fn current_at<F>(&mut self, project: Option<&Path>, now: Instant, probe: F) -> HardwareSnapshot
+    where
+        F: FnOnce(Option<&Path>) -> HardwareSnapshot,
+    {
+        let same_project = self.project_root.as_deref() == project;
+        if same_project
+            && now.saturating_duration_since(self.refreshed_at) < HARDWARE_REFRESH_INTERVAL
+        {
+            return self.snapshot.clone();
+        }
+        self.probe_and_store(project, now, same_project, probe)
+    }
+
+    /// Force a probe, regardless of the cache window (explicit Refresh).
+    pub fn refresh(&mut self, project: Option<&Path>) -> HardwareSnapshot {
+        self.refresh_at(project, Instant::now(), detect)
+    }
+
+    fn refresh_at<F>(&mut self, project: Option<&Path>, now: Instant, probe: F) -> HardwareSnapshot
+    where
+        F: FnOnce(Option<&Path>) -> HardwareSnapshot,
+    {
+        let same_project = self.project_root.as_deref() == project;
+        self.probe_and_store(project, now, same_project, probe)
+    }
+
+    fn probe_and_store<F>(
+        &mut self,
+        project: Option<&Path>,
+        now: Instant,
+        same_project: bool,
+        probe: F,
+    ) -> HardwareSnapshot
+    where
+        F: FnOnce(Option<&Path>) -> HardwareSnapshot,
+    {
+        let fresh = probe(project);
+        // A failed probe must not erase known machine facts, and a project
+        // switch must not keep the old project's disk figure.
+        let merged = merge(&self.snapshot, fresh, same_project);
+        self.snapshot = merged.clone();
+        self.project_root = project.map(Path::to_path_buf);
+        self.refreshed_at = now;
+        merged
+    }
+
+    /// Forget the project-specific part of the cache (project closed).
+    pub fn clear_project(&mut self) {
+        self.snapshot.active_project_disk_free_mib = None;
+        self.project_root = None;
+    }
 }
 
 fn read_bounded(reader: impl Read, max_output: usize) -> io::Result<Vec<u8>> {
@@ -519,6 +758,10 @@ mod tests {
         assert_eq!(value["schemaVersion"], HARDWARE_SCHEMA_VERSION);
         assert!(value["ramTotalMib"].is_null());
         assert!(value["gpus"].as_array().unwrap().is_empty());
+        // The Providers page reads this camelCase field for its diagnostic.
+        assert_eq!(value["probeErrors"], serde_json::json!([]));
+        // Conservative default: an absent/unknown GPU answer is not "none".
+        assert_eq!(value["gpuProbeConfirmed"], serde_json::json!(false));
         assert!(value["capturedAt"].is_string());
     }
 
@@ -535,5 +778,252 @@ mod tests {
     fn vendor_inference_is_defensive() {
         assert_eq!(infer_vendor("AMD Radeon"), "amd");
         assert_eq!(infer_vendor("Mystery GPU"), "unknown");
+    }
+
+    fn gpu(name: &str) -> GpuSnapshot {
+        GpuSnapshot {
+            name: name.to_string(),
+            vendor: "nvidia".to_string(),
+            vram_total_mib: Some(4_096),
+            vram_used_mib: Some(0),
+            vram_free_mib: Some(4_096),
+            driver: Some("1.0".to_string()),
+            source: "nvidia_smi".to_string(),
+            confidence: Confidence::High,
+        }
+    }
+
+    fn snapshot_with(
+        cpu: &str,
+        ram_mib: Option<u64>,
+        disk_mib: Option<u64>,
+        gpus: Vec<GpuSnapshot>,
+    ) -> HardwareSnapshot {
+        let mut snapshot = HardwareSnapshot::unknown();
+        snapshot.cpu_model = cpu.to_string();
+        snapshot.ram_total_mib = ram_mib;
+        snapshot.active_project_disk_free_mib = disk_mib;
+        snapshot.gpus = gpus;
+        snapshot.confidence = aggregate_confidence(&snapshot);
+        snapshot
+    }
+
+    #[test]
+    fn project_path_reaches_the_probe_through_the_environment_only() {
+        let args = windows_probe_args();
+        // Seven fixed arguments: the project path is NOT one of them.
+        assert_eq!(args.len(), 7);
+        assert!(args.iter().all(|arg| !arg.contains("Mak Tech")));
+        assert!(WINDOWS_PROBE_SCRIPT.contains("$env:NEXORA_HARDWARE_PROJECT"));
+        assert!(!WINDOWS_PROBE_SCRIPT.contains("$args[0]"));
+    }
+
+    #[test]
+    fn project_paths_with_and_without_spaces_survive_unchanged() {
+        let spaced = Path::new(r"C:\Users\Mak Tech\nexora-game-studio");
+        let plain = Path::new(r"C:\AI\projects\demo");
+        assert_eq!(
+            probe_environment(Some(spaced)),
+            vec![(PROJECT_PATH_ENV, spaced.to_string_lossy().into_owned())]
+        );
+        assert_eq!(
+            probe_environment(Some(plain)),
+            vec![(PROJECT_PATH_ENV, plain.to_string_lossy().into_owned())]
+        );
+        assert!(probe_environment(None).is_empty());
+    }
+
+    #[test]
+    fn repeated_reads_reuse_the_snapshot_without_reprobing() {
+        let base = snapshot_with("Fixture CPU", Some(16_384), Some(100_000), vec![gpu("RTX")]);
+        let mut cache = HardwareCache::new(base, Some(PathBuf::from(r"C:\project")));
+        let started = Instant::now();
+        let project = Path::new(r"C:\project");
+        let mut probes = 0;
+        for step in 0..5 {
+            let _ = cache.current_at(Some(project), started + Duration::from_secs(step), |_| {
+                probes += 1;
+                snapshot_with("Other CPU", Some(1), None, Vec::new())
+            });
+        }
+        assert_eq!(probes, 0, "cached reads must not run the probe");
+    }
+
+    #[test]
+    fn the_cache_reprobes_after_the_refresh_window() {
+        let base = snapshot_with("Fixture CPU", Some(16_384), None, Vec::new());
+        let project = PathBuf::from(r"C:\project");
+        let mut cache = HardwareCache::new(base, Some(project.clone()));
+        let started = Instant::now();
+        let mut probes = 0;
+        let fresh = cache.current_at(
+            Some(project.as_path()),
+            started + HARDWARE_REFRESH_INTERVAL + Duration::from_secs(1),
+            |_| {
+                probes += 1;
+                snapshot_with("Fixture CPU", Some(32_768), None, Vec::new())
+            },
+        );
+        assert_eq!(probes, 1, "an expired snapshot is re-probed once");
+        assert_eq!(fresh.ram_total_mib, Some(32_768));
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_the_previous_valid_hardware() {
+        let previous = snapshot_with("Fixture CPU", Some(16_384), Some(100_000), vec![gpu("RTX")]);
+        let project = PathBuf::from(r"C:\project");
+        let mut cache = HardwareCache::new(previous, Some(project.clone()));
+        let mut failed = HardwareSnapshot::unknown();
+        failed
+            .probe_errors
+            .push("Windows CIM probe exited with code 1: boom".to_string());
+        let merged = cache.refresh_at(Some(project.as_path()), Instant::now(), move |_| failed);
+        assert_eq!(merged.cpu_model, "Fixture CPU");
+        assert_eq!(merged.ram_total_mib, Some(16_384));
+        assert_eq!(merged.active_project_disk_free_mib, Some(100_000));
+        assert_eq!(merged.gpus.len(), 1);
+        // The failure is still reported, never swallowed.
+        assert_eq!(merged.probe_errors.len(), 1);
+    }
+
+    #[test]
+    fn switching_projects_invalidates_the_cache_and_drops_stale_disk() {
+        let base = snapshot_with("Fixture CPU", Some(16_384), Some(100_000), Vec::new());
+        let project_a = PathBuf::from(r"C:\project-a");
+        let project_b = Path::new(r"C:\project-b");
+        let mut cache = HardwareCache::new(base, Some(project_a.clone()));
+        let started = Instant::now();
+        let mut probes = 0;
+        let switched = cache.current_at(
+            Some(project_b),
+            started + Duration::from_secs(1),
+            |project| {
+                probes += 1;
+                assert_eq!(project, Some(project_b));
+                snapshot_with("Fixture CPU", Some(16_384), None, Vec::new())
+            },
+        );
+        assert_eq!(probes, 1, "a different project must force a probe");
+        assert_eq!(
+            switched.active_project_disk_free_mib, None,
+            "the previous project's disk figure must not leak"
+        );
+        // Returning to A is itself a switch and re-probes as well.
+        let back = cache.current_at(
+            Some(project_a.as_path()),
+            started + Duration::from_secs(2),
+            |_| {
+                probes += 1;
+                snapshot_with("Fixture CPU", Some(16_384), Some(100_000), Vec::new())
+            },
+        );
+        assert_eq!(probes, 2);
+        assert_eq!(back.active_project_disk_free_mib, Some(100_000));
+    }
+
+    #[test]
+    fn gpu_survives_a_cpu_ram_probe_failure() {
+        // CIM failed: CPU/RAM unknown, but nvidia-smi still answered.
+        let previous = snapshot_with("Fixture CPU", Some(16_384), None, Vec::new());
+        let mut failed_cim = HardwareSnapshot::unknown();
+        failed_cim.gpus = vec![gpu("NVIDIA RTX 3050")];
+        failed_cim.probe_errors.push("CIM unavailable".to_string());
+        let merged = merge(&previous, failed_cim, true);
+        assert_eq!(merged.gpus.len(), 1);
+        assert_eq!(merged.gpus[0].name, "NVIDIA RTX 3050");
+        assert_eq!(merged.cpu_model, "Fixture CPU");
+
+        // The reverse: CPU/RAM fine, GPU probe produced nothing this time.
+        let previous = snapshot_with("Fixture CPU", Some(16_384), None, vec![gpu("RTX")]);
+        let mut no_gpu = HardwareSnapshot::unknown();
+        no_gpu.cpu_model = "Fixture CPU".to_string();
+        no_gpu.ram_total_mib = Some(16_384);
+        no_gpu.probe_errors.push("nvidia-smi timeout".to_string());
+        let merged = merge(&previous, no_gpu, true);
+        assert_eq!(merged.gpus.len(), 1);
+        assert_eq!(merged.ram_total_mib, Some(16_384));
+    }
+
+    #[test]
+    fn a_successful_probe_replaces_stale_values() {
+        let previous = snapshot_with("Old CPU", Some(8_192), None, Vec::new());
+        let fresh = snapshot_with("New CPU", Some(32_768), None, Vec::new());
+        let merged = merge(&previous, fresh, true);
+        assert_eq!(merged.cpu_model, "New CPU");
+        assert_eq!(merged.ram_total_mib, Some(32_768));
+        assert!(merged.probe_errors.is_empty());
+    }
+
+    fn confirmed(mut snapshot: HardwareSnapshot) -> HardwareSnapshot {
+        snapshot.gpu_probe_confirmed = true;
+        snapshot
+    }
+
+    #[test]
+    fn a_confirmed_zero_gpu_probe_clears_stale_entries() {
+        let previous = snapshot_with("Fixture CPU", Some(16_384), None, vec![gpu("RTX 3050")]);
+        let fresh = confirmed(snapshot_with("Fixture CPU", Some(16_384), None, Vec::new()));
+        let merged = merge(&previous, fresh, true);
+        assert!(
+            merged.gpus.is_empty(),
+            "a probe that completed with zero devices is authoritative"
+        );
+        assert!(merged.gpu_probe_confirmed);
+    }
+
+    #[test]
+    fn an_unavailable_gpu_probe_preserves_the_previous_list() {
+        let previous = snapshot_with("Fixture CPU", Some(16_384), None, vec![gpu("RTX 3050")]);
+        // Empty because the probe could not answer: the flag stays false.
+        let unavailable = snapshot_with("Fixture CPU", Some(16_384), None, Vec::new());
+        let merged = merge(&previous, unavailable, true);
+        assert_eq!(merged.gpus.len(), 1);
+        assert_eq!(merged.gpus[0].name, "RTX 3050");
+        assert!(!merged.gpu_probe_confirmed);
+    }
+
+    #[test]
+    fn a_failed_cpu_ram_probe_does_not_erase_valid_gpus() {
+        let previous = snapshot_with("Fixture CPU", Some(16_384), None, vec![gpu("RTX 3050")]);
+        let mut failed_cim = HardwareSnapshot::unknown();
+        failed_cim
+            .probe_errors
+            .push("Windows CIM probe exited with code 1".to_string());
+        let merged = merge(&previous, failed_cim, true);
+        assert_eq!(merged.cpu_model, "Fixture CPU");
+        assert_eq!(merged.ram_total_mib, Some(16_384));
+        assert_eq!(merged.gpus.len(), 1);
+        assert_eq!(merged.gpus[0].name, "RTX 3050");
+    }
+
+    #[test]
+    fn a_confirmed_gpu_probe_replaces_the_previous_list() {
+        let previous = snapshot_with("Fixture CPU", Some(16_384), None, vec![gpu("Old GPU")]);
+        let fresh = confirmed(snapshot_with(
+            "Fixture CPU",
+            Some(16_384),
+            None,
+            vec![gpu("New GPU")],
+        ));
+        let merged = merge(&previous, fresh, true);
+        assert_eq!(merged.gpus.len(), 1);
+        assert_eq!(merged.gpus[0].name, "New GPU");
+    }
+
+    #[test]
+    fn unrelated_probe_failures_do_not_change_the_merge_contract() {
+        let previous = snapshot_with("Fixture CPU", Some(16_384), Some(100_000), vec![gpu("RTX")]);
+        // CIM failed (CPU/RAM unknown) but the GPU probe itself completed with
+        // zero devices: unrelated failures carry over, the GPU answer applies.
+        let mut fresh = confirmed(HardwareSnapshot::unknown());
+        fresh
+            .probe_errors
+            .push("Windows CIM probe exited with code 1: boom".to_string());
+        let merged = merge(&previous, fresh, true);
+        assert_eq!(merged.cpu_model, "Fixture CPU");
+        assert_eq!(merged.ram_total_mib, Some(16_384));
+        assert_eq!(merged.active_project_disk_free_mib, Some(100_000));
+        assert!(merged.gpus.is_empty());
+        assert_eq!(merged.probe_errors.len(), 1);
     }
 }

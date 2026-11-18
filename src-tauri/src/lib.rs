@@ -562,7 +562,10 @@ struct AppState {
     job_worker: JobWorker,
     recent_projects_path: PathBuf,
     recent_projects: Mutex<Vec<RecentProjectInfo>>,
-    hardware_snapshot: Mutex<hardware::HardwareSnapshot>,
+    /// Cached hardware snapshot: reads reuse it for a refresh window instead of
+    /// re-running a ~1.5 s PowerShell probe on every IPC call, and a failed
+    /// refresh keeps the last valid CPU/RAM/GPU facts.
+    hardware_snapshot: Mutex<hardware::HardwareCache>,
     provider_registry: Arc<Mutex<ProviderRegistry>>,
     media_integrity_cache: asset_delivery::IntegrityCache,
     runtime_manager: Arc<Mutex<RuntimeManager>>,
@@ -722,7 +725,7 @@ fn ensure_project_for_jobs(state: &State<'_, AppState>) -> Result<Arc<ProjectSta
     let project = Arc::new(project);
     let info = project.info();
     *state.current_project.lock().unwrap() = Some(project.clone());
-    *state.hardware_snapshot.lock().unwrap() = hardware::detect(Some(&root));
+    state.hardware_snapshot.lock().unwrap().refresh(Some(&root));
     state.logger.info(
         "scratch_project_auto_opened",
         &format!("{} at {}", info.manifest.name, info.root.display()),
@@ -968,7 +971,11 @@ fn create_project(
     retire_current_project(&mut guard)?;
     *guard = Some(Arc::new(project));
     drop(guard);
-    *state.hardware_snapshot.lock().unwrap() = hardware::detect(Some(&project_root));
+    state
+        .hardware_snapshot
+        .lock()
+        .unwrap()
+        .refresh(Some(&project_root));
 
     let mut recent = state.recent_projects.lock().unwrap();
     record_recent_project(&mut recent, info.root.clone(), manifest.clone());
@@ -1065,7 +1072,11 @@ fn open_project(
     retire_current_project(&mut guard)?;
     *guard = Some(Arc::new(project));
     drop(guard);
-    *state.hardware_snapshot.lock().unwrap() = hardware::detect(Some(&project_root));
+    state
+        .hardware_snapshot
+        .lock()
+        .unwrap()
+        .refresh(Some(&project_root));
 
     let mut recent = state.recent_projects.lock().unwrap();
     record_recent_project(&mut recent, info.root.clone(), manifest.clone());
@@ -1089,11 +1100,7 @@ fn close_project(state: State<'_, AppState>) -> Result<bool, String> {
         let manifest = project.manifest.clone();
         project.disable_execution();
         jobs::recover(&project).map_err(|e| command_error(&state, "job_recovery_failed", e))?;
-        state
-            .hardware_snapshot
-            .lock()
-            .unwrap()
-            .active_project_disk_free_mib = None;
+        state.hardware_snapshot.lock().unwrap().clear_project();
         state.logger.info("project_closed", &manifest.name);
         Ok(true)
     } else {
@@ -1979,11 +1986,14 @@ fn active_project_root(state: &AppState) -> Option<PathBuf> {
 
 fn current_hardware_snapshot(state: &AppState) -> hardware::HardwareSnapshot {
     let project_root = active_project_root(state);
-    let mut snapshot = state.hardware_snapshot.lock().unwrap();
-    if project_root.is_some() && snapshot.active_project_disk_free_mib.is_none() {
-        *snapshot = hardware::detect(project_root.as_deref());
-    }
-    snapshot.clone()
+    // The cache keys on the project root and a refresh window, so repeated IPC
+    // reads reuse the probe instead of paying for PowerShell every time, and a
+    // project switch still triggers a fresh project-specific disk reading.
+    state
+        .hardware_snapshot
+        .lock()
+        .unwrap()
+        .current(project_root.as_deref())
 }
 
 #[tauri::command]
@@ -1994,9 +2004,13 @@ fn get_hardware_snapshot(state: State<'_, AppState>) -> hardware::HardwareSnapsh
 #[tauri::command]
 fn refresh_hardware_snapshot(state: State<'_, AppState>) -> hardware::HardwareSnapshot {
     let project_root = active_project_root(&state);
-    let refreshed = hardware::detect(project_root.as_deref());
-    *state.hardware_snapshot.lock().unwrap() = refreshed.clone();
-    refreshed
+    // An explicit Refresh always probes, but still merges with the last valid
+    // snapshot so one failed probe cannot blank the panel.
+    state
+        .hardware_snapshot
+        .lock()
+        .unwrap()
+        .refresh(project_root.as_deref())
 }
 
 #[tauri::command]
@@ -5767,7 +5781,7 @@ pub fn run() {
             tracing::info!("Nexora Game Studio starting up");
 
             let current_project = Arc::new(Mutex::new(None));
-            let hardware_snapshot = hardware::detect(None);
+            let hardware_snapshot = hardware::HardwareCache::new(hardware::detect(None), None);
             let chat_history_path = config_dir().join("chat_history.db");
             let _ = chat_history::load(&chat_history_path, chat_history::MODE_AGENT);
             let _ = chat_history::load(&chat_history_path, chat_history::MODE_CHAT);

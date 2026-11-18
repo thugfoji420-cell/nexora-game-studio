@@ -146,6 +146,8 @@ export interface HardwareSnapshot {
   capturedAt: string;
   sources: HardwareSource[];
   confidence: Confidence;
+  /** Actionable probe failures, empty when every probe answered. */
+  probeErrors?: string[];
 }
 
 export interface CreateProviderDiagnosticJobInput {

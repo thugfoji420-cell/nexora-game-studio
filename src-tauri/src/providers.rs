@@ -1788,6 +1788,7 @@ pub(crate) mod tests {
                 })
                 .into_iter()
                 .collect(),
+            gpu_probe_confirmed: true,
             active_project_disk_free_mib: disk,
             captured_at: Utc::now(),
             sources: vec![HardwareSource {
@@ -1795,6 +1796,7 @@ pub(crate) mod tests {
                 confidence: Confidence::High,
             }],
             confidence: Confidence::High,
+            probe_errors: Vec::new(),
         }
     }
 

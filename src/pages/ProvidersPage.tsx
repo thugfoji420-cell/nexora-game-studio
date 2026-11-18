@@ -551,7 +551,13 @@ export function ProvidersPage() {
             <div className="hardware-stat">
               <span className="hardware-stat__label">Memory</span>
               <span className="hardware-stat__value">{formatMemory(hardware.ramTotalMib)}</span>
-              <span className="hardware-stat__detail">System RAM</span>
+              <span className="hardware-stat__detail">
+                System RAM
+                {hardware.probeErrors && hardware.probeErrors.length > 0
+                  && (hardware.ramTotalMib === null || formatUnknownHardwareValue(hardware.cpuModel) === "Unknown")
+                  ? ` · probe failed: ${hardware.probeErrors[0]}`
+                  : ""}
+              </span>
             </div>
             {hardware.gpus.map((gpu, index) => (
               <div
