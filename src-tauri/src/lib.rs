@@ -786,6 +786,14 @@ fn save_settings(
         .cloud_consent
         .store(merged.cloud_execution_consent, Ordering::Relaxed);
     drop(current);
+    // Apply the idle timeout to the running manager (the watchdog holds its own
+    // clone). Done only after the save is accepted, so an invalid value can
+    // never change runtime behaviour, and no engine is touched or restarted by
+    // a timeout change.
+    let runtime_manager = (*state.runtime_manager.lock().unwrap()).clone();
+    runtime_manager.set_idle_timeout(std::time::Duration::from_secs(
+        merged.engine_idle_timeout_minutes.saturating_mul(60),
+    ));
     state
         .logger
         .info("settings_saved", "Application settings were updated");

@@ -281,9 +281,11 @@ pub struct AppSettings {
     /// reports it — automatic routing (Phase 3) is what will enforce it.
     #[serde(default)]
     pub cloud_execution_consent: bool,
-    /// Minutes an idle demand-started engine (Hunyuan3D/ComfyUI) may stay
+    /// Minutes an idle demand-started engine (A1111/Hunyuan3D/ComfyUI) may stay
     /// resident before the watchdog releases it. `0` disables idle stopping.
-    /// A1111 is the default image engine and is not swept by this policy.
+    /// Only an engine Nexora started itself, with no work in flight, is ever
+    /// released; a service started outside Nexora is adopted and never stopped
+    /// by this policy.
     #[serde(default = "default_engine_idle_timeout_minutes")]
     pub engine_idle_timeout_minutes: u64,
 }
@@ -505,6 +507,24 @@ mod tests {
         assert!(settings.blender.version.is_none());
         assert!(settings.unity_targets.is_empty());
         assert!(settings.active_unity_target.is_none());
+    }
+
+    #[test]
+    fn idle_timeout_is_bounded_and_zero_is_allowed() {
+        // 30 is the default; zero disables idle stopping; a day is the ceiling.
+        assert_eq!(AppSettings::default().engine_idle_timeout_minutes, 30);
+        for minutes in [0, 30, 1440] {
+            let settings = AppSettings {
+                engine_idle_timeout_minutes: minutes,
+                ..AppSettings::default()
+            };
+            assert!(validate(&settings).is_ok(), "{minutes} must be accepted");
+        }
+        let too_long = AppSettings {
+            engine_idle_timeout_minutes: 1441,
+            ..AppSettings::default()
+        };
+        assert!(validate(&too_long).is_err());
     }
 
     #[test]

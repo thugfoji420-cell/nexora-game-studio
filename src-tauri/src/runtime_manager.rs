@@ -47,6 +47,28 @@ fn pending_start_outcome(elapsed: Option<Duration>, timeout: Duration) -> Pendin
     }
 }
 
+/// One idle-sweep decision for a single runtime snapshot.
+///
+/// Only a demand-started engine Nexora owns, that is serving (`Ready`) and has
+/// seen no work for the whole timeout may be released. A start in flight
+/// (`Starting`), an adopted external service (never owned) and any active job or
+/// generation all veto it. A zero timeout disables the policy.
+fn idle_stop_decision(
+    state: &RuntimeState,
+    timeout: Duration,
+    idle_for: Duration,
+    work_active: bool,
+) -> bool {
+    resource_guard::is_demand_started(&state.config.runtime_id)
+        && resource_guard::should_stop_idle(
+            state.started_by_nexora,
+            state.status == RuntimeStatus::Ready,
+            idle_for,
+            timeout,
+            work_active,
+        )
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeStatus {
@@ -201,8 +223,10 @@ pub struct RuntimeManager {
     /// behavior for tests and headless use.
     log_dir: Option<PathBuf>,
     /// User-configured idle timeout for demand-started engines. `None` or zero
-    /// disables idle stopping.
-    idle_timeout: Option<Duration>,
+    /// disables idle stopping. Shared behind an `Arc` so a Settings save reaches
+    /// the running watchdog immediately — tasks hold their own clone of this
+    /// manager, so a plain field would only apply after a restart.
+    idle_timeout: Arc<std::sync::Mutex<Option<Duration>>>,
     /// Serializes preflight+spawn so two heavyweight starts cannot both pass
     /// the check before either has reserved its memory.
     start_gate: Arc<AsyncMutex<()>>,
@@ -220,7 +244,7 @@ impl RuntimeManager {
             suppressed: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             last_restart_attempt: Arc::new(std::sync::Mutex::new(HashMap::new())),
             log_dir: None,
-            idle_timeout: None,
+            idle_timeout: Arc::new(std::sync::Mutex::new(None)),
             start_gate: Arc::new(AsyncMutex::new(())),
             inflight_commit: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
@@ -238,8 +262,16 @@ impl RuntimeManager {
         self.log_dir = Some(dir);
     }
 
-    pub fn set_idle_timeout(&mut self, timeout: Duration) {
-        self.idle_timeout = Some(timeout);
+    /// Apply the user's idle timeout to every clone of this manager, including
+    /// the running watchdog's. `Duration::ZERO` disables idle stopping.
+    pub fn set_idle_timeout(&self, timeout: Duration) {
+        *self.idle_timeout.lock().unwrap() = Some(timeout);
+    }
+
+    /// The idle timeout currently in force. `None` (never configured) and zero
+    /// both mean idle stopping is off.
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        *self.idle_timeout.lock().unwrap()
     }
 
     fn engine_log(&self, runtime_id: &str) -> Option<EngineLog> {
@@ -388,34 +420,28 @@ impl RuntimeManager {
             // A1111 is demand-started like Hunyuan3D/ComfyUI, so the same
             // policy may free it — ownership, no work in flight and the
             // user's timeout all still have to hold.
-            if let Some(timeout) = self.idle_timeout {
+            if let Some(timeout) = self.idle_timeout() {
                 let work_active = crate::gpu_guard::work_active();
                 if !work_active {
-                    let states = self.list_runtimes().await;
-                    for state in states {
-                        let runtime_id = &state.config.runtime_id;
-                        if !resource_guard::is_demand_started(runtime_id) {
-                            continue;
-                        }
-                        if resource_guard::should_stop_idle(
-                            state.started_by_nexora,
-                            state.status == RuntimeStatus::Ready,
-                            crate::gpu_guard::idle_for(),
-                            timeout,
-                            work_active,
-                        ) {
-                            let message = format!(
-                                "[watchdog] {} idle for {}s — stopping it to free memory",
-                                state.config.display_name,
-                                timeout.as_secs()
-                            );
-                            self.emit_init_log("info", &message, Some(runtime_id));
-                            self.persist_recovery_log("info", &message);
-                            if let Some(log) = self.engine_log(runtime_id) {
-                                log.note(&format!("idle stop after {}s", timeout.as_secs()));
-                            }
-                            let _ = self.stop_runtime(runtime_id).await;
-                        }
+                    // Scan the snapshot, then act: the stop itself re-validates
+                    // under the start gate, so a manual start or a job that
+                    // lands between these two steps wins the race.
+                    let ids: Vec<String> = self
+                        .list_runtimes()
+                        .await
+                        .into_iter()
+                        .filter(|state| {
+                            idle_stop_decision(
+                                state,
+                                timeout,
+                                crate::gpu_guard::idle_for(),
+                                work_active,
+                            )
+                        })
+                        .map(|state| state.config.runtime_id.clone())
+                        .collect();
+                    for runtime_id in ids {
+                        let _ = self.stop_idle_engine(&runtime_id, timeout).await;
                     }
                 }
             }
@@ -893,6 +919,12 @@ impl RuntimeManager {
             return Ok(());
         }
 
+        // A start is work: this marks the idle clock now and again when the
+        // attempt ends, so a manual Start (or any start) gets a full idle
+        // window instead of inheriting the app's idle age, and a failed start
+        // cannot pin the clock either. Bounded by the timeout — not a lease.
+        let _startup_activity = crate::gpu_guard::StartupActivityGuard::acquire();
+
         // Serialize preflight through spawn. Without this, Hunyuan3D and
         // ComfyUI requests arriving together both read the same free commit
         // and both start, which is exactly the co-residency that crashed A1111.
@@ -1147,6 +1179,82 @@ impl RuntimeManager {
         .await?;
 
         Ok(())
+    }
+
+    /// Stop an engine only if it is still an owned, ready, genuinely idle
+    /// demand-started engine when the stop actually executes.
+    ///
+    /// The sweep reads a snapshot and then acts; a manual start or a job can
+    /// land in between. Holding the start gate across the re-check makes
+    /// "still idle" and the kill one decision: a start that already began has
+    /// either set `Starting` or marked activity, either of which vetoes this
+    /// stop. `snapshot` is read after the gate is held, so the values reflect
+    /// the state the decision is made on rather than the earlier scan.
+    /// Returns true only when a process was actually stopped.
+    async fn stop_idle_engine_with<F>(
+        &self,
+        runtime_id: &str,
+        timeout: Duration,
+        snapshot: F,
+    ) -> bool
+    where
+        F: FnOnce() -> (Duration, bool),
+    {
+        let _gate = self.start_gate.lock().await;
+        let (idle_for, work_active) = snapshot();
+        let Ok(state) = self.get_runtime(runtime_id).await else {
+            return false;
+        };
+        // Cheap, explicit re-validation: a start in flight owns the engine.
+        if state.status != RuntimeStatus::Ready {
+            return false;
+        }
+        if !idle_stop_decision(&state, timeout, idle_for, work_active) {
+            self.emit_init_log(
+                "info",
+                &format!(
+                    "[watchdog] {} is no longer idle — leaving it running",
+                    state.config.display_name
+                ),
+                Some(runtime_id),
+            );
+            return false;
+        }
+        let message = format!(
+            "[watchdog] {} idle for {}s — stopping it to free memory",
+            state.config.display_name,
+            timeout.as_secs()
+        );
+        self.emit_init_log("info", &message, Some(runtime_id));
+        self.persist_recovery_log("info", &message);
+        if let Some(log) = self.engine_log(runtime_id) {
+            log.note(&format!("idle stop after {}s", timeout.as_secs()));
+        }
+        match self.stop_runtime(runtime_id).await {
+            Ok(()) => true,
+            Err(error) => {
+                self.emit_init_log(
+                    "warn",
+                    &format!(
+                        "[watchdog] {} idle stop failed: {error}",
+                        state.config.display_name
+                    ),
+                    Some(runtime_id),
+                );
+                false
+            }
+        }
+    }
+
+    /// [`Self::stop_idle_engine_with`] against the live activity clock.
+    async fn stop_idle_engine(&self, runtime_id: &str, timeout: Duration) -> bool {
+        self.stop_idle_engine_with(runtime_id, timeout, || {
+            (
+                crate::gpu_guard::idle_for(),
+                crate::gpu_guard::work_active(),
+            )
+        })
+        .await
     }
 
     pub async fn initialize_all(&self) -> Vec<(String, RuntimeStatus)> {
@@ -1724,5 +1832,383 @@ mod tests {
         assert!(!state.started_by_nexora);
         assert_eq!(state.status, RuntimeStatus::Unavailable);
         assert!(state.error.is_none());
+    }
+
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+    const LONG_IDLE: Duration = Duration::from_secs(4 * 60 * 60);
+
+    fn idle_config(runtime_id: &str, runtime_type: RuntimeType) -> RuntimeConfig {
+        RuntimeConfig {
+            runtime_id: runtime_id.to_string(),
+            display_name: runtime_id.to_string(),
+            runtime_type,
+            kind: RuntimeKind::LongRunningService,
+            install_path: None,
+            launcher_path: None,
+            base_url: Some("http://127.0.0.1:1".to_string()),
+            health_endpoint: Some("/health".to_string()),
+            auto_start: true,
+            startup_args: Vec::new(),
+            working_directory: None,
+            environment: HashMap::new(),
+        }
+    }
+
+    async fn ready_engine(
+        runtime_id: &str,
+        runtime_type: RuntimeType,
+        owned: bool,
+    ) -> RuntimeManager {
+        let manager = RuntimeManager::new();
+        manager
+            .register_runtime(idle_config(runtime_id, runtime_type))
+            .await
+            .unwrap();
+        manager
+            .update_runtime_state(runtime_id, |state| {
+                state.status = RuntimeStatus::Ready;
+                state.started_by_nexora = owned;
+            })
+            .await
+            .unwrap();
+        manager
+    }
+
+    /// A real, harmless child, tracked exactly the way `start_runtime` tracks one.
+    fn tracked_child() -> std::process::Child {
+        Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn idle_stop_needs_an_owned_ready_demand_engine_with_time_elapsed() {
+        let manager = ready_engine("automatic1111", RuntimeType::Automatic1111, true).await;
+        let ready = manager.get_runtime("automatic1111").await.unwrap();
+        assert!(idle_stop_decision(&ready, IDLE_TIMEOUT, LONG_IDLE, false));
+
+        // A start in flight is never selected, however long the app has idled.
+        let mut starting = ready.clone();
+        starting.status = RuntimeStatus::Starting;
+        assert!(!idle_stop_decision(
+            &starting,
+            IDLE_TIMEOUT,
+            LONG_IDLE,
+            false
+        ));
+
+        // An externally started engine is adopted, never owned, never stopped.
+        let mut adopted = ready.clone();
+        adopted.started_by_nexora = false;
+        assert!(!idle_stop_decision(
+            &adopted,
+            IDLE_TIMEOUT,
+            LONG_IDLE,
+            false
+        ));
+
+        // Recent work, an active job/generation, and a disabled policy all veto.
+        assert!(!idle_stop_decision(
+            &ready,
+            IDLE_TIMEOUT,
+            Duration::from_secs(60),
+            false
+        ));
+        assert!(!idle_stop_decision(&ready, IDLE_TIMEOUT, LONG_IDLE, true));
+        assert!(!idle_stop_decision(
+            &ready,
+            Duration::ZERO,
+            LONG_IDLE,
+            false
+        ));
+
+        // Blender is on-demand, not a demand-started service.
+        let mut blender = ready.clone();
+        blender.config = idle_config("blender", RuntimeType::Blender);
+        assert!(!idle_stop_decision(
+            &blender,
+            IDLE_TIMEOUT,
+            LONG_IDLE,
+            false
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_manual_start_resets_the_idle_clock_and_the_mark_is_bounded() {
+        let manager = ready_engine("automatic1111", RuntimeType::Automatic1111, true).await;
+        let state = manager.get_runtime("automatic1111").await.unwrap();
+
+        // Hours of app idleness: the next sweep would stop the engine.
+        crate::gpu_guard::set_activity_age_for_test(LONG_IDLE);
+        assert!(idle_stop_decision(
+            &state,
+            IDLE_TIMEOUT,
+            crate::gpu_guard::idle_for(),
+            false
+        ));
+
+        // What `start_runtime` holds for the whole attempt: the clock resets, so
+        // a freshly started engine is not swept on the next 15 s tick.
+        let start = crate::gpu_guard::StartupActivityGuard::acquire();
+        assert!(crate::gpu_guard::idle_for() < Duration::from_secs(5));
+        assert!(!idle_stop_decision(
+            &state,
+            IDLE_TIMEOUT,
+            crate::gpu_guard::idle_for(),
+            false
+        ));
+        // A failed start releases the guard too (RAII), so the clock moves on
+        // instead of pinning the engine as permanently active.
+        drop(start);
+
+        // After a whole timeout of genuine idleness it is eligible again.
+        crate::gpu_guard::set_activity_age_for_test(Duration::from_secs(31 * 60));
+        assert!(idle_stop_decision(
+            &state,
+            IDLE_TIMEOUT,
+            crate::gpu_guard::idle_for(),
+            false
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_idle_owned_engine_is_stopped_and_a_second_sweep_finds_nothing() {
+        let manager = ready_engine("automatic1111", RuntimeType::Automatic1111, true).await;
+        manager
+            .child_processes
+            .lock()
+            .await
+            .insert("automatic1111".to_string(), tracked_child());
+
+        assert!(
+            manager
+                .stop_idle_engine_with("automatic1111", IDLE_TIMEOUT, || (LONG_IDLE, false))
+                .await
+        );
+        let state = manager.get_runtime("automatic1111").await.unwrap();
+        assert_eq!(state.status, RuntimeStatus::Stopped);
+        assert!(!state.started_by_nexora);
+        assert!(state.process_id.is_none());
+        assert!(manager.child_processes.lock().await.is_empty());
+
+        // The next sweep decides from the new state: nothing to stop, no false
+        // Stopped->Stopped churn and no second kill.
+        assert!(
+            !manager
+                .stop_idle_engine_with("automatic1111", IDLE_TIMEOUT, || (LONG_IDLE, false))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn an_adopted_external_engine_is_never_stopped() {
+        let manager = ready_engine("automatic1111", RuntimeType::Automatic1111, false).await;
+
+        assert!(
+            !manager
+                .stop_idle_engine_with("automatic1111", IDLE_TIMEOUT, || (LONG_IDLE, false))
+                .await
+        );
+        assert_eq!(
+            manager.get_runtime("automatic1111").await.unwrap().status,
+            RuntimeStatus::Ready
+        );
+
+        // The ownership check underneath refuses too, and the failed stop does
+        // not rewrite the state to Stopped.
+        assert!(matches!(
+            manager.stop_runtime("automatic1111").await,
+            Err(RuntimeError::NotOwned)
+        ));
+        assert_eq!(
+            manager.get_runtime("automatic1111").await.unwrap().status,
+            RuntimeStatus::Ready
+        );
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_idle_stops_kill_once() {
+        let manager = ready_engine("automatic1111", RuntimeType::Automatic1111, true).await;
+        manager
+            .child_processes
+            .lock()
+            .await
+            .insert("automatic1111".to_string(), tracked_child());
+
+        let first = manager.clone();
+        let second = manager.clone();
+        let (a, b) = tokio::join!(
+            first.stop_idle_engine_with("automatic1111", IDLE_TIMEOUT, || (LONG_IDLE, false)),
+            second.stop_idle_engine_with("automatic1111", IDLE_TIMEOUT, || (LONG_IDLE, false)),
+        );
+        assert_eq!([a, b].iter().filter(|stopped| **stopped).count(), 1);
+        assert_eq!(
+            manager.get_runtime("automatic1111").await.unwrap().status,
+            RuntimeStatus::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_stop_waits_for_a_start_in_flight() {
+        let manager = ready_engine("automatic1111", RuntimeType::Automatic1111, true).await;
+        manager
+            .child_processes
+            .lock()
+            .await
+            .insert("automatic1111".to_string(), tracked_child());
+
+        // Holding the gate models a start inside its preflight: the sweep must
+        // not decide anything until that start has finished deciding.
+        let gate = manager.start_gate.lock().await;
+        let stopper = {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                manager
+                    .stop_idle_engine_with("automatic1111", IDLE_TIMEOUT, || (LONG_IDLE, false))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!stopper.is_finished(), "stops must serialize behind starts");
+        drop(gate);
+        assert!(stopper.await.unwrap());
+        assert_eq!(
+            manager.get_runtime("automatic1111").await.unwrap().status,
+            RuntimeStatus::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn an_active_generation_vetoes_an_idle_stop() {
+        let manager = ready_engine("automatic1111", RuntimeType::Automatic1111, true).await;
+        manager
+            .child_processes
+            .lock()
+            .await
+            .insert("automatic1111".to_string(), tracked_child());
+
+        let generation = crate::gpu_guard::GenerationGuard::acquire();
+        assert!(
+            !manager
+                .stop_idle_engine_with("automatic1111", IDLE_TIMEOUT, || (
+                    LONG_IDLE,
+                    crate::gpu_guard::work_active()
+                ))
+                .await
+        );
+        assert_eq!(
+            manager.get_runtime("automatic1111").await.unwrap().status,
+            RuntimeStatus::Ready
+        );
+        drop(generation);
+    }
+
+    #[tokio::test]
+    async fn a_saved_idle_timeout_reaches_every_running_clone() {
+        let manager = RuntimeManager::new();
+        assert_eq!(manager.idle_timeout(), None);
+
+        manager.set_idle_timeout(IDLE_TIMEOUT);
+        assert_eq!(manager.idle_timeout(), Some(IDLE_TIMEOUT));
+
+        // The watchdog holds its own clone: a later save must be visible there.
+        let watchdog_view = manager.clone();
+        manager.set_idle_timeout(Duration::ZERO);
+        assert_eq!(watchdog_view.idle_timeout(), Some(Duration::ZERO));
+
+        // 0 disables: a long-idle engine is still not selected.
+        let state = ready_engine("automatic1111", RuntimeType::Automatic1111, true)
+            .await
+            .get_runtime("automatic1111")
+            .await
+            .unwrap();
+        assert!(!idle_stop_decision(
+            &state,
+            Duration::ZERO,
+            LONG_IDLE,
+            false
+        ));
+
+        // 60 and the 1440 ceiling are both carried through unchanged.
+        watchdog_view.set_idle_timeout(Duration::from_secs(60 * 60));
+        assert_eq!(manager.idle_timeout(), Some(Duration::from_secs(3600)));
+        watchdog_view.set_idle_timeout(Duration::from_secs(1440 * 60));
+        assert_eq!(manager.idle_timeout(), Some(Duration::from_secs(86_400)));
+    }
+
+    /// The idle clock must be reset *before* the start gate is taken.
+    ///
+    /// That ordering is the whole protection: a start waiting for the gate has
+    /// already marked activity, so an idle sweep that acquires the gate next
+    /// sees a fresh clock and vetoes. Moving `StartupActivityGuard::acquire()`
+    /// after the gate would leave a window where a starting engine looks idle.
+    ///
+    /// The gate is held by the test, so the real `start_runtime` cannot get past
+    /// it: if the mark appears while the gate is still ours, the guard is
+    /// provably taken first. The registered runtime has no launcher, so the
+    /// attempt ends in a spawn error and nothing is ever launched.
+    #[tokio::test]
+    async fn start_runtime_marks_activity_before_it_takes_the_start_gate() {
+        let manager = RuntimeManager::new();
+        manager
+            .register_runtime(idle_config("automatic1111", RuntimeType::Automatic1111))
+            .await
+            .unwrap();
+        crate::gpu_guard::set_activity_age_for_test(LONG_IDLE);
+
+        let gate = manager.start_gate.lock().await;
+        let starter = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.start_runtime("automatic1111").await })
+        };
+
+        // Condition-driven wait (the poll interval is not an assertion): the
+        // mark can only appear while the gate is held elsewhere if the guard is
+        // acquired before the gate.
+        let marked = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if crate::gpu_guard::idle_for() < Duration::from_secs(5) {
+                    break true;
+                }
+                if starter.is_finished() {
+                    break false;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the start attempt must reach its guard promptly");
+        assert!(
+            marked,
+            "activity must be marked before start_gate is acquired"
+        );
+        assert!(
+            !starter.is_finished(),
+            "the start must still be waiting at the gate"
+        );
+
+        // Make the clock stale while the attempt is parked, so the mark seen
+        // after it ends can only come from the guard's Drop.
+        crate::gpu_guard::set_activity_age_for_test(LONG_IDLE);
+        drop(gate);
+
+        let result = starter.await.unwrap();
+        assert!(
+            result.is_err(),
+            "no launcher is configured, so the start must fail"
+        );
+        assert!(
+            manager.child_processes.lock().await.is_empty(),
+            "a start without a launcher must not track a child"
+        );
+        // The guard is released on every exit path, so protection is bounded
+        // rather than left pinned to the attempt.
+        assert!(
+            crate::gpu_guard::idle_for() < Duration::from_secs(5),
+            "the guard must mark activity again when the attempt ends"
+        );
     }
 }

@@ -154,7 +154,7 @@ export function SettingsPage({ settings, saving, message, onChange, projectAutoS
         ><span /></button>
       </div>
       <div className="setting-row">
-        <div><strong>Idle engine timeout</strong><p>Minutes an idle Hunyuan3D or ComfyUI engine may stay resident before Nexora stops it to free memory. 0 keeps engines running; A1111 is never stopped by this policy.</p></div>
+        <div><strong>Idle engine timeout</strong><p>Minutes an idle engine Nexora started (Automatic1111, Hunyuan3D or ComfyUI) may stay resident before Nexora stops it to free memory. 0 keeps engines running. A service started outside Nexora, and any engine with a job in progress, is never stopped.</p></div>
         <input
           aria-label="Idle engine timeout in minutes"
           type="number"

@@ -179,6 +179,38 @@ impl Drop for ImageGenerationGuard {
     }
 }
 
+/// RAII marker for one engine start attempt (manual, job-driven or watchdog).
+///
+/// It marks activity when the start is accepted and again when the attempt
+/// ends, success or failure. `start_runtime` can spend minutes in its readiness
+/// loop, and the idle clock is otherwise only touched by jobs: without this, a
+/// manual Start after half an hour of app idleness would be swept away by the
+/// first tick after it became ready. The mark is bounded by the configured idle
+/// timeout — nothing here keeps an engine resident forever.
+pub struct StartupActivityGuard {
+    _private: (),
+}
+
+impl StartupActivityGuard {
+    pub fn acquire() -> Self {
+        mark_activity();
+        Self { _private: () }
+    }
+}
+
+impl Drop for StartupActivityGuard {
+    fn drop(&mut self) {
+        mark_activity();
+    }
+}
+
+/// Move the activity clock into the past, so idle-sweep behaviour can be tested
+/// without waiting out a real timeout.
+#[cfg(test)]
+pub(crate) fn set_activity_age_for_test(age: Duration) {
+    *LAST_ACTIVITY_MS.lock().unwrap() = now_ms().saturating_sub(age.as_millis());
+}
+
 /// RAII guard for one claimed job of any type. It keeps idle-engine sweeps
 /// away for the whole run without parking A1111 (image jobs own it).
 pub struct JobActivityGuard {
