@@ -190,29 +190,34 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
       sessionStorage.removeItem("nexora_initial_prompt");
       setRequest((current) => ({ ...current, prompt: initialPrompt }));
     }
-    Promise.all([
-      getImageProviderConfig(),
-      listImageGenerationProviders(),
-      // Engine offline → no live model list; the preset chips still work.
-      listImageCheckpoints().catch(() => [] as ImageCheckpointInfo[]),
-      // The saved chat config is where the Gemini key lives; the image config
-      // only carries a mirror of it.
-      getLlmConfig().catch(() => null),
-    ])
-      .then(([nextConfig, nextProviders, nextCheckpoints, nextLlm]) => {
-        if (!mounted) return;
-        const keyPresent = Boolean(
-          nextLlm?.providers?.gemini?.apiKey?.trim() || nextConfig.geminiApiKey?.trim(),
-        );
-        setGeminiKeyConfigured(keyPresent);
-        setConfig(nextConfig);
-        setProviders(nextProviders);
-        setCheckpoints(nextCheckpoints);
-        setProviderId(
-          selectableImageProviders(nextProviders, { keyAvailable: keyPresent })[0]?.manifest
-            .providerId ?? "",
-        );
-      })
+    const load = async () => {
+      // The startup probe usually ran before A1111 was up, so the local row can
+      // be stale "unavailable" and drop out of the picker until a manual
+      // recheck. Ask for that one provider's live health before listing.
+      await refreshProviderHealth("local.a1111").catch(() => []);
+      const [nextConfig, nextProviders, nextCheckpoints, nextLlm] = await Promise.all([
+        getImageProviderConfig(),
+        listImageGenerationProviders(),
+        // Engine offline → no live model list; the preset chips still work.
+        listImageCheckpoints().catch(() => [] as ImageCheckpointInfo[]),
+        // The saved chat config is where the Gemini key lives; the image config
+        // only carries a mirror of it.
+        getLlmConfig().catch(() => null),
+      ]);
+      if (!mounted) return;
+      const keyPresent = Boolean(
+        nextLlm?.providers?.gemini?.apiKey?.trim() || nextConfig.geminiApiKey?.trim(),
+      );
+      setGeminiKeyConfigured(keyPresent);
+      setConfig(nextConfig);
+      setProviders(nextProviders);
+      setCheckpoints(nextCheckpoints);
+      setProviderId(
+        selectableImageProviders(nextProviders, { keyAvailable: keyPresent })[0]?.manifest
+          .providerId ?? "",
+      );
+    };
+    load()
       .catch((nextError: unknown) => { if (mounted) setError(presentImageGenerationError(nextError)); })
       .finally(() => { if (mounted) setLoading(false); });
     return () => { mounted = false; ++requestVersion.current; };
@@ -232,6 +237,15 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
       ({ payload }) => {
         if (payload.runtimeId === "automatic1111") {
           void fetchRuntime();
+          // The registry probe can run before the engine answers. Once the
+          // runtime reports ready, refresh only this provider from live
+          // health evidence and re-list, so the picker stops hiding it.
+          if (payload.status === "ready") {
+            void refreshProviderHealth("local.a1111")
+              .catch(() => [])
+              .then(() => loadProviders())
+              .catch(() => {});
+          }
         }
       }
     );

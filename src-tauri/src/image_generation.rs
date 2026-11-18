@@ -498,6 +498,86 @@ fn health_blocking(config: &ImageProviderConfig, provider_id: &str) -> Result<()
     Ok(())
 }
 
+/// One live read of the engine's own progress endpoint.
+///
+/// `fraction` comes straight from A1111 (`0.0..=1.0`), never from elapsed
+/// time, so the bar can only move when the engine actually advances.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EngineProgress {
+    pub fraction: f64,
+    pub step: u32,
+    pub steps: u32,
+    pub eta_seconds: f64,
+}
+
+/// Ask A1111 how far the running generation is.
+///
+/// `None` means the engine did not answer usefully (idle, starting, busy past
+/// the 700 ms budget, or a non-local provider): callers must keep the previous
+/// value and show an indeterminate state instead of inventing a number.
+///
+/// The query has to be set as a query: `Url::set_path` percent-encodes `?`, so
+/// folding it into the path turned this request into
+/// `/sdapi/v1/progress%3Fskip_current_image=true` — a 404 that made every poll
+/// answer `None` and left the job bar at its claim mark for the whole run.
+fn progress_endpoint(config: &ImageProviderConfig) -> Result<Url, ImageError> {
+    let mut url = endpoint(config, "/sdapi/v1/progress")?;
+    url.set_query(Some("skip_current_image=true"));
+    Ok(url)
+}
+
+pub fn engine_progress(config: &ImageProviderConfig) -> Option<EngineProgress> {
+    if config.provider_id != PROVIDER_ID {
+        return None;
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(700))
+        .connect_timeout(Duration::from_millis(700))
+        .build()
+        .ok()?;
+    let url = progress_endpoint(config).ok()?;
+    let body: serde_json::Value = client.get(url).send().ok()?.json().ok()?;
+    progress_from_json(&body)
+}
+
+/// Pure parser for A1111's `/sdapi/v1/progress` payload.
+pub fn progress_from_json(body: &serde_json::Value) -> Option<EngineProgress> {
+    let fraction = body.get("progress")?.as_f64()?;
+    if !fraction.is_finite() {
+        return None;
+    }
+    let state = body.get("state");
+    let steps = state
+        .and_then(|state| state.get("sampling_steps"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0) as u32;
+    let step = state
+        .and_then(|state| state.get("sampling_step"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0) as u32;
+    let eta_seconds = body
+        .get("eta_relative")
+        .and_then(|value| value.as_f64())
+        .unwrap_or(0.0)
+        .max(0.0);
+    Some(EngineProgress {
+        fraction: fraction.clamp(0.0, 1.0),
+        step,
+        steps,
+        eta_seconds,
+    })
+}
+
+/// Map engine evidence onto the job's generation band.
+///
+/// The claim writes 5 %, the provider response writes 60 %, so generation owns
+/// 10..=55: real step progress moves inside that band and a retry that restarts
+/// sampling can never look like it went backwards past the claim mark.
+pub fn progress_percent(engine: EngineProgress) -> u32 {
+    let scaled = 10.0 + engine.fraction * 45.0;
+    (scaled.round() as u32).clamp(10, 55)
+}
+
 pub fn execute_http(
     payload: &ImageJobPayload,
     config: &ImageProviderConfig,
@@ -3885,6 +3965,81 @@ mod tests {
         assert!(
             !masters.exists() || fs::read_dir(masters).unwrap().next().is_none(),
             "failed promotion left destination files"
+        );
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    fn engine_body(progress: f64, step: u32, steps: u32, eta: f64) -> serde_json::Value {
+        serde_json::json!({
+            "progress": progress,
+            "eta_relative": eta,
+            "state": { "sampling_step": step, "sampling_steps": steps, "job_count": 1 }
+        })
+    }
+
+    #[test]
+    fn parses_the_engines_own_progress() {
+        let parsed = progress_from_json(&engine_body(0.42, 12, 28, 9.5)).unwrap();
+        assert_eq!(parsed.step, 12);
+        assert_eq!(parsed.steps, 28);
+        assert!((parsed.fraction - 0.42).abs() < 1e-9);
+        assert!((parsed.eta_seconds - 9.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn clamps_a_fraction_outside_the_unit_interval() {
+        assert_eq!(
+            progress_from_json(&engine_body(1.7, 30, 30, 0.0))
+                .unwrap()
+                .fraction,
+            1.0
+        );
+        assert_eq!(
+            progress_from_json(&engine_body(-0.2, 0, 30, 0.0))
+                .unwrap()
+                .fraction,
+            0.0
+        );
+    }
+
+    #[test]
+    fn a_response_without_progress_is_not_evidence() {
+        assert!(progress_from_json(&serde_json::json!({ "state": {} })).is_none());
+        assert!(progress_from_json(&serde_json::json!({ "progress": "soon" })).is_none());
+    }
+
+    #[test]
+    fn missing_eta_reads_zero_rather_than_nan() {
+        let body = serde_json::json!({ "progress": 0.5, "state": { "sampling_steps": 20 } });
+        assert_eq!(progress_from_json(&body).unwrap().eta_seconds, 0.0);
+    }
+
+    #[test]
+    fn maps_into_the_generation_band_never_the_claim_mark() {
+        let start = progress_from_json(&engine_body(0.0, 0, 28, 0.0)).unwrap();
+        let middle = progress_from_json(&engine_body(0.5, 14, 28, 5.0)).unwrap();
+        let end = progress_from_json(&engine_body(1.0, 28, 28, 0.0)).unwrap();
+        assert_eq!(progress_percent(start), 10);
+        assert!((11..=55).contains(&progress_percent(middle)));
+        assert_eq!(progress_percent(end), 55);
+    }
+
+    #[test]
+    fn progress_request_keeps_its_query_string() {
+        let config = ImageProviderConfig {
+            base_url: "http://127.0.0.1:7860".into(),
+            ..ImageProviderConfig::default()
+        };
+        let url = progress_endpoint(&config).unwrap();
+        assert_eq!(url.path(), "/sdapi/v1/progress");
+        assert_eq!(url.query(), Some("skip_current_image=true"));
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:7860/sdapi/v1/progress?skip_current_image=true"
         );
     }
 }

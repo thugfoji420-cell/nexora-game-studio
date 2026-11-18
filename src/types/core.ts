@@ -80,6 +80,12 @@ export interface AppSettings {
   commandExecution: CommandExecutionSettings;
   /** Self-maintenance switches (Rust `AutopilotSettings`). */
   autopilot: AutopilotSettings;
+  /** Smart Brain Phase 2 availability ladder; defaults to off. */
+  capabilityStatusV2?: boolean;
+  /** Permission for cloud prompt execution; defaults to off. */
+  cloudExecutionConsent?: boolean;
+  /** Minutes an idle demand-started engine may stay resident; 0 disables. */
+  engineIdleTimeoutMinutes?: number;
 }
 
 export type { AssetInfo, DuplicateAssetResult, AssetStatus, IntegrityResult, Model3dMetadata, PreviewInfo } from "./assets";

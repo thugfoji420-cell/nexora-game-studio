@@ -271,6 +271,25 @@ pub struct AppSettings {
     /// heal, job recovery and the opt-in engine git updates.
     #[serde(default)]
     pub autopilot: crate::autopilot::AutopilotSettings,
+    /// Smart Brain Phase 2: show the evidence-based availability ladder
+    /// (configured → reachable → authenticated → tested). Off by default so
+    /// the existing status view is unchanged.
+    #[serde(default)]
+    pub capability_status_v2: bool,
+    /// Explicit permission to send prompts to a cloud provider. Off by
+    /// default; local engines are always preferred. Phase 2 only persists and
+    /// reports it — automatic routing (Phase 3) is what will enforce it.
+    #[serde(default)]
+    pub cloud_execution_consent: bool,
+    /// Minutes an idle demand-started engine (Hunyuan3D/ComfyUI) may stay
+    /// resident before the watchdog releases it. `0` disables idle stopping.
+    /// A1111 is the default image engine and is not swept by this policy.
+    #[serde(default = "default_engine_idle_timeout_minutes")]
+    pub engine_idle_timeout_minutes: u64,
+}
+
+pub fn default_engine_idle_timeout_minutes() -> u64 {
+    30
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -295,6 +314,9 @@ impl Default for AppSettings {
             skip_runtime_startup_on_launch: false,
             command_execution: CommandExecutionSettings::default(),
             autopilot: crate::autopilot::AutopilotSettings::default(),
+            capability_status_v2: false,
+            cloud_execution_consent: false,
+            engine_idle_timeout_minutes: default_engine_idle_timeout_minutes(),
         }
     }
 }
@@ -395,6 +417,12 @@ fn validate(settings: &AppSettings) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "telemetry cannot be enabled in Phase 1",
+        ));
+    }
+    if settings.engine_idle_timeout_minutes > 24 * 60 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "engine idle timeout must be at most 1440 minutes",
         ));
     }
     for key in &settings.command_execution.trusted_commands {
@@ -581,6 +609,10 @@ mod tests {
         assert_eq!(settings.blender, BlenderConfig::default());
         assert!(settings.unity_targets.is_empty());
         assert!(settings.active_unity_target.is_none());
+        // Phase 2 flags are opt-in: a v0.2.13 file without them must not turn
+        // the availability ladder or cloud execution on.
+        assert!(!settings.capability_status_v2);
+        assert!(!settings.cloud_execution_consent);
 
         // Verify saving writes current schema format
         save(&path, &settings).unwrap();
@@ -593,6 +625,8 @@ mod tests {
         assert!(saved_settings.get("blender").is_some());
         assert!(saved_settings.get("unityTargets").is_some());
         assert!(saved_settings.get("activeUnityTarget").is_some());
+        assert!(saved_settings.get("capabilityStatusV2").is_some());
+        assert!(saved_settings.get("cloudExecutionConsent").is_some());
 
         // Verify reloading the migrated file succeeds
         let reloaded = load(&path).unwrap();

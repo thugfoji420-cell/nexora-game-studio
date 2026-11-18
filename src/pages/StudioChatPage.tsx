@@ -499,7 +499,12 @@ export function cardJobLine(job: {
       : "queued — next in line";
   }
   if (job.status === "running") {
-    return (job.progress ?? 0) > 0 ? `running — ${formatJobProgress(job.progress ?? 0)}` : "running — starting";
+    const percent = job.progress ?? 0;
+    // 5 % is the backend's "provider request started" mark, not a measurement.
+    // Until the engine reports a real step the card says what is happening
+    // instead of showing a number that does not move while it works.
+    if (percent <= 5) return "running — starting";
+    return `running — ${formatJobProgress(percent)}`;
   }
   return job.status;
 }

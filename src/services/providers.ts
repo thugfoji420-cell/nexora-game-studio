@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { capabilities } from "../types/providers";
 import type {
+  AvailabilityStage,
   Capability,
   CompatibilityReasonCode,
   CompatibilityStatus,
@@ -147,6 +148,27 @@ const reasonLabels: Record<CompatibilityReasonCode, string> = {
 };
 
 export const presentHealth = (state: HealthState): StatusPresentation => healthPresentations[state];
+
+/** Human label for one rung of the availability ladder. */
+export const availabilityLabel = (stage: AvailabilityStage): string =>
+  ({
+    configured: "Configured",
+    reachable: "Reachable",
+    authenticated: "Authenticated",
+    tested: "Tested",
+  })[stage];
+
+/**
+ * Short, honest explanation of what a rung does and does not prove — the UI
+ * must never imply that a reachable endpoint is an authenticated provider.
+ */
+export const availabilityEvidence = (stage: AvailabilityStage): string =>
+  ({
+    configured: "Settings exist; nothing has been probed yet.",
+    reachable: "The endpoint answered; credentials and tasks are unproven.",
+    authenticated: "A credential was accepted; no task has succeeded yet.",
+    tested: "A real task finished successfully.",
+  })[stage];
 export const presentFit = (status: CompatibilityStatus): StatusPresentation => fitPresentations[status];
 export const presentFitReason = (reason: CompatibilityReasonCode): string => reasonLabels[reason];
 

@@ -1,6 +1,7 @@
 use crate::hardware::HardwareSnapshot;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
@@ -217,6 +218,163 @@ pub struct ProviderHealth {
     pub detail: Option<String>,
 }
 
+/// Evidence ladder for a provider/capability.
+///
+/// Each rung needs its own proof: a configuration file proves `Configured`,
+/// an HTTP answer proves `Reachable`, an accepted credential (model list)
+/// proves `Authenticated`, and only a finished, successful task proves
+/// `Tested`. A 200 from a health endpoint never implies the higher rungs.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AvailabilityStage {
+    Configured,
+    Reachable,
+    Authenticated,
+    Tested,
+}
+
+impl AvailabilityStage {
+    pub fn rank(self) -> u8 {
+        match self {
+            AvailabilityStage::Configured => 0,
+            AvailabilityStage::Reachable => 1,
+            AvailabilityStage::Authenticated => 2,
+            AvailabilityStage::Tested => 3,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AvailabilityStage::Configured => "configured",
+            AvailabilityStage::Reachable => "reachable",
+            AvailabilityStage::Authenticated => "authenticated",
+            AvailabilityStage::Tested => "tested",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Availability {
+    pub stage: AvailabilityStage,
+    pub detail: Option<String>,
+    pub checked_at_ms: u64,
+    /// The exact provider/model/endpoint configuration this rung was proven
+    /// under. Evidence is only valid for that configuration: changing the
+    /// model or endpoint starts the ladder again instead of leaving a stale
+    /// `Tested` badge behind. Not serialized — the wire payload is unchanged.
+    #[serde(default, skip_serializing)]
+    pub configuration_fingerprint: Option<String>,
+}
+
+/// A probe may only move the stage forward, with one deliberate exception:
+/// losing reachability pulls everything back to `Configured`, because every
+/// higher rung depends on the provider answering at all. Evidence that is
+/// weaker than the recorded stage (e.g. a plain reachability check against a
+/// provider already authenticated) never demotes it.
+pub fn advance_stage(current: AvailabilityStage, evidence: AvailabilityStage) -> AvailabilityStage {
+    if evidence.rank() >= current.rank() {
+        evidence
+    } else if evidence == AvailabilityStage::Configured {
+        AvailabilityStage::Configured
+    } else {
+        current
+    }
+}
+
+/// The exact provider/model/endpoint configuration a task would execute.
+///
+/// `Tested` is a claim about *this* configuration, not about the provider in
+/// general, so the identity travels with the evidence. Every part is trimmed;
+/// an absent part is recorded as `-` so "no checkpoint pinned" and "checkpoint
+/// X" can never hash to the same value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestConfiguration {
+    pub provider_id: String,
+    pub provider_version: Option<String>,
+    pub model: Option<String>,
+    pub endpoint: Option<String>,
+}
+
+fn normalized(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+impl TestConfiguration {
+    pub fn new(
+        provider_id: &str,
+        provider_version: Option<&str>,
+        model: Option<&str>,
+        endpoint: Option<&str>,
+    ) -> Self {
+        Self {
+            provider_id: provider_id.trim().to_owned(),
+            provider_version: normalized(provider_version),
+            model: normalized(model),
+            endpoint: normalized(endpoint),
+        }
+    }
+
+    /// Stable hex SHA-256 over labelled parts. The same configuration always
+    /// produces the same fingerprint, and any change to provider id, provider
+    /// version, model or endpoint produces a different one.
+    pub fn fingerprint(&self) -> String {
+        let mut canonical = String::new();
+        for (label, value) in [
+            ("provider", Some(self.provider_id.as_str())),
+            ("version", self.provider_version.as_deref()),
+            ("model", self.model.as_deref()),
+            ("endpoint", self.endpoint.as_deref()),
+        ] {
+            canonical.push_str(label);
+            canonical.push('=');
+            // A presence marker keeps absent distinct from a part whose value
+            // is literally the old absent placeholder.
+            match value {
+                Some(value) => {
+                    canonical.push('S');
+                    canonical.push_str(value);
+                }
+                None => canonical.push('N'),
+            }
+            canonical.push('\n');
+        }
+        format!("{:x}", Sha256::digest(canonical.as_bytes()))
+    }
+}
+
+/// One succeeded job joined with the configuration it was created under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobTestEvidence {
+    pub job_id: String,
+    pub job_type: String,
+    pub provider_id: String,
+    pub completed_at_ms: i64,
+    /// `None` for jobs recorded before configuration evidence existed. Such a
+    /// job can never prove `Tested` — it does not say what actually ran.
+    pub configuration_fingerprint: Option<String>,
+}
+
+/// The newest succeeded job that ran *exactly* `current`.
+///
+/// Only that job proves `Tested` for this provider. A job from another
+/// provider (including a failover leg), another model, another endpoint, or
+/// from before the configuration was recorded is unrelated history and never
+/// counts. Ties on the timestamp fall back to the job id for determinism.
+pub fn tested_evidence(current: &TestConfiguration, jobs: &[JobTestEvidence]) -> Option<String> {
+    let fingerprint = current.fingerprint();
+    jobs.iter()
+        .filter(|job| job.provider_id == current.provider_id)
+        .filter(|job| job.configuration_fingerprint.as_deref() == Some(fingerprint.as_str()))
+        .max_by(|left, right| {
+            (left.completed_at_ms, &left.job_id).cmp(&(right.completed_at_ms, &right.job_id))
+        })
+        .map(|job| format!("{} completed ({})", job.job_type, job.job_id))
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompatibilityStatus {
@@ -258,6 +416,10 @@ pub struct ProviderView {
     pub health: ProviderHealth,
     pub license: LicenseMetadata,
     pub fit: Compatibility,
+    /// Smart Brain Phase 2 ladder; `None` until the feature flag is on, so
+    /// clients that predate it see exactly the old payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<Availability>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -317,6 +479,7 @@ pub enum ProviderError {
 struct RegisteredProvider {
     manifest: ProviderManifest,
     health: ProviderHealth,
+    availability: Availability,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -441,6 +604,12 @@ impl ProviderRegistry {
                     state: health,
                     checked_at: Utc::now(),
                     detail: None,
+                },
+                availability: Availability {
+                    stage: AvailabilityStage::Configured,
+                    detail: None,
+                    checked_at_ms: 0,
+                    configuration_fingerprint: None,
                 },
             },
         );
@@ -723,6 +892,61 @@ impl ProviderRegistry {
             .collect())
     }
 
+    /// Record new availability evidence for a provider. Never overwrites a
+    /// higher rung with weaker evidence (see [`advance_stage`]) — except when
+    /// the configuration fingerprint changed, because then the recorded rung
+    /// describes something that would not run now.
+    pub fn set_availability(
+        &mut self,
+        provider_id: &str,
+        evidence: AvailabilityStage,
+        detail: Option<String>,
+        configuration_fingerprint: Option<&str>,
+    ) -> Result<Availability, ProviderError> {
+        let provider = self
+            .providers
+            .get_mut(provider_id)
+            .ok_or_else(|| ProviderError::UnknownProvider(provider_id.into()))?;
+        let recorded = provider.availability.configuration_fingerprint.as_deref();
+        let stage = match (recorded, configuration_fingerprint) {
+            // Model/endpoint/provider version changed: the old proof is about
+            // a different configuration, so the ladder restarts at whatever
+            // this probe can show.
+            (Some(recorded), Some(current)) if recorded != current => evidence,
+            _ => advance_stage(provider.availability.stage, evidence),
+        };
+        let detail = if stage == provider.availability.stage {
+            // A weaker probe must not erase the reason of the stronger rung.
+            provider.availability.detail.clone().or(detail)
+        } else {
+            detail
+        };
+        let configuration_fingerprint = configuration_fingerprint
+            .map(str::to_owned)
+            .or_else(|| provider.availability.configuration_fingerprint.clone());
+        provider.availability = Availability {
+            stage,
+            detail,
+            checked_at_ms: Utc::now().timestamp_millis().max(0) as u64,
+            configuration_fingerprint,
+        };
+        Ok(provider.availability.clone())
+    }
+
+    /// The registered manifest for a provider, without probing it.
+    pub fn manifest(&self, provider_id: &str) -> Option<&ProviderManifest> {
+        self.providers
+            .get(provider_id)
+            .map(|provider| &provider.manifest)
+    }
+
+    /// Read a provider's current rung without probing.
+    pub fn availability(&self, provider_id: &str) -> Option<Availability> {
+        self.providers
+            .get(provider_id)
+            .map(|provider| provider.availability.clone())
+    }
+
     pub fn select(
         &self,
         capability: Capability,
@@ -952,6 +1176,7 @@ fn provider_view(provider: &RegisteredProvider, snapshot: &HardwareSnapshot) -> 
         health: provider.health.clone(),
         license: provider.manifest.license.clone(),
         fit: compatibility(&provider.manifest.requirements, snapshot),
+        availability: Some(provider.availability.clone()),
     }
 }
 
@@ -1989,5 +2214,232 @@ pub(crate) mod tests {
         assert_eq!(descriptor.protocol, "JSON-RPC 2.0");
         assert_eq!(descriptor.transport, "stdio");
         assert_eq!(descriptor.protocol_version, 1);
+    }
+}
+
+#[cfg(test)]
+mod availability_tests {
+    use super::*;
+
+    #[test]
+    fn ladder_advances_only_with_matching_evidence() {
+        assert_eq!(
+            advance_stage(AvailabilityStage::Configured, AvailabilityStage::Reachable),
+            AvailabilityStage::Reachable
+        );
+        assert_eq!(
+            advance_stage(
+                AvailabilityStage::Reachable,
+                AvailabilityStage::Authenticated
+            ),
+            AvailabilityStage::Authenticated
+        );
+        assert_eq!(
+            advance_stage(AvailabilityStage::Authenticated, AvailabilityStage::Tested),
+            AvailabilityStage::Tested
+        );
+    }
+
+    #[test]
+    fn weaker_evidence_never_demotes_a_higher_rung() {
+        assert_eq!(
+            advance_stage(
+                AvailabilityStage::Authenticated,
+                AvailabilityStage::Reachable
+            ),
+            AvailabilityStage::Authenticated
+        );
+        assert_eq!(
+            advance_stage(AvailabilityStage::Tested, AvailabilityStage::Reachable),
+            AvailabilityStage::Tested
+        );
+    }
+
+    #[test]
+    fn losing_reachability_pulls_the_ladder_back_to_configured() {
+        assert_eq!(
+            advance_stage(AvailabilityStage::Tested, AvailabilityStage::Configured),
+            AvailabilityStage::Configured
+        );
+    }
+
+    #[test]
+    fn registry_starts_configured_and_keeps_test_evidence() {
+        let mut registry = ProviderRegistry::phase8(true, true).unwrap();
+        assert_eq!(
+            registry.availability("local.a1111").unwrap().stage,
+            AvailabilityStage::Configured
+        );
+        let reachable = registry
+            .set_availability("local.a1111", AvailabilityStage::Reachable, None, None)
+            .unwrap();
+        assert_eq!(reachable.stage, AvailabilityStage::Reachable);
+        assert!(reachable.checked_at_ms > 0);
+        let tested = registry
+            .set_availability(
+                "local.a1111",
+                AvailabilityStage::Tested,
+                Some("image_generation completed".into()),
+                Some("fingerprint-a"),
+            )
+            .unwrap();
+        assert_eq!(tested.stage, AvailabilityStage::Tested);
+        // A later reachability probe must not erase the task evidence.
+        let after = registry
+            .set_availability(
+                "local.a1111",
+                AvailabilityStage::Reachable,
+                Some("later probe".into()),
+                Some("fingerprint-a"),
+            )
+            .unwrap();
+        assert_eq!(after.stage, AvailabilityStage::Tested);
+        assert_eq!(after.detail.as_deref(), Some("image_generation completed"));
+        // A different configuration is not the thing that was tested: the
+        // stale rung drops to what this probe can actually show.
+        let changed = registry
+            .set_availability(
+                "local.a1111",
+                AvailabilityStage::Reachable,
+                Some("new checkpoint".into()),
+                Some("fingerprint-b"),
+            )
+            .unwrap();
+        assert_eq!(changed.stage, AvailabilityStage::Reachable);
+        assert_eq!(changed.detail.as_deref(), Some("new checkpoint"));
+        assert!(
+            registry
+                .set_availability("local.missing", AvailabilityStage::Reachable, None, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn stage_names_are_stable_for_the_wire() {
+        assert_eq!(AvailabilityStage::Configured.as_str(), "configured");
+        assert_eq!(AvailabilityStage::Reachable.as_str(), "reachable");
+        assert_eq!(AvailabilityStage::Authenticated.as_str(), "authenticated");
+        assert_eq!(AvailabilityStage::Tested.as_str(), "tested");
+        assert_eq!(
+            serde_json::to_string(&AvailabilityStage::Authenticated).unwrap(),
+            "\"authenticated\""
+        );
+    }
+
+    fn evidence(
+        job_id: &str,
+        provider_id: &str,
+        completed_at_ms: i64,
+        configuration: Option<&TestConfiguration>,
+    ) -> JobTestEvidence {
+        JobTestEvidence {
+            job_id: job_id.into(),
+            job_type: "image.generate".into(),
+            provider_id: provider_id.into(),
+            completed_at_ms,
+            configuration_fingerprint: configuration.map(TestConfiguration::fingerprint),
+        }
+    }
+
+    fn a1111(model: &str, endpoint: &str) -> TestConfiguration {
+        TestConfiguration::new("local.a1111", Some("1.0.0"), Some(model), Some(endpoint))
+    }
+
+    #[test]
+    fn fingerprint_is_stable_and_changes_with_the_configuration() {
+        let base = a1111("Juggernaut-XI", "http://127.0.0.1:7860");
+        let same = TestConfiguration::new(
+            " local.a1111 ",
+            Some("1.0.0 "),
+            Some(" Juggernaut-XI "),
+            Some("http://127.0.0.1:7860"),
+        );
+        assert_eq!(base.fingerprint(), same.fingerprint());
+        assert_eq!(base.fingerprint().len(), 64);
+        assert_ne!(
+            base.fingerprint(),
+            a1111("sd_xl_base_1.0", "http://127.0.0.1:7860").fingerprint()
+        );
+        assert_ne!(
+            base.fingerprint(),
+            a1111("Juggernaut-XI", "http://127.0.0.1:7861").fingerprint()
+        );
+        // Absent model and a model named "-" must not collide.
+        assert_ne!(
+            TestConfiguration::new("local.a1111", None, None, None).fingerprint(),
+            TestConfiguration::new("local.a1111", None, Some("-"), None).fingerprint()
+        );
+    }
+
+    #[test]
+    fn a_successful_job_proves_tested_for_its_exact_configuration() {
+        let current = a1111("Juggernaut-XI", "http://127.0.0.1:7860");
+        let jobs = vec![evidence("job-1", "local.a1111", 10, Some(&current))];
+        assert_eq!(
+            tested_evidence(&current, &jobs).as_deref(),
+            Some("image.generate completed (job-1)")
+        );
+    }
+
+    #[test]
+    fn a_model_change_invalidates_the_previous_proof() {
+        let recorded = a1111("Juggernaut-XI", "http://127.0.0.1:7860");
+        let current = a1111("sd_xl_base_1.0", "http://127.0.0.1:7860");
+        let jobs = vec![evidence("job-1", "local.a1111", 10, Some(&recorded))];
+        assert_eq!(tested_evidence(&current, &jobs), None);
+    }
+
+    #[test]
+    fn an_endpoint_change_invalidates_the_previous_proof() {
+        let recorded = a1111("Juggernaut-XI", "http://127.0.0.1:7860");
+        let current = a1111("Juggernaut-XI", "http://127.0.0.1:7861");
+        let jobs = vec![evidence("job-1", "local.a1111", 10, Some(&recorded))];
+        assert_eq!(tested_evidence(&current, &jobs), None);
+    }
+
+    #[test]
+    fn a_job_from_another_provider_proves_nothing() {
+        let current = a1111("Juggernaut-XI", "http://127.0.0.1:7860");
+        // Same fingerprint shape, different provider: the failover leg's
+        // success must not mark the primary (or vice versa).
+        let other = TestConfiguration::new(
+            "local.comfyui.backup",
+            Some("1.0.0"),
+            Some("Juggernaut-XI"),
+            Some("http://127.0.0.1:7860"),
+        );
+        let jobs = vec![evidence("job-1", "local.comfyui.backup", 10, Some(&other))];
+        assert_eq!(tested_evidence(&current, &jobs), None);
+    }
+
+    #[test]
+    fn stale_and_unscoped_successes_do_not_prove_tested() {
+        let current = a1111("Juggernaut-XI", "http://127.0.0.1:7860");
+        let jobs = vec![
+            // A job recorded before the configuration was captured.
+            evidence("legacy", "local.a1111", 1, None),
+            // A job that finished under an older model.
+            evidence(
+                "old-model",
+                "local.a1111",
+                2,
+                Some(&a1111("v1-5-pruned", "http://127.0.0.1:7860")),
+            ),
+        ];
+        assert_eq!(tested_evidence(&current, &jobs), None);
+    }
+
+    #[test]
+    fn the_newest_matching_job_is_the_evidence() {
+        let current = a1111("Juggernaut-XI", "http://127.0.0.1:7860");
+        let jobs = vec![
+            evidence("older", "local.a1111", 10, Some(&current)),
+            evidence("newer", "local.a1111", 20, Some(&current)),
+            evidence("unrelated", "local.a1111", 30, None),
+        ];
+        assert_eq!(
+            tested_evidence(&current, &jobs).as_deref(),
+            Some("image.generate completed (newer)")
+        );
     }
 }

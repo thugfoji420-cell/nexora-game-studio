@@ -7,7 +7,10 @@ use crate::{
     image_generation::{self, ImageGenerationRequest, ImageJobPayload},
     model3d_generation::{self, Model3dGenerationRequest, Model3dJobPayload},
     project::ProjectState,
-    providers::{Capability, ProviderError, ProviderManifest, ProviderRegistry},
+    providers::{
+        Capability, JobTestEvidence, ProviderError, ProviderManifest, ProviderRegistry,
+        TestConfiguration,
+    },
     video_generation::{self, VideoGenerationRequest, VideoJobPayload},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -1089,6 +1092,73 @@ pub fn details(project: &ProjectState, job_id: &str) -> Result<JobDetails, JobEr
     })
 }
 
+/// Record the exact provider/model/endpoint configuration a job was created
+/// to execute. Without this row a finished job never proves `Tested`: the
+/// ladder must not infer what ran from the job type alone.
+pub fn record_job_configuration(
+    project: &ProjectState,
+    job_id: &str,
+    configuration: &TestConfiguration,
+) -> Result<(), JobError> {
+    validate_job_id(job_id)?;
+    let db = project.db.lock().unwrap();
+    db.execute(
+        "INSERT INTO job_configurations (job_id, provider_id, configuration_fingerprint, recorded_at_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(job_id) DO UPDATE SET provider_id=excluded.provider_id, configuration_fingerprint=excluded.configuration_fingerprint, recorded_at_ms=excluded.recorded_at_ms",
+        params![
+            job_id,
+            configuration.provider_id,
+            configuration.fingerprint(),
+            now_ms()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Succeeded jobs of `job_types` joined with the configuration recorded for
+/// them. Jobs without a recorded configuration are left out on purpose.
+pub fn successful_job_evidence(
+    project: &ProjectState,
+    job_types: &[&str],
+) -> Result<Vec<JobTestEvidence>, JobError> {
+    if job_types.is_empty() {
+        return Ok(Vec::new());
+    }
+    let db = project.db.lock().unwrap();
+    let placeholders = vec!["?"; job_types.len()].join(",");
+    let mut statement = db.prepare(&format!(
+        "SELECT j.job_id, j.job_type, c.provider_id, COALESCE(j.completed_at_ms, j.updated_at_ms), c.configuration_fingerprint FROM jobs j JOIN job_configurations c ON c.job_id = j.job_id WHERE j.status = 'completed' AND j.job_type IN ({placeholders}) ORDER BY COALESCE(j.completed_at_ms, j.updated_at_ms) DESC, j.job_id DESC"
+    ))?;
+    let rows = statement.query_map(rusqlite::params_from_iter(job_types.iter()), |row| {
+        Ok(JobTestEvidence {
+            job_id: row.get(0)?,
+            job_type: row.get(1)?,
+            provider_id: row.get(2)?,
+            completed_at_ms: row.get(3)?,
+            configuration_fingerprint: Some(row.get(4)?),
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// The provider id a job was created for, read from its persisted payload.
+pub fn stored_job_provider_id(project: &ProjectState, job_id: &str) -> Option<String> {
+    validate_job_id(job_id).ok()?;
+    let db = project.db.lock().unwrap();
+    let payload: String = db
+        .query_row(
+            "SELECT payload_json FROM jobs WHERE job_id=?1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()??;
+    serde_json::from_str::<serde_json::Value>(&payload)
+        .ok()?
+        .get("providerId")?
+        .as_str()
+        .map(str::to_owned)
+}
+
 pub fn request_cancellation(project: &ProjectState, job_id: &str) -> Result<JobInfo, JobError> {
     validate_job_id(job_id)?;
     let mut db = project.db.lock().unwrap();
@@ -1607,6 +1677,9 @@ pub fn run_claimed(
     inputs: TickInputs<'_>,
 ) -> Result<bool, JobError> {
     let job_id = job.job_id.clone();
+    // Keep idle-engine sweeps away for the whole attempt, whatever the job
+    // type. The guard records activity on acquire and drop.
+    let _activity = crate::gpu_guard::JobActivityGuard::acquire();
     with_lease_keepalive(project, &job_id, owner, || {
         run_claimed_body(project, owner, job, inputs)
     })
@@ -1743,6 +1816,15 @@ fn run_claimed_body(
                 (window.provider_id, (remaining_ms as u64).div_ceil(1000))
             })
             .collect::<Vec<_>>();
+        // A busy engine answers its health endpoint slowly; this guard tells
+        // the runtime watchdog to leave it alone for the whole generation, so
+        // a restart can never kill the run the job is waiting on.
+        let _image_guard = crate::gpu_guard::ImageGenerationGuard::acquire();
+        let progress_config = config.clone();
+        let mut last_engine_poll: Option<Instant> = None;
+        // One structured line per failed streak: a progress write must never
+        // fail the generation, but a systematic failure has to be visible.
+        let mut progress_write_error: Option<String> = None;
         let (sender, receiver) = mpsc::sync_channel(1);
         thread::spawn(move || {
             // Auto provider fallback: a 429 (rate limit) on one chain leg
@@ -1775,6 +1857,52 @@ fn run_claimed_body(
                         || !project.execution_enabled()
                     {
                         break None;
+                    }
+                    // Real engine progress: A1111 states its own fraction and
+                    // step count, so the bar moves with the sampler instead of
+                    // sitting at the claim's 5 % until the response lands.
+                    if last_engine_poll
+                        .map(|at: Instant| at.elapsed() >= Duration::from_millis(700))
+                        .unwrap_or(true)
+                    {
+                        last_engine_poll = Some(Instant::now());
+                        if let Some(engine) = image_generation::engine_progress(&progress_config) {
+                            let percent = image_generation::progress_percent(engine);
+                            let message = if engine.steps > 0 {
+                                format!(
+                                    "generating — step {}/{} · ~{}s left",
+                                    engine.step,
+                                    engine.steps,
+                                    engine.eta_seconds.round() as u64
+                                )
+                            } else {
+                                "generating — engine starting".to_string()
+                            };
+                            // A progress write must never fail the generation
+                            // it describes, but swallowing the error left this
+                            // path undiagnosable. Record the first failure of
+                            // a streak; a later success clears it.
+                            match update_image_progress_for_project(
+                                project, &job, owner, percent, &message,
+                            ) {
+                                Ok(()) => progress_write_error = None,
+                                Err(error) => {
+                                    if progress_write_error.is_none() {
+                                        eprintln!(
+                                            "{}",
+                                            serde_json::json!({
+                                                "event": "image_progress_write_failed",
+                                                "jobId": job.job_id,
+                                                "attempt": job.attempt_count,
+                                                "percent": percent,
+                                                "error": error.to_string(),
+                                            })
+                                        );
+                                        progress_write_error = Some(error.to_string());
+                                    }
+                                }
+                            }
+                        }
                     }
                     if image_cancelled(project, &job.job_id, owner)? {
                         image_generation::purge_staging(project, &job.job_id);
@@ -4021,6 +4149,163 @@ mod tests {
         let dir = tempdir().unwrap();
         let state = ProjectState::create(&dir.path().join("project"), "Jobs").unwrap();
         (dir, state)
+    }
+
+    #[test]
+    fn job_configuration_evidence_is_scoped_to_recorded_configurations() {
+        let (_dir, project) = project();
+        let succeeded = Uuid::now_v7().to_string();
+        let failed = Uuid::now_v7().to_string();
+        let legacy = Uuid::now_v7().to_string();
+        for (job_id, status) in [(&succeeded, "completed"), (&failed, "failed")] {
+            project
+                .with_db(|db| {
+                    db.execute(
+                        "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,completed_at_ms,max_attempts) VALUES (?1,'image.generate',?2,'{\"providerId\":\"local.a1111\"}',1,1,2,2,1)",
+                        params![job_id, status],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let current = TestConfiguration::new(
+            "local.a1111",
+            Some("1.0.0"),
+            Some("Juggernaut-XI"),
+            Some("http://127.0.0.1:7860"),
+        );
+        record_job_configuration(&project, &succeeded, &current).unwrap();
+        // An attempt that failed after a successful sibling is still not proof.
+        record_job_configuration(&project, &failed, &current).unwrap();
+        // A completed job with no recorded configuration (legacy or out-of-band).
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,completed_at_ms,max_attempts) VALUES (?1,'image.generate','completed','{\"providerId\":\"local.a1111\"}',1,1,2,2,1)",
+                    [&legacy],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let evidence = successful_job_evidence(&project, &[IMAGE_GENERATION_JOB_TYPE]).unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].job_id, succeeded);
+        assert_eq!(evidence[0].provider_id, "local.a1111");
+        assert_eq!(
+            stored_job_provider_id(&project, &succeeded).as_deref(),
+            Some("local.a1111")
+        );
+        assert_eq!(
+            crate::providers::tested_evidence(&current, &evidence).as_deref(),
+            Some(format!("image.generate completed ({succeeded})").as_str())
+        );
+        // The same job does not prove a different model.
+        let changed = TestConfiguration::new(
+            "local.a1111",
+            Some("1.0.0"),
+            Some("sd_xl_base_1.0"),
+            Some("http://127.0.0.1:7860"),
+        );
+        assert_eq!(crate::providers::tested_evidence(&changed, &evidence), None);
+        // An unrelated job type is not even read.
+        assert!(
+            successful_job_evidence(&project, &[VIDEO_GENERATION_JOB_TYPE])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    fn running_image_job(project: &ProjectState, job_id: &str, owner: &str) -> ClaimedJob {
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts,attempt_count,owner_token) VALUES (?1,'image.generate','running','{\"providerId\":\"local.a1111\"}',1,1,1,2,1,?2)",
+                    params![job_id, owner],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        ClaimedJob {
+            job_id: job_id.to_string(),
+            job_type: IMAGE_GENERATION_JOB_TYPE.to_string(),
+            payload_json: "{}".into(),
+            started_at_ms: 1,
+            attempt_count: 1,
+            max_attempts: 2,
+            payload_version: 1,
+        }
+    }
+
+    #[test]
+    fn image_progress_is_committed_and_returned_by_details() {
+        let (_dir, project) = project();
+        let job = running_image_job(&project, &Uuid::now_v7().to_string(), "owner");
+        update_image_progress_for_project(
+            &project,
+            &job,
+            "owner",
+            33,
+            "generating — step 3/8 · ~4s left",
+        )
+        .unwrap();
+        // The authoritative row and the event log both carry the real step.
+        assert_eq!(get(&project, &job.job_id).unwrap().progress, 33);
+        let details = details(&project, &job.job_id).unwrap();
+        assert!(details.events.iter().any(|event| {
+            event.event_type == "progress"
+                && event.message.as_deref() == Some("generating — step 3/8 · ~4s left")
+        }));
+    }
+
+    #[test]
+    fn image_progress_write_failure_is_visible_and_rolled_back() {
+        let (_dir, project) = project();
+        let job = running_image_job(&project, &Uuid::now_v7().to_string(), "owner");
+        // Force the event insert (inside the same transaction) to fail. The
+        // caller must receive the error instead of a silent `let _`, and the
+        // row must not claim progress the transaction discarded.
+        project
+            .with_db(|db| db.execute_batch("DROP TABLE job_events"))
+            .unwrap();
+        let error = update_image_progress_for_project(&project, &job, "owner", 44, "generating")
+            .unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert_eq!(get(&project, &job.job_id).unwrap().progress, 0);
+    }
+
+    #[test]
+    fn image_progress_never_regresses_and_an_old_owner_cannot_write() {
+        let (_dir, project) = project();
+        let job = running_image_job(&project, &Uuid::now_v7().to_string(), "attempt-1");
+        update_image_progress_for_project(&project, &job, "attempt-1", 44, "step 4/8").unwrap();
+        // A late poll from the same attempt must not move the bar backwards.
+        update_image_progress_for_project(&project, &job, "attempt-1", 30, "step 2/8").unwrap();
+        assert_eq!(get(&project, &job.job_id).unwrap().progress, 44);
+        // A retry claims the row with a new owner token; the old attempt can
+        // never overwrite the new attempt's progress.
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET owner_token='attempt-2', progress=0 WHERE job_id=?1",
+                    [&job.job_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        update_image_progress_for_project(&project, &job, "attempt-1", 50, "stale step").unwrap();
+        assert_eq!(get(&project, &job.job_id).unwrap().progress, 0);
+    }
+
+    #[test]
+    fn two_running_jobs_keep_their_progress_separate() {
+        let (_dir, project) = project();
+        let first = running_image_job(&project, &Uuid::now_v7().to_string(), "owner-a");
+        let second = running_image_job(&project, &Uuid::now_v7().to_string(), "owner-b");
+        update_image_progress_for_project(&project, &first, "owner-a", 22, "a step 2/8").unwrap();
+        update_image_progress_for_project(&project, &second, "owner-b", 44, "b step 4/8").unwrap();
+        assert_eq!(get(&project, &first.job_id).unwrap().progress, 22);
+        assert_eq!(get(&project, &second.job_id).unwrap().progress, 44);
     }
 
     fn input(
@@ -6531,10 +6816,7 @@ mod tests {
             finish_image_error(&project, &claimed, &refusal()).unwrap();
             let parked = get(&project, &job.job_id).unwrap();
             assert_eq!(parked.status, "queued", "cycle {cycle} must park");
-            assert_eq!(
-                parked.attempt_count, 0,
-                "cycle {cycle} refunds its attempt"
-            );
+            assert_eq!(parked.attempt_count, 0, "cycle {cycle} refunds its attempt");
             // The window opens; the provider's statement expires with it.
             project
                 .with_db(|db| {
@@ -6552,7 +6834,10 @@ mod tests {
         let row = get(&project, &job.job_id).unwrap();
         assert_eq!(row.status, "failed", "the spent streak must end the job");
         assert_eq!(row.error_code.as_deref(), Some("IMAGE_QUOTA_EXPIRED"));
-        assert!(row.retryable, "a reopened quota may still be retried by hand");
+        assert!(
+            row.retryable,
+            "a reopened quota may still be retried by hand"
+        );
     }
 
     /// A daily-quota job must still finish on its own: the first park of a

@@ -93,11 +93,22 @@ export interface ProviderFit {
   reasonCodes: CompatibilityReasonCode[];
 }
 
+/** Smart Brain Phase 2 evidence ladder. */
+export type AvailabilityStage = "configured" | "reachable" | "authenticated" | "tested";
+
+export interface ProviderAvailability {
+  stage: AvailabilityStage;
+  detail: string | null;
+  checkedAtMs: number;
+}
+
 export interface ProviderView {
   manifest: ProviderManifest;
   health: ProviderHealth;
   license: LicenseMetadata;
   fit: ProviderFit;
+  /** Only present when the capability-status flag is on. */
+  availability?: ProviderAvailability;
 }
 
 export interface GpuSnapshot {

@@ -17,7 +17,7 @@ use uuid::Uuid;
 pub const HUNYUAN_JOB_TYPE: &str = "hunyuan.generate";
 pub const HUNYUAN_PROFILE_ID: &str = "foundation.hunyuan.v1";
 
-const HUNYUAN_BASE_URL: &str = "http://127.0.0.1:8081";
+pub const HUNYUAN_BASE_URL: &str = "http://127.0.0.1:8081";
 
 /// How long the wait sleeps between status checks. A cold 20-step job can run
 /// for 45 minutes, so 5 s is frequent enough without hammering the GPU box.

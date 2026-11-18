@@ -1,3 +1,5 @@
+use crate::engine_logs::{EngineLog, spawn_with_logs};
+use crate::resource_guard;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -121,12 +123,45 @@ pub enum RuntimeError {
     HealthCheck(String),
     #[error("timeout waiting for readiness")]
     Timeout,
+    #[error("insufficient resources: {0}")]
+    InsufficientResources(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
+}
+
+/// Commit reserved for one in-flight start. Dropped as soon as the process
+/// exists or the start fails, so a failed start can never leak a reservation.
+struct CommitReservation {
+    map: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    runtime_id: String,
+}
+
+impl CommitReservation {
+    fn add(
+        map: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+        runtime_id: &str,
+        commit_mib: u64,
+    ) -> Self {
+        map.lock()
+            .unwrap()
+            .insert(runtime_id.to_string(), commit_mib);
+        Self {
+            map,
+            runtime_id: runtime_id.to_string(),
+        }
+    }
+}
+
+impl Drop for CommitReservation {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            map.remove(&self.runtime_id);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -140,6 +175,17 @@ pub struct RuntimeManager {
     /// Runtimes the GPU guard temporarily parks (skipped by the watchdog).
     suppressed: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     last_restart_attempt: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
+    /// Where engine stdout/stderr are captured. `None` keeps the old discard
+    /// behavior for tests and headless use.
+    log_dir: Option<PathBuf>,
+    /// User-configured idle timeout for demand-started engines. `None` or zero
+    /// disables idle stopping.
+    idle_timeout: Option<Duration>,
+    /// Serializes preflight+spawn so two heavyweight starts cannot both pass
+    /// the check before either has reserved its memory.
+    start_gate: Arc<AsyncMutex<()>>,
+    /// Commit (MiB) reserved by starts that are between preflight and spawn.
+    inflight_commit: Arc<std::sync::Mutex<HashMap<String, u64>>>,
 }
 
 impl RuntimeManager {
@@ -151,6 +197,10 @@ impl RuntimeManager {
             logger: None,
             suppressed: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             last_restart_attempt: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            log_dir: None,
+            idle_timeout: None,
+            start_gate: Arc::new(AsyncMutex::new(())),
+            inflight_commit: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -160,6 +210,20 @@ impl RuntimeManager {
 
     pub fn set_logger(&mut self, logger: Arc<crate::logging::JsonLogger>) {
         self.logger = Some(logger);
+    }
+
+    pub fn set_log_dir(&mut self, dir: PathBuf) {
+        self.log_dir = Some(dir);
+    }
+
+    pub fn set_idle_timeout(&mut self, timeout: Duration) {
+        self.idle_timeout = Some(timeout);
+    }
+
+    fn engine_log(&self, runtime_id: &str) -> Option<EngineLog> {
+        self.log_dir
+            .as_ref()
+            .map(|dir| EngineLog::new(dir, runtime_id))
     }
 
     /// Persist an engine-recovery line to the app's JSONL log. Paired with
@@ -266,6 +330,29 @@ impl RuntimeManager {
         self.suppressed.lock().unwrap().contains(runtime_id)
     }
 
+    /// If a tracked engine process has ended, record its exit code once and
+    /// drop the handle so a restart is not mistaken for a duplicate.
+    async fn record_child_exit(&self, runtime_id: &str) {
+        let mut processes = self.child_processes.lock().await;
+        let ended = match processes.get_mut(runtime_id) {
+            Some(child) => match child.try_wait() {
+                Ok(Some(status)) => Some(status),
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some(status) = ended {
+            processes.remove(runtime_id);
+            if let Some(log) = self.engine_log(runtime_id) {
+                log.note(&format!(
+                    "process exited code={:?} success={}",
+                    status.code(),
+                    status.success()
+                ));
+            }
+        }
+    }
+
     /// Long-running watchdog: every `interval`, probe every auto-start
     /// long-running service and restart it when its health endpoint stops
     /// answering. Health check is quiet (no log spam); restarts are
@@ -274,6 +361,41 @@ impl RuntimeManager {
     pub async fn run_watchdog(self: Arc<Self>, interval: Duration) {
         loop {
             tokio::time::sleep(interval).await;
+            // Idle demand-started engines are released after the configured
+            // timeout, but only while no job or GPU generation is running.
+            // A1111 is the default image engine and stays warm; the heavier
+            // Hunyuan3D/ComfyUI processes are what an idle policy can free.
+            if let Some(timeout) = self.idle_timeout {
+                let work_active = crate::gpu_guard::work_active();
+                if !work_active {
+                    let states = self.list_runtimes().await;
+                    for state in states {
+                        let runtime_id = &state.config.runtime_id;
+                        if !resource_guard::is_demand_started(runtime_id) {
+                            continue;
+                        }
+                        if resource_guard::should_stop_idle(
+                            state.started_by_nexora,
+                            state.status == RuntimeStatus::Ready,
+                            crate::gpu_guard::idle_for(),
+                            timeout,
+                            work_active,
+                        ) {
+                            let message = format!(
+                                "[watchdog] {} idle for {}s — stopping it to free memory",
+                                state.config.display_name,
+                                timeout.as_secs()
+                            );
+                            self.emit_init_log("info", &message, Some(runtime_id));
+                            self.persist_recovery_log("info", &message);
+                            if let Some(log) = self.engine_log(runtime_id) {
+                                log.note(&format!("idle stop after {}s", timeout.as_secs()));
+                            }
+                            let _ = self.stop_runtime(runtime_id).await;
+                        }
+                    }
+                }
+            }
             let ids: Vec<String> = {
                 let runtimes = self.runtimes.lock().await;
                 runtimes
@@ -289,8 +411,41 @@ impl RuntimeManager {
                 if self.is_suppressed(&runtime_id) {
                     continue;
                 }
+                // A tracked child that is still alive is starting or serving;
+                // never restart it, and never log a false recovery. This also
+                // covers a Failed status left over from a slow startup probe.
+                if self.has_live_child(&runtime_id).await {
+                    continue;
+                }
+                // A busy engine answers its health endpoint slowly and is not
+                // broken: restarting it here killed the very generation the
+                // job was waiting on (progress froze, the attempt retried).
+                // Any in-flight job counts, including a video job that holds
+                // ComfyUI without taking the GPU guard.
+                if crate::gpu_guard::work_active() {
+                    continue;
+                }
                 let config = match self.get_runtime(&runtime_id).await {
-                    Ok(state) => state.config,
+                    Ok(state) => {
+                        // A demand-started engine Nexora never launched must
+                        // not be started by the watchdog: opening the app is
+                        // not a reason to reserve 32 GiB for Hunyuan3D. Once a
+                        // job starts it, the runtime is owned and recovery
+                        // resumes.
+                        if resource_guard::is_demand_started(&runtime_id)
+                            && !state.started_by_nexora
+                            && state.status != RuntimeStatus::Ready
+                        {
+                            continue;
+                        }
+                        // A start is still in flight; health is expected to
+                        // fail until it finishes. Restarting here spawned a
+                        // second engine on the same port.
+                        if state.status == RuntimeStatus::Starting {
+                            continue;
+                        }
+                        state.config
+                    }
                     Err(_) => continue,
                 };
                 let health = match config.runtime_type {
@@ -313,6 +468,10 @@ impl RuntimeManager {
                             .await;
                     }
                     _ => {
+                        // An engine that exited on its own leaves its exit code
+                        // here; recording it before the restart makes the
+                        // Diagnostics trail explain the crash.
+                        self.record_child_exit(&runtime_id).await;
                         let due = {
                             let mut attempts = self.last_restart_attempt.lock().unwrap();
                             let allowed = attempts
@@ -582,6 +741,30 @@ impl RuntimeManager {
     }
 
     pub async fn start_runtime(&self, runtime_id: &str) -> Result<(), RuntimeError> {
+        // Strongest duplicate guard: a live tracked child means the engine is
+        // already starting or running, whatever a racing status update says.
+        {
+            let mut processes = self.child_processes.lock().await;
+            if let Some(child) = processes.get_mut(runtime_id) {
+                if child.try_wait().ok().flatten().is_none() {
+                    drop(processes);
+                    // Keep the watchdog from flipping a loading engine back to
+                    // Failed and retrying every tick.
+                    let _ = self
+                        .update_runtime_state(runtime_id, |state| {
+                            if state.status != RuntimeStatus::Ready
+                                && state.status != RuntimeStatus::Starting
+                            {
+                                state.status = RuntimeStatus::Starting;
+                                state.error = None;
+                            }
+                        })
+                        .await;
+                    return Ok(());
+                }
+                processes.remove(runtime_id);
+            }
+        }
         let (config, status) = {
             let state = self.get_runtime(runtime_id).await?;
             (state.config.clone(), state.status)
@@ -595,6 +778,95 @@ impl RuntimeManager {
             return Err(RuntimeError::HealthCheck(
                 "Blender is on-demand, not a service".to_string(),
             ));
+        }
+
+        // A service already answering its health endpoint is adopted, never
+        // spawned again: two A1111 processes would fight over port 7860 and
+        // the GPU, and the second would silently replace the one a job uses.
+        if matches!(
+            self.check_health(runtime_id).await,
+            Ok(RuntimeStatus::Ready) | Ok(RuntimeStatus::Degraded)
+        ) {
+            self.emit_init_log(
+                "info",
+                &format!(
+                    "{} is already running outside Nexora — adopting it",
+                    config.display_name
+                ),
+                Some(runtime_id),
+            );
+            self.update_runtime_state(runtime_id, |state| {
+                state.status = RuntimeStatus::Ready;
+                state.started_by_nexora = false;
+                state.error = None;
+            })
+            .await?;
+            return Ok(());
+        }
+
+        // Serialize preflight through spawn. Without this, Hunyuan3D and
+        // ComfyUI requests arriving together both read the same free commit
+        // and both start, which is exactly the co-residency that crashed A1111.
+        let start_gate = self.start_gate.lock().await;
+
+        // Resource preflight: commit exhaustion, not CUDA OOM, is what killed
+        // A1111 beside Hunyuan3D on this 16 GB machine. Refuse the start with
+        // a named shortfall and the current holders; never kill them.
+        let mut reservation: Option<CommitReservation> = None;
+        if let Some(demand) = resource_guard::demand_for(runtime_id) {
+            let holders: Vec<String> = {
+                let runtimes = self.runtimes.lock().await;
+                runtimes
+                    .values()
+                    .filter(|state| {
+                        state.status == RuntimeStatus::Ready
+                            && state.config.runtime_id != runtime_id
+                            // A persisted PID whose process already exited is
+                            // not holding anything; never blame it.
+                            && state
+                                .process_id
+                                .map(resource_guard::process_alive)
+                                .unwrap_or(true)
+                    })
+                    .map(|state| match state.process_id {
+                        Some(pid) => format!("{} (pid {pid})", state.config.display_name),
+                        None => state.config.display_name.clone(),
+                    })
+                    .collect()
+            };
+            let reserved_elsewhere: u64 = self
+                .inflight_commit
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(id, _)| id.as_str() != runtime_id)
+                .map(|(_, mib)| *mib)
+                .sum();
+            let memory = resource_guard::memory_status().map(|mut status| {
+                status.available_commit_mib = status
+                    .available_commit_mib
+                    .saturating_sub(reserved_elsewhere);
+                status
+            });
+            if let Err(refusal) = resource_guard::preflight(runtime_id, demand, memory, &holders) {
+                let message = refusal.to_string();
+                self.emit_init_log("error", &message, Some(runtime_id));
+                self.persist_recovery_log("error", &message);
+                self.update_runtime_state(runtime_id, |state| {
+                    state.status = RuntimeStatus::Failed;
+                    state.error = Some(message.clone());
+                })
+                .await?;
+                return Err(RuntimeError::InsufficientResources(message));
+            }
+            reservation = Some(CommitReservation::add(
+                self.inflight_commit.clone(),
+                runtime_id,
+                demand.commit_mib,
+            ));
+            drop(start_gate);
+        } else {
+            drop(start_gate);
         }
 
         self.emit_init_log(
@@ -658,9 +930,11 @@ impl RuntimeManager {
         #[cfg(windows)]
         cmd.creation_flags(0x08000200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| RuntimeError::ProcessSpawn(e.to_string()))?;
+        let child = match self.engine_log(runtime_id) {
+            Some(log) => spawn_with_logs(&mut cmd, &log),
+            None => cmd.spawn(),
+        }
+        .map_err(|e| RuntimeError::ProcessSpawn(e.to_string()))?;
 
         let pid = child.id();
 
@@ -680,6 +954,10 @@ impl RuntimeManager {
             state.process_id = Some(pid);
         })
         .await?;
+
+        // The OS now charges this process's commit; holding the preflight
+        // reservation any longer would double-count and cause false refusals.
+        drop(reservation);
 
         let start_time = Instant::now();
         let timeout = Duration::from_secs(180);
@@ -731,6 +1009,21 @@ impl RuntimeManager {
         Err(RuntimeError::Timeout)
     }
 
+    /// True when Nexora spawned this runtime and its process is still alive.
+    pub async fn has_live_child(&self, runtime_id: &str) -> bool {
+        let mut processes = self.child_processes.lock().await;
+        match processes.get_mut(runtime_id) {
+            Some(child) => {
+                let alive = child.try_wait().ok().flatten().is_none();
+                if !alive {
+                    processes.remove(runtime_id);
+                }
+                alive
+            }
+            None => false,
+        }
+    }
+
     pub async fn stop_runtime(&self, runtime_id: &str) -> Result<(), RuntimeError> {
         let (started_by_nexora, _pid) = {
             let state = self.get_runtime(runtime_id).await?;
@@ -744,7 +1037,15 @@ impl RuntimeManager {
         let mut processes = self.child_processes.lock().await;
         if let Some(mut child) = processes.remove(runtime_id) {
             let _ = child.kill();
-            let _ = child.wait();
+            if let Ok(status) = child.wait()
+                && let Some(log) = self.engine_log(runtime_id)
+            {
+                log.note(&format!(
+                    "stopped by Nexora code={:?} success={}",
+                    status.code(),
+                    status.success()
+                ));
+            }
         }
 
         self.update_runtime_state(runtime_id, |state| {
@@ -803,6 +1104,35 @@ impl RuntimeManager {
                         "warn"
                     },
                     &format!("{} status: {:?}", config.display_name, status),
+                    Some(&runtime_id),
+                );
+                results.push((runtime_id, status));
+                continue;
+            }
+
+            // Heavy engines are demand-started: opening the app is not a
+            // reason to reserve 32 GiB of commit for Hunyuan3D or 8 GiB for
+            // ComfyUI. Their jobs start them through the healer, which still
+            // runs the resource preflight. An already-running service is
+            // adopted so an external launch is not duplicated.
+            if resource_guard::is_demand_started(&runtime_id) {
+                let status = self
+                    .check_health(&runtime_id)
+                    .await
+                    .unwrap_or(RuntimeStatus::Failed);
+                if status == RuntimeStatus::Ready {
+                    self.update_runtime_state(&runtime_id, |state| {
+                        state.started_by_nexora = false;
+                    })
+                    .await
+                    .ok();
+                }
+                self.emit_init_log(
+                    "info",
+                    &format!(
+                        "{} is demand-started (not launched at startup), status: {:?}",
+                        config.display_name, status
+                    ),
                     Some(&runtime_id),
                 );
                 results.push((runtime_id, status));

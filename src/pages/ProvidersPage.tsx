@@ -17,6 +17,8 @@ import {
   listProviders,
   listRuntimes,
   presentHealth,
+  availabilityEvidence,
+  availabilityLabel,
   refreshHardwareSnapshot,
   refreshProviderHealth,
   RuntimeState,
@@ -469,6 +471,33 @@ export function ProvidersPage() {
           )}
         </div>
       </div>
+
+      {/* Capability availability ladder (Smart Brain Phase 2, opt-in) */}
+      {providers.some((provider) => provider.availability) && (
+        <div className="providers-section">
+          <div className="providers-section__header">
+            <div className="panel-label">CAPABILITY STATUS</div>
+            <h3>Configured → Reachable → Authenticated → Tested</h3>
+          </div>
+          <div className="capabilities-grid">
+            {providers
+              .filter((provider) => provider.availability)
+              .map((provider) => (
+                <div
+                  key={provider.manifest.providerId}
+                  className="capability-chip"
+                  title={availabilityEvidence(provider.availability!.stage)}
+                >
+                  {provider.manifest.displayName}: {availabilityLabel(provider.availability!.stage)}
+                </div>
+              ))}
+          </div>
+          <p style={{ color: "#9ca3af", fontSize: 12.5, marginTop: 8 }}>
+            Each stage needs its own evidence: an endpoint that answers is not an authenticated
+            credential, and an authenticated credential is not a finished task.
+          </p>
+        </div>
+      )}
 
       {/* Hardware Summary */}
       {hardware && (

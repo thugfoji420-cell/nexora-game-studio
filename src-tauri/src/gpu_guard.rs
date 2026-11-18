@@ -28,13 +28,52 @@ struct GpuGuardContext {
 
 static CTX: OnceLock<GpuGuardContext> = OnceLock::new();
 static ACTIVE_GENERATIONS: AtomicU32 = AtomicU32::new(0);
+/// Image generations run against A1111 and must never be parked, only
+/// protected: the watchdog uses this to avoid restarting an engine that is
+/// mid-generation (a restart kills the run and the job appears stuck).
+static IMAGE_GENERATIONS: AtomicU32 = AtomicU32::new(0);
+/// Jobs of any type currently executing. An idle-engine sweep must never run
+/// while one of these is in flight — a video job holds ComfyUI without taking
+/// the GPU guard, and stopping that engine would kill the run.
+static ACTIVE_JOBS: AtomicU32 = AtomicU32::new(0);
 static A1111_WAS_RUNNING: AtomicBool = AtomicBool::new(false);
 static LAST_A1111_RELAUNCH_MS: Mutex<u128> = Mutex::new(0);
+static LAST_ACTIVITY_MS: Mutex<u128> = Mutex::new(0);
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// Record that work touched an engine. Idle stopping measures from this mark.
+pub fn mark_activity() {
+    *LAST_ACTIVITY_MS.lock().unwrap() = now_ms();
+}
+
+/// How long since the last recorded job activity. The install mark keeps a
+/// freshly started app from immediately sweeping engines.
+pub fn idle_for() -> Duration {
+    let last = *LAST_ACTIVITY_MS.lock().unwrap();
+    if last == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(now_ms().saturating_sub(last) as u64)
+}
+
+/// True while any job or GPU generation is in flight.
+pub fn work_active() -> bool {
+    ACTIVE_JOBS.load(Ordering::SeqCst) > 0
+        || ACTIVE_GENERATIONS.load(Ordering::SeqCst) > 0
+        || IMAGE_GENERATIONS.load(Ordering::SeqCst) > 0
+}
 
 /// Install the guard context once at app startup. Safe to call again; later
 /// calls are ignored.
 pub fn install(runtime_manager: Arc<RuntimeManager>) {
     let _ = CTX.set(GpuGuardContext { runtime_manager });
+    mark_activity();
 }
 
 fn a1111_listening() -> bool {
@@ -120,6 +159,47 @@ fn manager_suppress_clear(ctx: &GpuGuardContext) {
     });
 }
 
+/// RAII guard for one image generation. Unlike [`GenerationGuard`] it never
+/// parks or relaunches A1111 — it only tells the watchdog to keep its hands
+/// off a running job.
+pub struct ImageGenerationGuard {
+    _private: (),
+}
+
+impl ImageGenerationGuard {
+    pub fn acquire() -> Self {
+        IMAGE_GENERATIONS.fetch_add(1, Ordering::SeqCst);
+        Self { _private: () }
+    }
+}
+
+impl Drop for ImageGenerationGuard {
+    fn drop(&mut self) {
+        IMAGE_GENERATIONS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard for one claimed job of any type. It keeps idle-engine sweeps
+/// away for the whole run without parking A1111 (image jobs own it).
+pub struct JobActivityGuard {
+    _private: (),
+}
+
+impl JobActivityGuard {
+    pub fn acquire() -> Self {
+        ACTIVE_JOBS.fetch_add(1, Ordering::SeqCst);
+        mark_activity();
+        Self { _private: () }
+    }
+}
+
+impl Drop for JobActivityGuard {
+    fn drop(&mut self) {
+        ACTIVE_JOBS.fetch_sub(1, Ordering::SeqCst);
+        mark_activity();
+    }
+}
+
 /// RAII guard for one (or one batch of) Hunyuan generation(s).
 pub struct GenerationGuard {
     _private: (),
@@ -170,5 +250,17 @@ mod tests {
     fn a1111_port_probe_handles_closed_port() {
         // Must not panic whether or not something listens on 7860.
         let _ = a1111_listening();
+    }
+
+    #[test]
+    fn a_claimed_job_marks_work_active_without_parking_a1111() {
+        let before = ACTIVE_JOBS.load(Ordering::SeqCst);
+        {
+            let _job = JobActivityGuard::acquire();
+            assert_eq!(ACTIVE_JOBS.load(Ordering::SeqCst), before + 1);
+            // The idle sweep and the watchdog both consult this predicate.
+            assert!(ACTIVE_JOBS.load(Ordering::SeqCst) > 0);
+        }
+        assert_eq!(ACTIVE_JOBS.load(Ordering::SeqCst), before);
     }
 }

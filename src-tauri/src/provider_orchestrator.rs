@@ -7,6 +7,7 @@ use std::{
 use tauri::Emitter;
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::resource_guard;
 use crate::runtime_manager::{RuntimeManager, RuntimeStatus};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -267,6 +268,23 @@ impl ProviderOrchestrator {
                 &format!("{} is already running", display_name),
             );
             self.set_provider_state(provider_id, ProviderState::Ready)
+                .await;
+            self.emit_progress();
+            return;
+        }
+
+        // Heavyweight engines are job-demand only. Checking health above still
+        // adopts an engine that was already running (manual start or a job), but
+        // opening the app must not launch Hunyuan3D/ComfyUI: the preflight that
+        // would otherwise run here is a guard against starting them, not a
+        // reason to try. Their jobs start them through the engine healer.
+        if !resource_guard::may_start_at_initialization(provider_id, false) {
+            self.emit_log(
+                "info",
+                provider_id,
+                &format!("{} starts on demand; skipping startup launch", display_name),
+            );
+            self.set_provider_state(provider_id, ProviderState::Idle)
                 .await;
             self.emit_progress();
             return;

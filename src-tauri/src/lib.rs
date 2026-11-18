@@ -25,6 +25,7 @@ mod logging;
 /// Concurrent-download gate for the managed GGUF model.
 pub static MODEL_DOWNLOAD_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+pub mod engine_logs;
 pub mod llm;
 mod maintenance;
 mod model3d_generation;
@@ -34,9 +35,11 @@ mod model3d_validation;
 mod model_strategy;
 mod project;
 pub mod provider_orchestrator;
+mod provider_probe;
 pub mod providers;
 mod rea_integration;
 mod research;
+pub mod resource_guard;
 pub mod respan;
 pub mod runtime_manager;
 mod settings;
@@ -331,6 +334,7 @@ impl JobWorker {
         image_config: Arc<Mutex<image_generation::ImageProviderConfig>>,
         video_config: Arc<Mutex<video_generation::VideoProviderConfig>>,
         provider_registry: Arc<Mutex<ProviderRegistry>>,
+        cloud_consent: Arc<std::sync::atomic::AtomicBool>,
         engine_runtime: Arc<RuntimeManager>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
@@ -375,7 +379,19 @@ impl JobWorker {
                                 jobs::ConfigNeed::Image => (
                                     image_config.lock().ok().map(|value| value.clone()),
                                     provider_registry.lock().ok().map(|registry| {
-                                        registry.failover_candidates(Capability::TextToImage)
+                                        let mut candidates =
+                                            registry.failover_candidates(Capability::TextToImage);
+                                        // An automatic failover chain must not
+                                        // reach a cloud provider without the
+                                        // user's explicit consent. Video and
+                                        // 3D chains are untouched.
+                                        if !cloud_consent.load(Ordering::Relaxed) {
+                                            candidates.retain(|manifest| {
+                                                manifest.provider_id
+                                                    != image_generation::CLOUD_PROVIDER_ID
+                                            });
+                                        }
+                                        candidates
                                     }),
                                     None,
                                     None,
@@ -517,10 +533,10 @@ impl Drop for JobWorker {
 /// conversation and settings are its own (and leaves app discovery such as
 /// Blender's LOCALAPPDATA lookup untouched).
 fn data_root() -> std::path::PathBuf {
-    if let Some(dir) = std::env::var_os("NEXORA_DATA_DIR") {
-        if !dir.is_empty() {
-            return std::path::PathBuf::from(dir);
-        }
+    if let Some(dir) = std::env::var_os("NEXORA_DATA_DIR")
+        && !dir.is_empty()
+    {
+        return std::path::PathBuf::from(dir);
     }
     dirs::data_local_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -552,6 +568,9 @@ struct AppState {
     runtime_manager: Arc<Mutex<RuntimeManager>>,
     provider_orchestrator: Arc<Mutex<provider_orchestrator::ProviderOrchestrator>>,
     active_batch: batch_queue::ActiveBatch,
+    /// Live mirror of `settings.cloud_execution_consent` for the job worker,
+    /// which must not take the settings lock on every tick.
+    cloud_consent: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Serialize)]
@@ -582,6 +601,17 @@ struct PublicAppSettings {
     /// Self-maintenance switches (default keeps older clients working).
     #[serde(default)]
     autopilot: autopilot::AutopilotSettings,
+    /// Smart Brain Phase 2 availability ladder; off unless the user opts in.
+    #[serde(default)]
+    capability_status_v2: bool,
+    /// Permission to send prompts to a cloud provider. Off by default; Phase
+    /// 2 stores it, Phase 3 routing is what will enforce it.
+    #[serde(default)]
+    cloud_execution_consent: bool,
+    /// Minutes an idle demand-started engine (Hunyuan3D/ComfyUI) may stay
+    /// resident before the watchdog releases it. 0 disables idle stopping.
+    #[serde(default = "settings::default_engine_idle_timeout_minutes")]
+    engine_idle_timeout_minutes: u64,
 }
 
 impl From<settings::AppSettings> for PublicAppSettings {
@@ -599,6 +629,9 @@ impl From<settings::AppSettings> for PublicAppSettings {
             skip_runtime_startup_on_launch: value.skip_runtime_startup_on_launch,
             command_execution: value.command_execution,
             autopilot: value.autopilot,
+            capability_status_v2: value.capability_status_v2,
+            cloud_execution_consent: value.cloud_execution_consent,
+            engine_idle_timeout_minutes: value.engine_idle_timeout_minutes,
         }
     }
 }
@@ -742,10 +775,16 @@ fn save_settings(
         skip_runtime_startup_on_launch: settings.skip_runtime_startup_on_launch,
         command_execution: settings.command_execution,
         autopilot: settings.autopilot,
+        capability_status_v2: settings.capability_status_v2,
+        cloud_execution_consent: settings.cloud_execution_consent,
+        engine_idle_timeout_minutes: settings.engine_idle_timeout_minutes,
     };
     settings::save(&state.settings_path, &merged)
         .map_err(|error| command_error(&state, "settings_save_failed", error))?;
     *current = merged.clone();
+    state
+        .cloud_consent
+        .store(merged.cloud_execution_consent, Ordering::Relaxed);
     drop(current);
     state
         .logger
@@ -1955,11 +1994,199 @@ fn refresh_hardware_snapshot(state: State<'_, AppState>) -> hardware::HardwareSn
 #[tauri::command]
 fn list_providers(capability: Option<Capability>, state: State<'_, AppState>) -> Vec<ProviderView> {
     let snapshot = current_hardware_snapshot(&state);
-    state
+    let views = state
         .provider_registry
         .lock()
         .unwrap()
-        .list(capability, &snapshot)
+        .list(capability, &snapshot);
+    gate_availability(&state, views)
+}
+
+/// The Phase 2 ladder is opt-in: with the flag off every view goes out with
+/// `availability: None`, i.e. the exact payload older clients saw.
+fn gate_availability(
+    state: &State<'_, AppState>,
+    mut views: Vec<ProviderView>,
+) -> Vec<ProviderView> {
+    let enabled = state.settings.lock().unwrap().capability_status_v2;
+    if !enabled {
+        for view in &mut views {
+            view.availability = None;
+        }
+    }
+    views
+}
+
+/// Job types whose success can prove `Tested` for a provider. Chat providers
+/// are absent deliberately: they have their own credential evidence and no
+/// finished-task record to point at.
+fn job_types_for_provider(provider_id: &str) -> &'static [&'static str] {
+    match provider_id {
+        image_generation::PROVIDER_ID | image_generation::CLOUD_PROVIDER_ID => {
+            &[jobs::IMAGE_GENERATION_JOB_TYPE]
+        }
+        video_generation::PROVIDER_ID | video_generation::BACKUP_PROVIDER_ID => {
+            &[jobs::VIDEO_GENERATION_JOB_TYPE]
+        }
+        "local.hunyuan" => &[
+            hunyuan_generation::HUNYUAN_JOB_TYPE,
+            jobs::MODEL3D_GENERATION_JOB_TYPE,
+        ],
+        "local.blender" => &[jobs::MODEL3D_PROCESSING_JOB_TYPE],
+        _ => &[],
+    }
+}
+
+/// The provider's *current* configuration identity, or `None` when it has no
+/// identity to pin. [`providers::tested_evidence`] compares this to the
+/// fingerprint recorded alongside each finished job, so a `Tested` badge can
+/// never outlive the model/endpoint it was proven on.
+fn provider_test_configuration(
+    state: &AppState,
+    provider_id: &str,
+    provider_version: Option<&str>,
+) -> Option<providers::TestConfiguration> {
+    match provider_id {
+        image_generation::PROVIDER_ID => {
+            let config = state.image_provider_config.lock().unwrap().clone();
+            Some(providers::TestConfiguration::new(
+                provider_id,
+                provider_version,
+                config.local_checkpoint.as_deref(),
+                Some(&config.base_url),
+            ))
+        }
+        image_generation::CLOUD_PROVIDER_ID => {
+            let config = state.image_provider_config.lock().unwrap().clone();
+            Some(providers::TestConfiguration::new(
+                provider_id,
+                provider_version,
+                config
+                    .gemini_model
+                    .as_deref()
+                    .or(Some(image_generation::CLOUD_DEFAULT_MODEL)),
+                Some(image_generation::CLOUD_BASE_URL),
+            ))
+        }
+        video_generation::PROVIDER_ID | video_generation::BACKUP_PROVIDER_ID => {
+            let config = state.video_provider_config.lock().unwrap().clone();
+            // A backup leg without its own endpoint cannot run, so it has no
+            // configuration to prove.
+            let leg = config.for_provider(provider_id)?;
+            Some(providers::TestConfiguration::new(
+                provider_id,
+                provider_version,
+                Some(video_generation::DIFFUSION_MODEL),
+                Some(&leg.base_url),
+            ))
+        }
+        "local.hunyuan" => Some(providers::TestConfiguration::new(
+            provider_id,
+            provider_version,
+            None,
+            Some(hunyuan_generation::HUNYUAN_BASE_URL),
+        )),
+        "local.blender" => {
+            let executable = state
+                .settings
+                .lock()
+                .unwrap()
+                .blender
+                .executable_path
+                .clone();
+            Some(providers::TestConfiguration::new(
+                provider_id,
+                provider_version,
+                executable.as_deref(),
+                None,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn test_configuration_for(
+    state: &AppState,
+    registry: &providers::ProviderRegistry,
+    provider_id: &str,
+) -> Option<providers::TestConfiguration> {
+    let version = registry
+        .manifest(provider_id)
+        .map(|manifest| manifest.version.clone());
+    provider_test_configuration(state, provider_id, version.as_deref())
+}
+
+/// Read-only evidence that this provider actually finished a task under the
+/// exact configuration it would run now. Never creates a project, job or row.
+fn successful_job_for_provider(
+    state: &State<'_, AppState>,
+    current: &providers::TestConfiguration,
+) -> Option<String> {
+    let project = state.current_project.lock().unwrap().as_ref().cloned()?;
+    let types = job_types_for_provider(&current.provider_id);
+    if types.is_empty() {
+        return None;
+    }
+    let jobs = jobs::successful_job_evidence(&project, types).ok()?;
+    providers::tested_evidence(current, &jobs)
+}
+
+/// Best-effort: remember what a freshly created job will execute, so its
+/// success can later prove `Tested` for exactly that configuration.
+fn record_test_configuration(state: &State<'_, AppState>, project: &ProjectState, job_id: &str) {
+    let Some(provider_id) = jobs::stored_job_provider_id(project, job_id) else {
+        return;
+    };
+    let version = state
+        .provider_registry
+        .lock()
+        .unwrap()
+        .manifest(&provider_id)
+        .map(|manifest| manifest.version.clone());
+    if let Some(configuration) =
+        provider_test_configuration(state, &provider_id, version.as_deref())
+    {
+        let _ = jobs::record_job_configuration(project, job_id, &configuration);
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderAvailabilityRow {
+    provider_id: String,
+    stage: providers::AvailabilityStage,
+    detail: Option<String>,
+    checked_at_ms: u64,
+}
+
+/// Availability for every registered provider. With the flag off this answers
+/// an empty list rather than guessing a stage.
+#[tauri::command]
+fn provider_availability_report(
+    state: State<'_, AppState>,
+) -> Result<Vec<ProviderAvailabilityRow>, String> {
+    let enabled = state.settings.lock().unwrap().capability_status_v2;
+    if !enabled {
+        return Ok(Vec::new());
+    }
+    let snapshot = current_hardware_snapshot(&state);
+    let views = state
+        .provider_registry
+        .lock()
+        .unwrap()
+        .list(None, &snapshot);
+    Ok(views
+        .into_iter()
+        .filter_map(|view| {
+            let availability = view.availability?;
+            Some(ProviderAvailabilityRow {
+                provider_id: view.manifest.provider_id,
+                stage: availability.stage,
+                detail: availability.detail,
+                checked_at_ms: availability.checked_at_ms,
+            })
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -1974,6 +2201,9 @@ fn refresh_provider_health(
         .as_deref()
         .is_none_or(|id| id == video_generation::PROVIDER_ID);
     let refresh_chat = provider_id.as_deref().is_none_or(llm::is_chat_provider);
+    // Read the flag before taking the registry lock so the two locks are never
+    // nested in the opposite order to other commands.
+    let capability_status_v2 = state.settings.lock().unwrap().capability_status_v2;
     let mut registry = state.provider_registry.lock().unwrap();
     let mut health = registry
         .refresh_health(provider_id.as_deref())
@@ -2126,6 +2356,59 @@ fn refresh_provider_health(
         }
     }
 
+    // Smart Brain Phase 2: record availability evidence. Disabled by default;
+    // with the flag off this block never runs and the response is unchanged.
+    if capability_status_v2 {
+        // Read versions while the registry is open, then drop it: computing a
+        // configuration takes the settings/config locks and must never be
+        // nested under the registry lock.
+        let versions: Vec<Option<String>> = health
+            .iter()
+            .map(|item| {
+                registry
+                    .manifest(&item.provider_id)
+                    .map(|manifest| manifest.version.clone())
+            })
+            .collect();
+        drop(registry);
+        let updates: Vec<(
+            String,
+            providers::AvailabilityStage,
+            Option<String>,
+            Option<String>,
+        )> = health
+            .iter()
+            .zip(versions)
+            .map(|(item, version)| {
+                let configuration =
+                    provider_test_configuration(&state, &item.provider_id, version.as_deref());
+                let mut outcome = if llm::is_chat_provider(&item.provider_id) {
+                    // A key was present and the model list answered:
+                    // authentication is proven, a finished task still is not.
+                    provider_probe::chat_evidence(item.state, item.detail.clone())
+                } else {
+                    provider_probe::from_health(item.state, item.detail.clone())
+                };
+                if let Some(evidence) = configuration
+                    .as_ref()
+                    .and_then(|configuration| successful_job_for_provider(&state, configuration))
+                {
+                    outcome = provider_probe::ProbeOutcome::tested(evidence);
+                }
+                (
+                    item.provider_id.clone(),
+                    outcome.stage,
+                    outcome.detail,
+                    configuration.map(|configuration| configuration.fingerprint()),
+                )
+            })
+            .collect();
+        let mut registry = state.provider_registry.lock().unwrap();
+        for (provider_id, stage, detail, fingerprint) in updates {
+            let _ = registry.set_availability(&provider_id, stage, detail, fingerprint.as_deref());
+        }
+    }
+
     Ok(health)
 }
 
@@ -2204,13 +2487,19 @@ async fn create_image_generation_job(
     // switched-on engine gets its probe (and, when it is worth waiting for, the
     // readiness wait) before falling back.
     let cloud_available = cloud_image_key(&state).is_some();
-    if should_use_cloud(requested.as_deref(), config.enabled, cloud_available) {
+    let cloud_consent = state.settings.lock().unwrap().cloud_execution_consent;
+    if should_use_cloud(
+        requested.as_deref(),
+        config.enabled,
+        cloud_available,
+        cloud_consent,
+    ) {
         return create_cloud_image_job(&state, input).await;
     }
     let mut health = image_generation::health_for(&config, image_generation::PROVIDER_ID);
     if health.is_err()
         && config.enabled
-        && cold_engine_wait_is_worth_it(requested.as_deref(), cloud_available)
+        && cold_engine_wait_is_worth_it(requested.as_deref(), cloud_available, cloud_consent)
     {
         // Cold or mid-restart engine: kick the runtime and wait for the health
         // probe instead of failing the generation outright ("kabhi image nahi
@@ -2248,7 +2537,12 @@ async fn create_image_generation_job(
     // Nothing was chosen and the local engine cannot run the job: the
     // configured cloud key is the fallback. An explicitly chosen provider is
     // never silently replaced.
-    if should_use_cloud(requested.as_deref(), health.is_ok(), cloud_available) {
+    if should_use_cloud(
+        requested.as_deref(),
+        health.is_ok(),
+        cloud_available,
+        cloud_consent,
+    ) {
         return create_cloud_image_job(&state, input).await;
     }
     // The loopback probe only gates the local engine; a job aimed at another
@@ -2265,10 +2559,16 @@ async fn create_image_generation_job(
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
+    let test_configuration =
+        test_configuration_for(&state, &registry, image_generation::PROVIDER_ID);
     // Blocking validation/DB work stays off the async runtime (same reason as
     // the cloud branch above).
     tauri::async_runtime::spawn_blocking(move || {
-        jobs::create_image_generation(&project, &registry, &snapshot, input)
+        let created = jobs::create_image_generation(&project, &registry, &snapshot, input);
+        if let (Ok(result), Some(configuration)) = (&created, test_configuration.as_ref()) {
+            let _ = jobs::record_job_configuration(&project, &result.job.job_id, configuration);
+        }
+        created
     })
     .await
     .map_err(|error| error.to_string())?
@@ -2279,16 +2579,19 @@ async fn create_image_generation_job(
 ///
 /// The chat Gemini key is a capability, not a directive: cloud is used only
 /// when the request names cloud.gemini, or when it names nothing, the local
-/// engine cannot run the job, and a key exists. Any explicit choice is honored
-/// — a key on file must never silently replace the engine the user selected
-/// and enabled.
+/// engine cannot run the job, a key exists, and the user has explicitly
+/// consented to cloud execution. Any explicit choice is honored — a key on
+/// file must never silently replace the engine the user selected and enabled,
+/// and an automatic fallback must never send a prompt off the machine without
+/// consent.
 fn should_use_cloud(
     requested: Option<&str>,
     local_can_run: bool,
     cloud_key_available: bool,
+    cloud_consent: bool,
 ) -> bool {
     requested == Some(image_generation::CLOUD_PROVIDER_ID)
-        || (requested.is_none() && !local_can_run && cloud_key_available)
+        || (cloud_consent && requested.is_none() && !local_can_run && cloud_key_available)
 }
 
 /// Whether a cold local engine is worth `ENGINE_READY_MAX_WAIT` at job creation.
@@ -2299,8 +2602,12 @@ fn should_use_cloud(
 /// must not read as a failure) and for one that is the only option (no cloud
 /// key); it is not worth it when nothing was named and cloud can take the job,
 /// because that fallback is already decided and the wait would only delay it.
-fn cold_engine_wait_is_worth_it(requested: Option<&str>, cloud_key_available: bool) -> bool {
-    !should_use_cloud(requested, false, cloud_key_available)
+fn cold_engine_wait_is_worth_it(
+    requested: Option<&str>,
+    cloud_key_available: bool,
+    cloud_consent: bool,
+) -> bool {
+    !should_use_cloud(requested, false, cloud_key_available, cloud_consent)
 }
 
 /// The AI Studio key an image job can use: the chat provider's, else the image
@@ -2345,11 +2652,18 @@ async fn create_cloud_image_job(
     let snapshot = current_hardware_snapshot(state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(state)?;
+    let test_configuration =
+        test_configuration_for(state, &registry, image_generation::CLOUD_PROVIDER_ID);
     // The create pipeline validates against the provider over blocking HTTP —
     // run it off the async runtime so its clients never drop here (drop-in-async
     // panics used to kill this command and hang the job card at "creating").
     tauri::async_runtime::spawn_blocking(move || {
-        jobs::create_image_generation_with_key(&project, &registry, &snapshot, input, key)
+        let created =
+            jobs::create_image_generation_with_key(&project, &registry, &snapshot, input, key);
+        if let (Ok(result), Some(configuration)) = (&created, test_configuration.as_ref()) {
+            let _ = jobs::record_job_configuration(&project, &result.job.job_id, configuration);
+        }
+        created
     })
     .await
     .map_err(|error| error.to_string())?
@@ -2589,8 +2903,10 @@ async fn create_video_generation_job(
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
-    jobs::create_video_generation(&project, &registry, &snapshot, input)
-        .map_err(|error| command_error(&state, "video_generation_job_create_failed", error))
+    let created = jobs::create_video_generation(&project, &registry, &snapshot, input)
+        .map_err(|error| command_error(&state, "video_generation_job_create_failed", error))?;
+    record_test_configuration(&state, &project, &created.job.job_id);
+    Ok(created)
 }
 
 #[tauri::command]
@@ -2610,8 +2926,10 @@ fn create_model3d_generation_job(
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
-    jobs::create_model3d_generation(&project, &registry, &snapshot, input)
-        .map_err(|error| command_error(&state, "model3d_generation_job_create_failed", error))
+    let created = jobs::create_model3d_generation(&project, &registry, &snapshot, input)
+        .map_err(|error| command_error(&state, "model3d_generation_job_create_failed", error))?;
+    record_test_configuration(&state, &project, &created.job.job_id);
+    Ok(created)
 }
 
 #[tauri::command]
@@ -2654,8 +2972,10 @@ fn create_model3d_processing_job(
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
-    jobs::create_model3d_processing(&project, &registry, &snapshot, input)
-        .map_err(|error| command_error(&state, "model3d_processing_job_create_failed", error))
+    let created = jobs::create_model3d_processing(&project, &registry, &snapshot, input)
+        .map_err(|error| command_error(&state, "model3d_processing_job_create_failed", error))?;
+    record_test_configuration(&state, &project, &created.job.job_id);
+    Ok(created)
 }
 
 #[tauri::command]
@@ -2712,7 +3032,7 @@ fn reprocess_model3d_asset(
     let project = ensure_project_for_jobs(&state)?;
     let registry = state.provider_registry.lock().unwrap().clone();
     let snapshot = current_hardware_snapshot(&state);
-    jobs::reprocess_model3d_asset(
+    let created = jobs::reprocess_model3d_asset(
         &project,
         &registry,
         &snapshot,
@@ -2721,7 +3041,9 @@ fn reprocess_model3d_asset(
         profile,
         quality,
     )
-    .map_err(|error| command_error(&state, "model3d_asset_reprocess_failed", error))
+    .map_err(|error| command_error(&state, "model3d_asset_reprocess_failed", error))?;
+    record_test_configuration(&state, &project, &created.job.job_id);
+    Ok(created)
 }
 
 #[tauri::command]
@@ -2732,8 +3054,10 @@ fn create_hunyuan_generation_job(
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
-    jobs::create_hunyuan_generation(&project, &registry, &snapshot, input)
-        .map_err(|error| command_error(&state, "hunyuan_generation_job_create_failed", error))
+    let created = jobs::create_hunyuan_generation(&project, &registry, &snapshot, input)
+        .map_err(|error| command_error(&state, "hunyuan_generation_job_create_failed", error))?;
+    record_test_configuration(&state, &project, &created.job.job_id);
+    Ok(created)
 }
 
 #[tauri::command]
@@ -3764,7 +4088,27 @@ async fn initialize_runtimes(
     state: State<'_, AppState>,
 ) -> Result<Vec<(String, RuntimeStatus)>, String> {
     let runtime_manager_arc = (*state.runtime_manager.lock().unwrap()).clone();
-    Ok(runtime_manager_arc.initialize_all().await)
+    let results = runtime_manager_arc.initialize_all().await;
+    // The registry's startup probe can run before A1111 answers. After the
+    // engines have actually started, refresh the local image provider from
+    // live health evidence so the picker cannot keep a stale "unavailable"
+    // row from process start order. Bounded by the probe's own timeout.
+    let config = state.image_provider_config.lock().unwrap().clone();
+    let health = image_generation::health_for(&config, image_generation::PROVIDER_ID);
+    let _ = state
+        .provider_registry
+        .lock()
+        .unwrap()
+        .set_local_a1111_state(
+            config.enabled,
+            if health.is_ok() {
+                providers::HealthState::Healthy
+            } else {
+                providers::HealthState::Unavailable
+            },
+            health.as_ref().err().map(ToString::to_string),
+        );
+    Ok(results)
 }
 
 #[tauri::command]
@@ -3953,6 +4297,7 @@ mod image_provider_choice_tests {
         assert!(!should_use_cloud(
             Some(image_generation::PROVIDER_ID),
             true,
+            true,
             true
         ));
         // An explicit local choice is honored even when the engine cannot run:
@@ -3960,34 +4305,43 @@ mod image_provider_choice_tests {
         assert!(!should_use_cloud(
             Some(image_generation::PROVIDER_ID),
             false,
+            true,
             true
         ));
         // Cloud runs when it is chosen, whatever the local engine is doing.
         assert!(should_use_cloud(
             Some(image_generation::CLOUD_PROVIDER_ID),
             true,
-            true
+            true,
+            false
         ));
-        // Nothing chosen: local while it can run, cloud only when it cannot and
-        // a key is on file.
-        assert!(!should_use_cloud(None, true, true));
-        assert!(should_use_cloud(None, false, true));
+        // Nothing chosen: local while it can run, cloud only when it cannot,
+        // a key is on file, and the user consented to cloud execution.
+        assert!(!should_use_cloud(None, true, true, true));
+        assert!(should_use_cloud(None, false, true, true));
         // Without a cloud key there is nothing to fall back to; the local path
         // reports its own problem.
-        assert!(!should_use_cloud(None, false, false));
+        assert!(!should_use_cloud(None, false, false, true));
+        // Consent defaults OFF and is required for the automatic fallback: a
+        // prompt is never sent to a cloud provider silently.
+        assert!(!should_use_cloud(None, false, true, false));
     }
 
     #[test]
     fn an_unselected_cold_engine_does_not_earn_the_readiness_wait() {
         // Nothing named, cloud key on file: the cloud fallback is already the
         // decided outcome, so waiting out ENGINE_READY_MAX_WAIT only delays it.
-        assert!(!cold_engine_wait_is_worth_it(None, true));
+        assert!(!cold_engine_wait_is_worth_it(None, true, true));
+        // Without consent the cloud fallback is not decided, so waiting for
+        // the local engine is exactly the right move.
+        assert!(cold_engine_wait_is_worth_it(None, true, false));
         // Nothing named and no key: waiting is the job's only chance to run.
-        assert!(cold_engine_wait_is_worth_it(None, false));
+        assert!(cold_engine_wait_is_worth_it(None, false, true));
         // A named engine is awaited whatever else is configured: the user asked
         // for it, and a cold start is not the same as an unusable engine.
         assert!(cold_engine_wait_is_worth_it(
             Some(image_generation::PROVIDER_ID),
+            true,
             true
         ));
     }
@@ -5231,19 +5585,27 @@ pub fn run() {
             let mut runtime_manager = RuntimeManager::new();
             runtime_manager.set_app_handle(app.handle().clone());
             runtime_manager.set_logger(logger.clone());
+            runtime_manager.set_log_dir(log_dir.join("engines"));
+            runtime_manager.set_idle_timeout(std::time::Duration::from_secs(
+                app_settings.engine_idle_timeout_minutes.saturating_mul(60),
+            ));
 
             // Use discovered configurations for auto-starting runtimes.
             // Settings overrides are merged on top of discovery so user
             // toggles (e.g. texture generation) reach the launched engines.
             let mut hunyuan_config = RuntimeManager::discover_hunyuan3d()
                 .unwrap_or_else(|| app_settings.hunyuan.to_runtime_config());
+            // Discovery hardcodes auto_start; the user's saved preference is
+            // what decides whether the watchdog may bring it back.
+            hunyuan_config.auto_start = app_settings.hunyuan.auto_start;
             if app_settings.hunyuan.texture_generation
                 && !hunyuan_config.startup_args.iter().any(|a| a == "--enable_tex")
             {
                 hunyuan_config.startup_args.push("--enable_tex".to_string());
             }
-            let a1111_config = RuntimeManager::discover_a1111()
+            let mut a1111_config = RuntimeManager::discover_a1111()
                 .unwrap_or_else(|| app_settings.a1111.to_runtime_config());
+            a1111_config.auto_start = app_settings.a1111.auto_start;
             let blender_config =
                 RuntimeManager::discover_blender().unwrap_or_else(|| RuntimeConfig {
                     runtime_id: "blender".to_string(),
@@ -5268,10 +5630,13 @@ pub fn run() {
             if let Err(error) = tauri::async_runtime::block_on(runtime_manager.register_runtime(blender_config.clone())) {
                 tracing::warn!(?error, runtime_id = %blender_config.runtime_id, "blender runtime registration failed");
             }
-            if let Some(comfyui_config) = RuntimeManager::discover_comfyui()
-                && let Err(error) = tauri::async_runtime::block_on(runtime_manager.register_runtime(comfyui_config.clone()))
-            {
-                tracing::warn!(?error, runtime_id = %comfyui_config.runtime_id, "comfyui runtime registration failed");
+            if let Some(mut comfyui_config) = RuntimeManager::discover_comfyui() {
+                // Like Hunyuan3D, ComfyUI is demand-started: opening the app
+                // must not reserve VRAM/RAM for video work nobody asked for.
+                comfyui_config.auto_start = false;
+                if let Err(error) = tauri::async_runtime::block_on(runtime_manager.register_runtime(comfyui_config.clone())) {
+                    tracing::warn!(?error, runtime_id = %comfyui_config.runtime_id, "comfyui runtime registration failed");
+                }
             }
             let runtime_manager = Arc::new(Mutex::new(runtime_manager));
 
@@ -5284,11 +5649,15 @@ pub fn run() {
             // The job worker starts only after the runtimes are registered:
             // its self-healing failover chains restart a downed engine
             // (A1111/ComfyUI) through this same RuntimeManager.
+            let cloud_consent = Arc::new(std::sync::atomic::AtomicBool::new(
+                app_settings.cloud_execution_consent,
+            ));
             let job_worker = JobWorker::start(
                 current_project.clone(),
                 image_provider_config.clone(),
                 video_provider_config.clone(),
                 provider_registry.clone(),
+                cloud_consent.clone(),
                 runtime_manager_arc.clone(),
             );
             let mut provider_orchestrator = provider_orchestrator::ProviderOrchestrator::new(runtime_manager_arc.clone());
@@ -5340,6 +5709,7 @@ pub fn run() {
                 runtime_manager,
                 provider_orchestrator,
                 active_batch: Arc::new(Mutex::new(None)),
+                cloud_consent,
             });
             Ok(())
         })
@@ -5390,6 +5760,7 @@ pub fn run() {
             get_hardware_snapshot,
             refresh_hardware_snapshot,
             list_providers,
+            provider_availability_report,
             refresh_provider_health,
             select_provider,
             get_image_provider_config,

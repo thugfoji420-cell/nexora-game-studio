@@ -1185,3 +1185,10 @@ describe("restored card reconciliation", () => {
     expect(cardJobId({ kind: "code", status: "working", label: "code" })).toBeNull();
   });
 });
+
+describe("cardJobLine — the claim mark is not a measurement", () => {
+  it("shows the stage instead of a frozen 5 %", () => {
+    expect(cardJobLine({ status: "running", progress: 5 })).toBe("running — starting");
+    expect(cardJobLine({ status: "running", progress: 12 })).toBe("running — 12%");
+  });
+});

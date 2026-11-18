@@ -135,6 +135,43 @@ export function SettingsPage({ settings, saving, message, onChange, projectAutoS
           </div>
         </div>
       )}
+      <div className="setting-row">
+        <div><strong>Cloud prompt execution</strong><p>Off by default. Local engines (A1111, ComfyUI, Hunyuan3D) stay first and nothing is sent to a cloud provider until you allow it. Automatic routing that enforces this arrives with the next phase; today the switch only records your choice.</p></div>
+        <button
+          className={settings.cloudExecutionConsent ? "toggle toggle--on" : "toggle"}
+          onClick={() => onChange({ ...settings, cloudExecutionConsent: !(settings.cloudExecutionConsent ?? false) })}
+          type="button"
+          aria-pressed={settings.cloudExecutionConsent ?? false}
+        ><span /></button>
+      </div>
+      <div className="setting-row">
+        <div><strong>Capability availability ladder</strong><p>Shows configured → reachable → authenticated → tested for each provider, with the evidence behind the stage. Off by default; the standard provider status is unchanged while it is off.</p></div>
+        <button
+          className={settings.capabilityStatusV2 ? "toggle toggle--on" : "toggle"}
+          onClick={() => onChange({ ...settings, capabilityStatusV2: !(settings.capabilityStatusV2 ?? false) })}
+          type="button"
+          aria-pressed={settings.capabilityStatusV2 ?? false}
+        ><span /></button>
+      </div>
+      <div className="setting-row">
+        <div><strong>Idle engine timeout</strong><p>Minutes an idle Hunyuan3D or ComfyUI engine may stay resident before Nexora stops it to free memory. 0 keeps engines running; A1111 is never stopped by this policy.</p></div>
+        <input
+          aria-label="Idle engine timeout in minutes"
+          type="number"
+          min={0}
+          max={1440}
+          value={settings.engineIdleTimeoutMinutes ?? 30}
+          onChange={(event) => {
+            const minutes = Number(event.target.value);
+            onChange({
+              ...settings,
+              engineIdleTimeoutMinutes: Number.isFinite(minutes)
+                ? Math.min(1440, Math.max(0, Math.round(minutes)))
+                : 30,
+            });
+          }}
+        />
+      </div>
       <div className="save-state">{saving ? "Saving locally..." : saveMessage}</div>
     </section>
   );

@@ -552,6 +552,18 @@ impl ProjectState {
             migration?;
         }
 
+        // Migration 22: the exact provider/model/endpoint configuration each
+        // job ran with. `Tested` evidence is scoped to that fingerprint, so a
+        // later model or endpoint change cannot inherit an old success.
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 22 {
+            let migration =
+                db.execute_batch(include_str!("../migrations/022_job_configurations.sql"));
+            migration?;
+        }
+
         Ok(())
     }
 
@@ -1377,7 +1389,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (assets, jobs, events, version, source.as_str()),
-            (1, 0, 0, 20, "imported")
+            (1, 0, 0, 22, "imported")
         );
     }
 
@@ -1410,7 +1422,7 @@ mod tests {
             db.query_row("SELECT COUNT(*) FROM job_events WHERE job_id='job-1'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved, (1, 1, 1, 20));
+        assert_eq!(preserved, (1, 1, 1, 22));
         project.with_db(|db| {
             db.execute("INSERT INTO jobs (job_id, job_type, status, payload_json, created_at_ms, updated_at_ms, max_attempts) VALUES ('job-2', 'provider.diagnostic', 'queued', '{}', 3, 3, 1)", [])?;
             Ok(())
@@ -1449,7 +1461,7 @@ mod tests {
             db.query_row("SELECT media_width FROM assets WHERE asset_id='image-asset'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 20));
+        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 22));
     }
 
     #[test]
@@ -1771,5 +1783,164 @@ mod tests {
         assert!(!plain_diagnosis.manifest_present);
         assert!(!plain_diagnosis.database_present);
         assert!(plain_diagnosis.recoveries.is_empty());
+    }
+
+    // ---- migration 022: per-job configuration evidence ----
+
+    fn schema_version_on_disk(root: &Path) -> u32 {
+        rusqlite::Connection::open(root.join(DATABASE_FILENAME))
+            .unwrap()
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn table_on_disk(root: &Path, name: &str) -> bool {
+        rusqlite::Connection::open(root.join(DATABASE_FILENAME))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [name],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            == 1
+    }
+
+    fn insert_completed_image_job(root: &Path, job_id: &str) {
+        let db = rusqlite::Connection::open(root.join(DATABASE_FILENAME)).unwrap();
+        db.execute(
+            "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,completed_at_ms,progress,max_attempts,attempt_count) VALUES (?1,'image.generate','completed','{\"providerId\":\"local.a1111\"}',1,10,20,20,100,1,1)",
+            [job_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO job_events (job_id,event_type,from_status,to_status,message,attempt_count,created_at_ms) VALUES (?1,'completed','running','completed',NULL,1,20)",
+            [job_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn fresh_database_reaches_migration_22_and_stays_there() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("FreshMigration");
+        let project = ProjectState::create(&root, "Fresh").unwrap();
+        assert_eq!(schema_version_on_disk(&root), 22);
+        assert!(table_on_disk(&root, "job_configurations"));
+        project.close().unwrap();
+
+        // Reopening an already-migrated database is a no-op, not a duplicate
+        // schema_version row.
+        let reopened = ProjectState::open(&root).unwrap();
+        let rows: i64 = reopened
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM schema_version WHERE version=22",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(rows, 1);
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn migration_022_upgrades_v021_and_legacy_jobs_prove_nothing() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("V021Migration");
+        let project = ProjectState::create(&root, "V021").unwrap();
+        insert_completed_image_job(&root, "legacy-job");
+        project.close().unwrap();
+
+        // Downgrade to exactly what v0.2.13 shipped: version 21 and no
+        // configuration-evidence table.
+        {
+            let db = rusqlite::Connection::open(root.join(DATABASE_FILENAME)).unwrap();
+            db.execute_batch(
+                "DROP TABLE job_configurations; DELETE FROM schema_version WHERE version=22;",
+            )
+            .unwrap();
+        }
+        assert_eq!(schema_version_on_disk(&root), 21);
+        assert!(!table_on_disk(&root, "job_configurations"));
+
+        let reopened = ProjectState::open(&root).unwrap();
+        assert_eq!(schema_version_on_disk(&root), 22);
+        assert!(table_on_disk(&root, "job_configurations"));
+        // Populated history survives the upgrade untouched.
+        let (jobs, events, evidence_rows): (i64, i64, i64) = reopened
+            .with_db(|db| {
+                Ok((
+                    db.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))?,
+                    db.query_row("SELECT COUNT(*) FROM job_events", [], |row| row.get(0))?,
+                    db.query_row("SELECT COUNT(*) FROM job_configurations", [], |row| {
+                        row.get(0)
+                    })?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((jobs, events, evidence_rows), (1, 1, 0));
+        // The completed legacy job has no recorded configuration, so it cannot
+        // establish `Tested` for anything.
+        let evidence =
+            crate::jobs::successful_job_evidence(&reopened, &["image.generate"]).unwrap();
+        assert!(evidence.is_empty());
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn migration_022_failure_rolls_back_and_recovers() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("FailedMigration");
+        let project = ProjectState::create(&root, "Failed").unwrap();
+        insert_completed_image_job(&root, "kept-job");
+        project.close().unwrap();
+
+        // A conflicting artifact from an interrupted/manual migration: the
+        // CREATE TABLE IF NOT EXISTS is skipped, the index cannot be created.
+        {
+            let db = rusqlite::Connection::open(root.join(DATABASE_FILENAME)).unwrap();
+            db.execute_batch(
+                "DROP TABLE job_configurations; DELETE FROM schema_version WHERE version=22; CREATE TABLE job_configurations (job_id TEXT PRIMARY KEY);",
+            )
+            .unwrap();
+        }
+
+        let failed = ProjectState::open(&root);
+        assert!(
+            failed.is_err(),
+            "a broken migration must not report success"
+        );
+        // The batch is one transaction: nothing half-applied, version stayed 21.
+        assert_eq!(schema_version_on_disk(&root), 21);
+        {
+            let db = rusqlite::Connection::open(root.join(DATABASE_FILENAME)).unwrap();
+            let version_rows: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM schema_version WHERE version=22",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(version_rows, 0);
+        }
+
+        // Recovery is the documented one: remove the conflicting artifact and
+        // reopen. History is still intact.
+        {
+            let db = rusqlite::Connection::open(root.join(DATABASE_FILENAME)).unwrap();
+            db.execute_batch("DROP TABLE job_configurations;").unwrap();
+        }
+        let recovered = ProjectState::open(&root).unwrap();
+        assert_eq!(schema_version_on_disk(&root), 22);
+        assert!(table_on_disk(&root, "job_configurations"));
+        let jobs: i64 = recovered
+            .with_db(|db| db.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0)))
+            .unwrap();
+        assert_eq!(jobs, 1);
+        recovered.close().unwrap();
     }
 }
