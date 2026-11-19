@@ -132,6 +132,38 @@ def installed_system(content: bytes = b"old-build") -> FakeSystem:
     return system
 
 
+class WindowSelectionTests(unittest.TestCase):
+    """Only the app's own UI windows may ever receive WM_CLOSE."""
+
+    @staticmethod
+    def closable(class_name: str = "Tauri Window", title: str = "Nexora Game Studio", visible: bool = True, owned: bool = False) -> bool:
+        return module.is_app_window(
+            visible=visible, owned=owned, class_name=class_name, title=title
+        )
+
+    def test_application_window_is_closable(self) -> None:
+        self.assertTrue(self.closable())
+
+    def test_tao_event_loop_target_is_never_closed(self) -> None:
+        # Closing tao's target destroys the event loop's wake channel: the
+        # runtime then never delivers Exit and the exe stays locked.
+        self.assertIn("Tao Thread Event Target", module.TAO_INTERNAL_WINDOW_CLASSES)
+        self.assertFalse(self.closable(class_name="Tao Thread Event Target", title=""))
+        self.assertFalse(
+            self.closable(class_name="Tao Thread Event Target", title="somehow titled")
+        )
+
+    def test_untitled_windows_are_never_closed(self) -> None:
+        self.assertFalse(self.closable(title=""))
+        self.assertFalse(self.closable(title="   "))
+
+    def test_owned_windows_are_never_closed(self) -> None:
+        self.assertFalse(self.closable(owned=True))
+
+    def test_invisible_windows_are_never_closed(self) -> None:
+        self.assertFalse(self.closable(visible=False))
+
+
 class LifecycleTests(unittest.TestCase):
     def run_install(self, system: FakeSystem, configured: module.Options | None = None):
         return module.install(configured or options(), system, clock=lambda: system.clock)

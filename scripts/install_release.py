@@ -48,6 +48,12 @@ from typing import Any, Protocol
 
 PROCESS_NAME = "nexora-game-studio.exe"
 WM_CLOSE = 0x0010
+#: tao keeps an internal top-level target window for its event loop. It has no
+#: title and must never receive WM_CLOSE: closing it destroys the loop's wake
+#: channel, after which the runtime can neither deliver `Exit` nor send any
+#: message ("failed to send message to the webview") and the process keeps the
+#: installed executable locked.
+TAO_INTERNAL_WINDOW_CLASSES = frozenset({"Tao Thread Event Target"})
 WM_QUIT = 0x0012
 TH32CS_SNAPTHREAD = 0x00000004
 GW_OWNER = 4
@@ -146,6 +152,20 @@ class System(Protocol):
     def read_product_version(self, path: Path) -> str | None: ...
 
     def sleep(self, seconds: float) -> None: ...
+
+
+def is_app_window(*, visible: bool, owned: bool, class_name: str, title: str) -> bool:
+    """True only for a window the user could close themselves.
+
+    The app's own UI windows are visible, unowned and titled. Everything else
+    in the process belongs to the runtime or to input/IME plumbing, and a
+    close request to it would tear down infrastructure instead of the app.
+    """
+    if not visible or owned:
+        return False
+    if class_name in TAO_INTERNAL_WINDOW_CLASSES:
+        return False
+    return bool(title.strip())
 
 
 def normalize_path(path: str | Path) -> str:
@@ -474,8 +494,27 @@ class WindowsSystem:
         finally:
             kernel32.CloseHandle(handle)
 
+    @staticmethod
+    def _describe(user32: Any, hwnd: Any) -> tuple[str, str]:
+        import ctypes
+        from ctypes import wintypes
+
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        length = user32.GetWindowTextLengthW(hwnd)
+        title = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, title, length + 1)
+        class_name = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, class_name, 256)
+        return class_name.value, title.value
+
     def request_close(self, pid: int) -> int:
-        """Post WM_CLOSE to each visible, unowned top-level window of the pid."""
+        """Post WM_CLOSE to the app's own windows only.
+
+        Runtime/internal windows of the same process are left alone; closing
+        tao's event-loop target would break the runtime's exit channel.
+        """
         import ctypes
         from ctypes import wintypes
 
@@ -495,9 +534,13 @@ class WindowsSystem:
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
             if owner.value != pid:
                 return True
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            if user32.GetWindow(hwnd, GW_OWNER):
+            class_name, title = self._describe(user32, hwnd)
+            if not is_app_window(
+                visible=bool(user32.IsWindowVisible(hwnd)),
+                owned=bool(user32.GetWindow(hwnd, GW_OWNER)),
+                class_name=class_name,
+                title=title,
+            ):
                 return True
             if user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
                 posted += 1
@@ -507,7 +550,7 @@ class WindowsSystem:
         return posted
 
     def visible_windows(self, pid: int) -> int:
-        """Count the pid's visible, unowned top-level windows."""
+        """Count the app's own visible windows (same rule as request_close)."""
         import ctypes
         from ctypes import wintypes
 
@@ -524,10 +567,14 @@ class WindowsSystem:
             nonlocal found
             owner = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-            if (
-                owner.value == pid
-                and user32.IsWindowVisible(hwnd)
-                and not user32.GetWindow(hwnd, GW_OWNER)
+            if owner.value != pid:
+                return True
+            class_name, title = self._describe(user32, hwnd)
+            if is_app_window(
+                visible=bool(user32.IsWindowVisible(hwnd)),
+                owned=bool(user32.GetWindow(hwnd, GW_OWNER)),
+                class_name=class_name,
+                title=title,
             ):
                 found += 1
             return True
