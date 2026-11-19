@@ -164,6 +164,21 @@ export const admissionDecidedLabel = (record: JobResourceAdmission): string => {
   return `Decided ${new Date(at).toLocaleString()}`;
 };
 
+/** A model id is shown only when the request really named one, and a long
+ *  checkpoint path is shortened for the row while the full value stays in the
+ *  tooltip. An absent id is not replaced with a provider name. */
+export const ADMISSION_MODEL_MAX_CHARS = 64;
+
+export const admissionModelLabel = (record: JobResourceAdmission): string | null => {
+  const modelId = record.modelId?.trim();
+  if (!modelId) return null;
+  const short =
+    modelId.length > ADMISSION_MODEL_MAX_CHARS
+      ? `${modelId.slice(0, 30)}…${modelId.slice(-30)}`
+      : modelId;
+  return `Model ${short}`;
+};
+
 /** Blocker lines, bounded for display. */
 export const admissionBlockerLines = (record: JobResourceAdmission): string[] =>
   record.admission.blockers.slice(0, 4).map((blocker) => {

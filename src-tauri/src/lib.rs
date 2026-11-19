@@ -30,6 +30,7 @@ pub static MODEL_DOWNLOAD_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 pub mod engine_logs;
 mod job_admission;
+mod job_creation;
 pub mod llm;
 mod maintenance;
 mod model3d_generation;
@@ -2386,34 +2387,6 @@ fn engine_state_label(state: engine_state::EngineLifecycleState) -> &'static str
     }
 }
 
-/// Provider id → the local engine process it drives, when it has one.
-fn provider_runtime_id(provider_id: &str) -> Option<&'static str> {
-    match provider_id {
-        "local.a1111" => Some("automatic1111"),
-        "local.hunyuan" => Some("hunyuan3d"),
-        "local.comfyui" => Some("comfyui"),
-        _ if provider_id == video_generation::BACKUP_PROVIDER_ID => Some("comfyui"),
-        _ => None,
-    }
-}
-
-fn task_capability(task: resource_pressure::JobTask) -> Capability {
-    use resource_pressure::JobTask as Task;
-    match task {
-        Task::TextToImage => Capability::TextToImage,
-        Task::ImageToImage => Capability::ImageToImage,
-        Task::TextToVideo => Capability::TextToVideo,
-        Task::ImageToVideo => Capability::ImageToVideo,
-        Task::TextTo3d => Capability::HunyuanTextTo3d,
-        Task::ImageTo3d => Capability::HunyuanImageTo3d,
-        Task::TextureGeneration => Capability::TextureGeneration,
-        Task::MeshProcessing | Task::BlenderCleanup | Task::LodGeneration => {
-            Capability::MeshProcessing
-        }
-        Task::PromptGeneration => Capability::PromptGeneration,
-    }
-}
-
 /// Collect the snapshot on demand. Repeat reads inside the reuse window share
 /// one reading; there is no background collection and no polling loop. Never
 /// starts a process: `list_runtimes` only reports what already exists.
@@ -2492,15 +2465,10 @@ async fn resource_pressure_snapshot(
     snapshot
 }
 
-/// Build the advisory request for one task/provider pair from live facts.
-/// The existing resource gate is consulted here and its refusal is carried
-/// into the request, so the advisory layer can never be more permissive.
-async fn admission_request_for(
-    state: &State<'_, AppState>,
-    task: resource_pressure::JobTask,
-    provider_id: &str,
-    scale: &resource_pressure::JobScale,
-) -> Result<resource_pressure::AdmissionRequest, String> {
+/// Gather the facts an admission decision needs, once, from the live app
+/// state. Reads only: the cached hardware snapshot, the provider registry and
+/// process discovery — nothing here starts, stops or reserves anything.
+async fn admission_facts(state: &State<'_, AppState>) -> job_creation::AdmissionFacts {
     let snapshot = resource_pressure_snapshot(state, false).await;
     let hardware = current_hardware_snapshot(state);
     let views = mark_demand_startable(
@@ -2510,76 +2478,39 @@ async fn admission_request_for(
             .unwrap()
             .list(None, &hardware),
     );
-    let view = views
+    let providers = views
         .iter()
-        .find(|view| view.manifest.provider_id == provider_id)
-        .ok_or_else(|| format!("provider {provider_id} is not registered"))?;
-    let runtime_id = provider_runtime_id(provider_id);
-    let installed = installed_demand_engines();
-    let busy = runtime_id
-        .is_some_and(|runtime| snapshot.busy_engines.iter().any(|engine| engine == runtime));
-    let startable = match provider_id {
-        // Blender is launched per task, never as a resident service.
-        "local.blender" => true,
-        _ => runtime_id
-            .map(|runtime| {
-                resource_guard::is_demand_started(runtime)
-                    && installed.iter().any(|engine| engine == runtime)
-            })
-            .unwrap_or(false),
-    };
-    let existing_gate = match runtime_id.and_then(resource_guard::demand_for) {
-        Some(demand) => {
-            let holders: Vec<String> = snapshot
-                .engines
-                .iter()
-                .filter(|engine| engine.runtime_id != runtime_id.unwrap_or_default())
-                .filter(|engine| matches!(engine.state.as_str(), "ready" | "busy"))
-                .map(|engine| match engine.process_id {
-                    Some(pid) => format!("{} (pid {pid})", engine.display_name),
-                    None => engine.display_name.clone(),
-                })
-                .collect();
-            match resource_guard::preflight(
-                runtime_id.unwrap_or_default(),
-                demand,
-                resource_pressure::measured_memory(),
-                &holders,
-            ) {
-                Ok(()) => resource_pressure::ExistingGate::Allowed,
-                Err(refusal) => resource_pressure::ExistingGate::Refused(refusal.to_string()),
-            }
-        }
-        None => resource_pressure::ExistingGate::NotApplicable,
-    };
-    Ok(resource_pressure::AdmissionRequest {
-        task,
-        provider_id: provider_id.to_string(),
-        provider_label: view.manifest.display_name.clone(),
-        enabled: view.manifest.enabled,
-        ready: matches!(view.health.state, providers::HealthState::Healthy),
-        startable,
-        busy,
-        // A cloud provider never consumes this machine's RAM or VRAM, so it is
-        // not judged by the local engine footprint.
-        remote: matches!(
-            view.manifest.classification,
-            providers::Classification::Remote
-        ),
-        task_supported: view.manifest.capabilities.contains(&task_capability(task)),
-        already_running: busy,
-        existing_gate,
-        estimate: resource_pressure::estimate(
-            task,
-            scale,
-            match view.manifest.classification {
-                providers::Classification::Remote => None,
-                providers::Classification::Local => task.local_engine(),
-            },
-            None,
-            None,
-        ),
-    })
+        .map(|view| job_creation::ProviderFacts {
+            provider_id: view.manifest.provider_id.clone(),
+            label: view.manifest.display_name.clone(),
+            enabled: view.manifest.enabled,
+            ready: matches!(view.health.state, providers::HealthState::Healthy),
+            remote: matches!(
+                view.manifest.classification,
+                providers::Classification::Remote
+            ),
+            capabilities: view.manifest.capabilities.clone(),
+        })
+        .collect();
+    job_creation::AdmissionFacts {
+        snapshot,
+        memory: resource_pressure::measured_memory(),
+        providers,
+        installed_engines: installed_demand_engines(),
+    }
+}
+
+/// Build the advisory request for one task/provider pair from live facts.
+/// The existing resource gate is consulted there and its refusal is carried
+/// into the request, so the advisory layer can never be more permissive.
+async fn admission_request_for(
+    state: &State<'_, AppState>,
+    task: resource_pressure::JobTask,
+    provider_id: &str,
+    scale: &resource_pressure::JobScale,
+) -> Result<resource_pressure::AdmissionRequest, String> {
+    let facts = admission_facts(state).await;
+    job_creation::admission_request(task, provider_id, scale, &facts)
 }
 
 /// Phase 2A.11: the measured machine picture. Cached for a few seconds; never
@@ -2664,43 +2595,40 @@ async fn get_resource_review_queue(
 ///
 /// Best-effort by construction: an unregistered provider, an unmeasurable
 /// machine or a storage failure leaves the job without evidence instead of
-/// failing it. Nothing here starts an engine, reserves memory, advances the
-/// job or re-evaluates the existing gate.
-#[allow(clippy::too_many_arguments)]
+/// failing it. A storage failure is logged, never hidden. Nothing here starts
+/// an engine, reserves memory, advances the job or re-evaluates the gate.
 async fn attach_job_admission(
     state: &State<'_, AppState>,
     project: &ProjectState,
     job: &mut jobs::JobInfo,
-    task: resource_pressure::JobTask,
+    inputs: &job_creation::AdmissionInputs,
     provider_id: Option<String>,
-    model_id: Option<&str>,
-    scale: resource_pressure::JobScale,
-    parameters: Vec<(String, String)>,
 ) {
     let Some(provider_id) = provider_id else {
         // A job with no provider (delay diagnostics) has no AI footprint to
         // estimate; inventing one would be worse than recording nothing.
         return;
     };
-    let Ok(request) = admission_request_for(state, task, &provider_id, &scale).await else {
-        return;
+    let facts = admission_facts(state).await;
+    // The model identity is whatever the provider genuinely pins for this
+    // request. No provider label, task name or filename stands in for it.
+    let (checkpoint, gemini_model) = {
+        let config = state.image_provider_config.lock().unwrap();
+        (config.local_checkpoint.clone(), config.gemini_model.clone())
     };
-    let snapshot = resource_pressure_snapshot(state, false).await;
-    let now = resource_pressure::now_ms();
-    let admission = resource_pressure::admit(&snapshot, &request, now);
-    let record = job_admission::build(
-        now,
-        &job.job_type,
-        task,
+    let model_id =
+        job_creation::model_identity(&provider_id, checkpoint.as_deref(), gemini_model.as_deref());
+    let outcome = job_creation::attach(
+        project,
+        job,
+        inputs,
         Some(&provider_id),
-        model_id,
-        &scale,
-        parameters,
-        admission,
-        &snapshot,
+        model_id.as_deref(),
+        &facts,
+        resource_pressure::now_ms(),
     );
-    if jobs::record_resource_admission(project, &job.job_id, &record).is_ok() {
-        job.resource_admission = Some(record);
+    if let job_creation::AttachOutcome::Failed(error) = outcome {
+        state.logger.error("job_admission_record_failed", &error);
     }
 }
 
@@ -3339,16 +3267,7 @@ async fn create_image_generation_job(
         test_configuration_for(&state, &registry, image_generation::PROVIDER_ID);
     // The estimate is scaled by the request the job will actually run, captured
     // before the request moves into the worker closure.
-    let scale = resource_pressure::JobScale {
-        batch: Some(input.request.output_count),
-        width: Some(input.request.width),
-        height: Some(input.request.height),
-        frames: None,
-    };
-    let parameters = vec![
-        ("steps".to_string(), input.request.steps.to_string()),
-        ("guidance".to_string(), input.request.guidance.to_string()),
-    ];
+    let admission_inputs = job_creation::image_inputs(&input.request);
     let worker_project = project.clone();
     // Blocking validation/DB work stays off the async runtime (same reason as
     // the cloud branch above).
@@ -3368,11 +3287,8 @@ async fn create_image_generation_job(
         &state,
         &project,
         &mut created.job,
-        resource_pressure::JobTask::TextToImage,
+        &admission_inputs,
         provider_id,
-        None,
-        scale,
-        parameters,
     )
     .await;
     Ok(created)
@@ -3460,17 +3376,7 @@ async fn create_cloud_image_job(
     // The create pipeline validates against the provider over blocking HTTP —
     // run it off the async runtime so its clients never drop here (drop-in-async
     // panics used to kill this command and hang the job card at "creating").
-    let scale = resource_pressure::JobScale {
-        batch: Some(input.request.output_count),
-        width: Some(input.request.width),
-        height: Some(input.request.height),
-        frames: None,
-    };
-    let parameters = vec![
-        ("steps".to_string(), input.request.steps.to_string()),
-        ("guidance".to_string(), input.request.guidance.to_string()),
-        ("provider".to_string(), "cloud".to_string()),
-    ];
+    let admission_inputs = job_creation::image_inputs(&input.request);
     let worker_project = project.clone();
     let mut created = tauri::async_runtime::spawn_blocking(move || {
         let created = jobs::create_image_generation_with_key(
@@ -3494,11 +3400,8 @@ async fn create_cloud_image_job(
         state,
         &project,
         &mut created.job,
-        resource_pressure::JobTask::TextToImage,
+        &admission_inputs,
         provider_id,
-        None,
-        scale,
-        parameters,
     )
     .await;
     Ok(created)
@@ -3921,21 +3824,7 @@ async fn create_video_generation_job(
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
-    let task = if matches!(input.request.mode, video_generation::VideoMode::TextToVideo) {
-        resource_pressure::JobTask::TextToVideo
-    } else {
-        resource_pressure::JobTask::ImageToVideo
-    };
-    let scale = resource_pressure::JobScale {
-        batch: Some(1),
-        width: Some(input.request.width),
-        height: Some(input.request.height),
-        frames: Some(input.request.frame_count),
-    };
-    let parameters = vec![
-        ("frames".to_string(), input.request.frame_count.to_string()),
-        ("fps".to_string(), input.request.fps.to_string()),
-    ];
+    let admission_inputs = job_creation::video_inputs(&input.request);
     let mut created = jobs::create_video_generation(&project, &registry, &snapshot, input)
         .map_err(|error| command_error(&state, "video_generation_job_create_failed", error))?;
     record_test_configuration(&state, &project, &created.job.job_id);
@@ -3944,11 +3833,8 @@ async fn create_video_generation_job(
         &state,
         &project,
         &mut created.job,
-        task,
+        &admission_inputs,
         provider_id,
-        None,
-        scale,
-        parameters,
     )
     .await;
     Ok(created)
@@ -3968,19 +3854,7 @@ async fn create_model3d_generation_job(
     input: jobs::CreateModel3dGenerationJobInput,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateModel3dGenerationJobResult, String> {
-    let task = if matches!(
-        input.request.mode,
-        model3d_generation::Model3dMode::TextTo3d
-    ) {
-        resource_pressure::JobTask::TextTo3d
-    } else {
-        resource_pressure::JobTask::ImageTo3d
-    };
-    let parameters = vec![("quality".to_string(), input.request.quality.clone())];
-    let scale = resource_pressure::JobScale {
-        batch: Some(1),
-        ..Default::default()
-    };
+    let admission_inputs = job_creation::model3d_inputs(&input.request);
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
@@ -3992,11 +3866,8 @@ async fn create_model3d_generation_job(
         &state,
         &project,
         &mut created.job,
-        task,
+        &admission_inputs,
         provider_id,
-        None,
-        scale,
-        parameters,
     )
     .await;
     Ok(created)
@@ -4039,10 +3910,7 @@ async fn create_model3d_processing_job(
             ),
         ));
     }
-    let parameters = vec![
-        ("profile".to_string(), input.profile.clone()),
-        ("quality".to_string(), input.quality.clone()),
-    ];
+    let admission_inputs = job_creation::processing_inputs(&input.profile, &input.quality);
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
@@ -4054,11 +3922,8 @@ async fn create_model3d_processing_job(
         &state,
         &project,
         &mut created.job,
-        resource_pressure::JobTask::MeshProcessing,
+        &admission_inputs,
         provider_id,
-        None,
-        resource_pressure::JobScale::default(),
-        parameters,
     )
     .await;
     Ok(created)
@@ -4115,16 +3980,10 @@ async fn reprocess_model3d_asset(
     quality: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateModel3dProcessingJobResult, String> {
-    let parameters = vec![
-        (
-            "profile".to_string(),
-            profile.clone().unwrap_or_else(|| "unchanged".into()),
-        ),
-        (
-            "quality".to_string(),
-            quality.clone().unwrap_or_else(|| "unchanged".into()),
-        ),
-    ];
+    let admission_inputs = job_creation::processing_inputs(
+        profile.as_deref().unwrap_or("unchanged"),
+        quality.as_deref().unwrap_or("unchanged"),
+    );
     let project = ensure_project_for_jobs(&state)?;
     let registry = state.provider_registry.lock().unwrap().clone();
     let snapshot = current_hardware_snapshot(&state);
@@ -4144,11 +4003,8 @@ async fn reprocess_model3d_asset(
         &state,
         &project,
         &mut created.job,
-        resource_pressure::JobTask::MeshProcessing,
+        &admission_inputs,
         provider_id,
-        None,
-        resource_pressure::JobScale::default(),
-        parameters,
     )
     .await;
     Ok(created)
@@ -4159,29 +4015,7 @@ async fn create_hunyuan_generation_job(
     input: jobs::CreateHunyuanGenerationJobInput,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateHunyuanGenerationJobResult, String> {
-    let task = if matches!(
-        input.request.mode,
-        hunyuan_generation::HunyuanMode::TextTo3d
-    ) {
-        resource_pressure::JobTask::TextTo3d
-    } else {
-        resource_pressure::JobTask::ImageTo3d
-    };
-    let parameters = vec![
-        ("quality".to_string(), input.request.quality.clone()),
-        (
-            "texture".to_string(),
-            input
-                .request
-                .generate_texture
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "default".into()),
-        ),
-    ];
-    let scale = resource_pressure::JobScale {
-        batch: Some(1),
-        ..Default::default()
-    };
+    let admission_inputs = job_creation::hunyuan_inputs(&input.request);
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
@@ -4193,11 +4027,8 @@ async fn create_hunyuan_generation_job(
         &state,
         &project,
         &mut created.job,
-        task,
+        &admission_inputs,
         provider_id,
-        None,
-        scale,
-        parameters,
     )
     .await;
     Ok(created)

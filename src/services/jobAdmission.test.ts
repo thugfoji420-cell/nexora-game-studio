@@ -6,6 +6,8 @@ import {
   admissionDecidedLabel,
   admissionEstimateLine,
   admissionHasNoNumbers,
+  admissionModelLabel,
+  ADMISSION_MODEL_MAX_CHARS,
   admissionSnapshotLabel,
   admissionStateLabel,
   formatJobDuration,
@@ -248,5 +250,39 @@ describe("job outcomes and absent evidence", () => {
     expect(withEvidence.resourceAdmission?.admission.state).toBe("safe");
     expect(withEvidence.resourceAdmission?.jobType).toBe("image.generate");
     expect(withEvidence.resourceAdmission?.admission.decidedAtMs).toBe(1_700_000_000_000);
+  });
+});
+
+describe("admissionModelLabel", () => {
+  it("shows the model the request genuinely named", () => {
+    expect(admissionModelLabel(record({ modelId: "sdxl.safetensors" }))).toBe(
+      "Model sdxl.safetensors",
+    );
+    expect(admissionModelLabel(record({ modelId: "gemini-nano-banana-2.1" }))).toBe(
+      "Model gemini-nano-banana-2.1",
+    );
+  });
+
+  it("stays absent when no model was named, instead of borrowing a provider name", () => {
+    expect(admissionModelLabel(record({ modelId: null }))).toBeNull();
+    expect(
+      admissionModelLabel(record({ modelId: "   ", providerId: "local.a1111" })),
+    ).toBeNull();
+  });
+
+  it("shortens a long checkpoint path while keeping both ends readable", () => {
+    const long = "C:/models/" + "deep/".repeat(12) + "checkpoint-final.safetensors";
+
+    const label = admissionModelLabel(record({ modelId: long }));
+    expect(label).not.toBeNull();
+    expect(label).toContain("…");
+    expect(label!.length).toBeLessThanOrEqual(ADMISSION_MODEL_MAX_CHARS + "Model ".length);
+    expect(label!.endsWith("checkpoint-final.safetensors")).toBe(true);
+  });
+
+  it("leaves a historical record without evidence untouched", () => {
+    const historical = record({ modelId: null });
+    expect(admissionModelLabel(historical)).toBeNull();
+    expect(historical.admission.state).toBe("safe");
   });
 });

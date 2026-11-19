@@ -1,0 +1,1051 @@
+//! Phase 2A.12.1: the admission wiring shared by the real job-creation
+//! commands.
+//!
+//! The commands themselves only gather facts from `AppState` (the live
+//! resource snapshot, the registered providers and the engines installed on
+//! this machine) and then hand them to this module. Keeping the decision and
+//! persistence here — instead of inline in each Tauri handler — is what makes
+//! the wiring testable without a real Tauri app, a real engine or a real
+//! generator. Nothing here starts, stops, reserves or re-routes anything.
+
+use crate::{
+    hunyuan_generation::{HunyuanGenerationRequest, HunyuanMode},
+    image_generation::{self, ImageGenerationRequest},
+    job_admission::{self},
+    jobs::{self, JobInfo},
+    model3d_generation::{Model3dGenerationRequest, Model3dMode},
+    project::ProjectState,
+    providers::Capability,
+    resource_guard::{self, MemoryStatus},
+    resource_pressure::{
+        self, AdmissionRequest, ExistingGate, JobScale, JobTask, ResourceSnapshot,
+    },
+    video_generation::{self, VideoGenerationRequest, VideoMode},
+};
+
+/// One registered provider, reduced to the facts an admission decision needs.
+#[derive(Clone, Debug)]
+pub(crate) struct ProviderFacts {
+    pub provider_id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub ready: bool,
+    pub remote: bool,
+    pub capabilities: Vec<Capability>,
+}
+
+/// Everything the advisor needs, gathered from `AppState` once per creation.
+#[derive(Clone, Debug)]
+pub(crate) struct AdmissionFacts {
+    pub snapshot: ResourceSnapshot,
+    pub memory: Option<MemoryStatus>,
+    pub providers: Vec<ProviderFacts>,
+    pub installed_engines: Vec<String>,
+}
+
+/// What was recorded, or why nothing was. The caller logs a `Failed`; a
+/// `Skipped` outcome is a normal, honest "no evidence" (a diagnostic job, a
+/// provider without an estimate, a pin-less engine).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AttachOutcome {
+    Attached,
+    Skipped(&'static str),
+    Failed(String),
+}
+
+/// Runtime engine behind a provider id, when it has one.
+pub(crate) fn runtime_for_provider(provider_id: &str) -> Option<&'static str> {
+    match provider_id {
+        "local.a1111" => Some("automatic1111"),
+        "local.hunyuan" => Some("hunyuan3d"),
+        "local.comfyui" => Some("comfyui"),
+        _ if provider_id == video_generation::BACKUP_PROVIDER_ID => Some("comfyui"),
+        _ => None,
+    }
+}
+
+/// Capability a task maps to in the provider registry.
+pub(crate) fn capability_for(task: JobTask) -> Capability {
+    match task {
+        JobTask::TextToImage => Capability::TextToImage,
+        JobTask::ImageToImage => Capability::ImageToImage,
+        JobTask::TextToVideo => Capability::TextToVideo,
+        JobTask::ImageToVideo => Capability::ImageToVideo,
+        JobTask::TextTo3d => Capability::HunyuanTextTo3d,
+        JobTask::ImageTo3d => Capability::HunyuanImageTo3d,
+        JobTask::TextureGeneration => Capability::TextureGeneration,
+        JobTask::MeshProcessing | JobTask::BlenderCleanup | JobTask::LodGeneration => {
+            Capability::MeshProcessing
+        }
+        JobTask::PromptGeneration => Capability::PromptGeneration,
+    }
+}
+
+/// The model identity a provider genuinely exposes at request time.
+///
+/// Only real identities are returned: the checkpoint NEXORA actually pins for
+/// A1111, the Gemini image model the adapter actually calls (its configured
+/// value, or the adapter's own default), and the diffusion model the shipped
+/// ComfyUI graph hardcodes. Providers that select a model internally (Hunyuan,
+/// and Blender which is an engine, not a model) return `None` — a filename, a
+/// provider label or a display name is never promoted to a model id.
+pub(crate) fn model_identity(
+    provider_id: &str,
+    checkpoint: Option<&str>,
+    gemini_model: Option<&str>,
+) -> Option<String> {
+    fn clean(value: Option<&str>) -> Option<String> {
+        value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    }
+    match provider_id {
+        image_generation::PROVIDER_ID => clean(checkpoint),
+        image_generation::CLOUD_PROVIDER_ID => {
+            clean(gemini_model).or_else(|| Some(image_generation::CLOUD_DEFAULT_MODEL.to_string()))
+        }
+        video_generation::PROVIDER_ID | video_generation::BACKUP_PROVIDER_ID => {
+            Some(video_generation::DIFFUSION_MODEL.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// The task/scale/parameter triple a specific request implies. One helper per
+/// request type, so the command handler and the tests cannot drift apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AdmissionInputs {
+    pub task: JobTask,
+    pub scale: JobScale,
+    pub parameters: Vec<(String, String)>,
+}
+
+pub(crate) fn image_inputs(request: &ImageGenerationRequest) -> AdmissionInputs {
+    AdmissionInputs {
+        task: JobTask::TextToImage,
+        scale: JobScale {
+            batch: Some(request.output_count),
+            width: Some(request.width),
+            height: Some(request.height),
+            frames: None,
+        },
+        parameters: vec![
+            ("steps".to_string(), request.steps.to_string()),
+            ("guidance".to_string(), request.guidance.to_string()),
+        ],
+    }
+}
+
+pub(crate) fn video_inputs(request: &VideoGenerationRequest) -> AdmissionInputs {
+    AdmissionInputs {
+        task: match request.mode {
+            VideoMode::TextToVideo => JobTask::TextToVideo,
+            VideoMode::ImageToVideo => JobTask::ImageToVideo,
+        },
+        scale: JobScale {
+            batch: Some(1),
+            width: Some(request.width),
+            height: Some(request.height),
+            frames: Some(request.frame_count),
+        },
+        parameters: vec![
+            ("frames".to_string(), request.frame_count.to_string()),
+            ("fps".to_string(), request.fps.to_string()),
+        ],
+    }
+}
+
+pub(crate) fn model3d_inputs(request: &Model3dGenerationRequest) -> AdmissionInputs {
+    AdmissionInputs {
+        task: match request.mode {
+            Model3dMode::TextTo3d => JobTask::TextTo3d,
+            Model3dMode::ImageTo3d => JobTask::ImageTo3d,
+        },
+        scale: JobScale {
+            batch: Some(1),
+            ..Default::default()
+        },
+        parameters: vec![("quality".to_string(), request.quality.clone())],
+    }
+}
+
+pub(crate) fn hunyuan_inputs(request: &HunyuanGenerationRequest) -> AdmissionInputs {
+    AdmissionInputs {
+        task: match request.mode {
+            HunyuanMode::TextTo3d => JobTask::TextTo3d,
+            HunyuanMode::ImageTo3d => JobTask::ImageTo3d,
+        },
+        scale: JobScale {
+            batch: Some(1),
+            ..Default::default()
+        },
+        parameters: vec![
+            ("quality".to_string(), request.quality.clone()),
+            (
+                "texture".to_string(),
+                request
+                    .generate_texture
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "default".into()),
+            ),
+        ],
+    }
+}
+
+pub(crate) fn processing_inputs(profile: &str, quality: &str) -> AdmissionInputs {
+    AdmissionInputs {
+        task: JobTask::MeshProcessing,
+        scale: JobScale::default(),
+        parameters: vec![
+            ("profile".to_string(), profile.to_string()),
+            ("quality".to_string(), quality.to_string()),
+        ],
+    }
+}
+
+/// Build the advisory request for one task/provider from gathered facts. The
+/// existing resource gate is consulted here and its refusal is carried into
+/// the request, so the advisory layer can never be more permissive.
+pub(crate) fn admission_request(
+    task: JobTask,
+    provider_id: &str,
+    scale: &JobScale,
+    facts: &AdmissionFacts,
+) -> Result<AdmissionRequest, String> {
+    let view = facts
+        .providers
+        .iter()
+        .find(|view| view.provider_id == provider_id)
+        .ok_or_else(|| format!("provider {provider_id} is not registered"))?;
+    let runtime_id = runtime_for_provider(provider_id);
+    let busy = runtime_id.is_some_and(|runtime| {
+        facts
+            .snapshot
+            .busy_engines
+            .iter()
+            .any(|engine| engine == runtime)
+    });
+    let startable = match provider_id {
+        // Blender is launched per task, never as a resident service.
+        "local.blender" => true,
+        _ => runtime_id
+            .map(|runtime| {
+                resource_guard::is_demand_started(runtime)
+                    && facts
+                        .installed_engines
+                        .iter()
+                        .any(|engine| engine == runtime)
+            })
+            .unwrap_or(false),
+    };
+    let existing_gate = match runtime_id.and_then(resource_guard::demand_for) {
+        Some(demand) => {
+            let holders: Vec<String> = facts
+                .snapshot
+                .engines
+                .iter()
+                .filter(|engine| engine.runtime_id != runtime_id.unwrap_or_default())
+                .filter(|engine| matches!(engine.state.as_str(), "ready" | "busy"))
+                .map(|engine| match engine.process_id {
+                    Some(pid) => format!("{} (pid {pid})", engine.display_name),
+                    None => engine.display_name.clone(),
+                })
+                .collect();
+            match resource_guard::preflight(
+                runtime_id.unwrap_or_default(),
+                demand,
+                facts.memory,
+                &holders,
+            ) {
+                Ok(()) => ExistingGate::Allowed,
+                Err(refusal) => ExistingGate::Refused(refusal.to_string()),
+            }
+        }
+        None => ExistingGate::NotApplicable,
+    };
+    Ok(AdmissionRequest {
+        task,
+        provider_id: provider_id.to_string(),
+        provider_label: view.label.clone(),
+        enabled: view.enabled,
+        ready: view.ready,
+        startable,
+        busy,
+        // A cloud provider never consumes this machine's RAM or VRAM, so it is
+        // not judged by the local engine footprint.
+        remote: view.remote,
+        task_supported: view.capabilities.contains(&capability_for(task)),
+        already_running: busy,
+        existing_gate,
+        estimate: resource_pressure::estimate(
+            task,
+            scale,
+            match view.remote {
+                true => None,
+                false => task.local_engine(),
+            },
+            None,
+            None,
+        ),
+    })
+}
+
+/// Record what the advisor said about a job that already exists.
+///
+/// Best-effort by construction: an unregistered provider or an unmeasurable
+/// machine leaves the job without evidence, and a storage failure is returned
+/// to the caller (never swallowed into a fake record). Nothing here starts an
+/// engine, reserves memory, advances the job or re-decides the gate.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attach(
+    project: &ProjectState,
+    job: &mut JobInfo,
+    inputs: &AdmissionInputs,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    facts: &AdmissionFacts,
+    now_ms: u64,
+) -> AttachOutcome {
+    let Some(provider_id) = provider_id else {
+        // A job with no provider (delay diagnostics) has no AI footprint to
+        // estimate; inventing one would be worse than recording nothing.
+        return AttachOutcome::Skipped("job names no provider");
+    };
+    let Ok(request) = admission_request(inputs.task, provider_id, &inputs.scale, facts) else {
+        return AttachOutcome::Skipped("provider has no admission facts");
+    };
+    let admission = resource_pressure::admit(&facts.snapshot, &request, now_ms);
+    let record = job_admission::build(
+        now_ms,
+        &job.job_type,
+        inputs.task,
+        Some(provider_id),
+        model_id,
+        &inputs.scale,
+        inputs.parameters.clone(),
+        admission,
+        &facts.snapshot,
+    );
+    match jobs::record_resource_admission(project, &job.job_id, &record) {
+        Ok(()) => {
+            job.resource_admission = Some(record);
+            AttachOutcome::Attached
+        }
+        Err(error) => AttachOutcome::Failed(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        hardware::HardwareSnapshot,
+        jobs::{self, CreateDiagnosticJobInput, FailureMode},
+        providers::{HealthState, ProviderRegistry},
+        resource_guard::MemoryStatus,
+    };
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn project() -> (tempfile::TempDir, ProjectState) {
+        let dir = tempfile::tempdir().unwrap();
+        let project =
+            ProjectState::create(&dir.path().join("project"), "Job Creation Wiring").unwrap();
+        (dir, project)
+    }
+
+    fn bytes(mib: u64) -> u64 {
+        mib * MIB
+    }
+
+    fn memory(available_mib: u64) -> Option<MemoryStatus> {
+        Some(MemoryStatus::from_bytes(
+            bytes(4096),
+            bytes(4096 + available_mib),
+            bytes(16384),
+            bytes(available_mib),
+        ))
+    }
+
+    fn snapshot(available_mib: u64, free_vram_mib: u64) -> ResourceSnapshot {
+        ResourceSnapshot {
+            schema_version: 1,
+            captured_at_ms: 1,
+            age_ms: 0,
+            stale: false,
+            memory: resource_pressure::MemoryPressure {
+                total_mib: Some(16384),
+                available_mib: Some(available_mib),
+                used_mib: Some(16384 - available_mib.min(16384)),
+                pressure_percent: None,
+                level: resource_pressure::PressureLevel::Normal,
+                ..Default::default()
+            },
+            commit: resource_pressure::CommitPressure {
+                used_mib: Some(4096),
+                limit_mib: Some(4096 + available_mib),
+                headroom_mib: Some(available_mib),
+                pressure_percent: None,
+                level: resource_pressure::PressureLevel::Normal,
+                ..Default::default()
+            },
+            gpus: vec![resource_pressure::GpuPressure {
+                name: "fixture gpu".into(),
+                vendor: "nvidia".into(),
+                dedicated_total_mib: Some(8192),
+                dedicated_used_mib: Some(8192 - free_vram_mib.min(8192)),
+                dedicated_free_mib: Some(free_vram_mib),
+                level: resource_pressure::PressureLevel::Normal,
+                ..Default::default()
+            }],
+            cpu: resource_pressure::CpuPressure {
+                utilization_percent: Some(10),
+                logical_count: Some(8),
+                ..Default::default()
+            },
+            engines: Vec::new(),
+            busy_engines: Vec::new(),
+            active_jobs: 0,
+            heavy_work_active: false,
+            confidence: resource_pressure::MeasurementConfidence::Reported,
+            errors: Vec::new(),
+        }
+    }
+
+    fn blind_snapshot() -> ResourceSnapshot {
+        let mut blind = snapshot(8192, 7900);
+        blind.memory.total_mib = None;
+        blind.memory.available_mib = None;
+        blind.memory.used_mib = None;
+        blind.commit.headroom_mib = None;
+        blind.gpus[0].dedicated_total_mib = None;
+        blind.gpus[0].dedicated_free_mib = None;
+        blind.confidence = resource_pressure::MeasurementConfidence::Unknown;
+        blind.errors = vec!["commit reading unavailable".into()];
+        blind
+    }
+
+    fn provider(
+        provider_id: &str,
+        label: &str,
+        remote: bool,
+        capabilities: &[Capability],
+    ) -> ProviderFacts {
+        ProviderFacts {
+            provider_id: provider_id.into(),
+            label: label.into(),
+            enabled: true,
+            ready: true,
+            remote,
+            capabilities: capabilities.to_vec(),
+        }
+    }
+
+    fn facts_with(snapshot: ResourceSnapshot, memory: Option<MemoryStatus>) -> AdmissionFacts {
+        use Capability::*;
+        AdmissionFacts {
+            snapshot,
+            memory,
+            providers: vec![
+                provider(
+                    image_generation::PROVIDER_ID,
+                    "Automatic1111",
+                    false,
+                    &[TextToImage, ImageToImage],
+                ),
+                provider(
+                    image_generation::CLOUD_PROVIDER_ID,
+                    "Gemini",
+                    true,
+                    &[TextToImage, ImageToImage],
+                ),
+                provider(
+                    video_generation::PROVIDER_ID,
+                    "ComfyUI",
+                    false,
+                    &[TextToVideo, ImageToVideo],
+                ),
+                provider(
+                    "local.hunyuan",
+                    "Hunyuan3D",
+                    false,
+                    &[HunyuanTextTo3d, HunyuanImageTo3d],
+                ),
+                provider("local.blender", "Blender", false, &[MeshProcessing]),
+                provider(
+                    "test.fixture.model3d",
+                    "Fixture 3D",
+                    false,
+                    &[HunyuanTextTo3d, HunyuanImageTo3d],
+                ),
+            ],
+            installed_engines: Vec::new(),
+        }
+    }
+
+    fn facts() -> AdmissionFacts {
+        facts_with(snapshot(8192, 7900), memory(8192))
+    }
+
+    fn image_request() -> ImageGenerationRequest {
+        ImageGenerationRequest {
+            schema_version: 1,
+            prompt: "a lighthouse at dusk".into(),
+            negative_prompt: None,
+            width: 512,
+            height: 512,
+            seed: Some(7),
+            steps: 20,
+            guidance: 7.0,
+            output_count: 2,
+        }
+    }
+
+    fn video_request(mode: VideoMode) -> VideoGenerationRequest {
+        VideoGenerationRequest {
+            schema_version: 1,
+            mode,
+            prompt: "waves".into(),
+            negative_prompt: None,
+            width: 320,
+            height: 192,
+            frame_count: 9,
+            fps: 8,
+            seed: None,
+            profile: video_generation::PROFILE_ID.into(),
+            source_asset_id: None,
+        }
+    }
+
+    fn model3d_request() -> Model3dGenerationRequest {
+        Model3dGenerationRequest {
+            schema_version: 1,
+            mode: Model3dMode::TextTo3d,
+            prompt: "a chair".into(),
+            negative_prompt: None,
+            source_asset_id: None,
+            profile: crate::model3d_generation::PROFILE_ID.into(),
+            quality: "draft".into(),
+            seed: None,
+            output_format: "glb".into(),
+        }
+    }
+
+    fn hunyuan_request() -> HunyuanGenerationRequest {
+        HunyuanGenerationRequest {
+            schema_version: 1,
+            mode: HunyuanMode::TextTo3d,
+            prompt: "a lantern".into(),
+            negative_prompt: None,
+            source_asset_id: None,
+            profile: crate::hunyuan_generation::HUNYUAN_PROFILE_ID.into(),
+            quality: "draft".into(),
+            seed: None,
+            output_format: "glb".into(),
+            generate_texture: Some(false),
+        }
+    }
+
+    fn attach_new(
+        project: &ProjectState,
+        job: &mut JobInfo,
+        inputs: &AdmissionInputs,
+        provider: &str,
+        model: Option<&str>,
+        facts: &AdmissionFacts,
+    ) -> AttachOutcome {
+        attach(project, job, inputs, Some(provider), model, facts, 1_000)
+    }
+
+    #[test]
+    fn model_identity_never_invents_an_identifier() {
+        assert_eq!(
+            model_identity(
+                image_generation::PROVIDER_ID,
+                Some("sdxl.safetensors"),
+                None
+            ),
+            Some("sdxl.safetensors".into())
+        );
+        assert_eq!(
+            model_identity(image_generation::PROVIDER_ID, None, Some("ignored")),
+            None,
+            "a local checkpoint is unknown until the config names one"
+        );
+        assert_eq!(
+            model_identity(image_generation::PROVIDER_ID, Some("   "), None),
+            None
+        );
+        assert_eq!(
+            model_identity(image_generation::CLOUD_PROVIDER_ID, None, None),
+            Some(image_generation::CLOUD_DEFAULT_MODEL.into())
+        );
+        assert_eq!(
+            model_identity(
+                image_generation::CLOUD_PROVIDER_ID,
+                None,
+                Some("gemini-custom")
+            ),
+            Some("gemini-custom".into())
+        );
+        assert_eq!(
+            model_identity(video_generation::PROVIDER_ID, None, None),
+            Some(video_generation::DIFFUSION_MODEL.into())
+        );
+        assert_eq!(
+            model_identity(video_generation::BACKUP_PROVIDER_ID, None, None),
+            Some(video_generation::DIFFUSION_MODEL.into())
+        );
+        assert_eq!(
+            model_identity("local.hunyuan", Some("x"), Some("y")),
+            None,
+            "Hunyuan exposes no model identifier at request time"
+        );
+        assert_eq!(model_identity("local.blender", None, None), None);
+    }
+
+    #[test]
+    fn image_inputs_carry_the_request_scale() {
+        let inputs = image_inputs(&image_request());
+        assert_eq!(inputs.task, resource_pressure::JobTask::TextToImage);
+        assert_eq!(inputs.scale.batch, Some(2));
+        assert_eq!(inputs.scale.width, Some(512));
+        assert_eq!(
+            inputs.parameters,
+            vec![
+                ("steps".to_string(), "20".to_string()),
+                ("guidance".to_string(), "7".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn video_inputs_map_both_modes_to_their_task() {
+        let text = video_inputs(&video_request(VideoMode::TextToVideo));
+        assert_eq!(text.task, resource_pressure::JobTask::TextToVideo);
+        assert_eq!(text.scale.frames, Some(9));
+        assert_eq!(text.scale.batch, Some(1));
+        let image = video_inputs(&video_request(VideoMode::ImageToVideo));
+        assert_eq!(image.task, resource_pressure::JobTask::ImageToVideo);
+    }
+
+    #[test]
+    fn three_dimensional_inputs_keep_mode_and_quality() {
+        let model = model3d_inputs(&model3d_request());
+        assert_eq!(model.task, resource_pressure::JobTask::TextTo3d);
+        assert_eq!(model.parameters, vec![("quality".into(), "draft".into())]);
+        let hunyuan = hunyuan_inputs(&hunyuan_request());
+        assert_eq!(hunyuan.task, resource_pressure::JobTask::TextTo3d);
+        assert_eq!(
+            hunyuan.parameters,
+            vec![
+                ("quality".to_string(), "draft".to_string()),
+                ("texture".to_string(), "false".to_string()),
+            ]
+        );
+        let processing = processing_inputs("vehicle", "master");
+        assert_eq!(processing.task, resource_pressure::JobTask::MeshProcessing);
+        assert_eq!(
+            processing.parameters,
+            vec![
+                ("profile".to_string(), "vehicle".to_string()),
+                ("quality".to_string(), "master".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unregistered_provider_cannot_be_requested() {
+        let error = admission_request(
+            resource_pressure::JobTask::TextToImage,
+            "local.ghost",
+            &JobScale::default(),
+            &facts(),
+        )
+        .unwrap_err();
+        assert!(error.contains("not registered"));
+    }
+
+    #[test]
+    fn the_existing_gate_refusal_is_carried_into_the_request() {
+        let starved = facts_with(snapshot(64, 64), memory(64));
+        let request = admission_request(
+            resource_pressure::JobTask::TextToImage,
+            image_generation::PROVIDER_ID,
+            &JobScale::default(),
+            &starved,
+        )
+        .unwrap();
+        assert!(matches!(
+            request.existing_gate,
+            resource_pressure::ExistingGate::Refused(_)
+        ));
+        let admission = resource_pressure::admit(&starved.snapshot, &request, 1_000);
+        assert_eq!(admission.state, resource_pressure::AdmissionState::Blocked);
+    }
+
+    #[test]
+    fn a_cloud_provider_is_judged_without_local_engine_memory() {
+        let starved = facts_with(snapshot(64, 64), memory(64));
+        let request = admission_request(
+            resource_pressure::JobTask::TextToImage,
+            image_generation::CLOUD_PROVIDER_ID,
+            &JobScale::default(),
+            &starved,
+        )
+        .unwrap();
+        assert!(request.remote);
+        assert_eq!(
+            request.existing_gate,
+            resource_pressure::ExistingGate::NotApplicable
+        );
+    }
+
+    #[test]
+    fn local_image_job_creation_stores_evidence_and_the_model_identity() {
+        let (_dir, project) = project();
+        let mut registry = ProviderRegistry::phase6(true).unwrap();
+        registry
+            .set_local_a1111_state(true, HealthState::Healthy, None)
+            .unwrap();
+        let created = jobs::create_image_generation(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            jobs::CreateImageGenerationJobInput {
+                request: image_request(),
+                provider_id: Some(image_generation::PROVIDER_ID.into()),
+            },
+        )
+        .unwrap();
+        let mut job = created.job;
+        let outcome = attach_new(
+            &project,
+            &mut job,
+            &image_inputs(&image_request()),
+            image_generation::PROVIDER_ID,
+            Some("sdxl.safetensors"),
+            &facts(),
+        );
+        assert_eq!(outcome, AttachOutcome::Attached);
+        let stored = jobs::resource_admission(&project, &job.job_id)
+            .unwrap()
+            .expect("evidence recorded");
+        assert_eq!(stored.job_type, "image.generate");
+        assert_eq!(stored.task, resource_pressure::JobTask::TextToImage);
+        assert_eq!(
+            stored.provider_id.as_deref(),
+            Some(image_generation::PROVIDER_ID)
+        );
+        assert_eq!(stored.model_id.as_deref(), Some("sdxl.safetensors"));
+        assert_eq!(stored.scale.batch, Some(2));
+        assert!(job.resource_admission.is_some());
+        assert_eq!(
+            jobs::get(&project, &job.job_id).unwrap().resource_admission,
+            Some(stored)
+        );
+    }
+
+    #[test]
+    fn cloud_image_job_creation_records_the_configured_gemini_model() {
+        let (_dir, project) = project();
+        let mut registry = ProviderRegistry::phase8(false, false).unwrap();
+        registry
+            .set_cloud_gemini_state(true, HealthState::Healthy, None)
+            .unwrap();
+        let created = jobs::create_image_generation_with_key(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            jobs::CreateImageGenerationJobInput {
+                request: image_request(),
+                provider_id: Some(image_generation::CLOUD_PROVIDER_ID.into()),
+            },
+            "fixture-key".to_string(),
+        )
+        .unwrap();
+        let mut job = created.job;
+        let model = model_identity(
+            image_generation::CLOUD_PROVIDER_ID,
+            None,
+            Some("gemini-custom"),
+        );
+        let outcome = attach_new(
+            &project,
+            &mut job,
+            &image_inputs(&image_request()),
+            image_generation::CLOUD_PROVIDER_ID,
+            model.as_deref(),
+            &facts(),
+        );
+        assert_eq!(outcome, AttachOutcome::Attached);
+        let stored = jobs::resource_admission(&project, &job.job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.model_id.as_deref(), Some("gemini-custom"));
+    }
+
+    #[test]
+    fn video_job_creation_records_the_pinned_diffusion_model() {
+        let (_dir, project) = project();
+        let mut registry = ProviderRegistry::phase7(false, true).unwrap();
+        registry
+            .set_local_comfyui_state(true, true, true, None)
+            .unwrap();
+        let created = jobs::create_video_generation(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            jobs::CreateVideoGenerationJobInput {
+                request: video_request(VideoMode::TextToVideo),
+                provider_id: Some(video_generation::PROVIDER_ID.into()),
+            },
+        )
+        .unwrap();
+        let mut job = created.job;
+        let outcome = attach_new(
+            &project,
+            &mut job,
+            &video_inputs(&video_request(VideoMode::TextToVideo)),
+            video_generation::PROVIDER_ID,
+            model_identity(video_generation::PROVIDER_ID, None, None).as_deref(),
+            &facts(),
+        );
+        assert_eq!(outcome, AttachOutcome::Attached);
+        let stored = jobs::resource_admission(&project, &job.job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.task, resource_pressure::JobTask::TextToVideo);
+        assert_eq!(
+            stored.model_id.as_deref(),
+            Some(video_generation::DIFFUSION_MODEL)
+        );
+        assert_eq!(stored.scale.frames, Some(9));
+    }
+
+    #[test]
+    fn hunyuan_job_creation_records_unknown_model_but_real_parameters() {
+        let (_dir, project) = project();
+        let registry = ProviderRegistry::phase8(false, true).unwrap();
+        let created = jobs::create_hunyuan_generation(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            jobs::CreateHunyuanGenerationJobInput {
+                request: hunyuan_request(),
+                provider_id: Some("local.hunyuan".into()),
+            },
+        )
+        .unwrap();
+        let mut job = created.job;
+        let outcome = attach_new(
+            &project,
+            &mut job,
+            &hunyuan_inputs(&hunyuan_request()),
+            "local.hunyuan",
+            model_identity("local.hunyuan", None, None).as_deref(),
+            &facts(),
+        );
+        assert_eq!(outcome, AttachOutcome::Attached);
+        let stored = jobs::resource_admission(&project, &job.job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.model_id, None);
+        assert_eq!(stored.parameters[0].value, "draft");
+    }
+
+    #[test]
+    fn model3d_job_creation_attaches_evidence_to_the_created_job() {
+        let (_dir, project) = project();
+        let mut job = jobs::create_model3d_fixture_job(&project, model3d_request()).unwrap();
+        let outcome = attach_new(
+            &project,
+            &mut job,
+            &model3d_inputs(&model3d_request()),
+            "test.fixture.model3d",
+            None,
+            &facts(),
+        );
+        assert_eq!(outcome, AttachOutcome::Attached);
+        assert!(
+            jobs::resource_admission(&project, &job.job_id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_diagnostic_job_records_nothing_and_still_creates() {
+        let (_dir, project) = project();
+        let job = jobs::create(
+            &project,
+            CreateDiagnosticJobInput {
+                duration_ms: 10,
+                failure_mode: FailureMode::None,
+                max_attempts: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(jobs::stored_job_provider_id(&project, &job.job_id), None);
+        assert!(
+            jobs::resource_admission(&project, &job.job_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_job_whose_provider_has_no_facts_stays_without_evidence() {
+        let (_dir, project) = project();
+        let mut job = jobs::create_model3d_fixture_job(&project, model3d_request()).unwrap();
+        let mut facts = facts();
+        facts
+            .providers
+            .retain(|view| view.provider_id != "test.fixture.model3d");
+        let outcome = attach_new(
+            &project,
+            &mut job,
+            &model3d_inputs(&model3d_request()),
+            "test.fixture.model3d",
+            None,
+            &facts,
+        );
+        assert_eq!(
+            outcome,
+            AttachOutcome::Skipped("provider has no admission facts")
+        );
+        assert!(job.resource_admission.is_none());
+        assert!(
+            jobs::resource_admission(&project, &job.job_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(jobs::get(&project, &job.job_id).is_ok());
+    }
+
+    #[test]
+    fn a_persistence_failure_is_reported_and_never_faked() {
+        let (_dir, project) = project();
+        let mut job = jobs::create_model3d_fixture_job(&project, model3d_request()).unwrap();
+        project
+            .with_db(|db| db.execute_batch("PRAGMA query_only=ON"))
+            .unwrap();
+        let outcome = attach_new(
+            &project,
+            &mut job,
+            &model3d_inputs(&model3d_request()),
+            "test.fixture.model3d",
+            None,
+            &facts(),
+        );
+        assert!(matches!(outcome, AttachOutcome::Failed(_)));
+        assert!(job.resource_admission.is_none());
+    }
+
+    #[test]
+    fn unknown_measurements_stay_unknown_and_are_listed() {
+        let (_dir, project) = project();
+        let mut job = jobs::create_model3d_fixture_job(&project, model3d_request()).unwrap();
+        let blind = facts_with(blind_snapshot(), None);
+        let outcome = attach_new(
+            &project,
+            &mut job,
+            &model3d_inputs(&model3d_request()),
+            "test.fixture.model3d",
+            None,
+            &blind,
+        );
+        assert_eq!(outcome, AttachOutcome::Attached);
+        let stored = jobs::resource_admission(&project, &job.job_id)
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            stored.admission.state,
+            resource_pressure::AdmissionState::Safe
+        );
+        assert!(stored.availability.physical_free_mib.is_none());
+        assert!(
+            stored
+                .missing_measurements
+                .iter()
+                .any(|entry| entry.contains("commit"))
+        );
+    }
+
+    #[test]
+    fn a_stale_snapshot_is_recorded_as_stale() {
+        let (_dir, project) = project();
+        let mut job = jobs::create_model3d_fixture_job(&project, model3d_request()).unwrap();
+        let mut stale = facts();
+        stale.snapshot.stale = true;
+        stale.snapshot.age_ms = 120_000;
+        stale.snapshot.captured_at_ms = 0;
+        attach(
+            &project,
+            &mut job,
+            &model3d_inputs(&model3d_request()),
+            Some("test.fixture.model3d"),
+            None,
+            &stale,
+            600_000,
+        );
+        let stored = jobs::resource_admission(&project, &job.job_id)
+            .unwrap()
+            .unwrap();
+        assert!(stored.snapshot.stale);
+        assert!(stored.admission.snapshot_stale);
+    }
+
+    #[test]
+    fn evidence_is_per_job_and_never_shared() {
+        let (_dir, project) = project();
+        let mut first = jobs::create_model3d_fixture_job(&project, model3d_request()).unwrap();
+        let mut second = jobs::create_model3d_fixture_job(&project, model3d_request()).unwrap();
+        attach_new(
+            &project,
+            &mut first,
+            &model3d_inputs(&model3d_request()),
+            "test.fixture.model3d",
+            None,
+            &facts(),
+        );
+        assert!(
+            jobs::resource_admission(&project, &second.job_id)
+                .unwrap()
+                .is_none()
+        );
+        attach_new(
+            &project,
+            &mut second,
+            &processing_inputs("vehicle", "master"),
+            "local.blender",
+            None,
+            &facts(),
+        );
+        let first_record = jobs::resource_admission(&project, &first.job_id)
+            .unwrap()
+            .unwrap();
+        let second_record = jobs::resource_admission(&project, &second.job_id)
+            .unwrap()
+            .unwrap();
+        assert_ne!(first_record.task, second_record.task);
+        assert_eq!(
+            second_record.task,
+            resource_pressure::JobTask::MeshProcessing
+        );
+    }
+
+    #[test]
+    fn a_historical_job_without_evidence_is_still_described() {
+        let (_dir, project) = project();
+        let job = jobs::create_model3d_fixture_job(&project, model3d_request()).unwrap();
+        let loaded = jobs::get(&project, &job.job_id).unwrap();
+        assert!(loaded.resource_admission.is_none());
+        assert!(
+            jobs::resource_admission(&project, &job.job_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+}

@@ -5,6 +5,7 @@ import {
   admissionDecidedLabel,
   admissionEstimateLine,
   admissionHasNoNumbers,
+  admissionModelLabel,
   admissionSnapshotLabel,
   admissionStateLabel,
   canCancelJob,
@@ -214,7 +215,11 @@ export function JobsPage() {
                               )}
                               <p className="job-admission__meta">
                                 {job.resourceAdmission.admission.providerLabel}
-                                {job.resourceAdmission.modelId ? ` · ${job.resourceAdmission.modelId}` : ""}
+                                {admissionModelLabel(job.resourceAdmission) && (
+                                  <span title={job.resourceAdmission.modelId ?? undefined}>
+                                    {" · "}{admissionModelLabel(job.resourceAdmission)}
+                                  </span>
+                                )}
                                 {" · "}{admissionSnapshotLabel(job.resourceAdmission)}
                                 {" · "}{admissionDecidedLabel(job.resourceAdmission)}
                               </p>
