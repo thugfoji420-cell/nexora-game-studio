@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tauri::Emitter;
@@ -44,8 +47,19 @@ pub struct OrchestratorStatus {
     pub current_provider: Option<String>,
     pub providers: Vec<ProviderInfo>,
     pub startup_order: Vec<String>,
+    /// Engines that are genuinely serving (`ready` or `degraded`).
     pub completed_count: usize,
+    /// Engines the initialization pass has finished with — including the
+    /// demand-started ones it deliberately left IDLE. Progress and "can the
+    /// studio open?" are answered from this, never from a fake readiness.
+    pub settled_count: usize,
     pub total_count: usize,
+    /// The sequential initialization pass has finished. This is *application
+    /// startup* completion, deliberately independent of any engine's readiness.
+    pub startup_complete: bool,
+    /// Monotonic status revision. Events are emitted from concurrent tasks, so
+    /// clients keep the highest revision and drop late duplicates.
+    pub sequence: u64,
 }
 
 #[derive(Clone)]
@@ -57,6 +71,8 @@ pub struct ProviderOrchestrator {
     provider_errors: Arc<AsyncMutex<HashMap<String, String>>>,
     provider_health_counts: Arc<AsyncMutex<HashMap<String, u32>>>,
     is_initialized: Arc<AsyncMutex<bool>>,
+    initialization_complete: Arc<AtomicBool>,
+    sequence: Arc<AtomicU64>,
 }
 
 impl ProviderOrchestrator {
@@ -74,6 +90,8 @@ impl ProviderOrchestrator {
             provider_errors: Arc::new(AsyncMutex::new(HashMap::new())),
             provider_health_counts: Arc::new(AsyncMutex::new(HashMap::new())),
             is_initialized: Arc::new(AsyncMutex::new(false)),
+            initialization_complete: Arc::new(AtomicBool::new(false)),
+            sequence: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -119,62 +137,24 @@ impl ProviderOrchestrator {
         let health_counts = self.provider_health_counts.clone();
         let startup_order = self.startup_order.clone();
         let app_handle = self.app_handle.clone();
+        // Taken before the spawned task runs, so the revision and the state it
+        // describes belong together even if several updates race.
+        let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        let startup_complete = self.initialization_complete.load(Ordering::SeqCst);
 
         tokio::spawn(async move {
-            let states = states.lock().await;
-            let errors = errors.lock().await;
-            let health_counts = health_counts.lock().await;
+            let states = states.lock().await.clone();
+            let errors = errors.lock().await.clone();
+            let health_counts = health_counts.lock().await.clone();
 
-            let providers: Vec<ProviderInfo> = startup_order
-                .iter()
-                .map(|id| {
-                    let state = states.get(id).copied().unwrap_or(ProviderState::Idle);
-                    let error = errors.get(id).cloned();
-                    let health_check_count = health_counts.get(id).copied().unwrap_or(0);
-
-                    ProviderInfo {
-                        provider_id: id.clone(),
-                        display_name: get_display_name(id),
-                        state,
-                        error,
-                        started_at: None,
-                        ready_at: None,
-                        health_check_count,
-                    }
-                })
-                .collect();
-
-            let completed_count = providers
-                .iter()
-                .filter(|p| matches!(p.state, ProviderState::Ready | ProviderState::Degraded))
-                .count();
-
-            let current_provider = providers
-                .iter()
-                .find(|p| {
-                    matches!(
-                        p.state,
-                        ProviderState::Starting
-                            | ProviderState::Initializing
-                            | ProviderState::HealthChecking
-                    )
-                })
-                .map(|p| p.provider_id.clone());
-
-            let status = OrchestratorStatus {
-                state: if completed_count == startup_order.len() {
-                    ProviderState::Ready
-                } else if providers.iter().any(|p| p.state == ProviderState::Starting) {
-                    ProviderState::Starting
-                } else {
-                    ProviderState::Idle
-                },
-                current_provider,
-                providers,
-                startup_order: startup_order.clone(),
-                completed_count,
-                total_count: startup_order.len(),
-            };
+            let status = build_status(
+                &startup_order,
+                &states,
+                &errors,
+                &health_counts,
+                sequence,
+                startup_complete,
+            );
 
             if let Some(handle) = app_handle {
                 let _ = handle.emit("orchestrator://progress", status);
@@ -206,6 +186,11 @@ impl ProviderOrchestrator {
             self.initialize_provider(provider_id).await;
         }
 
+        // The pass is over: application startup is complete even though engines
+        // may still be STARTING (they continue in the background) and the
+        // demand-started ones are intentionally IDLE.
+        self.initialization_complete.store(true, Ordering::SeqCst);
+
         let states = self.provider_states.lock().await;
         let ready_count = states
             .values()
@@ -222,6 +207,8 @@ impl ProviderOrchestrator {
             ),
         );
 
+        drop(states);
+        self.emit_progress();
         self.emit_event(
             "orchestrator://completed",
             serde_json::json!({
@@ -389,61 +376,18 @@ impl ProviderOrchestrator {
     }
 
     pub async fn get_status(&self) -> OrchestratorStatus {
-        let states = self.provider_states.lock().await;
-        let errors = self.provider_errors.lock().await;
-        let health_counts = self.provider_health_counts.lock().await;
+        let states = self.provider_states.lock().await.clone();
+        let errors = self.provider_errors.lock().await.clone();
+        let health_counts = self.provider_health_counts.lock().await.clone();
 
-        let providers: Vec<ProviderInfo> = self
-            .startup_order
-            .iter()
-            .map(|id| {
-                let state = states.get(id).copied().unwrap_or(ProviderState::Idle);
-                let error = errors.get(id).cloned();
-                let health_check_count = health_counts.get(id).copied().unwrap_or(0);
-
-                ProviderInfo {
-                    provider_id: id.clone(),
-                    display_name: get_display_name(id),
-                    state,
-                    error,
-                    started_at: None,
-                    ready_at: None,
-                    health_check_count,
-                }
-            })
-            .collect();
-
-        let completed_count = providers
-            .iter()
-            .filter(|p| matches!(p.state, ProviderState::Ready | ProviderState::Degraded))
-            .count();
-
-        let current_provider = providers
-            .iter()
-            .find(|p| {
-                matches!(
-                    p.state,
-                    ProviderState::Starting
-                        | ProviderState::Initializing
-                        | ProviderState::HealthChecking
-                )
-            })
-            .map(|p| p.provider_id.clone());
-
-        OrchestratorStatus {
-            state: if completed_count == self.startup_order.len() {
-                ProviderState::Ready
-            } else if providers.iter().any(|p| p.state == ProviderState::Starting) {
-                ProviderState::Starting
-            } else {
-                ProviderState::Idle
-            },
-            current_provider,
-            providers,
-            startup_order: self.startup_order.clone(),
-            completed_count,
-            total_count: self.startup_order.len(),
-        }
+        build_status(
+            &self.startup_order,
+            &states,
+            &errors,
+            &health_counts,
+            self.sequence.load(Ordering::SeqCst),
+            self.initialization_complete.load(Ordering::SeqCst),
+        )
     }
 
     pub async fn shutdown_all(&self) -> Result<(), String> {
@@ -465,6 +409,99 @@ impl ProviderOrchestrator {
     }
 }
 
+/// A provider state the initialization pass is finished with.
+///
+/// `Idle` is included on purpose: a demand-started engine the pass decided not
+/// to launch is *settled*, not pending. `Failed` is settled too — it is a
+/// result, and the startup screen must show it rather than wait for it.
+fn is_settled(state: ProviderState) -> bool {
+    matches!(
+        state,
+        ProviderState::Ready
+            | ProviderState::Degraded
+            | ProviderState::Failed
+            | ProviderState::Idle
+            | ProviderState::Stopped
+    )
+}
+
+/// A state that still represents work in progress.
+fn is_in_progress(state: ProviderState) -> bool {
+    matches!(
+        state,
+        ProviderState::Queued
+            | ProviderState::Starting
+            | ProviderState::Initializing
+            | ProviderState::HealthChecking
+            | ProviderState::Stopping
+    )
+}
+
+/// Build a status snapshot. Shared by the command read and the progress event
+/// so both always agree on counts, the current engine and completion.
+fn build_status(
+    startup_order: &[String],
+    states: &HashMap<String, ProviderState>,
+    errors: &HashMap<String, String>,
+    health_counts: &HashMap<String, u32>,
+    sequence: u64,
+    startup_complete: bool,
+) -> OrchestratorStatus {
+    let providers: Vec<ProviderInfo> = startup_order
+        .iter()
+        .map(|id| {
+            let state = states.get(id).copied().unwrap_or(ProviderState::Idle);
+            ProviderInfo {
+                provider_id: id.clone(),
+                display_name: get_display_name(id),
+                state,
+                error: errors.get(id).cloned(),
+                started_at: None,
+                ready_at: None,
+                health_check_count: health_counts.get(id).copied().unwrap_or(0),
+            }
+        })
+        .collect();
+
+    let completed_count = providers
+        .iter()
+        .filter(|p| matches!(p.state, ProviderState::Ready | ProviderState::Degraded))
+        .count();
+    let settled_count = providers.iter().filter(|p| is_settled(p.state)).count();
+    let current_provider = providers
+        .iter()
+        .find(|p| {
+            matches!(
+                p.state,
+                ProviderState::Starting
+                    | ProviderState::Initializing
+                    | ProviderState::HealthChecking
+            )
+        })
+        .map(|p| p.provider_id.clone());
+
+    let any_in_progress = providers.iter().any(|p| is_in_progress(p.state));
+    let state = if any_in_progress {
+        ProviderState::Starting
+    } else if startup_complete || settled_count == startup_order.len() {
+        ProviderState::Ready
+    } else {
+        ProviderState::Idle
+    };
+
+    OrchestratorStatus {
+        state,
+        current_provider,
+        providers,
+        startup_order: startup_order.to_vec(),
+        completed_count,
+        settled_count,
+        total_count: startup_order.len(),
+        startup_complete,
+        sequence,
+    }
+}
+
 fn get_display_name(provider_id: &str) -> String {
     match provider_id {
         "automatic1111" => "Automatic1111".to_string(),
@@ -472,5 +509,162 @@ fn get_display_name(provider_id: &str) -> String {
         "blender" => "Blender".to_string(),
         "comfyui" => "ComfyUI".to_string(),
         _ => provider_id.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn states(entries: &[(&str, ProviderState)]) -> HashMap<String, ProviderState> {
+        entries
+            .iter()
+            .map(|(id, state)| (id.to_string(), *state))
+            .collect()
+    }
+
+    fn order() -> Vec<String> {
+        vec![
+            "automatic1111".to_string(),
+            "hunyuan3d".to_string(),
+            "blender".to_string(),
+            "comfyui".to_string(),
+        ]
+    }
+
+    #[test]
+    fn every_engine_ready_is_a_complete_startup() {
+        let status = build_status(
+            &order(),
+            &states(&[
+                ("automatic1111", ProviderState::Ready),
+                ("hunyuan3d", ProviderState::Ready),
+                ("blender", ProviderState::Ready),
+                ("comfyui", ProviderState::Ready),
+            ]),
+            &HashMap::new(),
+            &HashMap::new(),
+            3,
+            true,
+        );
+        assert!(status.startup_complete);
+        assert_eq!((status.completed_count, status.settled_count), (4, 4));
+        assert_eq!(status.sequence, 3);
+        assert_eq!(status.state, ProviderState::Ready);
+    }
+
+    #[test]
+    fn a_demand_started_idle_engine_is_settled_but_not_ready() {
+        // The regression behind the 75% stall: Hunyuan3D stays IDLE because the
+        // initialization pass must not launch it, and that must count as done.
+        let status = build_status(
+            &order(),
+            &states(&[
+                ("automatic1111", ProviderState::Ready),
+                ("hunyuan3d", ProviderState::Idle),
+                ("blender", ProviderState::Ready),
+                ("comfyui", ProviderState::Ready),
+            ]),
+            &HashMap::new(),
+            &HashMap::new(),
+            1,
+            true,
+        );
+        assert_eq!(status.completed_count, 3);
+        assert_eq!(status.settled_count, 4);
+        assert!(status.startup_complete);
+        let hunyuan = status
+            .providers
+            .iter()
+            .find(|p| p.provider_id == "hunyuan3d")
+            .unwrap();
+        assert_eq!(hunyuan.state, ProviderState::Idle);
+    }
+
+    #[test]
+    fn a_start_in_progress_keeps_the_pass_open_until_it_is_finished() {
+        let running = build_status(
+            &order(),
+            &states(&[
+                ("automatic1111", ProviderState::Ready),
+                ("hunyuan3d", ProviderState::HealthChecking),
+                ("blender", ProviderState::Queued),
+                ("comfyui", ProviderState::Idle),
+            ]),
+            &HashMap::new(),
+            &HashMap::new(),
+            4,
+            false,
+        );
+        assert!(!running.startup_complete);
+        assert_eq!(running.settled_count, 2);
+        assert_eq!(running.current_provider.as_deref(), Some("hunyuan3d"));
+        assert_eq!(running.state, ProviderState::Starting);
+
+        // Once the pass ends, an engine still starting continues in the
+        // background and the studio may open.
+        let finished = build_status(
+            &order(),
+            &states(&[
+                ("automatic1111", ProviderState::Ready),
+                ("hunyuan3d", ProviderState::Starting),
+                ("blender", ProviderState::Ready),
+                ("comfyui", ProviderState::Idle),
+            ]),
+            &HashMap::new(),
+            &HashMap::new(),
+            9,
+            true,
+        );
+        assert!(finished.startup_complete);
+        assert_eq!(finished.sequence, 9);
+    }
+
+    #[test]
+    fn a_genuine_failure_is_settled_and_keeps_its_error() {
+        let errors = HashMap::from([("automatic1111".to_string(), "port in use".to_string())]);
+        let status = build_status(
+            &order(),
+            &states(&[
+                ("automatic1111", ProviderState::Failed),
+                ("hunyuan3d", ProviderState::Idle),
+                ("blender", ProviderState::Ready),
+                ("comfyui", ProviderState::Idle),
+            ]),
+            &errors,
+            &HashMap::new(),
+            5,
+            true,
+        );
+        assert_eq!(status.settled_count, 4);
+        // Only Blender is genuinely serving; a failed and two idle engines are
+        // settled but never counted as ready.
+        assert_eq!(status.completed_count, 1);
+        let failed = status
+            .providers
+            .iter()
+            .find(|p| p.provider_id == "automatic1111")
+            .unwrap();
+        assert_eq!(failed.error.as_deref(), Some("port in use"));
+    }
+
+    #[test]
+    fn missing_state_reads_as_idle_never_ready() {
+        let status = build_status(
+            &order(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            0,
+            false,
+        );
+        assert!(
+            status
+                .providers
+                .iter()
+                .all(|p| p.state == ProviderState::Idle)
+        );
+        assert_eq!(status.completed_count, 0);
+        assert_eq!(status.settled_count, 4);
     }
 }

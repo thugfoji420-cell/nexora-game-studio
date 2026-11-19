@@ -14,6 +14,7 @@ mod comfy_progress;
 mod command_exec;
 mod connectivity;
 mod diagnostics;
+mod engine_state;
 mod gpu_guard;
 pub mod hardware;
 pub mod hunyuan_generation;
@@ -2024,16 +2025,43 @@ fn list_providers(capability: Option<Capability>, state: State<'_, AppState>) ->
     gate_availability(&state, mark_demand_startable(views))
 }
 
-/// Is this provider's engine installed-but-idle, i.e. eligible to be started
-/// by the next job rather than removed from the picker?
+/// Engines discovered on this machine that a job starts on demand.
 ///
-/// Only the local image engine qualifies today: `installed` comes from the
-/// same filesystem discovery that enables local generation, and an engine that
-/// is already healthy needs no such marker. Health is never rewritten — the
-/// flag says *a job will start it*, which is what a picker needs to know.
-fn is_demand_startable(installed: bool, provider_id: &str, health: providers::HealthState) -> bool {
+/// Discovery is the only source of truth for "installed": a missing install
+/// must keep reading as unavailable, never as demand-startable.
+fn installed_demand_engines() -> Vec<String> {
+    let mut installed = Vec::new();
+    if RuntimeManager::discover_a1111().is_some() {
+        installed.push("automatic1111".to_string());
+    }
+    if RuntimeManager::discover_hunyuan3d().is_some() {
+        installed.push("hunyuan3d".to_string());
+    }
+    if RuntimeManager::discover_comfyui().is_some() {
+        installed.push("comfyui".to_string());
+    }
     installed
-        && provider_id == image_generation::PROVIDER_ID
+}
+
+/// Is this provider's engine installed-but-idle, i.e. eligible to be started by
+/// the next job rather than removed from the picker?
+///
+/// Every demand-started local engine qualifies (A1111, Hunyuan3D, ComfyUI), not
+/// just the image engine: an idle ComfyUI is exactly as available as an idle
+/// A1111, and health is never rewritten — the flag says *a job will start it*,
+/// which is what a picker needs to know.
+fn is_demand_startable(
+    installed_engines: &[String],
+    provider_id: &str,
+    health: providers::HealthState,
+) -> bool {
+    let Some(engine) = providers::engine_runtime_id(provider_id) else {
+        return false;
+    };
+    installed_engines
+        .iter()
+        .any(|installed| installed == &engine)
+        && crate::resource_guard::is_demand_started(&engine)
         && !matches!(
             health,
             providers::HealthState::Healthy | providers::HealthState::Degraded
@@ -2042,10 +2070,10 @@ fn is_demand_startable(installed: bool, provider_id: &str, health: providers::He
 
 /// Stamp [`ProviderView::demand_start`] on the views leaving the command layer.
 fn mark_demand_startable(mut views: Vec<ProviderView>) -> Vec<ProviderView> {
-    let installed = RuntimeManager::discover_a1111().is_some();
+    let installed = installed_demand_engines();
     for view in &mut views {
         view.demand_start =
-            is_demand_startable(installed, &view.manifest.provider_id, view.health.state);
+            is_demand_startable(&installed, &view.manifest.provider_id, view.health.state);
     }
     views
 }
@@ -2894,36 +2922,74 @@ mod startup_activation_tests {
         );
     }
 
+    /// Autopilot must not act like an owner it is not.
     #[test]
-    fn only_an_installed_idle_local_engine_is_marked_demand_startable() {
+    fn a_failed_probe_on_an_external_engine_is_reported_never_restarted() {
+        // External, nobody needs it, no child: report only.
+        assert!(externally_lost_readiness(true, false, false, false));
+        // Nexora owns it: recovery is allowed.
+        assert!(!externally_lost_readiness(true, true, false, false));
+        // A tracked child is loading/serving: never act on a failed probe.
+        assert!(!externally_lost_readiness(true, false, true, false));
+        // An authorized job makes recovery legitimate.
+        assert!(!externally_lost_readiness(true, false, false, true));
+        // A successful probe never reaches this decision.
+        assert!(!externally_lost_readiness(false, false, false, false));
+    }
+
+    #[test]
+    fn only_an_installed_idle_demand_engine_is_marked_demand_startable() {
         use providers::HealthState;
+        let installed = vec![
+            "automatic1111".to_string(),
+            "hunyuan3d".to_string(),
+            "comfyui".to_string(),
+        ];
         // Installed and not answering: the picker keeps it, a job starts it.
         assert!(is_demand_startable(
-            true,
+            &installed,
             image_generation::PROVIDER_ID,
+            HealthState::Unavailable
+        ));
+        // Every demand-started local engine gets the same marker, so an idle
+        // ComfyUI/Hunyuan3D is not presented as simply missing.
+        assert!(is_demand_startable(
+            &installed,
+            "local.comfyui",
+            HealthState::Unavailable
+        ));
+        assert!(is_demand_startable(
+            &installed,
+            "local.hunyuan",
             HealthState::Unavailable
         ));
         // Already answering: nothing to demand-start.
         assert!(!is_demand_startable(
-            true,
+            &installed,
             image_generation::PROVIDER_ID,
             HealthState::Healthy
         ));
         assert!(!is_demand_startable(
-            true,
+            &installed,
             image_generation::PROVIDER_ID,
             HealthState::Degraded
         ));
         // Not installed: it must keep reading as unavailable/uninstalled.
         assert!(!is_demand_startable(
-            false,
+            &[],
             image_generation::PROVIDER_ID,
             HealthState::Unavailable
         ));
         // Other providers are untouched by this flag.
         assert!(!is_demand_startable(
-            true,
+            &installed,
             image_generation::CLOUD_PROVIDER_ID,
+            HealthState::Unavailable
+        ));
+        // A registered CLI engine is not demand-started as a service.
+        assert!(!is_demand_startable(
+            &installed,
+            "local.blender",
             HealthState::Unavailable
         ));
     }
@@ -3808,6 +3874,24 @@ async fn list_runtimes(state: State<'_, AppState>) -> Result<Vec<RuntimeState>, 
     Ok(runtime_manager_arc.list_runtimes().await)
 }
 
+/// Canonical engine health for the Providers page.
+///
+/// One interpretation of every registered runtime plus counts that keep an
+/// idle demand-started engine visible as idle instead of collapsing the studio
+/// into a misleading "Offline / 2 Ready". `busy` comes from the job store's
+/// live leases, never from a global activity flag.
+#[tauri::command]
+async fn get_engine_health(
+    state: State<'_, AppState>,
+) -> Result<engine_state::EngineHealthReport, String> {
+    let runtime_manager = (*state.runtime_manager.lock().unwrap()).clone();
+    let busy_engines = engines_with_active_work(&state);
+    Ok(engine_state::report(
+        &runtime_manager.list_runtimes().await,
+        &busy_engines,
+    ))
+}
+
 /// Engine update core (shared by the `check_and_update_engines` command and
 /// the opt-in autopilot engine-update task): git-pull the managed engines,
 /// defer engines running outside Nexora, then restart what was updated.
@@ -3959,6 +4043,21 @@ fn autopilot_heal_verdict(
     AutopilotHeal::Heal
 }
 
+/// Should a fresh probe that failed be reported instead of acted on?
+///
+/// True only for an engine Nexora does not own, has no live child for, and no
+/// job needs: such a service is simply not ours to restart, and calling it
+/// ready would be a stale claim. An owned engine or one an authorized job
+/// needs takes the recovery path instead.
+fn externally_lost_readiness(
+    probe_failed: bool,
+    owned: bool,
+    has_live_child: bool,
+    engine_has_work: bool,
+) -> bool {
+    probe_failed && !owned && !has_live_child && !engine_has_work
+}
+
 /// Resolve the engines that in-flight jobs genuinely need, through each job's
 /// own provider id. A job that names an engine we cannot map — remote, unknown
 /// or blank — resolves to nothing, so it can never authorize a start.
@@ -4008,12 +4107,24 @@ async fn autopilot_heal_engines(state: &AppState) -> Vec<autopilot::AutopilotOut
         ) {
             continue;
         }
-        if runtime.status == RuntimeStatus::Ready {
+        // A task-launched executable is not a resident service: a passing
+        // `--version` check proves Blender is available for tasks, never that
+        // an API is serving, so it must not be reported with resident rules.
+        if runtime.config.kind == RuntimeKind::OnDemandExecutable {
+            let available = runtime.status == RuntimeStatus::Ready;
             outcomes.push(autopilot::AutopilotOutcome {
                 task_id: "engines".into(),
                 title: name,
-                status: autopilot::TaskStatus::Healthy,
-                detail: "engine ready".into(),
+                status: if available {
+                    autopilot::TaskStatus::Healthy
+                } else {
+                    autopilot::TaskStatus::Failed
+                },
+                detail: if available {
+                    "installed — available for tasks".into()
+                } else {
+                    "the executable check failed".into()
+                },
             });
             continue;
         }
@@ -4026,7 +4137,75 @@ async fn autopilot_heal_engines(state: &AppState) -> Vec<autopilot::AutopilotOut
             });
             continue;
         }
-        if runtime.config.kind != RuntimeKind::LongRunningService || !runtime.config.auto_start {
+        if runtime_manager.is_suppressed(&id) {
+            outcomes.push(autopilot::AutopilotOutcome {
+                task_id: "engines".into(),
+                title: name,
+                status: autopilot::TaskStatus::Skipped,
+                detail: "paused by the GPU guard — recovery resumes when it clears".into(),
+            });
+            continue;
+        }
+        let demand_started = crate::resource_guard::is_demand_started(&id);
+        let engine_has_work = active_engines.iter().any(|active| active == &id);
+        // A cached `ready` is a claim, not evidence. Probe the endpoint now and
+        // report the answer, so a status that changed since the snapshot is
+        // never presented as current.
+        //
+        // The probe is read-only on purpose. `check_health` classifies a single
+        // missed 5 s timeout as Unavailable, which is the exact overreaction the
+        // watchdog debounces — and rewriting Ready here also made the engine
+        // unrecoverable, because a demand-started engine that is not Ready is
+        // never probed by the watchdog again.
+        if matches!(
+            runtime.status,
+            RuntimeStatus::Ready | RuntimeStatus::Degraded
+        ) {
+            match runtime_manager.probe_runtime(&id).await {
+                Ok(()) => {
+                    outcomes.push(autopilot::AutopilotOutcome {
+                        task_id: "engines".into(),
+                        title: name,
+                        status: autopilot::TaskStatus::Healthy,
+                        detail: "engine ready — verified just now".into(),
+                    });
+                    continue;
+                }
+                Err(error) => {
+                    // A serving engine that just stopped answering is reported,
+                    // never called ready. Recovery stays with the watchdog: it
+                    // needs a sustained failure and a backoff, and a live job
+                    // must never lose the engine it is waiting on.
+                    let external = externally_lost_readiness(
+                        true,
+                        runtime.started_by_nexora,
+                        runtime_manager.owns_live_child(&id).await,
+                        engine_has_work,
+                    );
+                    outcomes.push(autopilot::AutopilotOutcome {
+                        task_id: "engines".into(),
+                        title: name,
+                        status: autopilot::TaskStatus::Failed,
+                        detail: if external {
+                            format!(
+                                "was serving but stopped answering ({error}) — Nexora did not start it, so it is left alone"
+                            )
+                        } else {
+                            format!(
+                                "was serving but stopped answering ({error}) — the watchdog verifies before recovering it"
+                            )
+                        },
+                    });
+                    continue;
+                }
+            }
+        }
+        // `auto_start` governs app-start behaviour only; a demand-started engine
+        // is started by an authorized job whatever that preference says.
+        if !demand_started
+            && (runtime.config.kind != RuntimeKind::LongRunningService
+                || !runtime.config.auto_start)
+        {
             outcomes.push(autopilot::AutopilotOutcome {
                 task_id: "engines".into(),
                 title: name,
@@ -4042,9 +4221,9 @@ async fn autopilot_heal_engines(state: &AppState) -> Vec<autopilot::AutopilotOut
         // this exact engine, or a child Nexora is still tracking, makes a heavy
         // engine recoverable here.
         let verdict = autopilot_heal_verdict(
-            crate::resource_guard::is_demand_started(&id),
+            demand_started,
             runtime_manager.owns_live_child(&id).await,
-            active_engines.iter().any(|engine| engine == &id),
+            engine_has_work,
         );
         match verdict {
             AutopilotHeal::SkipAlive => {
@@ -4481,18 +4660,16 @@ fn set_skip_runtime_startup(enabled: bool, state: State<'_, AppState>) -> Result
 
 #[tauri::command]
 fn discover_runtimes(state: State<'_, AppState>) -> Vec<RuntimeConfig> {
+    let settings = state.settings.lock().unwrap().clone();
     let mut runtimes = Vec::new();
-    if let Some(config) = RuntimeManager::discover_a1111() {
+    if let Some(mut config) = RuntimeManager::discover_a1111() {
+        // Settings must win over discovery, otherwise a configured install or
+        // launcher path can never reach the engine.
+        settings.a1111.apply_overrides(&mut config);
         runtimes.push(config);
     }
     if let Some(mut config) = RuntimeManager::discover_hunyuan3d() {
-        // Settings must win over hardcoded discovery args, otherwise the
-        // Providers "Texture generation" toggle can never reach the server.
-        if state.settings.lock().unwrap().hunyuan.texture_generation
-            && !config.startup_args.iter().any(|a| a == "--enable_tex")
-        {
-            config.startup_args.push("--enable_tex".to_string());
-        }
+        settings.hunyuan.apply_overrides(&mut config);
         runtimes.push(config);
     }
     if let Some(config) = RuntimeManager::discover_blender() {
@@ -5897,17 +6074,15 @@ pub fn run() {
             // toggles (e.g. texture generation) reach the launched engines.
             let mut hunyuan_config = RuntimeManager::discover_hunyuan3d()
                 .unwrap_or_else(|| app_settings.hunyuan.to_runtime_config());
-            // Discovery hardcodes auto_start; the user's saved preference is
-            // what decides whether the watchdog may bring it back.
-            hunyuan_config.auto_start = app_settings.hunyuan.auto_start;
-            if app_settings.hunyuan.texture_generation
-                && !hunyuan_config.startup_args.iter().any(|a| a == "--enable_tex")
-            {
-                hunyuan_config.startup_args.push("--enable_tex".to_string());
-            }
+            // Configured paths, endpoint, concurrency, texture switch and the
+            // user's auto-start preference all apply on top of discovery: a
+            // saved path must never be silently ignored. Auto-start still only
+            // authorises the watchdog — a demand-started engine is launched by
+            // a job, not by opening the app.
+            app_settings.hunyuan.apply_overrides(&mut hunyuan_config);
             let mut a1111_config = RuntimeManager::discover_a1111()
                 .unwrap_or_else(|| app_settings.a1111.to_runtime_config());
-            a1111_config.auto_start = app_settings.a1111.auto_start;
+            app_settings.a1111.apply_overrides(&mut a1111_config);
             let blender_config =
                 RuntimeManager::discover_blender().unwrap_or_else(|| RuntimeConfig {
                     runtime_id: "blender".to_string(),
@@ -6126,6 +6301,7 @@ pub fn run() {
             discover_blender,
             validate_blender_executable,
             list_runtimes,
+            get_engine_health,
             check_and_update_engines,
             get_runtime,
             check_runtime_health,

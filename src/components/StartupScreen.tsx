@@ -1,7 +1,13 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { getOrchestratorStatus, OrchestratorStatus, ProviderState } from "../services/providers"
+import { getOrchestratorStatus, OrchestratorStatus, ProviderState } from "../services/providers";
 import { getSkipRuntimeStartup } from "../services/core";
+import {
+  computeStartupProgress,
+  isNewerStatus,
+  startupStateLabel,
+  startupStatusText,
+} from "../services/startupLifecycle";
 
 interface InitLogEntry {
   timestamp: string;
@@ -15,40 +21,49 @@ interface StartupScreenProps {
   onContinueToStudio: () => void;
 }
 
-function getStateLabel(state: ProviderState): string {
-  switch (state) {
-    case "idle": return "IDLE";
-    case "queued": return "QUEUED";
-    case "starting": return "STARTING";
-    case "initializing": return "INITIALIZING";
-    case "health_checking": return "CHECKING";
-    case "ready": return "READY";
-    case "degraded": return "DEGRADED";
-    case "failed": return "FAILED";
-    case "stopping": return "STOPPING";
-    case "stopped": return "STOPPED";
-    default: return "UNKNOWN";
-  }
-}
-
 function getStateClass(state: ProviderState): string {
   switch (state) {
     case "ready": return "badge--success";
     case "starting":
     case "initializing":
     case "health_checking": return "badge--info";
-    case "queued": return "badge--neutral";
     case "failed": return "badge--error";
     case "degraded": return "badge--warning";
     default: return "badge--neutral";
   }
 }
 
-  function getProviderIcon(providerId: string): string {
+function providerRowClass(state: ProviderState): string {
+  if (state === "ready") return "startup-provider--ready";
+  // IDLE is a normal resting state for a demand-started engine: it is not
+  // "active" (nothing is happening) and not a failure.
+  if (state === "starting" || state === "initializing" || state === "health_checking") {
+    return "startup-provider--active";
+  }
+  if (state === "idle" || state === "stopped") return "startup-provider--idle";
+  return "";
+}
+
+function providerStatusText(state: ProviderState, error: string | null): string {
+  switch (state) {
+    case "ready": return "Operational";
+    case "starting": return "Starting service...";
+    case "initializing": return "Initializing...";
+    case "health_checking": return "Checking health...";
+    case "queued": return "Waiting in queue";
+    case "idle": return "Idle — starts on demand";
+    case "stopped": return "Stopped — starts on demand";
+    case "failed": return error || "Failed to start";
+    default: return startupStateLabel(state);
+  }
+}
+
+function getProviderIcon(providerId: string): string {
   switch (providerId) {
     case "automatic1111": return "A";
     case "hunyuan3d": return "3D";
     case "blender": return "B";
+    case "comfyui": return "C";
     default: return "N";
   }
 }
@@ -65,6 +80,9 @@ function formatElapsed(ms: number): string {
   return `${minutes.toString().padStart(2, "0")}:${seconds.toString().padStart(2, "0")}`;
 }
 
+const hasTauri = () =>
+  Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+
 export function StartupScreen({ onComplete, onContinueToStudio }: StartupScreenProps) {
   const [orchestratorStatus, setOrchestratorStatus] = useState<OrchestratorStatus | null>(null);
   const [initLog, setInitLog] = useState<InitLogEntry[]>([]);
@@ -73,48 +91,75 @@ export function StartupScreen({ onComplete, onContinueToStudio }: StartupScreenP
   const [now, setNow] = useState(Date.now());
   const [initializationStartTime, setInitializationStartTime] = useState<number | null>(null);
   const [activeProviderStartTime, setActiveProviderStartTime] = useState<number | null>(null);
-  const successTransitionRef = useRef(false);
+  // Completion is scheduled exactly once per mount, however many duplicate
+  // events or polls arrive (StrictMode runs the effect twice).
+  const completionScheduledRef = useRef(false);
   const successTimeoutRef = useRef<number | null>(null);
+  const lastSequenceRef = useRef<number | null>(null);
   const lastSeenCurrentProvider = useRef<string | null>(null);
   const initializationStartedRef = useRef(false);
 
+  const finishStartup = useCallback(() => {
+    if (completionScheduledRef.current) return;
+    completionScheduledRef.current = true;
+    setShowSuccess(true);
+    if (successTimeoutRef.current) window.clearTimeout(successTimeoutRef.current);
+    successTimeoutRef.current = window.setTimeout(() => {
+      onComplete();
+    }, 900);
+  }, [onComplete]);
+
+  /**
+   * Accept one status snapshot.
+   *
+   * Application startup completion is decided by the startup policy, never by
+   * "is every engine READY": demand-started engines are legitimately IDLE, and
+   * waiting for them is what stalled this screen at 75%.
+   */
+  const applyStatus = useCallback(
+    (next: OrchestratorStatus) => {
+      if (!next) return;
+      if (
+        lastSequenceRef.current !== null &&
+        typeof next.sequence === "number" &&
+        next.sequence < lastSequenceRef.current
+      ) {
+        // A late snapshot from a concurrent emit task: dropping it keeps the
+        // screen monotonic.
+        return;
+      }
+      if (typeof next.sequence === "number") {
+        lastSequenceRef.current = next.sequence;
+      }
+      setOrchestratorStatus((previous) => (isNewerStatus(previous, next) ? next : previous));
+      if (computeStartupProgress(next).complete) {
+        finishStartup();
+      }
+    },
+    [finishStartup],
+  );
+
   const refreshStatus = useCallback(async () => {
-    if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
-      successTransitionRef.current = true;
-      setShowSuccess(true);
+    if (!hasTauri()) {
+      finishStartup();
       return;
     }
     try {
       const status = await getOrchestratorStatus();
-      setOrchestratorStatus(status);
-      
-      // Check if all providers are done
-      const allDone = status.providers.every(p => 
-        p.state === "ready" || p.state === "degraded" || p.state === "failed"
-      );
-      
-      if (allDone && !successTransitionRef.current) {
-        successTransitionRef.current = true;
-        setShowSuccess(true);
-        successTimeoutRef.current = window.setTimeout(() => {
-          onComplete();
-        }, 900);
-      }
+      applyStatus(status);
     } catch (e) {
       console.error("Failed to get orchestrator status:", e);
-      // Browser dev preview (no Tauri backend): skip the wait and enter the studio.
-      if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ && !successTransitionRef.current) {
-        successTransitionRef.current = true;
-        setShowSuccess(true);
-      }
     }
-  }, [onComplete]);
+  }, [applyStatus, finishStartup]);
 
   useEffect(() => {
     let mounted = true;
-    if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
-      void refreshStatus();
-      return () => { mounted = false; };
+    if (!hasTauri()) {
+      // Browser dev preview (no Tauri backend): there is nothing to initialize.
+      finishStartup();
+      return () => {
+        mounted = false;
+      };
     }
 
     const init = async () => {
@@ -125,21 +170,18 @@ export function StartupScreen({ onComplete, onContinueToStudio }: StartupScreenP
         } catch {
           shouldSkip = false;
         }
-
         if (shouldSkip && mounted) {
           onComplete();
           return;
         }
-
         await refreshStatus();
       } catch {
-        // Continue anyway
+        // A failed probe is retried by the poll below; the screen stays honest.
       }
     };
 
-    init();
+    void init();
 
-    // Listen for orchestrator events
     const unlistenLog = listen<InitLogEntry>(
       "orchestrator://log",
       ({ payload }) => {
@@ -152,27 +194,13 @@ export function StartupScreen({ onComplete, onContinueToStudio }: StartupScreenP
     const unlistenProgress = listen<OrchestratorStatus>(
       "orchestrator://progress",
       ({ payload }) => {
-        if (mounted) {
-          setOrchestratorStatus(payload);
-          
-          const allDone = payload.providers.every(p => 
-            p.state === "ready" || p.state === "degraded" || p.state === "failed"
-          );
-          
-          if (allDone && !successTransitionRef.current) {
-            successTransitionRef.current = true;
-            setShowSuccess(true);
-            successTimeoutRef.current = window.setTimeout(() => {
-              onComplete();
-            }, 900);
-          }
-        }
+        if (mounted) applyStatus(payload);
       }
     ).catch(() => null);
 
-    // Poll status periodically
+    // Poll status periodically (also covers a missed event).
     const interval = setInterval(() => {
-      if (mounted) refreshStatus();
+      if (mounted) void refreshStatus();
     }, 1000);
 
     // Update clock for elapsed time display
@@ -186,14 +214,15 @@ export function StartupScreen({ onComplete, onContinueToStudio }: StartupScreenP
       void unlistenProgress.then(fn => fn?.());
       clearInterval(interval);
       clearInterval(tickInterval);
-      if (successTimeoutRef.current) clearTimeout(successTimeoutRef.current);
+      if (successTimeoutRef.current) {
+        window.clearTimeout(successTimeoutRef.current);
+        successTimeoutRef.current = null;
+      }
     };
-  }, [refreshStatus, onComplete]);
+  }, [applyStatus, finishStartup, onComplete, refreshStatus]);
 
   const providers = orchestratorStatus?.providers ?? [];
-  const completedCount = orchestratorStatus?.completedCount ?? 0;
-  const totalCount = orchestratorStatus?.totalCount ?? 3;
-  const progressPercent = totalCount > 0 ? (completedCount / totalCount) * 100 : 0;
+  const progress = computeStartupProgress(orchestratorStatus);
   const currentProvider = orchestratorStatus?.currentProvider;
 
   // Track initialization start time and active provider start time using refs (no re-render)
@@ -240,6 +269,13 @@ export function StartupScreen({ onComplete, onContinueToStudio }: StartupScreenP
             <h2>NEXORA</h2>
             <h3>STUDIO READY</h3>
             <p>Your creative environment is ready.</p>
+            {progress.failedCount > 0 && (
+              <p className="startup-screen__warning" role="status">
+                {progress.failedCount} engine{progress.failedCount === 1 ? "" : "s"} need
+                {progress.failedCount === 1 ? "s" : ""} attention — open the studio to see what
+                failed and retry it.
+              </p>
+            )}
             <button
               type="button"
               className="btn btn--primary btn--lg startup-screen__enter"
@@ -292,11 +328,7 @@ export function StartupScreen({ onComplete, onContinueToStudio }: StartupScreenP
               providers.map((provider) => (
                 <div 
                   key={provider.providerId}
-                  className={`startup-provider ${
-                    provider.state === "ready" ? "startup-provider--ready" :
-                    provider.state === "starting" || provider.state === "initializing" || provider.state === "health_checking" 
-                      ? "startup-provider--active" : ""
-                  }`}
+                  className={`startup-provider ${providerRowClass(provider.state)}`}
                 >
                   <div className="startup-provider__icon">
                     {getProviderIcon(provider.providerId)}
@@ -304,17 +336,11 @@ export function StartupScreen({ onComplete, onContinueToStudio }: StartupScreenP
                   <div className="startup-provider__info">
                     <div className="startup-provider__name">{provider.displayName}</div>
                     <div className="startup-provider__status">
-                      {provider.state === "ready" ? "Operational" :
-                       provider.state === "starting" ? "Starting service..." :
-                       provider.state === "initializing" ? "Initializing..." :
-                       provider.state === "health_checking" ? "Checking health..." :
-                       provider.state === "queued" ? "Waiting in queue" :
-                       provider.state === "failed" ? provider.error || "Failed to start" :
-                       getStateLabel(provider.state)}
+                      {providerStatusText(provider.state, provider.error)}
                     </div>
                   </div>
                   <span className={`badge ${getStateClass(provider.state)}`}>
-                    {getStateLabel(provider.state)}
+                    {startupStateLabel(provider.state)}
                   </span>
                 </div>
               ))
@@ -335,20 +361,20 @@ export function StartupScreen({ onComplete, onContinueToStudio }: StartupScreenP
           <div className="startup-screen__progress-bar">
             <div 
               className="startup-screen__progress-fill" 
-              style={{ width: `${progressPercent}%` }} 
+              style={{ width: `${progress.percent}%` }}
             />
           </div>
           <div className="startup-screen__progress-text">
             <span className="startup-screen__progress-percent">
-              {Math.round(progressPercent)}%
+              {progress.percent}%
             </span>
             <span className="startup-screen__progress-divider">·</span>
-            <span>{completedCount} of {totalCount} engines ready</span>
+            <span>{startupStatusText(progress)}</span>
             {currentProviderInfo && (
               <>
                 <span className="startup-screen__progress-divider">·</span>
                 <span className="startup-screen__progress-status">
-                  {getStateLabel(currentProviderInfo.state)}
+                  {startupStateLabel(currentProviderInfo.state)}
                 </span>
               </>
             )}
@@ -379,13 +405,19 @@ export function StartupScreen({ onComplete, onContinueToStudio }: StartupScreenP
 
         {!currentProviderInfo && providers.length > 0 && (
           <div className="startup-screen__message">
-            Preparing your creative workspace...
+            {progress.failedCount > 0
+              ? "Some engines need attention — open the studio to see what happened."
+              : "Preparing your creative workspace..."}
           </div>
         )}
 
-        <button className="btn btn--ghost" type="button" onClick={onContinueToStudio}>
-          Continue to studio · engines can finish in the background
-        </button>
+        {/* Escape hatch only while something is genuinely still initializing;
+            normal startup never requires it. */}
+        {!progress.complete && (
+          <button className="btn btn--ghost" type="button" onClick={onContinueToStudio}>
+            Continue to studio · engines can finish in the background
+          </button>
+        )}
         <button 
           className="startup-screen__log-toggle"
           onClick={() => setShowLog(!showLog)}

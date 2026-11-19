@@ -7,6 +7,7 @@ import {
   formatCapability,
   formatMemory,
   formatUnknownHardwareValue,
+  getEngineHealth,
   getHardwareSnapshot,
   getRuntime,
   getA1111Config,
@@ -23,10 +24,13 @@ import {
   refreshProviderHealth,
   startRuntime,
   RuntimeState,
-  RuntimeStatus,
 } from "../services/providers";
 import type {
   Capability,
+  EngineHealthReport,
+  EngineHealthSummary,
+  EngineLifecycleState,
+  EngineStatusView,
   HardwareSnapshot,
   ProviderView,
   RuntimeStatus as RuntimeStatusType,
@@ -45,51 +49,107 @@ const formatCheckedAt = (value: string): string => {
   return Number.isNaN(date.getTime()) ? "Unknown" : date.toLocaleTimeString();
 };
 
-type EngineStatus = "ready" | "attention" | "offline";
+type EngineTone = "good" | "warning" | "bad" | "muted" | "info";
 
-function getEngineStatus(runtime: RuntimeState | undefined): EngineStatus {
-  if (!runtime) return "offline";
-  switch (runtime.status) {
-    case "ready": return "ready";
+const enginePresentation: Record<
+  EngineLifecycleState,
+  { label: string; tone: EngineTone }
+> = {
+  ready: { label: "Ready", tone: "good" },
+  busy: { label: "Busy", tone: "good" },
+  idle: { label: "Idle — on demand", tone: "muted" },
+  starting: { label: "Starting…", tone: "info" },
+  degraded: { label: "Degraded", tone: "warning" },
+  failed: { label: "Failed", tone: "bad" },
+  offline: { label: "Unavailable", tone: "muted" },
+};
+
+const toneClass: Record<EngineTone, string> = {
+  good: "badge--success",
+  warning: "badge--warning",
+  bad: "badge--error",
+  info: "badge--info",
+  muted: "badge--neutral",
+};
+
+function engineBadgeClass(state: EngineLifecycleState): string {
+  return toneClass[enginePresentation[state].tone];
+}
+
+/**
+ * Badge text. A task-launched executable is "Available", never an idle
+ * resident service, and an engine that is not running does not show a probe
+ * failure it is expected to produce.
+ */
+function engineBadgeLabel(engine: EngineStatusView): string {
+  if (engine.onDemandExecutable && engine.state === "idle") return "Available";
+  return enginePresentation[engine.state].label;
+}
+
+/** Only a real fault gets a red error block; idle is a normal resting state. */
+function showsEngineError(engine: EngineStatusView): boolean {
+  return (
+    Boolean(engine.error) &&
+    (engine.state === "failed" ||
+      engine.state === "degraded" ||
+      engine.state === "offline")
+  );
+}
+
+/** Card accent: only a genuine failure or degradation is "attention". */
+function engineCardClass(state: EngineLifecycleState): string {
+  switch (state) {
+    case "ready":
+    case "busy":
+      return "engine-card--ready";
+    case "failed":
+      return "engine-card--failed";
+    case "degraded":
     case "starting":
-    case "degraded": return "attention";
-    default: return "offline";
+      return "engine-card--attention";
+    default:
+      return "engine-card--idle";
   }
 }
 
-function getStatusLabel(status: EngineStatus): string {
-  switch (status) {
-    case "ready": return "Ready";
-    case "attention": return "Needs Attention";
-    case "offline": return "Offline";
+function engineIcon(runtimeId: string): string {
+  switch (runtimeId) {
+    case "automatic1111": return "🎨";
+    case "hunyuan3d": return "🧊";
+    case "comfyui": return "🎞️";
+    case "blender": return "🔧";
+    default: return "⚙️";
   }
 }
 
-function getStatusClass(status: EngineStatus): string {
-  switch (status) {
-    case "ready": return "badge--success";
-    case "attention": return "badge--warning";
-    case "offline": return "badge--neutral";
+function engineRole(runtimeId: string): string {
+  switch (runtimeId) {
+    case "automatic1111": return "Image Generation";
+    case "hunyuan3d": return "3D Generation";
+    case "comfyui": return "Video Generation";
+    case "blender": return "Mesh Processing";
+    default: return "Local Engine";
   }
 }
 
-function getRuntimeStatusLabel(status: RuntimeStatus): string {
-  switch (status) {
-    case "ready": return "Operational";
-    case "starting": return "Starting...";
-    case "stopped": return "Stopped";
-    case "notInstalled": return "Not Installed";
-    case "notConfigured": return "Not Configured";
-    case "degraded": return "Degraded";
-    case "failed": return "Failed to Start";
-    default: return "Unknown";
-  }
-}
+const verdictLabel: Record<EngineHealthSummary["verdict"], string> = {
+  healthy: "All engines available",
+  starting: "Starting up",
+  attention: "Needs attention",
+  none: "No engines configured",
+};
 
+const verdictTone: Record<EngineHealthSummary["verdict"], EngineTone> = {
+  healthy: "good",
+  starting: "info",
+  attention: "warning",
+  none: "muted",
+};
 export function ProvidersPage() {
   const [hardware, setHardware] = useState<HardwareSnapshot | null>(null);
   const [providers, setProviders] = useState<ProviderView[]>([]);
   const [runtimes, setRuntimes] = useState<RuntimeState[]>([]);
+  const [engineReport, setEngineReport] = useState<EngineHealthReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [initializing, setInitializing] = useState(false);
@@ -127,12 +187,20 @@ export function ProvidersPage() {
 
   useEffect(() => {
     let mounted = true;
-    Promise.all([getHardwareSnapshot(), listProviders(), listRuntimes(), getA1111Config(), getHunyuanConfig()])
-      .then(([nextHardware, nextProviders, nextRuntimes, nextA1111Config, nextHunyuanConfig]) => {
+    Promise.all([
+      getHardwareSnapshot(),
+      listProviders(),
+      listRuntimes(),
+      getEngineHealth(),
+      getA1111Config(),
+      getHunyuanConfig(),
+    ])
+      .then(([nextHardware, nextProviders, nextRuntimes, nextEngineReport, nextA1111Config, nextHunyuanConfig]) => {
         if (!mounted) return;
         setHardware(nextHardware);
         setProviders(nextProviders);
         setRuntimes(nextRuntimes);
+        setEngineReport(nextEngineReport);
         setA1111Config(nextA1111Config);
         setHunyuanConfig(nextHunyuanConfig);
       })
@@ -167,12 +235,14 @@ export function ProvidersPage() {
     setError("");
     setMessage("");
     try {
-      const [nextHardware, nextProviders] = await Promise.all([
+      const [nextHardware, nextProviders, nextEngineReport] = await Promise.all([
         refreshHardwareSnapshot(),
         refreshProviderHealth().then(() => listProviders()),
+        getEngineHealth(),
       ]);
       setHardware(nextHardware);
       setProviders(nextProviders);
+      setEngineReport(nextEngineReport);
       setMessage("Provider status refreshed.");
     } catch (nextError) {
       setError(presentError(nextError));
@@ -189,6 +259,7 @@ export function ProvidersPage() {
       await startRuntime(runtimeId);
       setMessage(`Starting ${runtimeId}…`);
       await loadRuntimes();
+      setEngineReport(await getEngineHealth());
     } catch (nextError) {
       setError(presentError(nextError));
     }
@@ -204,6 +275,7 @@ export function ProvidersPage() {
         results.map(async ([runtimeId]) => await getRuntime(runtimeId))
       );
       setRuntimes(updatedRuntimes.filter((r): r is RuntimeState => r !== null));
+      setEngineReport(await getEngineHealth());
       setMessage("Runtimes reinitialized.");
     } catch (nextError) {
       setError(presentError(nextError));
@@ -212,40 +284,32 @@ export function ProvidersPage() {
     }
   };
 
-  // Calculate overall studio health
-  const a1111 = runtimes.find(r => r.config.runtimeId === "automatic1111");
-  const hunyuan = runtimes.find(r => r.config.runtimeId === "hunyuan3d");
-  const blender = runtimes.find(r => r.config.runtimeId === "blender");
-
-  const a1111Status = getEngineStatus(a1111);
-  // Demand-start states are spelled out: an installed engine that is not
-  // running is IDLE (the first image job starts it), and a preflight denial
-  // reads as its own state instead of a generic "needs attention".
-  const a1111Refused = a1111?.status === "failed"
-    && /not enough (committed|free physical)/i.test(a1111.error ?? "");
-  // "Installed" is the registry's own discovery result, not an inference from
-  // an error string: an absent install must keep reading as unavailable.
-  const a1111Installed = providers.some(
-    (provider) => provider.manifest.providerId === "local.a1111" && provider.demandStart,
-  );
-  const a1111Idle = a1111Installed
-    && (a1111?.status === "unavailable" || a1111?.status === "stopped" || a1111?.status === "notConfigured");
-  const a1111Label = a1111Refused
-    ? "Resource refused"
-    : a1111?.status === "ready"
-      ? "Ready"
-      : a1111?.status === "starting"
-        ? "Starting…"
-        : a1111Idle
-          ? "Idle — starts on demand"
-          : "Unavailable";
-  const hunyuanStatus = getEngineStatus(hunyuan);
-  const blenderStatus = getEngineStatus(blender);
-
-  const readyCount = [a1111Status, hunyuanStatus, blenderStatus].filter(s => s === "ready").length;
-  const attentionCount = [a1111Status, hunyuanStatus, blenderStatus].filter(s => s === "attention").length;
-
-  const overallStatus: EngineStatus = attentionCount > 0 ? "attention" : readyCount === 3 ? "ready" : "offline";
+  // Canonical engine health comes from the backend: one state per engine plus
+  // counts that keep idle engines idle instead of collapsing them into an
+  // Offline/Ready binary. Nothing here is hardcoded per provider.
+  const summary: EngineHealthSummary = engineReport?.summary ?? {
+    ready: 0,
+    idle: 0,
+    starting: 0,
+    busy: 0,
+    degraded: 0,
+    failed: 0,
+    offline: 0,
+    total: 0,
+    verdict: "none",
+  };
+  const engines: EngineStatusView[] = engineReport?.engines ?? [];
+  const runtimesById = new Map(runtimes.map((runtime) => [runtime.config.runtimeId, runtime]));
+  type EngineCountKey = Exclude<keyof EngineHealthSummary, "total" | "verdict">;
+  const summaryChips: Array<{ key: EngineCountKey; label: string }> = [
+    { key: "ready", label: "Ready" },
+    { key: "busy", label: "Busy" },
+    { key: "idle", label: "Idle" },
+    { key: "starting", label: "Starting" },
+    { key: "degraded", label: "Degraded" },
+    { key: "failed", label: "Failed" },
+    { key: "offline", label: "Unavailable" },
+  ];
 
   // Get unique capabilities from providers
   const uniqueCapabilities = [...new Set(providers.flatMap(p => p.manifest.capabilities))];
@@ -291,198 +355,167 @@ export function ProvidersPage() {
         {message && <div className="success-banner" role="status">{message}</div>}
 
         <div className="providers-health__summary">
-          <div className={`health-summary-card health-summary-card--${overallStatus}`}>
+          <div className={`health-summary-card health-summary-card--${verdictTone[summary.verdict]}`}>
             <div className="health-summary-card__icon">
-              {overallStatus === "ready" ? "✓" : overallStatus === "attention" ? "!" : "○"}
+              {summary.verdict === "healthy" ? "✓" : summary.verdict === "attention" ? "!" : "○"}
             </div>
             <div className="health-summary-card__info">
               <div className="health-summary-card__label">Overall Status</div>
-              <div className="health-summary-card__value">{getStatusLabel(overallStatus)}</div>
+              <div className="health-summary-card__value">{verdictLabel[summary.verdict]}</div>
             </div>
             <div className="health-summary-card__stats">
-              <span>{readyCount} Ready</span>
-              {attentionCount > 0 && <span>{attentionCount} Need Attention</span>}
+              {summaryChips
+                .filter((chip) => summary[chip.key] > 0)
+                .map((chip) => (
+                  <span key={chip.key} className={`health-summary-chip health-summary-chip--${chip.key}`}>
+                    {summary[chip.key]} {chip.label}
+                  </span>
+                ))}
+              <span>{summary.total} engine{summary.total === 1 ? "" : "s"}</span>
             </div>
           </div>
         </div>
+        <p className="providers-health__note">
+          Idle engines are installed and available — a job starts them. Only a failed start or a
+          degraded capability is a problem.
+        </p>
       </div>
 
       {/* Local Engines */}
       <div className="providers-section">
         <div className="providers-section__header">
           <div className="panel-label">LOCAL ENGINES</div>
-          <h3>AI & 3D Services</h3>
+          <h3>AI &amp; 3D Services</h3>
         </div>
 
         <div className="engine-grid">
-          {/* A1111 */}
-          <div className={`engine-card engine-card--${a1111Status}`}>
-            <div className="engine-card__header">
-              <div className="engine-card__icon">🎨</div>
-              <div className="engine-card__info">
-                <h4>Automatic1111</h4>
-                <p>Image Generation</p>
-              </div>
-              <span className={`badge ${getStatusClass(a1111Status)}`}>
-                {a1111Label}
-              </span>
-            </div>
-            <div className="engine-card__details">
-              <span>Stable Diffusion WebUI</span>
-              <span>Port 7860</span>
-              {a1111?.processId && <span>PID: {a1111.processId}</span>}
-            </div>
-            {a1111?.error && (
-              <div className="engine-card__error">
-                <p>{a1111.error}</p>
-                <button className="btn btn--sm btn--secondary" onClick={() => void handleStartEngine("automatic1111")}>
-                  Retry start
+          {engines.map((engine) => {
+            const runtime = runtimesById.get(engine.runtimeId);
+            const showError = showsEngineError(engine);
+            return (
+              <div
+                key={engine.runtimeId}
+                className={`engine-card ${engineCardClass(engine.state)}`}
+              >
+                <div className="engine-card__header">
+                  <div className="engine-card__icon">{engineIcon(engine.runtimeId)}</div>
+                  <div className="engine-card__info">
+                    <h4>{engine.displayName}</h4>
+                    <p>{engineRole(engine.runtimeId)}</p>
+                  </div>
+                  <span className={`badge ${engineBadgeClass(engine.state)}`}>
+                    {engineBadgeLabel(engine)}
+                  </span>
+                </div>
+                <div className="engine-card__details">
+                  <span>{engine.detail}</span>
+                  {engine.processId && <span>PID: {engine.processId}</span>}
+                  <span className="engine-card__ownership">
+                    {engine.owned
+                      ? "Started by Nexora"
+                      : engine.onDemandExecutable
+                        ? "Launched per task"
+                        : engine.external
+                          ? "External service"
+                          : "Not running"}
+                  </span>
+                </div>
+                {showError && (
+                  <div className="engine-card__error">
+                    <p>{engine.error}</p>
+                    {engine.canStart && (
+                      <button
+                        className="btn btn--sm btn--secondary"
+                        onClick={() => void handleStartEngine(engine.runtimeId)}
+                      >
+                        Retry start
+                      </button>
+                    )}
+                  </div>
+                )}
+                {engine.canStart && !showError && (
+                  <div className="engine-card__actions">
+                    <button
+                      className="btn btn--sm btn--secondary"
+                      onClick={() => void handleStartEngine(engine.runtimeId)}
+                    >
+                      Start now
+                    </button>
+                  </div>
+                )}
+                <button
+                  className="engine-card__details-toggle"
+                  onClick={() => setShowDetails(showDetails === engine.runtimeId ? null : engine.runtimeId)}
+                >
+                  {showDetails === engine.runtimeId ? "Hide Details" : "View Details"}
                 </button>
-              </div>
-            )}
-            <button 
-              className="engine-card__details-toggle"
-              onClick={() => setShowDetails(showDetails === "a1111" ? null : "a1111")}
-            >
-              {showDetails === "a1111" ? "Hide Details" : "View Details"}
-            </button>
-            {showDetails === "a1111" && a1111 && (
-              <div className="engine-card__expanded">
-                <div className="detail-row">
-                  <span>Status</span>
-                  <span>{getRuntimeStatusLabel(a1111.status)}</span>
-                </div>
-                <div className="detail-row">
-                  <span>Auto-start</span>
-                  <span>{a1111.config.autoStart ? "Yes" : "No"}</span>
-                </div>
-                <div className="detail-row">
-                  <span>Started by Nexora</span>
-                  <span>{a1111.startedByNexora ? "Yes" : "No"}</span>
-                </div>
-                {a1111.lastHealthCheck && (
-                  <div className="detail-row">
-                    <span>Last Health Check</span>
-                    <span>{formatCheckedAt(a1111.lastHealthCheck)}</span>
+                {showDetails === engine.runtimeId && (
+                  <div className="engine-card__expanded">
+                    <div className="detail-row">
+                      <span>State</span>
+                      <span>{enginePresentation[engine.state].label}</span>
+                    </div>
+                    <div className="detail-row">
+                      <span>Why</span>
+                      <span>{engine.detail}</span>
+                    </div>
+                    <div className="detail-row">
+                      <span>Ownership</span>
+                      <span>
+                        {engine.owned
+                          ? "Nexora-managed process"
+                          : engine.onDemandExecutable
+                            ? "Launched per task"
+                            : engine.external
+                              ? "Started outside Nexora"
+                              : "Not running"}
+                      </span>
+                    </div>
+                    <div className="detail-row">
+                      <span>Start policy</span>
+                      <span>
+                        {engine.onDemandExecutable
+                          ? "Launched per task"
+                          : engine.demandStarted
+                            ? "On demand (first job that needs it)"
+                            : "Resident service"}
+                      </span>
+                    </div>
+                    {runtime?.config.autoStart !== undefined && (
+                      <div className="detail-row">
+                        <span>Auto-start</span>
+                        <span>{runtime.config.autoStart ? "Yes" : "No"}</span>
+                      </div>
+                    )}
+                    {runtime?.lastHealthCheck && (
+                      <div className="detail-row">
+                        <span>Last Health Check</span>
+                        <span>{formatCheckedAt(runtime.lastHealthCheck)}</span>
+                      </div>
+                    )}
+                    {runtime?.readinessTimeMs && (
+                      <div className="detail-row">
+                        <span>Readiness Time</span>
+                        <span>{(runtime.readinessTimeMs / 1000).toFixed(1)}s</span>
+                      </div>
+                    )}
                   </div>
                 )}
-                {a1111.readinessTimeMs && (
-                  <div className="detail-row">
-                    <span>Readiness Time</span>
-                    <span>{(a1111.readinessTimeMs / 1000).toFixed(1)}s</span>
-                  </div>
-                )}
               </div>
-            )}
-          </div>
-
-          {/* Hunyuan3D */}
-          <div className={`engine-card engine-card--${hunyuanStatus}`}>
-            <div className="engine-card__header">
-              <div className="engine-card__icon">🧊</div>
-              <div className="engine-card__info">
-                <h4>Hunyuan3D</h4>
-                <p>3D Generation</p>
+            );
+          })}
+          {engines.length === 0 && (
+            <div className="engine-card engine-card--idle">
+              <div className="engine-card__header">
+                <div className="engine-card__icon">⚙️</div>
+                <div className="engine-card__info">
+                  <h4>No engines registered</h4>
+                  <p>Nothing was discovered on this machine yet</p>
+                </div>
+                <span className="badge badge--neutral">NONE</span>
               </div>
-              <span className={`badge ${getStatusClass(hunyuanStatus)}`}>
-                {getStatusLabel(hunyuanStatus)}
-              </span>
             </div>
-            <div className="engine-card__details">
-              <span>Hunyuan3D-2mini</span>
-              <span>Port 8081</span>
-              {hunyuan?.processId && <span>PID: {hunyuan.processId}</span>}
-            </div>
-            {hunyuan?.error && (
-              <div className="engine-card__error">
-                <p>{hunyuan.error}</p>
-                <button className="btn btn--sm btn--secondary" onClick={() => void handleInitialize()}>
-                  Retry
-                </button>
-              </div>
-            )}
-            <button 
-              className="engine-card__details-toggle"
-              onClick={() => setShowDetails(showDetails === "hunyuan" ? null : "hunyuan")}
-            >
-              {showDetails === "hunyuan" ? "Hide Details" : "View Details"}
-            </button>
-            {showDetails === "hunyuan" && hunyuan && (
-              <div className="engine-card__expanded">
-                <div className="detail-row">
-                  <span>Status</span>
-                  <span>{getRuntimeStatusLabel(hunyuan.status)}</span>
-                </div>
-                <div className="detail-row">
-                  <span>Auto-start</span>
-                  <span>{hunyuan.config.autoStart ? "Yes" : "No"}</span>
-                </div>
-                <div className="detail-row">
-                  <span>Started by Nexora</span>
-                  <span>{hunyuan.startedByNexora ? "Yes" : "No"}</span>
-                </div>
-                {hunyuan.lastHealthCheck && (
-                  <div className="detail-row">
-                    <span>Last Health Check</span>
-                    <span>{formatCheckedAt(hunyuan.lastHealthCheck)}</span>
-                  </div>
-                )}
-                {hunyuan.readinessTimeMs && (
-                  <div className="detail-row">
-                    <span>Readiness Time</span>
-                    <span>{(hunyuan.readinessTimeMs / 1000).toFixed(1)}s</span>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Blender */}
-          <div className={`engine-card engine-card--${blenderStatus}`}>
-            <div className="engine-card__header">
-              <div className="engine-card__icon">🔧</div>
-              <div className="engine-card__info">
-                <h4>Blender</h4>
-                <p>Mesh Processing</p>
-              </div>
-              <span className={`badge ${getStatusClass(blenderStatus)}`}>
-                {getStatusLabel(blenderStatus)}
-              </span>
-            </div>
-            <div className="engine-card__details">
-              <span>Blender 5.2</span>
-              <span>On-Demand</span>
-            </div>
-            {blender?.error && (
-              <div className="engine-card__error">
-                <p>{blender.error}</p>
-              </div>
-            )}
-            <button 
-              className="engine-card__details-toggle"
-              onClick={() => setShowDetails(showDetails === "blender" ? null : "blender")}
-            >
-              {showDetails === "blender" ? "Hide Details" : "View Details"}
-            </button>
-            {showDetails === "blender" && blender && (
-              <div className="engine-card__expanded">
-                <div className="detail-row">
-                  <span>Status</span>
-                  <span>{getRuntimeStatusLabel(blender.status)}</span>
-                </div>
-                <div className="detail-row">
-                  <span>Kind</span>
-                  <span>On-Demand Executable</span>
-                </div>
-                {blender.lastHealthCheck && (
-                  <div className="detail-row">
-                    <span>Last Health Check</span>
-                    <span>{formatCheckedAt(blender.lastHealthCheck)}</span>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
+          )}
         </div>
       </div>
 
@@ -589,6 +622,12 @@ export function ProvidersPage() {
           <div className="panel-label">ENGINE CONFIGURATION</div>
           <h3>Local Engine Paths &amp; Runtime Settings</h3>
         </div>
+        <p className="providers-health__note">
+          A configured path takes priority over auto-discovery. Auto-start only lets the watchdog
+          bring back an engine Nexora already started — A1111, Hunyuan3D and ComfyUI are on-demand
+          engines, so the first job that needs one starts it (after its resource preflight),
+          whatever this toggle says.
+        </p>
 
         {a1111Config && (
           <div className="engine-config-panel">

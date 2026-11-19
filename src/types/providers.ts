@@ -189,6 +189,53 @@ export interface RuntimeState {
   readinessTimeMs: number | null;
 }
 
+/**
+ * Canonical engine lifecycle state. `idle` means installed and available —
+ * a demand-started engine waiting for a job, or a task-launched executable —
+ * never "offline" and never "failed".
+ */
+export type EngineLifecycleState =
+  | "ready"
+  | "idle"
+  | "starting"
+  | "busy"
+  | "degraded"
+  | "failed"
+  | "offline";
+
+export interface EngineStatusView {
+  runtimeId: string;
+  displayName: string;
+  state: EngineLifecycleState;
+  /** Nexora spawned this process and tracks it. */
+  owned: boolean;
+  /** Already running when Nexora looked; must never be terminated by Nexora. */
+  external: boolean;
+  demandStarted: boolean;
+  onDemandExecutable: boolean;
+  canStart: boolean;
+  processId: number | null;
+  detail: string;
+  error: string | null;
+}
+
+export interface EngineHealthSummary {
+  ready: number;
+  idle: number;
+  starting: number;
+  busy: number;
+  degraded: number;
+  failed: number;
+  offline: number;
+  total: number;
+  verdict: "healthy" | "starting" | "attention" | "none";
+}
+
+export interface EngineHealthReport {
+  engines: EngineStatusView[];
+  summary: EngineHealthSummary;
+}
+
 export interface EngineUpdateStatus {
   engineId: string;
   displayName: string;

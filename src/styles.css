@@ -11202,3 +11202,115 @@ textarea:focus,
 .studio-chat__code-dock-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-bottom: 1px solid #30414c; font-size: 12px; color: #bdd4df; }
 .studio-chat__code-dock-body { max-height: 46vh; overflow-y: auto; }
 .studio-chat__dock-toggle { margin-left: auto; }
+
+/* ---- Phase 2A.7: engine lifecycle presentation ---- */
+.health-summary-card--good {
+  border-color: rgba(86, 214, 201, 0.3);
+  background: linear-gradient(135deg, rgba(86, 214, 201, 0.05), var(--nx-bg-surface));
+}
+
+.health-summary-card--warning {
+  border-color: rgba(232, 197, 109, 0.3);
+  background: linear-gradient(135deg, rgba(232, 197, 109, 0.05), var(--nx-bg-surface));
+}
+
+.health-summary-card--bad {
+  border-color: rgba(232, 109, 109, 0.35);
+  background: linear-gradient(135deg, rgba(232, 109, 109, 0.06), var(--nx-bg-surface));
+}
+
+.health-summary-card--info,
+.health-summary-card--muted {
+  border-color: var(--nx-border);
+}
+
+.health-summary-card--good .health-summary-card__icon {
+  background: rgba(86, 214, 201, 0.15);
+  color: var(--nx-success);
+}
+
+.health-summary-card--warning .health-summary-card__icon {
+  background: rgba(232, 197, 109, 0.15);
+  color: var(--nx-warning);
+}
+
+.health-summary-card--bad .health-summary-card__icon {
+  background: rgba(232, 109, 109, 0.15);
+  color: var(--nx-error, #e86d6d);
+}
+
+.health-summary-card--info .health-summary-card__icon,
+.health-summary-card--muted .health-summary-card__icon {
+  background: var(--nx-bg-elevated);
+  color: var(--nx-text-tertiary);
+}
+
+.health-summary-card__stats {
+  flex-wrap: wrap;
+}
+
+.health-summary-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--nx-bg-elevated);
+  color: var(--nx-text-secondary);
+  font-size: 12.5px;
+}
+
+.health-summary-chip--failed {
+  color: var(--nx-error, #e86d6d);
+}
+
+.health-summary-chip--degraded,
+.health-summary-chip--starting {
+  color: var(--nx-warning);
+}
+
+.health-summary-chip--ready,
+.health-summary-chip--busy {
+  color: var(--nx-success);
+}
+
+.providers-health__note {
+  margin-top: calc(-1 * var(--nx-space-md));
+  margin-bottom: var(--nx-space-lg);
+  color: var(--nx-text-tertiary);
+  font-size: 12.5px;
+}
+
+.engine-card--idle {
+  border-color: var(--nx-border);
+}
+
+.engine-card--failed {
+  border-color: rgba(232, 109, 109, 0.35);
+}
+
+.engine-card__ownership {
+  padding: 1px 6px;
+  border: 1px solid var(--nx-border);
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--nx-text-tertiary);
+}
+
+.engine-card__actions {
+  margin-bottom: var(--nx-space-sm);
+}
+
+/* An idle engine is not "in progress": no pulsing highlight. */
+.startup-provider--idle::before {
+  background: var(--nx-bg-elevated);
+}
+
+.startup-provider--idle .startup-provider__status {
+  color: var(--nx-text-tertiary);
+}
+
+.startup-screen__warning {
+  margin-top: var(--nx-space-sm);
+  color: var(--nx-warning);
+  font-size: 13px;
+  max-width: 46ch;
+  text-align: center;
+}

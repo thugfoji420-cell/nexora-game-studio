@@ -75,7 +75,42 @@ impl Default for A1111Config {
     }
 }
 
+/// A configured value, or `None` for blank (which means "no preference").
+fn configured_path(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 impl A1111Config {
+    /// Apply the user's saved configuration on top of discovery.
+    ///
+    /// Discovery answers "where this engine is installed by default". The
+    /// settings are the user's explicit choice, so a configured path must win
+    /// instead of being ignored whenever discovery also succeeds. Blank values
+    /// mean "no preference" and leave the discovered value in place.
+    ///
+    /// `startup_args` are deliberately not overridden: the app spawns A1111
+    /// with the 4 GB-SDXL flags that discovery supplies, and the settings'
+    /// generic default would undo them.
+    pub fn apply_overrides(&self, config: &mut RuntimeConfig) {
+        if let Some(path) = configured_path(&self.install_path) {
+            config.install_path = Some(path);
+        }
+        if let Some(path) = configured_path(&self.launcher_path) {
+            config.launcher_path = Some(path);
+        }
+        if let Some(path) = configured_path(&self.working_directory) {
+            config.working_directory = Some(path);
+        }
+        if !self.base_url.trim().is_empty() {
+            config.base_url = Some(self.base_url.trim().to_string());
+        }
+        config.auto_start = self.auto_start;
+    }
+
     pub fn to_runtime_config(&self) -> RuntimeConfig {
         RuntimeConfig {
             runtime_id: "automatic1111".to_string(),
@@ -121,6 +156,49 @@ impl Default for HunyuanConfig {
 }
 
 impl HunyuanConfig {
+    /// Apply the user's saved configuration on top of discovery — the same
+    /// contract as [`A1111Config::apply_overrides`]. The launch arguments keep
+    /// their discovered order; only the configured entrypoint, concurrency and
+    /// texture switch are rewritten in place.
+    pub fn apply_overrides(&self, config: &mut RuntimeConfig) {
+        if let Some(path) = configured_path(&self.root_path) {
+            config.install_path = Some(path.clone());
+            config.working_directory = Some(path);
+        }
+        if let Some(python) = configured_path(&self.python_executable) {
+            config.launcher_path = Some(python);
+        }
+        if let Some(entrypoint) = configured_path(&self.server_entrypoint) {
+            if let Some(first) = config.startup_args.first_mut() {
+                *first = entrypoint;
+            } else {
+                config.startup_args.push(entrypoint);
+            }
+        }
+        if !self.base_url.trim().is_empty() {
+            config.base_url = Some(self.base_url.trim().to_string());
+        }
+        if let Some(index) = config
+            .startup_args
+            .iter()
+            .position(|arg| arg == "--limit-model-concurrency")
+        {
+            let value = self.concurrency.max(1).to_string();
+            match config.startup_args.get_mut(index + 1) {
+                Some(current) => *current = value,
+                None => config.startup_args.push(value),
+            }
+        }
+        let texture = "--enable_tex";
+        let has_texture = config.startup_args.iter().any(|arg| arg == texture);
+        if self.texture_generation && !has_texture {
+            config.startup_args.push(texture.to_string());
+        } else if !self.texture_generation && has_texture {
+            config.startup_args.retain(|arg| arg != texture);
+        }
+        config.auto_start = self.auto_start;
+    }
+
     pub fn to_runtime_config(&self) -> RuntimeConfig {
         let mut args = vec![
             self.server_entrypoint
@@ -651,5 +729,93 @@ mod tests {
         // Verify reloading the migrated file succeeds
         let reloaded = load(&path).unwrap();
         assert_eq!(reloaded, settings);
+    }
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+
+    fn discovered_a1111() -> RuntimeConfig {
+        A1111Config::default().to_runtime_config()
+    }
+
+    #[test]
+    fn a_configured_a1111_path_wins_over_discovery() {
+        let mut config = discovered_a1111();
+        config.startup_args = vec!["launch.py".into(), "--lowvram".into()];
+        let configured = A1111Config {
+            install_path: Some("D:/AI/sd-webui".into()),
+            launcher_path: Some("D:/AI/sd-webui/venv/Scripts/python.exe".into()),
+            working_directory: Some("D:/AI/sd-webui".into()),
+            base_url: "http://127.0.0.1:7861".into(),
+            auto_start: false,
+            ..A1111Config::default()
+        };
+        configured.apply_overrides(&mut config);
+        assert_eq!(config.install_path.as_deref(), Some("D:/AI/sd-webui"));
+        assert_eq!(
+            config.launcher_path.as_deref(),
+            Some("D:/AI/sd-webui/venv/Scripts/python.exe")
+        );
+        assert_eq!(config.working_directory.as_deref(), Some("D:/AI/sd-webui"));
+        assert_eq!(config.base_url.as_deref(), Some("http://127.0.0.1:7861"));
+        assert!(!config.auto_start);
+        // The 4 GB-SDXL launch flags discovered for this machine survive: the
+        // settings' generic default must not undo them.
+        assert_eq!(
+            config.startup_args,
+            vec!["launch.py".to_string(), "--lowvram".to_string()]
+        );
+    }
+
+    #[test]
+    fn blank_settings_leave_discovery_untouched() {
+        let mut config = discovered_a1111();
+        let before = config.clone();
+        A1111Config::default().apply_overrides(&mut config);
+        assert_eq!(config.install_path, before.install_path);
+        assert_eq!(config.launcher_path, before.launcher_path);
+        assert_eq!(config.base_url, before.base_url);
+    }
+
+    #[test]
+    fn hunyuan_settings_rewrite_their_arguments_in_place() {
+        let mut config = HunyuanConfig::default().to_runtime_config();
+        let configured = HunyuanConfig {
+            root_path: Some("D:/AI/Hunyuan3D".into()),
+            python_executable: Some("D:/AI/Hunyuan3D/.venv/Scripts/python.exe".into()),
+            server_entrypoint: Some("server.py".into()),
+            base_url: "http://127.0.0.1:8082".into(),
+            auto_start: false,
+            concurrency: 3,
+            texture_generation: true,
+        };
+        configured.apply_overrides(&mut config);
+        assert_eq!(config.install_path.as_deref(), Some("D:/AI/Hunyuan3D"));
+        assert_eq!(config.working_directory.as_deref(), Some("D:/AI/Hunyuan3D"));
+        assert_eq!(
+            config.launcher_path.as_deref(),
+            Some("D:/AI/Hunyuan3D/.venv/Scripts/python.exe")
+        );
+        assert_eq!(config.base_url.as_deref(), Some("http://127.0.0.1:8082"));
+        assert_eq!(config.startup_args.first().unwrap(), "server.py");
+        let concurrency = config
+            .startup_args
+            .iter()
+            .position(|arg| arg == "--limit-model-concurrency")
+            .expect("concurrency flag");
+        assert_eq!(config.startup_args[concurrency + 1], "3");
+        assert!(config.startup_args.iter().any(|arg| arg == "--enable_tex"));
+        assert!(!config.auto_start);
+
+        // Turning texture generation off removes the flag instead of leaving a
+        // stale launch argument behind.
+        let off = HunyuanConfig {
+            texture_generation: false,
+            ..configured
+        };
+        off.apply_overrides(&mut config);
+        assert!(!config.startup_args.iter().any(|arg| arg == "--enable_tex"));
     }
 }

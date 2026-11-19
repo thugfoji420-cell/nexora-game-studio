@@ -12,6 +12,7 @@ import type {
   LicenseMetadata,
   ProviderHealth,
   ProviderView,
+  EngineHealthReport,
   RuntimeState,
   RuntimeStatus,
   RuntimeConfig,
@@ -46,6 +47,10 @@ export const createProviderDiagnosticJob = (input: CreateProviderDiagnosticJobIn
 
 export const listRuntimes = (): Promise<RuntimeState[]> =>
   invoke<RuntimeState[]>("list_runtimes");
+
+/** Canonical engine health: one state per engine plus transparent counts. */
+export const getEngineHealth = (): Promise<EngineHealthReport> =>
+  invoke<EngineHealthReport>("get_engine_health");
 
 export const checkAndUpdateEngines = (): Promise<EngineUpdateStatus[]> =>
   invoke<EngineUpdateStatus[]>("check_and_update_engines");
@@ -242,8 +247,19 @@ export interface OrchestratorStatus {
   currentProvider: string | null;
   providers: ProviderInfo[];
   startupOrder: string[];
+  /** Engines genuinely serving (`ready` or `degraded`). */
   completedCount: number;
+  /** Engines the initialization pass is finished with, including idle ones. */
+  settledCount: number;
   totalCount: number;
+  /**
+   * The sequential initialization pass has finished. This is application
+   * startup, independent of any engine's readiness — engines may still be
+   * starting in the background.
+   */
+  startupComplete: boolean;
+  /** Monotonic revision so clients can drop late duplicate events. */
+  sequence: number;
 }
 
 export { capabilities };

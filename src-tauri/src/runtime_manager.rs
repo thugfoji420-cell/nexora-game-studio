@@ -69,6 +69,87 @@ fn idle_stop_decision(
         )
 }
 
+/// Consecutive failed probes before a serving engine is treated as down.
+///
+/// One missed 5 s timeout on a loaded 16 GB machine is not a dead engine, and
+/// acting on it used to mark a healthy external service Failed and spawn a
+/// duplicate on the same port.
+pub const HEALTH_FAILURE_THRESHOLD: u32 = 2;
+
+/// First restart delay. Each further failed attempt doubles it, up to
+/// [`RESTART_MAX_DELAY`], so a persistently broken engine cannot loop-spawn.
+pub const RESTART_BASE_DELAY: Duration = Duration::from_secs(90);
+pub const RESTART_MAX_DELAY: Duration = Duration::from_secs(900);
+
+fn restart_backoff(failed_attempts: u32) -> Duration {
+    let factor = 1u32.checked_shl(failed_attempts.min(4)).unwrap_or(16);
+    RESTART_BASE_DELAY
+        .saturating_mul(factor)
+        .min(RESTART_MAX_DELAY)
+}
+
+/// What one watchdog tick should do with a runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchdogAction {
+    /// Nothing this tick: a start is in flight, a child is alive, or work is
+    /// running.
+    Observe,
+    /// The engine answered: record Ready (this is also how an external service
+    /// already running is adopted).
+    Adopt,
+    /// A serving engine missed a probe, but not persistently — keep the last
+    /// known state instead of flipping to Failed.
+    TransientFailure,
+    /// Sustained failure of an engine Nexora does not own. Report it; never
+    /// terminate, adopt as owned, or replace it.
+    MarkUnavailable,
+    /// Sustained failure of an engine Nexora spawned: one backoff-gated restart.
+    Restart,
+}
+
+struct WatchdogInputs {
+    health_ok: bool,
+    has_live_child: bool,
+    status: RuntimeStatus,
+    owned: bool,
+    consecutive_failures: u32,
+    work_active: bool,
+}
+
+/// Decide what a failed probe means.
+///
+/// Restart authorization depends on actual ownership: `started_by_nexora` is
+/// only ever true for a process this app spawned and is still tracking, so an
+/// external A1111 can be adopted and reported, never relaunched.
+fn watchdog_action(inputs: &WatchdogInputs) -> WatchdogAction {
+    if inputs.health_ok {
+        return WatchdogAction::Adopt;
+    }
+    // A tracked child is loading or serving; its probe is expected to fail
+    // until it finishes.
+    if inputs.has_live_child {
+        return WatchdogAction::Observe;
+    }
+    // A busy engine answers slowly: restarting it would kill the generation
+    // the job is waiting on.
+    if inputs.work_active {
+        return WatchdogAction::Observe;
+    }
+    // A start is still in flight; restarting here spawned a second engine on
+    // the same port.
+    if inputs.status == RuntimeStatus::Starting {
+        return WatchdogAction::Observe;
+    }
+    if inputs.consecutive_failures + 1 < HEALTH_FAILURE_THRESHOLD {
+        return WatchdogAction::TransientFailure;
+    }
+    if inputs.owned {
+        WatchdogAction::Restart
+    } else {
+        WatchdogAction::MarkUnavailable
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeStatus {
@@ -408,11 +489,27 @@ impl RuntimeManager {
     }
 
     /// Long-running watchdog: every `interval`, probe every auto-start
-    /// long-running service and restart it when its health endpoint stops
-    /// answering. Health check is quiet (no log spam); restarts are
-    /// rate-limited to one attempt per 90 s per runtime so a persistently
-    /// broken service cannot loop-spawn processes.
+    /// long-running service and react to what the probe actually found.
+    ///
+    /// A single failed probe is not evidence of a dead engine — a loaded
+    /// machine can miss a 5 s timeout — so a serving engine is only treated as
+    /// down after [`HEALTH_FAILURE_THRESHOLD`] consecutive failures. Only an
+    /// engine Nexora itself spawned may be restarted: a service that was
+    /// already running when Nexora looked is adopted while it answers and
+    /// reported unavailable while it does not, and is never terminated or
+    /// replaced. Restarts back off exponentially per runtime, so a
+    /// persistently broken service cannot loop-spawn processes.
     pub async fn run_watchdog(self: Arc<Self>, interval: Duration) {
+        // Consecutive failed probes per runtime.
+        let mut health_failures: HashMap<String, u32> = HashMap::new();
+        // Failed restart attempts per runtime, for the exponential backoff.
+        let mut restart_failures: HashMap<String, u32> = HashMap::new();
+        // Runtimes seen serving at least once. An external engine that has
+        // never served is simply idle and is not probed at all; one that has
+        // served stays observed so its recovery is still noticed.
+        let mut observed_serving: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
         loop {
             tokio::time::sleep(interval).await;
             // Idle demand-started engines are released after the configured
@@ -460,83 +557,123 @@ impl RuntimeManager {
                 if self.is_suppressed(&runtime_id) {
                     continue;
                 }
-                // A tracked child that is still alive is starting or serving;
-                // never restart it, and never log a false recovery. This also
-                // covers a Failed status left over from a slow startup probe.
-                if self.has_live_child(&runtime_id).await {
+                let Ok(state) = self.get_runtime(&runtime_id).await else {
+                    continue;
+                };
+                // An intentionally stopped/nonexistent engine is idle, not
+                // something to probe: drop it from the observed set so it stops
+                // costing a health check every tick until a job starts it.
+                if matches!(
+                    state.status,
+                    RuntimeStatus::Stopped
+                        | RuntimeStatus::NotConfigured
+                        | RuntimeStatus::NotInstalled
+                ) {
+                    observed_serving.remove(&runtime_id);
+                    health_failures.remove(&runtime_id);
                     continue;
                 }
-                // A busy engine answers its health endpoint slowly and is not
-                // broken: restarting it here killed the very generation the
-                // job was waiting on (progress froze, the attempt retried).
-                // Any in-flight job counts, including a video job that holds
-                // ComfyUI without taking the GPU guard.
-                if crate::gpu_guard::work_active() {
+                // Demand-started engines are job-launched. One Nexora never
+                // started, and has never seen serving, is simply idle: an idle
+                // scan must neither probe nor launch it.
+                if resource_guard::is_demand_started(&runtime_id)
+                    && !state.started_by_nexora
+                    && state.status != RuntimeStatus::Ready
+                    && !observed_serving.contains(&runtime_id)
+                {
                     continue;
                 }
-                let config = match self.get_runtime(&runtime_id).await {
-                    Ok(state) => {
-                        // A demand-started engine (A1111/Hunyuan3D/ComfyUI)
-                        // Nexora never launched must not be started by the
-                        // watchdog: opening the app is not a reason to reserve
-                        // its commit. Once a job starts it, the runtime is owned
-                        // and recovery resumes.
-                        if resource_guard::is_demand_started(&runtime_id)
-                            && !state.started_by_nexora
-                            && state.status != RuntimeStatus::Ready
-                        {
-                            continue;
-                        }
-                        // A start is still in flight; health is expected to
-                        // fail until it finishes. Restarting here spawned a
-                        // second engine on the same port.
-                        if state.status == RuntimeStatus::Starting {
-                            continue;
-                        }
-                        state.config
-                    }
-                    Err(_) => continue,
-                };
-                let health = match config.runtime_type {
-                    RuntimeType::Automatic1111 => self.check_a1111_health(&config).await,
-                    RuntimeType::Hunyuan3D => self.check_hunyuan_health(&config).await,
-                    RuntimeType::Blender => self.check_blender_health(&config).await,
-                    RuntimeType::Comfyui => self.check_comfyui_health(&config).await,
-                };
-                match health {
-                    Ok(()) => {
-                        // Adopt (or keep) healthy status — covers services
-                        // started outside Nexora.
+                let probe = self.probe_health(&state.config).await;
+                let failure_detail = probe.as_ref().err().map(|error| error.to_string());
+                let action = watchdog_action(&WatchdogInputs {
+                    health_ok: probe.is_ok(),
+                    has_live_child: self.has_live_child(&runtime_id).await,
+                    status: state.status,
+                    owned: state.started_by_nexora,
+                    consecutive_failures: health_failures.get(&runtime_id).copied().unwrap_or(0),
+                    work_active: crate::gpu_guard::work_active(),
+                });
+                match action {
+                    WatchdogAction::Observe => {}
+                    WatchdogAction::Adopt => {
+                        health_failures.remove(&runtime_id);
+                        restart_failures.remove(&runtime_id);
+                        observed_serving.insert(runtime_id.clone());
+                        // Adopt (or keep) healthy status — this is also how a
+                        // service started outside Nexora is recognised.
                         let _ = self
                             .update_runtime_state(&runtime_id, |state| {
-                                if state.status != RuntimeStatus::Ready {
+                                if state.status != RuntimeStatus::Ready || state.error.is_some() {
                                     state.status = RuntimeStatus::Ready;
                                     state.error = None;
                                 }
                             })
                             .await;
                     }
-                    _ => {
-                        // An engine that exited on its own leaves its exit code
-                        // here; recording it before the restart makes the
-                        // Diagnostics trail explain the crash.
-                        self.record_child_exit(&runtime_id).await;
+                    WatchdogAction::TransientFailure => {
+                        let failures = health_failures.entry(runtime_id.clone()).or_insert(0);
+                        *failures += 1;
+                        // Keep the last known state and stay quiet: this is a
+                        // missed probe, not a diagnosis.
+                        tracing::debug!(
+                            runtime_id = %runtime_id,
+                            failures = *failures,
+                            "watchdog: transient health failure, keeping last known state"
+                        );
+                    }
+                    WatchdogAction::MarkUnavailable => {
+                        let failures = health_failures.entry(runtime_id.clone()).or_insert(0);
+                        *failures += 1;
+                        // One diagnostic per failure streak, not one per tick: a
+                        // service that stays down must not flood the log.
+                        if *failures == HEALTH_FAILURE_THRESHOLD {
+                            let message = format!(
+                                "[watchdog] {} is not answering — Nexora did not start it, so it is left running{}",
+                                state.config.display_name,
+                                failure_detail
+                                    .as_deref()
+                                    .map(|detail| format!(" ({detail})"))
+                                    .unwrap_or_default()
+                            );
+                            self.emit_init_log("warn", &message, Some(&runtime_id));
+                            self.persist_recovery_log("warn", &message);
+                        }
+                        let error = failure_detail.clone();
+                        let _ = self
+                            .update_runtime_state(&runtime_id, |state| {
+                                if state.status != RuntimeStatus::Starting {
+                                    state.status = RuntimeStatus::Unavailable;
+                                    state.error = error;
+                                }
+                            })
+                            .await;
+                    }
+                    WatchdogAction::Restart => {
+                        let failures = health_failures.entry(runtime_id.clone()).or_insert(0);
+                        *failures += 1;
+                        let attempts = restart_failures.get(&runtime_id).copied().unwrap_or(0);
                         let due = {
-                            let mut attempts = self.last_restart_attempt.lock().unwrap();
-                            let allowed = attempts
+                            let mut last = self.last_restart_attempt.lock().unwrap();
+                            let allowed = last
                                 .get(&runtime_id)
-                                .map(|t| t.elapsed() >= Duration::from_secs(90))
+                                .map(|at| at.elapsed() >= restart_backoff(attempts))
                                 .unwrap_or(true);
                             if allowed {
-                                attempts.insert(runtime_id.clone(), Instant::now());
+                                last.insert(runtime_id.clone(), Instant::now());
                             }
                             allowed
                         };
                         if !due {
                             continue;
                         }
-                        let recovery_message =
-                            format!("[watchdog] {} unhealthy — restarting", config.display_name);
+                        // An engine that exited on its own leaves its exit code
+                        // here; recording it before the restart makes the
+                        // Diagnostics trail explain the crash.
+                        self.record_child_exit(&runtime_id).await;
+                        let recovery_message = format!(
+                            "[watchdog] {} unhealthy — restarting",
+                            state.config.display_name
+                        );
                         self.emit_init_log("warn", &recovery_message, Some(&runtime_id));
                         self.persist_recovery_log("warn", &recovery_message);
                         // Clear a stale Ready/Stopped flag so start_runtime
@@ -550,15 +687,17 @@ impl RuntimeManager {
                             .await;
                         match self.start_runtime(&runtime_id).await {
                             Ok(()) => {
+                                restart_failures.remove(&runtime_id);
                                 self.persist_recovery_log(
                                     "info",
-                                    &format!("[watchdog] {} restarted", config.display_name),
+                                    &format!("[watchdog] {} restarted", state.config.display_name),
                                 );
                             }
                             Err(error) => {
+                                *restart_failures.entry(runtime_id.clone()).or_insert(0) += 1;
                                 let failure_message = format!(
                                     "[watchdog] {} restart failed: {error}",
-                                    config.display_name
+                                    state.config.display_name
                                 );
                                 self.emit_init_log("error", &failure_message, Some(&runtime_id));
                                 self.persist_recovery_log("error", &failure_message);
@@ -582,12 +721,7 @@ impl RuntimeManager {
             Some(runtime_id),
         );
 
-        let status = match config.runtime_type {
-            RuntimeType::Automatic1111 => self.check_a1111_health(&config).await,
-            RuntimeType::Hunyuan3D => self.check_hunyuan_health(&config).await,
-            RuntimeType::Blender => self.check_blender_health(&config).await,
-            RuntimeType::Comfyui => self.check_comfyui_health(&config).await,
-        };
+        let status = self.probe_health(&config).await;
 
         let (new_status, error_str) = match &status {
             Ok(()) => {
@@ -634,16 +768,20 @@ impl RuntimeManager {
                         }
                     }
                 } else {
+                    // No start is in flight: whatever the transport wording is,
+                    // the endpoint is not answering, and that is Unavailable —
+                    // not a failed start. Classifying by text ("connection",
+                    // "timeout") marked a demand-started A1111 Failed at boot,
+                    // because reqwest words a refused connection as "error
+                    // sending request for url (...)". Failed is reserved for a
+                    // start we actually attempted that never became ready (the
+                    // timed-out branch above).
                     self.emit_init_log(
                         "error",
                         &format!("{} health check failed: {}", config.display_name, err_str),
                         Some(runtime_id),
                     );
-                    if err_str.contains("timeout") || err_str.contains("connection") {
-                        (RuntimeStatus::Unavailable, Some(err_str))
-                    } else {
-                        (RuntimeStatus::Failed, Some(err_str))
-                    }
+                    (RuntimeStatus::Unavailable, Some(err_str))
                 }
             }
         };
@@ -656,6 +794,30 @@ impl RuntimeManager {
         .await?;
 
         Ok(new_status)
+    }
+
+    /// Probe a runtime's endpoint without rewriting its recorded state.
+    ///
+    /// A reporting scan (the autopilot health pass) must not demote a serving
+    /// engine from one missed probe: the watchdog owns that decision and
+    /// debounces it with [`HEALTH_FAILURE_THRESHOLD`]. Rewriting Ready here
+    /// also made the engine unrecoverable, because a demand-started engine that
+    /// is not Ready stops being probed at all.
+    pub async fn probe_runtime(&self, runtime_id: &str) -> Result<(), RuntimeError> {
+        let config = self.get_runtime(runtime_id).await?.config;
+        self.probe_health(&config).await
+    }
+
+    /// One health probe against a runtime's configured endpoint, with no
+    /// state change. Callers decide what a failure means: `check_health`
+    /// classifies it, the watchdog debounces it.
+    async fn probe_health(&self, config: &RuntimeConfig) -> Result<(), RuntimeError> {
+        match config.runtime_type {
+            RuntimeType::Automatic1111 => self.check_a1111_health(config).await,
+            RuntimeType::Hunyuan3D => self.check_hunyuan_health(config).await,
+            RuntimeType::Blender => self.check_blender_health(config).await,
+            RuntimeType::Comfyui => self.check_comfyui_health(config).await,
+        }
     }
 
     /// How long a probed runtime has been in its current start attempt, with a
@@ -1625,6 +1787,154 @@ impl Default for RuntimeManager {
 mod tests {
     use super::*;
 
+    fn inputs(
+        health_ok: bool,
+        has_live_child: bool,
+        status: RuntimeStatus,
+        owned: bool,
+        consecutive_failures: u32,
+        work_active: bool,
+    ) -> WatchdogInputs {
+        WatchdogInputs {
+            health_ok,
+            has_live_child,
+            status,
+            owned,
+            consecutive_failures,
+            work_active,
+        }
+    }
+
+    #[test]
+    fn a_transient_probe_failure_never_fails_an_external_engine() {
+        // First missed probe on a serving external service: nothing changes.
+        assert_eq!(
+            watchdog_action(&inputs(false, false, RuntimeStatus::Ready, false, 0, false)),
+            WatchdogAction::TransientFailure
+        );
+        // Sustained failure: reported, never restarted (Nexora did not start it).
+        assert_eq!(
+            watchdog_action(&inputs(
+                false,
+                false,
+                RuntimeStatus::Ready,
+                false,
+                HEALTH_FAILURE_THRESHOLD - 1,
+                false
+            )),
+            WatchdogAction::MarkUnavailable
+        );
+        // Recovery is adoption, not a restart.
+        assert_eq!(
+            watchdog_action(&inputs(
+                true,
+                false,
+                RuntimeStatus::Unavailable,
+                false,
+                3,
+                false
+            )),
+            WatchdogAction::Adopt
+        );
+    }
+
+    #[test]
+    fn an_owned_engine_is_the_only_one_the_watchdog_may_restart() {
+        assert_eq!(
+            watchdog_action(&inputs(
+                false,
+                false,
+                RuntimeStatus::Failed,
+                true,
+                HEALTH_FAILURE_THRESHOLD,
+                false
+            )),
+            WatchdogAction::Restart
+        );
+        // Ownership is not a guess: without it the same state is only reported.
+        assert_eq!(
+            watchdog_action(&inputs(
+                false,
+                false,
+                RuntimeStatus::Failed,
+                false,
+                HEALTH_FAILURE_THRESHOLD,
+                false
+            )),
+            WatchdogAction::MarkUnavailable
+        );
+    }
+
+    #[test]
+    fn a_start_in_flight_or_a_live_child_is_never_started_again() {
+        // STARTING with no tracked child (a lifecycle state we cannot act on).
+        assert_eq!(
+            watchdog_action(&inputs(
+                false,
+                false,
+                RuntimeStatus::Starting,
+                true,
+                5,
+                false
+            )),
+            WatchdogAction::Observe
+        );
+        // A tracked child is loading/serving even if the probe failed.
+        assert_eq!(
+            watchdog_action(&inputs(false, true, RuntimeStatus::Ready, true, 5, false)),
+            WatchdogAction::Observe
+        );
+        // A running job owns the engine for its duration.
+        assert_eq!(
+            watchdog_action(&inputs(false, false, RuntimeStatus::Ready, true, 5, true)),
+            WatchdogAction::Observe
+        );
+    }
+
+    #[test]
+    fn a_demand_started_engine_nobody_owns_is_left_idle() {
+        // The watchdog's scan skips this case entirely (never probed, never
+        // launched); the decision table must not call it a restart either.
+        assert_eq!(
+            watchdog_action(&inputs(
+                false,
+                false,
+                RuntimeStatus::Unavailable,
+                false,
+                0,
+                false
+            )),
+            WatchdogAction::TransientFailure
+        );
+        assert_eq!(
+            watchdog_action(&inputs(
+                false,
+                false,
+                RuntimeStatus::Stopped,
+                false,
+                4,
+                false
+            )),
+            WatchdogAction::MarkUnavailable
+        );
+    }
+
+    #[test]
+    fn restart_backoff_grows_then_caps() {
+        assert_eq!(restart_backoff(0), RESTART_BASE_DELAY);
+        assert_eq!(restart_backoff(1), RESTART_BASE_DELAY * 2);
+        assert_eq!(restart_backoff(2), RESTART_BASE_DELAY * 4);
+        assert_eq!(restart_backoff(9), RESTART_MAX_DELAY);
+        // Monotonic, never shorter than the base delay.
+        let mut previous = Duration::ZERO;
+        for attempt in 0..12 {
+            let delay = restart_backoff(attempt);
+            assert!(delay >= previous);
+            assert!(delay >= RESTART_BASE_DELAY && delay <= RESTART_MAX_DELAY);
+            previous = delay;
+        }
+    }
+
     #[test]
     fn test_runtime_config_default() {
         let config = RuntimeConfig::default();
@@ -1713,6 +2023,79 @@ mod tests {
             pending_start_outcome(Some(timeout), timeout),
             PendingStart::TimedOut
         );
+    }
+
+    /// A reporting scan may ask "is it answering?" without the single-missed-
+    /// probe demotion `check_health` performs. Rewriting a serving engine from
+    /// one timeout is what the watchdog exists to debounce.
+    #[tokio::test]
+    async fn probe_runtime_never_rewrites_a_serving_engine() {
+        let manager = RuntimeManager::new();
+        manager
+            .register_runtime(RuntimeConfig {
+                runtime_id: "comfyui".to_string(),
+                display_name: "ComfyUI".to_string(),
+                runtime_type: RuntimeType::Comfyui,
+                kind: RuntimeKind::LongRunningService,
+                install_path: None,
+                launcher_path: None,
+                base_url: Some("http://127.0.0.1:1".to_string()),
+                health_endpoint: None,
+                auto_start: true,
+                startup_args: vec![],
+                working_directory: None,
+                environment: HashMap::new(),
+            })
+            .await
+            .unwrap();
+        manager
+            .update_runtime_state("comfyui", |state| {
+                state.status = RuntimeStatus::Ready;
+            })
+            .await
+            .unwrap();
+
+        // The probe fails (closed port)…
+        assert!(manager.probe_runtime("comfyui").await.is_err());
+        // …but the recorded state is untouched: debouncing is the watchdog's
+        // job, and a state rewrite here would hide the engine from it.
+        let state = manager.get_runtime("comfyui").await.unwrap();
+        assert_eq!(state.status, RuntimeStatus::Ready);
+        assert!(state.error.is_none());
+    }
+
+    /// A refused connection is "not answering", never a failed start. This is
+    /// the A1111-at-boot regression: reqwest words a refusal as "error sending
+    /// request for url (...)", which the old wording check classified Failed.
+    #[tokio::test]
+    async fn an_unreachable_endpoint_is_unavailable_not_failed() {
+        let manager = RuntimeManager::new();
+        manager
+            .register_runtime(RuntimeConfig {
+                runtime_id: "automatic1111".to_string(),
+                display_name: "Automatic1111".to_string(),
+                runtime_type: RuntimeType::Automatic1111,
+                kind: RuntimeKind::LongRunningService,
+                install_path: Some("C:/AI/stable-diffusion-webui".to_string()),
+                launcher_path: Some("C:/AI/stable-diffusion-webui/python.exe".to_string()),
+                base_url: Some("http://127.0.0.1:1".to_string()),
+                health_endpoint: None,
+                auto_start: false,
+                startup_args: vec![],
+                working_directory: None,
+                environment: HashMap::new(),
+            })
+            .await
+            .unwrap();
+
+        let status = manager.check_health("automatic1111").await.unwrap();
+        assert_eq!(
+            status,
+            RuntimeStatus::Unavailable,
+            "an engine that is not running must not read as a failed start"
+        );
+        let state = manager.get_runtime("automatic1111").await.unwrap();
+        assert_eq!(state.status, RuntimeStatus::Unavailable);
     }
 
     /// A failed probe while Nexora's own child is alive is a start in progress,
