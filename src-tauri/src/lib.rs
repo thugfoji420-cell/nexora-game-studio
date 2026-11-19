@@ -45,6 +45,7 @@ pub mod providers;
 mod rea_integration;
 mod research;
 pub mod resource_guard;
+mod resource_pressure;
 pub mod respan;
 pub mod runtime_manager;
 mod settings;
@@ -581,6 +582,11 @@ struct AppState {
     /// In-memory model discovery cache with a single-flight scan guard
     /// (Phase 2A.10); never consulted on the startup path.
     model_registry_cache: Arc<model_registry::ModelRegistryCache>,
+    /// On-demand resource snapshot cache + CPU sampler (Phase 2A.11). No timer
+    /// drives it, and nothing on the startup path reads it.
+    pressure_cache: Mutex<resource_pressure::PressureCache>,
+    /// Advisory review list. It is a human checklist, never a scheduler.
+    resource_review: Mutex<resource_pressure::ReviewQueue>,
     active_batch: batch_queue::ActiveBatch,
     /// Live mirror of `settings.cloud_execution_consent` for the job worker,
     /// which must not take the settings lock on every tick.
@@ -2360,6 +2366,292 @@ fn list_models_for_capability(
 ) -> Vec<model_registry::ModelTaskFit> {
     let view = model_registry_view(&state, refresh);
     model_registry::models_for_capability(&view, capability)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2A.11 — resource pressure & advisory admission
+// ---------------------------------------------------------------------------
+
+fn engine_state_label(state: engine_state::EngineLifecycleState) -> &'static str {
+    use engine_state::EngineLifecycleState as Label;
+    match state {
+        Label::Ready => "ready",
+        Label::Idle => "idle",
+        Label::Starting => "starting",
+        Label::Busy => "busy",
+        Label::Degraded => "degraded",
+        Label::Failed => "failed",
+        Label::Offline => "offline",
+    }
+}
+
+/// Provider id → the local engine process it drives, when it has one.
+fn provider_runtime_id(provider_id: &str) -> Option<&'static str> {
+    match provider_id {
+        "local.a1111" => Some("automatic1111"),
+        "local.hunyuan" => Some("hunyuan3d"),
+        "local.comfyui" => Some("comfyui"),
+        _ if provider_id == video_generation::BACKUP_PROVIDER_ID => Some("comfyui"),
+        _ => None,
+    }
+}
+
+fn task_capability(task: resource_pressure::JobTask) -> Capability {
+    use resource_pressure::JobTask as Task;
+    match task {
+        Task::TextToImage => Capability::TextToImage,
+        Task::ImageToImage => Capability::ImageToImage,
+        Task::TextToVideo => Capability::TextToVideo,
+        Task::ImageToVideo => Capability::ImageToVideo,
+        Task::TextTo3d => Capability::HunyuanTextTo3d,
+        Task::ImageTo3d => Capability::HunyuanImageTo3d,
+        Task::TextureGeneration => Capability::TextureGeneration,
+        Task::MeshProcessing | Task::BlenderCleanup | Task::LodGeneration => {
+            Capability::MeshProcessing
+        }
+        Task::PromptGeneration => Capability::PromptGeneration,
+    }
+}
+
+/// Collect the snapshot on demand. Repeat reads inside the reuse window share
+/// one reading; there is no background collection and no polling loop. Never
+/// starts a process: `list_runtimes` only reports what already exists.
+async fn resource_pressure_snapshot(
+    state: &State<'_, AppState>,
+    force: bool,
+) -> resource_pressure::ResourceSnapshot {
+    let now = resource_pressure::now_ms();
+    if !force
+        && let Some(cached) = state
+            .pressure_cache
+            .lock()
+            .unwrap()
+            .cached(now, resource_pressure::SNAPSHOT_REUSE_MS)
+    {
+        return cached;
+    }
+    let memory = resource_pressure::measured_memory();
+    let hardware = current_hardware_snapshot(state);
+    let busy_engines = engines_with_active_work(state);
+    let heavy_work_active = gpu_guard::work_active();
+    let active_jobs = busy_engines.len();
+    // CPU utilization comes from two GetSystemTimes samples far enough apart;
+    // the first call after app start honestly reports Unknown.
+    let cpu_utilization = {
+        let times = resource_pressure::system_times();
+        let mut cache = state.pressure_cache.lock().unwrap();
+        times.and_then(|times| cache.sample_cpu(now, times))
+    };
+    let runtime_manager = (*state.runtime_manager.lock().unwrap()).clone();
+    let runtimes = runtime_manager.list_runtimes().await;
+    let engines = runtimes
+        .iter()
+        .map(|runtime| {
+            let classified = engine_state::classify(
+                runtime,
+                busy_engines
+                    .iter()
+                    .any(|id| id == &runtime.config.runtime_id),
+            );
+            let working_set_mib = runtime
+                .process_id
+                .filter(|pid| resource_guard::process_alive(*pid))
+                .and_then(resource_pressure::process_working_set_mib);
+            resource_pressure::EngineResourceView {
+                runtime_id: runtime.config.runtime_id.clone(),
+                display_name: runtime.config.display_name.clone(),
+                state: engine_state_label(classified.state).to_string(),
+                process_id: runtime.process_id,
+                working_set_mib,
+                owned_by_nexora: runtime.started_by_nexora,
+            }
+        })
+        .collect();
+    let mut errors = hardware.probe_errors.clone();
+    errors.extend(
+        hardware
+            .gpus
+            .iter()
+            .filter(|gpu| gpu.vram_used_mib.is_none())
+            .map(|gpu| format!("{} did not report VRAM usage", gpu.name)),
+    );
+    let snapshot = resource_pressure::build(resource_pressure::SnapshotFacts {
+        captured_at_ms: now,
+        memory,
+        hardware: Some(hardware),
+        cpu_utilization,
+        engines,
+        busy_engines,
+        active_jobs,
+        heavy_work_active,
+        errors,
+        ..Default::default()
+    });
+    state.pressure_cache.lock().unwrap().store(&snapshot);
+    snapshot
+}
+
+/// Build the advisory request for one task/provider pair from live facts.
+/// The existing resource gate is consulted here and its refusal is carried
+/// into the request, so the advisory layer can never be more permissive.
+async fn admission_request_for(
+    state: &State<'_, AppState>,
+    task: resource_pressure::JobTask,
+    provider_id: &str,
+) -> Result<resource_pressure::AdmissionRequest, String> {
+    let snapshot = resource_pressure_snapshot(state, false).await;
+    let hardware = current_hardware_snapshot(state);
+    let views = mark_demand_startable(
+        state
+            .provider_registry
+            .lock()
+            .unwrap()
+            .list(None, &hardware),
+    );
+    let view = views
+        .iter()
+        .find(|view| view.manifest.provider_id == provider_id)
+        .ok_or_else(|| format!("provider {provider_id} is not registered"))?;
+    let runtime_id = provider_runtime_id(provider_id);
+    let installed = installed_demand_engines();
+    let busy = runtime_id
+        .is_some_and(|runtime| snapshot.busy_engines.iter().any(|engine| engine == runtime));
+    let startable = match provider_id {
+        // Blender is launched per task, never as a resident service.
+        "local.blender" => true,
+        _ => runtime_id
+            .map(|runtime| {
+                resource_guard::is_demand_started(runtime)
+                    && installed.iter().any(|engine| engine == runtime)
+            })
+            .unwrap_or(false),
+    };
+    let existing_gate = match runtime_id.and_then(resource_guard::demand_for) {
+        Some(demand) => {
+            let holders: Vec<String> = snapshot
+                .engines
+                .iter()
+                .filter(|engine| engine.runtime_id != runtime_id.unwrap_or_default())
+                .filter(|engine| matches!(engine.state.as_str(), "ready" | "busy"))
+                .map(|engine| match engine.process_id {
+                    Some(pid) => format!("{} (pid {pid})", engine.display_name),
+                    None => engine.display_name.clone(),
+                })
+                .collect();
+            match resource_guard::preflight(
+                runtime_id.unwrap_or_default(),
+                demand,
+                resource_pressure::measured_memory(),
+                &holders,
+            ) {
+                Ok(()) => resource_pressure::ExistingGate::Allowed,
+                Err(refusal) => resource_pressure::ExistingGate::Refused(refusal.to_string()),
+            }
+        }
+        None => resource_pressure::ExistingGate::NotApplicable,
+    };
+    Ok(resource_pressure::AdmissionRequest {
+        task,
+        provider_id: provider_id.to_string(),
+        provider_label: view.manifest.display_name.clone(),
+        enabled: view.manifest.enabled,
+        ready: matches!(view.health.state, providers::HealthState::Healthy),
+        startable,
+        busy,
+        // A cloud provider never consumes this machine's RAM or VRAM, so it is
+        // not judged by the local engine footprint.
+        remote: matches!(
+            view.manifest.classification,
+            providers::Classification::Remote
+        ),
+        task_supported: view.manifest.capabilities.contains(&task_capability(task)),
+        already_running: busy,
+        existing_gate,
+        estimate: resource_pressure::estimate(
+            task,
+            &resource_pressure::JobScale::default(),
+            match view.manifest.classification {
+                providers::Classification::Remote => None,
+                providers::Classification::Local => task.local_engine(),
+            },
+            None,
+            None,
+        ),
+    })
+}
+
+/// Phase 2A.11: the measured machine picture. Cached for a few seconds; never
+/// collected during startup.
+#[tauri::command]
+async fn get_resource_pressure(
+    state: State<'_, AppState>,
+) -> Result<resource_pressure::ResourceSnapshot, String> {
+    Ok(resource_pressure_snapshot(&state, false).await)
+}
+
+/// Phase 2A.11: force a new measurement (explicit Refresh only).
+#[tauri::command]
+async fn refresh_resource_pressure(
+    state: State<'_, AppState>,
+) -> Result<resource_pressure::ResourceSnapshot, String> {
+    Ok(resource_pressure_snapshot(&state, true).await)
+}
+
+/// Phase 2A.11: recommendation-only admission for one task/provider. It never
+/// starts, stops or reserves anything.
+#[tauri::command]
+async fn evaluate_resource_admission(
+    task: resource_pressure::JobTask,
+    provider_id: String,
+    state: State<'_, AppState>,
+) -> Result<resource_pressure::Admission, String> {
+    let request = admission_request_for(&state, task, &provider_id).await?;
+    let snapshot = resource_pressure_snapshot(&state, false).await;
+    Ok(resource_pressure::admit(
+        &snapshot,
+        &request,
+        resource_pressure::now_ms(),
+    ))
+}
+
+/// Phase 2A.11: add a task to the human review list. Nothing is queued for
+/// execution and no engine is started.
+#[tauri::command]
+async fn enqueue_resource_review(
+    task: resource_pressure::JobTask,
+    provider_id: String,
+    state: State<'_, AppState>,
+) -> Result<resource_pressure::QueueEntryView, String> {
+    let request = admission_request_for(&state, task, &provider_id).await?;
+    let snapshot = resource_pressure_snapshot(&state, false).await;
+    let now = resource_pressure::now_ms();
+    state
+        .resource_review
+        .lock()
+        .unwrap()
+        .enqueue(request, &snapshot, now)
+        .map_err(|_| "The review list is full; cancel an entry first.".to_string())
+}
+
+/// Phase 2A.11: re-evaluate the review list against the current reading.
+#[tauri::command]
+async fn get_resource_review_queue(
+    state: State<'_, AppState>,
+) -> Result<Vec<resource_pressure::QueueEntryView>, String> {
+    let snapshot = resource_pressure_snapshot(&state, false).await;
+    let now = resource_pressure::now_ms();
+    let mut queue = state.resource_review.lock().unwrap();
+    queue.refresh(&snapshot, now);
+    Ok(queue.views())
+}
+
+#[tauri::command]
+fn cancel_resource_review(id: String, state: State<'_, AppState>) -> bool {
+    state
+        .resource_review
+        .lock()
+        .unwrap()
+        .cancel(&id, resource_pressure::now_ms())
 }
 
 #[tauri::command]
@@ -6577,6 +6869,8 @@ pub fn run() {
                 provider_orchestrator,
                 engine_timeline,
                 model_registry_cache: Arc::new(model_registry::ModelRegistryCache::new()),
+                pressure_cache: Mutex::new(resource_pressure::PressureCache::new()),
+                resource_review: Mutex::new(resource_pressure::ReviewQueue::new()),
                 active_batch: Arc::new(Mutex::new(None)),
                 cloud_consent,
             });
@@ -6634,6 +6928,12 @@ pub fn run() {
             get_capability_eligibility,
             get_model_registry,
             list_models_for_capability,
+            get_resource_pressure,
+            refresh_resource_pressure,
+            evaluate_resource_admission,
+            enqueue_resource_review,
+            get_resource_review_queue,
+            cancel_resource_review,
             provider_availability_report,
             refresh_provider_health,
             select_provider,

@@ -11848,3 +11848,112 @@ textarea:focus,
     flex-basis: 100%;
   }
 }
+
+/* Phase 2A.11 — resource pressure & advisory admission. */
+.pressure-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin: 10px 0 12px;
+}
+
+.pressure-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(15, 23, 42, 0.35);
+  min-width: 0;
+}
+
+.pressure-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pressure-card__label {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--nx-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.pressure-card__value {
+  margin-top: 6px;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--nx-text-primary);
+}
+
+.pressure-card__detail {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: rgba(148, 163, 184, 0.85);
+  overflow-wrap: anywhere;
+}
+
+.pressure-admission {
+  margin-top: 16px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(15, 23, 42, 0.35);
+}
+
+.pressure-admission__controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0;
+}
+
+.pressure-admission__controls .select {
+  min-width: 190px;
+}
+
+.pressure-result {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(148, 163, 184, 0.05);
+  border: 1px solid rgba(148, 163, 184, 0.1);
+}
+
+.pressure-result__blockers {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: rgba(252, 165, 165, 0.9);
+}
+
+.pressure-queue {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pressure-queue__row {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(148, 163, 184, 0.05);
+  border: 1px solid rgba(148, 163, 184, 0.1);
+}
+
+.pressure-queue__row .btn {
+  margin-top: 6px;
+}
+
+@media (max-width: 720px) {
+  .pressure-admission__controls .select {
+    min-width: 0;
+    flex: 1 1 100%;
+  }
+}

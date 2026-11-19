@@ -14,6 +14,40 @@ import {
   supportedClaims,
 } from "../services/modelRegistry";
 import type { ModelRegistryView } from "../services/modelRegistry";
+import {
+  admissionLabel,
+  admissionTone,
+  blockerText,
+  cancelReview,
+  commitLine,
+  confidenceLabel,
+  cpuLine,
+  enqueueReview,
+  estimateLines,
+  evaluateAdmission,
+  formatMib,
+  formatPercent,
+  gpuLine,
+  JOB_TASKS,
+  loadResourcePressure,
+  loadReviewQueue,
+  memoryLine,
+  presentPressureError,
+  pressureLabel,
+  pressureTone,
+  primaryGpu,
+  queueLabel,
+  queueTone,
+  refreshResourcePressure,
+  snapshotAgeLabel,
+  taskLabel,
+} from "../services/resourcePressure";
+import type {
+  Admission,
+  JobTask,
+  QueueEntryView,
+  ResourceSnapshot,
+} from "../services/resourcePressure";
 import { getReaStatus } from "../services/reaIntegration";
 import type { ReaStatus } from "../services/reaIntegration";
 import {
@@ -201,6 +235,16 @@ export function ProvidersPage() {
   const [modelRegistry, setModelRegistry] = useState<ModelRegistryView | null>(null);
   const [modelRegistryError, setModelRegistryError] = useState("");
   const [scanningModels, setScanningModels] = useState(false);
+  // Phase 2A.11: measured pressure + advisory admission (never executes).
+  const [resourceSnapshot, setResourceSnapshot] = useState<ResourceSnapshot | null>(null);
+  const [pressureError, setPressureError] = useState("");
+  const [refreshingPressure, setRefreshingPressure] = useState(false);
+  const [reviewTask, setReviewTask] = useState<JobTask>("text_to_image");
+  const [reviewProvider, setReviewProvider] = useState("");
+  const [admission, setAdmission] = useState<Admission | null>(null);
+  const [admissionError, setAdmissionError] = useState("");
+  const [checkingAdmission, setCheckingAdmission] = useState(false);
+  const [reviewQueue, setReviewQueue] = useState<QueueEntryView[]>([]);
 
   useEffect(() => {
     // REA is an optional agent tool — a missing CLI is a normal state shown
@@ -312,6 +356,83 @@ export function ProvidersPage() {
       mounted = false;
     };
   }, [taskCapability, capabilityRegistry]);
+
+  // One measurement per page visit: no polling loop, and no engine is touched.
+  useEffect(() => {
+    let mounted = true;
+    Promise.all([loadResourcePressure(), loadReviewQueue()])
+      .then(([snapshot, queue]) => {
+        if (!mounted) return;
+        setResourceSnapshot(snapshot);
+        setReviewQueue(queue);
+      })
+      .catch((nextError: unknown) => {
+        if (mounted) setPressureError(presentPressureError(nextError));
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (reviewProvider || providers.length === 0) return;
+    const preferred = providers.find(
+      (provider) => provider.manifest.providerId === "local.a1111",
+    );
+    setReviewProvider(
+      preferred?.manifest.providerId ?? providers[0].manifest.providerId,
+    );
+  }, [providers, reviewProvider]);
+
+  const handleRefreshPressure = async () => {
+    setRefreshingPressure(true);
+    setPressureError("");
+    try {
+      const snapshot = await refreshResourcePressure();
+      setResourceSnapshot(snapshot);
+      setReviewQueue(await loadReviewQueue());
+    } catch (nextError) {
+      setPressureError(presentPressureError(nextError));
+    } finally {
+      setRefreshingPressure(false);
+    }
+  };
+
+  const handleCheckAdmission = async () => {
+    if (!reviewProvider) return;
+    setCheckingAdmission(true);
+    setAdmissionError("");
+    try {
+      setAdmission(await evaluateAdmission(reviewTask, reviewProvider));
+    } catch (nextError) {
+      setAdmissionError(presentPressureError(nextError));
+    } finally {
+      setCheckingAdmission(false);
+    }
+  };
+
+  const handleQueueReview = async () => {
+    if (!reviewProvider) return;
+    setCheckingAdmission(true);
+    setAdmissionError("");
+    try {
+      await enqueueReview(reviewTask, reviewProvider);
+      setReviewQueue(await loadReviewQueue());
+    } catch (nextError) {
+      setAdmissionError(presentPressureError(nextError));
+    } finally {
+      setCheckingAdmission(false);
+    }
+  };
+
+  const handleCancelReview = async (id: string) => {
+    try {
+      await cancelReview(id);
+      setReviewQueue(await loadReviewQueue());
+    } catch (nextError) {
+      setAdmissionError(presentPressureError(nextError));
+    }
+  };
 
   // The first read never scans: it shows cached or configured knowledge at once.
   useEffect(() => {
@@ -629,6 +750,265 @@ export function ProvidersPage() {
             </div>
           )}
         </div>
+      </div>
+
+      {/* Resource pressure (Phase 2A.11): measured headroom and an advisory
+          admission review. Nothing here starts, stops or reserves anything. */}
+      <div className="providers-section">
+        <div className="providers-section__header model-registry__header">
+          <div>
+            <div className="panel-label">RESOURCE PRESSURE</div>
+            <h3>Measured headroom before anything starts</h3>
+          </div>
+          <button
+            className="btn btn--secondary btn--sm"
+            type="button"
+            disabled={refreshingPressure}
+            onClick={() => void handleRefreshPressure()}
+          >
+            {refreshingPressure ? "Measuring…" : "Refresh measurement"}
+          </button>
+        </div>
+
+        {pressureError && <div className="providers-health__note">{pressureError}</div>}
+
+        {!resourceSnapshot ? (
+          <div className="capability-registry__empty">Reading resource counters…</div>
+        ) : (
+          <>
+            <p className="model-registry__meta">
+              Measured {new Date(resourceSnapshot.capturedAtMs).toLocaleString()}
+              {" · "}
+              {snapshotAgeLabel(resourceSnapshot)}
+              {" · "}
+              {confidenceLabel(resourceSnapshot.confidence)}
+              {resourceSnapshot.stale && " · this reading is too old to justify admission"}
+            </p>
+            <div className="pressure-grid">
+              <div className="pressure-card">
+                <div className="pressure-card__head">
+                  <span className="pressure-card__label">Physical RAM</span>
+                  <span
+                    className={`capability-badge capability-badge--${pressureTone(resourceSnapshot.memory.level)}`}
+                  >
+                    {pressureLabel(resourceSnapshot.memory.level)}
+                  </span>
+                </div>
+                <div className="pressure-card__value">
+                  {formatMib(resourceSnapshot.memory.availableMib)} free
+                </div>
+                <p className="pressure-card__detail">
+                  {memoryLine(resourceSnapshot.memory)}
+                  {" · "}
+                  {formatPercent(resourceSnapshot.memory.pressurePercent)} used
+                </p>
+              </div>
+              <div className="pressure-card">
+                <div className="pressure-card__head">
+                  <span className="pressure-card__label">Windows commit</span>
+                  <span
+                    className={`capability-badge capability-badge--${pressureTone(resourceSnapshot.commit.level)}`}
+                  >
+                    {pressureLabel(resourceSnapshot.commit.level)}
+                  </span>
+                </div>
+                <div className="pressure-card__value">
+                  {formatMib(resourceSnapshot.commit.headroomMib)} headroom
+                </div>
+                <p className="pressure-card__detail">
+                  {commitLine(resourceSnapshot.commit)}
+                  {" · "}
+                  {formatPercent(resourceSnapshot.commit.pressurePercent)} used
+                </p>
+              </div>
+              <div className="pressure-card">
+                <div className="pressure-card__head">
+                  <span className="pressure-card__label">
+                    {primaryGpu(resourceSnapshot)?.name ?? "Dedicated GPU"}
+                  </span>
+                  <span
+                    className={`capability-badge capability-badge--${pressureTone(primaryGpu(resourceSnapshot)?.level ?? "unknown")}`}
+                  >
+                    {pressureLabel(primaryGpu(resourceSnapshot)?.level ?? "unknown")}
+                  </span>
+                </div>
+                <div className="pressure-card__value">
+                  {formatMib(primaryGpu(resourceSnapshot)?.dedicatedFreeMib ?? null)} free
+                </div>
+                <p className="pressure-card__detail">
+                  {primaryGpu(resourceSnapshot)
+                    ? gpuLine(primaryGpu(resourceSnapshot)!)
+                    : "No dedicated VRAM reading — shared GPU memory is not VRAM"}
+                </p>
+              </div>
+              <div className="pressure-card">
+                <div className="pressure-card__head">
+                  <span className="pressure-card__label">CPU</span>
+                  <span
+                    className={`capability-badge capability-badge--${pressureTone(resourceSnapshot.cpu.level)}`}
+                  >
+                    {pressureLabel(resourceSnapshot.cpu.level)}
+                  </span>
+                </div>
+                <div className="pressure-card__value">
+                  {formatPercent(resourceSnapshot.cpu.utilizationPercent)}
+                </div>
+                <p className="pressure-card__detail">{cpuLine(resourceSnapshot.cpu)}</p>
+              </div>
+            </div>
+
+            {resourceSnapshot.engines.length > 0 && (
+              <p className="capability-row__meta">
+                Engine processes:{" "}
+                {resourceSnapshot.engines
+                  .map(
+                    (engine) =>
+                      `${engine.displayName} ${formatMib(engine.workingSetMib)} (${engine.state})`,
+                  )
+                  .join(" · ")}
+              </p>
+            )}
+            {resourceSnapshot.errors.length > 0 && (
+              <p className="capability-row__meta">
+                Measurement notes: {resourceSnapshot.errors.join(" · ")}
+              </p>
+            )}
+
+            <div className="pressure-admission">
+              <div className="panel-label">ADMISSION REVIEW</div>
+              <p className="capability-row__meta">
+                Advisory only. Checking or adding an entry never starts an engine and never
+                queues a job for execution; the existing resource preflight remains authoritative.
+              </p>
+              <div className="pressure-admission__controls">
+                <select
+                  className="select"
+                  aria-label="Task"
+                  value={reviewTask}
+                  onChange={(event) => setReviewTask(event.target.value as JobTask)}
+                >
+                  {JOB_TASKS.map((task) => (
+                    <option key={task.value} value={task.value}>
+                      {task.label}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="select"
+                  aria-label="Provider"
+                  value={reviewProvider}
+                  onChange={(event) => setReviewProvider(event.target.value)}
+                >
+                  {providers
+                    .filter((provider) => provider.manifest.nature !== "mock")
+                    .map((provider) => (
+                      <option
+                        key={provider.manifest.providerId}
+                        value={provider.manifest.providerId}
+                      >
+                        {provider.manifest.displayName}
+                      </option>
+                    ))}
+                </select>
+                <button
+                  className="btn btn--sm btn--secondary"
+                  type="button"
+                  disabled={checkingAdmission || !reviewProvider}
+                  onClick={() => void handleCheckAdmission()}
+                >
+                  Check admission
+                </button>
+                <button
+                  className="btn btn--sm"
+                  type="button"
+                  disabled={checkingAdmission || !reviewProvider}
+                  onClick={() => void handleQueueReview()}
+                >
+                  Add to review list
+                </button>
+              </div>
+
+              {admissionError && (
+                <div className="providers-health__note">{admissionError}</div>
+              )}
+
+              {admission && (
+                <div className="pressure-result">
+                  <div className="capability-row__head">
+                    <span className="capability-row__name">
+                      {taskLabel(admission.task)} · {admission.providerLabel}
+                    </span>
+                    <span
+                      className={`capability-badge capability-badge--${admissionTone(admission.state)}`}
+                    >
+                      {admissionLabel(admission.state)}
+                    </span>
+                  </div>
+                  <p className="capability-row__detail">{admission.explanation}</p>
+                  <p className="capability-row__meta">
+                    {estimateLines(admission.estimate).join(" · ")}
+                  </p>
+                  {admission.blockers.length > 0 && (
+                    <ul className="pressure-result__blockers">
+                      {admission.blockers.map((blocker, index) => (
+                        <li key={`${blocker.kind}-${index}`}>
+                          {blockerText(blocker)}
+                          {blocker.requiredMib !== null &&
+                            ` (needs ${formatMib(blocker.requiredMib)}, ${formatMib(blocker.availableMib)} available)`}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {reviewQueue.length === 0 ? (
+                <p className="capability-row__meta">
+                  The review list is empty. It holds suggestions for a human, never running jobs.
+                </p>
+              ) : (
+                <ul className="pressure-queue">
+                  {reviewQueue.map((entry) => (
+                    <li className="pressure-queue__row" key={entry.id}>
+                      <div className="capability-row__head">
+                        <span className="capability-row__name">
+                          {taskLabel(entry.task)} · {entry.providerLabel}
+                        </span>
+                        <span
+                          className={`capability-badge capability-badge--${queueTone(entry.state)}`}
+                        >
+                          {queueLabel(entry.state)}
+                        </span>
+                      </div>
+                      <p className="capability-row__meta">
+                        {estimateLines(entry.estimate).join(" · ")}
+                      </p>
+                      {entry.blockers.length > 0 && (
+                        <p className="capability-row__meta">
+                          {entry.blockers.map(blockerText).join(" · ")}
+                        </p>
+                      )}
+                      {entry.state !== "cancelled" && (
+                        <button
+                          className="btn btn--sm btn--secondary"
+                          type="button"
+                          onClick={() => void handleCancelReview(entry.id)}
+                        >
+                          Remove from review
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <p className="providers-health__note">
+              Unknown measurements are never treated as free capacity. An advisory “safe” does
+              not authorize a start; the existing commit and VRAM gates still decide.
+            </p>
+          </>
+        )}
       </div>
 
       {/* Capability registry (Phase 2A.9): every claim comes from the backend
