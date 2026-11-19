@@ -50,6 +50,7 @@ pub mod resource_guard;
 mod resource_pressure;
 pub mod respan;
 mod routing;
+mod routing_feedback;
 pub mod runtime_manager;
 mod settings;
 mod source_normalization;
@@ -2516,7 +2517,121 @@ async fn recommend_task_route(
         }
     }
 
-    Ok(routing::recommend(&classification, &requirements, &facts))
+    let mut recommendation = routing::recommend(&classification, &requirements, &facts);
+    // Persist the decision as bounded evidence. Recording never changes the
+    // recommendation and never creates, starts or links anything by itself; a
+    // project that is not open simply leaves the decision in memory only.
+    if let Some(project) = state.current_project.lock().unwrap().as_ref().cloned() {
+        let decision_id = uuid::Uuid::now_v7().to_string();
+        match routing_feedback::record(
+            &project,
+            &decision_id,
+            &recommendation,
+            recommendation.evidence.decided_at_ms as i64,
+        ) {
+            Ok(_) => recommendation.decision_id = Some(decision_id),
+            Err(error) => state
+                .logger
+                .error("routing_decision_record_failed", &error.to_string()),
+        }
+    }
+    Ok(recommendation)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2A.14 — routing decision evidence, feedback and quality (read-only)
+// ---------------------------------------------------------------------------
+
+fn routing_project(state: &State<'_, AppState>) -> Result<Arc<ProjectState>, String> {
+    state
+        .current_project
+        .lock()
+        .unwrap()
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| "open a project to record routing decisions".to_string())
+}
+
+/// Record which candidate the user chose. This is a statement of intent, not
+/// an action: no job is created and no provider is switched.
+#[tauri::command]
+fn select_routing_candidate(
+    decision_id: String,
+    selection: routing_feedback::Selection,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<routing_feedback::DecisionRecord, String> {
+    let project = routing_project(&state)?;
+    routing_feedback::select(
+        &project,
+        &decision_id,
+        selection,
+        provider_id.as_deref(),
+        model_id.as_deref(),
+        resource_pressure::now_ms() as i64,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Attribute an existing, user-created job to a decision. The job must already
+/// exist, match the decision's task and name the selected provider.
+#[tauri::command]
+fn link_routing_decision_job(
+    decision_id: String,
+    job_id: String,
+    state: State<'_, AppState>,
+) -> Result<routing_feedback::DecisionRecord, String> {
+    let project = routing_project(&state)?;
+    routing_feedback::link_job(
+        &project,
+        &decision_id,
+        &job_id,
+        resource_pressure::now_ms() as i64,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Optional output feedback. It never touches the job's own state.
+#[tauri::command]
+fn record_routing_feedback(
+    decision_id: String,
+    evaluation: routing_feedback::OutputEvaluation,
+    rating: Option<u8>,
+    note: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<routing_feedback::DecisionRecord, String> {
+    let project = routing_project(&state)?;
+    routing_feedback::feedback(
+        &project,
+        &decision_id,
+        evaluation,
+        rating,
+        note.as_deref(),
+        resource_pressure::now_ms() as i64,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Read-only quality summary. It changes no weight, rank or policy.
+#[tauri::command]
+fn get_routing_quality_report(
+    state: State<'_, AppState>,
+) -> Result<routing_feedback::QualityReport, String> {
+    let project = routing_project(&state)?;
+    routing_feedback::report(&project, resource_pressure::now_ms() as i64)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_routing_decisions(
+    limit: Option<u32>,
+    offset: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<Vec<routing_feedback::DecisionRecord>, String> {
+    let project = routing_project(&state)?;
+    routing_feedback::list(&project, limit.unwrap_or(20), offset.unwrap_or(0))
+        .map_err(|error| error.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -7179,6 +7294,11 @@ pub fn run() {
             reject_model3d_asset,
             reprocess_model3d_asset,
             recommend_task_route,
+            select_routing_candidate,
+            link_routing_decision_job,
+            record_routing_feedback,
+            get_routing_quality_report,
+            list_routing_decisions,
             create_unity_delivery,
             update_unity_delivery_status,
             get_unity_delivery,

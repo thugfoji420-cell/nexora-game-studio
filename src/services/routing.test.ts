@@ -5,14 +5,20 @@ import {
   candidateScoreLine,
   candidateStatusLabel,
   candidateTitle,
+  decisionLinkLine,
   evidenceFreshnessLine,
+  evidenceLevelLabel,
+  jobOutcomeLabel,
+  outputEvaluationLabel,
+  ratioLine,
+  selectionLabel,
   presentRoutingError,
   routingConfidenceLabel,
   routingOutcomeLabel,
   routingOutcomeTone,
   taskCategoryLabel,
 } from "./routing";
-import type { RouteCandidate, RouteRecommendation } from "../types/routing";
+import type { Ratio, RouteCandidate, RouteRecommendation, RoutingDecision } from "../types/routing";
 
 const candidate = (overrides: Partial<RouteCandidate> = {}): RouteCandidate => ({
   providerId: "local.a1111",
@@ -37,6 +43,7 @@ const candidate = (overrides: Partial<RouteCandidate> = {}): RouteCandidate => (
 
 const recommendation = (overrides: Partial<RouteRecommendation> = {}): RouteRecommendation => ({
   schemaVersion: 1,
+  decisionId: "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e60",
   classification: {
     category: "text_to_image",
     supported: true,
@@ -160,6 +167,80 @@ describe("routing presenters", () => {
     expect(presentRoutingError("allowCloud=false conflicts")).toContain("conflicts");
     expect(presentRoutingError(new Error("boom"))).toBe("boom");
     expect(presentRoutingError({})).toBe("Routing failed");
+  });
+
+  it("labels every selection state distinctly", () => {
+    expect(selectionLabel("recommended")).toBe("RECOMMENDED CANDIDATE CHOSEN");
+    expect(selectionLabel("alternative")).toBe("ALTERNATIVE CHOSEN");
+    expect(selectionLabel("dismissed")).toBe("DISMISSED");
+    expect(selectionLabel("none")).toBe("NO CHOICE RECORDED");
+  });
+
+  it("keeps job success and output judgement separate", () => {
+    expect(jobOutcomeLabel("succeeded")).toBe("JOB SUCCEEDED");
+    expect(jobOutcomeLabel("teleported")).toBe("JOB OUTCOME UNKNOWN");
+    expect(outputEvaluationLabel("unreviewed")).toBe("OUTPUT UNREVIEWED");
+    expect(outputEvaluationLabel("rejected")).toBe("OUTPUT REJECTED");
+  });
+
+  it("never renders a zero denominator as 0 percent", () => {
+    const empty: Ratio = { numerator: 0, denominator: 0, percent: null, level: "insufficient" };
+    expect(ratioLine("Job success", empty)).toBe("Job success: insufficient evidence (0 of 0)");
+    const small: Ratio = { numerator: 3, denominator: 4, percent: 75, level: "insufficient" };
+    expect(ratioLine("Acceptance", small)).toBe("Acceptance: 75% (3/4, insufficient evidence)");
+    const usable: Ratio = { numerator: 18, denominator: 20, percent: 90, level: "usable" };
+    expect(ratioLine("Acceptance", usable)).toContain("usable sample");
+  });
+
+  it("names the evidence level instead of hiding it", () => {
+    expect(evidenceLevelLabel("preliminary")).toBe("preliminary only");
+    expect(evidenceLevelLabel("nonsense")).toBe("insufficient evidence");
+  });
+
+  it("calls an unlinked job history, not a failure", () => {
+    expect(decisionLinkLine(null)).toBe("No routing decision recorded");
+    expect(decisionLinkLine(undefined)).toBe("No routing decision recorded");
+  });
+
+  it("summarises a recorded decision without inventing a job outcome", () => {
+    const decision: RoutingDecision = {
+      decisionId: "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e60",
+      schemaVersion: 1,
+      decidedAtMs: 1_700_000_000_000,
+      taskCategory: "text_to_image",
+      outcome: "recommended",
+      confidence: "high",
+      recommended: { providerId: "local.a1111", modelId: "sdxl.safetensors" },
+      selected: null,
+      selection: "none",
+      jobId: null,
+      jobStatus: null,
+      jobOutcome: "unknown",
+      outputEvaluation: "unreviewed",
+      rating: null,
+      feedbackNote: null,
+      updatedAtMs: 1_700_000_000_000,
+      summary: {
+        candidates: [{ providerId: "local.a1111", modelId: "sdxl.safetensors" }],
+        blockedCount: 0,
+        reasons: ["sdxl.safetensors matches text to image"],
+        unknowns: [],
+        snapshotAgeMs: 400,
+        snapshotStale: false,
+        snapshotAvailable: true,
+        modelsDiscovered: true,
+      },
+    };
+    expect(decisionLinkLine(decision)).toContain("0192f1c9");
+    expect(decisionLinkLine(decision)).toContain("NO CHOICE RECORDED");
+    expect(decisionLinkLine(decision)).toContain("JOB OUTCOME UNKNOWN");
+    const unlinked = decisionLinkLine({ ...decision, jobOutcome: "succeeded" });
+    expect(unlinked).toContain("JOB SUCCEEDED");
+    expect(decision.summary.reasons.join(" ")).not.toContain("a lighthouse");
+  });
+
+  it("carries the persisted decision id from the recommendation", () => {
+    expect(recommendation().decisionId).toBe("0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e60");
   });
 
   it("keeps the advisory boundary visible", () => {

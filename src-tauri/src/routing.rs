@@ -517,6 +517,10 @@ pub struct EvidenceFreshness {
 #[serde(rename_all = "camelCase")]
 pub struct Recommendation {
     pub schema_version: u32,
+    /// Set by the command layer once the decision is recorded (2A.14). The
+    /// pure decision never invents an id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_id: Option<String>,
     pub classification: Classification,
     pub requirements: TaskRequirements,
     pub outcome: RoutingOutcome,
@@ -636,6 +640,7 @@ pub fn recommend(
     let base =
         |reasons: Vec<String>, outcome: RoutingOutcome, confidence: Confidence| Recommendation {
             schema_version: ROUTING_SCHEMA_VERSION,
+            decision_id: None,
             classification: classification.clone(),
             requirements: requirements.clone(),
             outcome,

@@ -577,6 +577,18 @@ impl ProjectState {
             migration?;
         }
 
+        // Migration 24: routing decision evidence (Phase 2A.14). Additive and
+        // optional: projects that never asked the router have no rows, and no
+        // historical decision is back-filled or re-derived.
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 24 {
+            let migration =
+                db.execute_batch(include_str!("../migrations/024_routing_decisions.sql"));
+            migration?;
+        }
+
         Ok(())
     }
 
@@ -1402,7 +1414,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (assets, jobs, events, version, source.as_str()),
-            (1, 0, 0, 23, "imported")
+            (1, 0, 0, 24, "imported")
         );
     }
 
@@ -1435,7 +1447,7 @@ mod tests {
             db.query_row("SELECT COUNT(*) FROM job_events WHERE job_id='job-1'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved, (1, 1, 1, 23));
+        assert_eq!(preserved, (1, 1, 1, 24));
         project.with_db(|db| {
             db.execute("INSERT INTO jobs (job_id, job_type, status, payload_json, created_at_ms, updated_at_ms, max_attempts) VALUES ('job-2', 'provider.diagnostic', 'queued', '{}', 3, 3, 1)", [])?;
             Ok(())
@@ -1474,7 +1486,7 @@ mod tests {
             db.query_row("SELECT media_width FROM assets WHERE asset_id='image-asset'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 23));
+        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 24));
     }
 
     #[test]
@@ -1836,13 +1848,14 @@ mod tests {
     }
 
     #[test]
-    fn fresh_database_reaches_migration_23_and_stays_there() {
+    fn fresh_database_reaches_migration_24_and_stays_there() {
         let dir = tempdir().unwrap();
         let root = dir.path().join("FreshMigration");
         let project = ProjectState::create(&root, "Fresh").unwrap();
-        assert_eq!(schema_version_on_disk(&root), 23);
+        assert_eq!(schema_version_on_disk(&root), 24);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
+        assert!(table_on_disk(&root, "routing_decisions"));
         project.close().unwrap();
 
         // Reopening an already-migrated database is a no-op, not a duplicate
@@ -1851,7 +1864,7 @@ mod tests {
         let rows: i64 = reopened
             .with_db(|db| {
                 db.query_row(
-                    "SELECT COUNT(*) FROM schema_version WHERE version=23",
+                    "SELECT COUNT(*) FROM schema_version WHERE version=24",
                     [],
                     |row| row.get(0),
                 )
@@ -1874,7 +1887,7 @@ mod tests {
         {
             let db = rusqlite::Connection::open(root.join(DATABASE_FILENAME)).unwrap();
             db.execute_batch(
-                "DROP TABLE job_configurations; DROP TABLE job_resource_admissions; DELETE FROM schema_version WHERE version>=22;",
+                "DROP TABLE job_configurations; DROP TABLE job_resource_admissions; DROP TABLE routing_decisions; DELETE FROM schema_version WHERE version>=22;",
             )
             .unwrap();
         }
@@ -1882,7 +1895,7 @@ mod tests {
         assert!(!table_on_disk(&root, "job_configurations"));
 
         let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 23);
+        assert_eq!(schema_version_on_disk(&root), 24);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
         // Populated history survives the upgrade untouched.
@@ -1919,7 +1932,7 @@ mod tests {
         {
             let db = rusqlite::Connection::open(root.join(DATABASE_FILENAME)).unwrap();
             db.execute_batch(
-                "DROP TABLE job_configurations; DROP TABLE job_resource_admissions; DELETE FROM schema_version WHERE version>=22; CREATE TABLE job_configurations (job_id TEXT PRIMARY KEY);",
+                "DROP TABLE job_configurations; DROP TABLE job_resource_admissions; DROP TABLE routing_decisions; DELETE FROM schema_version WHERE version>=22; CREATE TABLE job_configurations (job_id TEXT PRIMARY KEY);",
             )
             .unwrap();
         }
@@ -1950,7 +1963,7 @@ mod tests {
             db.execute_batch("DROP TABLE job_configurations;").unwrap();
         }
         let recovered = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 23);
+        assert_eq!(schema_version_on_disk(&root), 24);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
         let jobs: i64 = recovered
@@ -1958,6 +1971,54 @@ mod tests {
             .unwrap();
         assert_eq!(jobs, 1);
         recovered.close().unwrap();
+    }
+
+    #[test]
+    fn migration_024_upgrades_v023_without_backfilling_decisions() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("V023Migration");
+        let project = ProjectState::create(&root, "V023").unwrap();
+        let job_id = "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e6f";
+        insert_completed_image_job(&root, job_id);
+        project.close().unwrap();
+
+        // Downgrade to exactly the v0.2.13 schema: version 23 and no routing
+        // evidence table.
+        {
+            let db = rusqlite::Connection::open(root.join(DATABASE_FILENAME)).unwrap();
+            db.execute_batch(
+                "DROP TABLE routing_decisions; DELETE FROM schema_version WHERE version=24;",
+            )
+            .unwrap();
+        }
+        assert_eq!(schema_version_on_disk(&root), 23);
+        assert!(!table_on_disk(&root, "routing_decisions"));
+
+        let reopened = ProjectState::open(&root).unwrap();
+        assert_eq!(schema_version_on_disk(&root), 24);
+        assert!(table_on_disk(&root, "routing_decisions"));
+        let (jobs, decisions, admissions): (i64, i64, i64) = reopened
+            .with_db(|db| {
+                Ok((
+                    db.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))?,
+                    db.query_row("SELECT COUNT(*) FROM routing_decisions", [], |row| {
+                        row.get(0)
+                    })?,
+                    db.query_row("SELECT COUNT(*) FROM job_resource_admissions", [], |row| {
+                        row.get(0)
+                    })?,
+                ))
+            })
+            .unwrap();
+        // Nothing is fabricated for history: the old job exists, but no
+        // decision is invented for it.
+        assert_eq!((jobs, decisions, admissions), (1, 0, 0));
+        assert!(
+            crate::routing_feedback::read(&reopened, job_id)
+                .unwrap()
+                .is_none()
+        );
+        reopened.close().unwrap();
     }
 
     #[test]
@@ -1974,7 +2035,7 @@ mod tests {
         {
             let db = rusqlite::Connection::open(root.join(DATABASE_FILENAME)).unwrap();
             db.execute_batch(
-                "DROP TABLE job_resource_admissions; DELETE FROM schema_version WHERE version=23;",
+                "DROP TABLE routing_decisions; DROP TABLE job_resource_admissions; DELETE FROM schema_version WHERE version>=23;",
             )
             .unwrap();
         }
@@ -1982,7 +2043,7 @@ mod tests {
         assert!(!table_on_disk(&root, "job_resource_admissions"));
 
         let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 23);
+        assert_eq!(schema_version_on_disk(&root), 24);
         assert!(table_on_disk(&root, "job_resource_admissions"));
         let (jobs, admissions): (i64, i64) = reopened
             .with_db(|db| {

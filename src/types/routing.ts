@@ -92,6 +92,8 @@ export interface RouteEvidenceFreshness {
 
 export interface RouteRecommendation {
   schemaVersion: number;
+  /** Set when the backend persisted this decision as evidence. */
+  decisionId?: string;
   classification: RouteClassification;
   requirements: RouteRequirements;
   outcome: RoutingOutcome;
@@ -111,4 +113,123 @@ export interface RouteIntent {
   description?: string;
   inputHasImage?: boolean;
   inputHasVideo?: boolean;
+}
+
+/** Phase 2A.14 — recorded routing decision evidence (read-only history). */
+
+export type RoutingSelection = "none" | "recommended" | "alternative" | "dismissed";
+
+export type OutputEvaluation = "unreviewed" | "accepted" | "rejected" | "unknown";
+
+export type RecordedJobOutcome =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+  | "unknown";
+
+export interface RoutingIdentity {
+  providerId: string;
+  modelId: string | null;
+}
+
+export interface DecisionSummary {
+  candidates: RoutingIdentity[];
+  blockedCount: number;
+  reasons: string[];
+  unknowns: string[];
+  snapshotAgeMs: number;
+  snapshotStale: boolean;
+  snapshotAvailable: boolean;
+  modelsDiscovered: boolean;
+}
+
+export interface RoutingDecision {
+  decisionId: string;
+  schemaVersion: number;
+  decidedAtMs: number;
+  taskCategory: RoutingTaskCategory | string;
+  outcome: RoutingOutcome | string;
+  confidence: RoutingConfidence | string;
+  recommended: RoutingIdentity | null;
+  selected: RoutingIdentity | null;
+  selection: RoutingSelection;
+  jobId: string | null;
+  jobStatus: string | null;
+  jobOutcome: RecordedJobOutcome;
+  outputEvaluation: OutputEvaluation;
+  rating: number | null;
+  feedbackNote: string | null;
+  updatedAtMs: number;
+  summary: DecisionSummary;
+}
+
+export type EvidenceLevel = "insufficient" | "preliminary" | "usable";
+
+export interface Ratio {
+  numerator: number;
+  denominator: number;
+  percent: number | null;
+  level: EvidenceLevel;
+}
+
+export interface SelectionCounts {
+  none: number;
+  recommended: number;
+  alternative: number;
+  dismissed: number;
+}
+
+export interface OutcomeCounts {
+  queuedOrRunning: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  unknown: number;
+}
+
+export interface OutputCounts {
+  unreviewed: number;
+  accepted: number;
+  rejected: number;
+  unknown: number;
+}
+
+export interface TaskQuality {
+  taskCategory: string;
+  decisions: number;
+  selection: SelectionCounts;
+  linkedJobs: number;
+  outcomes: OutcomeCounts;
+  acceptance: Ratio;
+  jobSuccess: Ratio;
+}
+
+export interface ProviderQuality {
+  providerId: string;
+  linkedJobs: number;
+  unknownModelIdentities: number;
+  outcomes: OutcomeCounts;
+  jobSuccess: Ratio;
+  retry: Ratio;
+}
+
+export interface RoutingQualityReport {
+  generatedAtMs: number;
+  decisions: number;
+  selection: SelectionCounts;
+  linkedJobs: number;
+  outcomes: OutcomeCounts;
+  outputs: OutputCounts;
+  unknownModelIdentities: number;
+  recommendationAcceptance: Ratio;
+  jobSuccess: Ratio;
+  retry: Ratio;
+  outputAcceptance: Ratio;
+  averageDurationMs: number | null;
+  durationSamples: number;
+  byTask: TaskQuality[];
+  byProvider: ProviderQuality[];
+  notes: string[];
 }

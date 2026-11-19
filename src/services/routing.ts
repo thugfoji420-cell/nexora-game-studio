@@ -1,11 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  EvidenceLevel,
+  OutputEvaluation,
+  Ratio,
   RouteCandidate,
   RouteIntent,
   RouteRecommendation,
   RouteRequirements,
+  RecordedJobOutcome,
   RoutingConfidence,
+  RoutingDecision,
+  RoutingIdentity,
   RoutingOutcome,
+  RoutingQualityReport,
+  RoutingSelection,
   RoutingTaskCategory,
 } from "../types/routing";
 
@@ -129,3 +137,95 @@ export const evidenceFreshnessLine = (recommendation: RouteRecommendation): stri
 
 export const presentRoutingError = (error: unknown): string =>
   typeof error === "string" ? error : error instanceof Error ? error.message : "Routing failed";
+
+/**
+ * Phase 2A.14 — record what the user chose, which user-created job ran, and
+ * whether they accepted the output. Every call is evidence only: nothing here
+ * starts, retries or switches anything.
+ */
+export const selectRoutingCandidate = (
+  decisionId: string,
+  selection: Exclude<RoutingSelection, "none">,
+  candidate: RoutingIdentity | null = null,
+): Promise<RoutingDecision> =>
+  invoke<RoutingDecision>("select_routing_candidate", {
+    decisionId,
+    selection,
+    providerId: candidate?.providerId ?? null,
+    modelId: candidate?.modelId ?? null,
+  });
+
+export const linkRoutingDecisionJob = (decisionId: string, jobId: string): Promise<RoutingDecision> =>
+  invoke<RoutingDecision>("link_routing_decision_job", { decisionId, jobId });
+
+export const recordRoutingFeedback = (
+  decisionId: string,
+  evaluation: OutputEvaluation,
+  rating: number | null = null,
+  note: string | null = null,
+): Promise<RoutingDecision> =>
+  invoke<RoutingDecision>("record_routing_feedback", { decisionId, evaluation, rating, note });
+
+export const listRoutingDecisions = (limit = 20, offset = 0): Promise<RoutingDecision[]> =>
+  invoke<RoutingDecision[]>("list_routing_decisions", { limit, offset });
+
+export const getRoutingQualityReport = (): Promise<RoutingQualityReport> =>
+  invoke<RoutingQualityReport>("get_routing_quality_report");
+
+const selectionLabels: Record<RoutingSelection, string> = {
+  none: "NO CHOICE RECORDED",
+  recommended: "RECOMMENDED CANDIDATE CHOSEN",
+  alternative: "ALTERNATIVE CHOSEN",
+  dismissed: "DISMISSED",
+};
+
+export const selectionLabel = (selection: RoutingSelection | string): string =>
+  selectionLabels[selection as RoutingSelection] ?? String(selection).toUpperCase();
+
+const outputLabels: Record<OutputEvaluation, string> = {
+  unreviewed: "OUTPUT UNREVIEWED",
+  accepted: "OUTPUT ACCEPTED",
+  rejected: "OUTPUT REJECTED",
+  unknown: "OUTPUT UNKNOWN",
+};
+
+export const outputEvaluationLabel = (evaluation: OutputEvaluation | string): string =>
+  outputLabels[evaluation as OutputEvaluation] ?? "OUTPUT UNKNOWN";
+
+const jobOutcomeLabels: Record<RecordedJobOutcome, string> = {
+  queued: "JOB QUEUED",
+  running: "JOB RUNNING",
+  succeeded: "JOB SUCCEEDED",
+  failed: "JOB FAILED",
+  cancelled: "JOB CANCELLED",
+  unknown: "JOB OUTCOME UNKNOWN",
+};
+
+export const jobOutcomeLabel = (outcome: RecordedJobOutcome | string): string =>
+  jobOutcomeLabels[outcome as RecordedJobOutcome] ?? "JOB OUTCOME UNKNOWN";
+
+const evidenceLabels: Record<EvidenceLevel, string> = {
+  insufficient: "insufficient evidence",
+  preliminary: "preliminary only",
+  usable: "usable sample",
+};
+
+export const evidenceLevelLabel = (level: EvidenceLevel | string): string =>
+  evidenceLabels[level as EvidenceLevel] ?? "insufficient evidence";
+
+/**
+ * "62% (5/8, preliminary only)" or an explicit insufficient-evidence state.
+ * A zero denominator never renders as 0%.
+ */
+export const ratioLine = (label: string, ratio: Ratio): string => {
+  if (ratio.percent === null || ratio.denominator === 0) {
+    return `${label}: insufficient evidence (0 of 0)`;
+  }
+  return `${label}: ${ratio.percent}% (${ratio.numerator}/${ratio.denominator}, ${evidenceLevelLabel(ratio.level)})`;
+};
+
+/** A job with no recorded decision is history, not a failure. */
+export const decisionLinkLine = (decision: RoutingDecision | null | undefined): string =>
+  decision
+    ? `decision ${decision.decisionId.slice(0, 8)} · ${selectionLabel(decision.selection)} · ${jobOutcomeLabel(decision.jobOutcome)}`
+    : "No routing decision recorded";
