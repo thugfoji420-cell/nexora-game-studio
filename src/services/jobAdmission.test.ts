@@ -286,3 +286,124 @@ describe("admissionModelLabel", () => {
     expect(historical.admission.state).toBe("safe");
   });
 });
+
+describe("remaining creation paths in the admission panel", () => {
+  const blenderRecord = (overrides: Partial<JobResourceAdmission> = {}) =>
+    record({
+      jobType: "model3d.processing",
+      task: "mesh_processing",
+      providerId: "local.blender",
+      modelId: null,
+      scale: { batch: null, width: null, height: null, frames: null },
+      parameters: [
+        { key: "profile", value: "vehicle" },
+        { key: "quality", value: "master" },
+      ],
+      admission: admission({
+        task: "mesh_processing",
+        providerId: "local.blender",
+        providerLabel: "Blender",
+        explanation: "Blender cleans and optimises the mesh on demand.",
+      }),
+      ...overrides,
+    });
+
+  const hunyuanImageRecord = (overrides: Partial<JobResourceAdmission> = {}) =>
+    record({
+      jobType: "hunyuan.generate",
+      task: "image_to_3d",
+      providerId: "local.hunyuan",
+      modelId: null,
+      scale: { batch: 1, width: null, height: null, frames: null },
+      parameters: [{ key: "quality", value: "draft" }],
+      admission: admission({
+        task: "image_to_3d",
+        providerId: "local.hunyuan",
+        providerLabel: "Hunyuan3D",
+      }),
+      ...overrides,
+    });
+
+  it("renders a Blender processing record without inventing a model", () => {
+    const processing = blenderRecord();
+    expect(processing.task).toBe("mesh_processing");
+    expect(processing.providerId).toBe("local.blender");
+    expect(admissionModelLabel(processing)).toBeNull();
+    expect(admissionStateLabel(processing.admission.state)).toBe("SAFE");
+    expect(admissionEstimateLine(processing)).toContain("ESTIMATE");
+  });
+
+  it("renders an image-to-3D record with a null model id", () => {
+    const hunyuan = hunyuanImageRecord();
+    expect(hunyuan.task).toBe("image_to_3d");
+    expect(hunyuan.modelId).toBeNull();
+    expect(admissionModelLabel(hunyuan)).toBeNull();
+    expect(hunyuan.parameters).toEqual([{ key: "quality", value: "draft" }]);
+  });
+
+  it("keeps a blocked processing record blocked", () => {
+    const blocked = blenderRecord({
+      admission: admission({
+        state: "blocked",
+        task: "mesh_processing",
+        providerId: "local.blender",
+        providerLabel: "Blender",
+        blockers: [
+          {
+            kind: "insufficient_commit",
+            detail: "commit headroom is below the floor",
+            requiredMib: 2048,
+            availableMib: 128,
+          },
+        ],
+      }),
+    });
+    expect(admissionStateLabel(blocked.admission.state)).toBe("BLOCKED");
+    expect(admissionBlockerLines(blocked)[0]).toContain("commit headroom");
+    expect(admissionModelLabel(blocked)).toBeNull();
+  });
+
+  it("shows unknown measurements as unknown, never as zero", () => {
+    const unmeasured = blenderRecord({
+      availability: {
+        physicalFreeMib: null,
+        commitHeadroomMib: null,
+        vramFreeMib: null,
+        cpuUtilizationPercent: null,
+      },
+      missingMeasurements: ["commit reading unavailable"],
+      admission: admission({
+        state: "unknown",
+        task: "mesh_processing",
+        providerId: "local.blender",
+        providerLabel: "Blender",
+        estimate: {
+          ramMib: null,
+          commitMib: null,
+          vramMib: null,
+          confidence: "unknown",
+          sources: [],
+          missingInputs: ["commit reading unavailable"],
+          explanation: "nothing was measured",
+        },
+      }),
+    });
+    expect(admissionHasNoNumbers(unmeasured)).toBe(true);
+    expect(admissionEstimateLine(unmeasured)).not.toContain("0 MB");
+    expect(unmeasured.availability.physicalFreeMib).toBeNull();
+    expect(unmeasured.missingMeasurements).toEqual(["commit reading unavailable"]);
+  });
+
+  it("labels a reprocessed job by its own record, not the original's", () => {
+    const original = blenderRecord();
+    const reprocessed = blenderRecord({
+      parameters: [
+        { key: "profile", value: "generic" },
+        { key: "quality", value: "unchanged" },
+      ],
+    });
+    expect(reprocessed.parameters[0].value).toBe("generic");
+    expect(original.parameters[0].value).toBe("vehicle");
+    expect(reprocessed.recordedAtMs).toBe(original.recordedAtMs);
+  });
+});

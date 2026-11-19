@@ -1048,4 +1048,415 @@ mod tests {
                 .is_none()
         );
     }
+    // --- Phase 2A.12.2: Hunyuan image-to-3D ------------------------------
+
+    fn hunyuan_image_request() -> HunyuanGenerationRequest {
+        HunyuanGenerationRequest {
+            schema_version: 1,
+            mode: HunyuanMode::ImageTo3d,
+            prompt: "a lantern".into(),
+            negative_prompt: None,
+            source_asset_id: Some("0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e6f".into()),
+            profile: crate::hunyuan_generation::HUNYUAN_PROFILE_ID.into(),
+            quality: "draft".into(),
+            seed: None,
+            output_format: "glb".into(),
+            generate_texture: Some(true),
+        }
+    }
+
+    fn job_admission_param(key: &str, value: &str) -> crate::job_admission::AdmissionParameter {
+        crate::job_admission::AdmissionParameter {
+            key: key.to_string(),
+            value: value.to_string(),
+        }
+    }
+
+    #[test]
+    fn hunyuan_image_to_3d_creation_attaches_its_own_evidence() {
+        let (_dir, project) = project();
+        let registry = ProviderRegistry::phase8(false, true).unwrap();
+        let created = jobs::create_hunyuan_generation(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            jobs::CreateHunyuanGenerationJobInput {
+                request: hunyuan_image_request(),
+                provider_id: Some("local.hunyuan".into()),
+            },
+        )
+        .unwrap();
+        let mut job = created.job;
+        let inputs = hunyuan_inputs(&hunyuan_image_request());
+        assert_eq!(inputs.task, resource_pressure::JobTask::ImageTo3d);
+        let outcome = attach_new(
+            &project,
+            &mut job,
+            &inputs,
+            "local.hunyuan",
+            model_identity("local.hunyuan", None, None).as_deref(),
+            &facts(),
+        );
+        assert_eq!(outcome, AttachOutcome::Attached);
+        let stored = jobs::resource_admission(&project, &job.job_id)
+            .unwrap()
+            .expect("image-to-3d evidence recorded");
+        assert_eq!(stored.job_type, "hunyuan.generate");
+        assert_eq!(stored.task, resource_pressure::JobTask::ImageTo3d);
+        assert_eq!(stored.provider_id.as_deref(), Some("local.hunyuan"));
+        assert_eq!(stored.model_id, None);
+        assert_eq!(
+            stored.parameters,
+            vec![
+                job_admission_param("quality", "draft"),
+                job_admission_param("texture", "true"),
+            ]
+        );
+        assert_eq!(
+            jobs::get(&project, &job.job_id).unwrap().resource_admission,
+            Some(stored)
+        );
+    }
+
+    #[test]
+    fn hunyuan_image_to_3d_refusal_is_recorded_as_blocked() {
+        let (_dir, project) = project();
+        let registry = ProviderRegistry::phase8(false, true).unwrap();
+        let created = jobs::create_hunyuan_generation(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            jobs::CreateHunyuanGenerationJobInput {
+                request: hunyuan_image_request(),
+                provider_id: Some("local.hunyuan".into()),
+            },
+        )
+        .unwrap();
+        let mut job = created.job;
+        let starved = facts_with(snapshot(64, 64), memory(64));
+        attach_new(
+            &project,
+            &mut job,
+            &hunyuan_inputs(&hunyuan_image_request()),
+            "local.hunyuan",
+            None,
+            &starved,
+        );
+        let stored = jobs::resource_admission(&project, &job.job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.admission.state,
+            resource_pressure::AdmissionState::Blocked
+        );
+        assert!(!stored.admission.blockers.is_empty());
+    }
+
+    #[test]
+    fn hunyuan_image_to_3d_without_provider_facts_records_nothing() {
+        let (_dir, project) = project();
+        let registry = ProviderRegistry::phase8(false, true).unwrap();
+        let created = jobs::create_hunyuan_generation(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            jobs::CreateHunyuanGenerationJobInput {
+                request: hunyuan_image_request(),
+                provider_id: Some("local.hunyuan".into()),
+            },
+        )
+        .unwrap();
+        let mut job = created.job;
+        let mut facts = facts();
+        facts
+            .providers
+            .retain(|view| view.provider_id != "local.hunyuan");
+        let outcome = attach_new(
+            &project,
+            &mut job,
+            &hunyuan_inputs(&hunyuan_image_request()),
+            "local.hunyuan",
+            None,
+            &facts,
+        );
+        assert!(matches!(outcome, AttachOutcome::Skipped(_)));
+        assert!(
+            jobs::resource_admission(&project, &job.job_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(jobs::get(&project, &job.job_id).is_ok());
+    }
+
+    // --- Phase 2A.12.2: Blender processing and reprocessing ---------------
+
+    /// One READY model3d asset on disk, the shape the processing command and
+    /// the reprocess lookup both expect.
+    fn model3d_asset(project: &ProjectState, asset_id: &str) {
+        let masters = project.root.join("assets").join("masters");
+        std::fs::create_dir_all(&masters).unwrap();
+        let master = masters.join(format!("{asset_id}.glb"));
+        std::fs::write(&master, b"glb-source-bytes").unwrap();
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO assets (asset_id, project_id, original_filename, managed_master_path, file_size, checksum, imported_at_ms, status, source_type, media_kind, media_container, media_format, validation_level, model_metadata_schema_version, model_metadata_json, processing_status) VALUES (?1, ?2, 'raw.glb', ?3, 15, 'abc', 1, 'ready', 'imported', 'model3d', 'GLB', 'glTF 2.0', 'structural', 1, '{}', 'raw')",
+                    rusqlite::params![asset_id, project.manifest.project_id, master.to_string_lossy()],
+                )
+            })
+            .unwrap();
+    }
+
+    fn processing_registry() -> ProviderRegistry {
+        ProviderRegistry::phase8(false, false).unwrap()
+    }
+
+    fn processing_hardware() -> HardwareSnapshot {
+        crate::providers::tests::snapshot(Some(16_000), Some(50_000), None)
+    }
+
+    fn create_processing(
+        project: &ProjectState,
+        asset_id: &str,
+        profile: &str,
+        quality: &str,
+    ) -> JobInfo {
+        jobs::create_model3d_processing(
+            project,
+            &processing_registry(),
+            &processing_hardware(),
+            jobs::CreateModel3dProcessingJobInput {
+                schema_version: 1,
+                source_asset_id: asset_id.into(),
+                profile: profile.into(),
+                quality: quality.into(),
+                provider_id: None,
+            },
+        )
+        .unwrap()
+        .job
+    }
+
+    #[test]
+    fn blender_processing_creation_records_processing_evidence() {
+        let (_dir, project) = project();
+        let asset_id = "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e70";
+        model3d_asset(&project, asset_id);
+        let mut job = create_processing(&project, asset_id, "vehicle", "master");
+        let inputs = processing_inputs("vehicle", "master");
+        assert_eq!(inputs.task, resource_pressure::JobTask::MeshProcessing);
+        let outcome = attach_new(
+            &project,
+            &mut job,
+            &inputs,
+            "local.blender",
+            model_identity("local.blender", None, None).as_deref(),
+            &facts(),
+        );
+        assert_eq!(outcome, AttachOutcome::Attached);
+        let stored = jobs::resource_admission(&project, &job.job_id)
+            .unwrap()
+            .expect("processing evidence recorded");
+        assert_eq!(stored.job_type, "model3d.processing");
+        assert_eq!(stored.task, resource_pressure::JobTask::MeshProcessing);
+        assert_eq!(stored.provider_id.as_deref(), Some("local.blender"));
+        assert_eq!(stored.model_id, None, "Blender is an engine, not a model");
+        assert_eq!(
+            stored.parameters,
+            vec![
+                job_admission_param("profile", "vehicle"),
+                job_admission_param("quality", "master"),
+            ]
+        );
+        assert_eq!(stored.availability.physical_free_mib, Some(8192));
+        assert_eq!(stored.availability.vram_free_mib, Some(7900));
+        assert_eq!(
+            jobs::get(&project, &job.job_id).unwrap().resource_admission,
+            Some(stored)
+        );
+    }
+
+    #[test]
+    fn blender_processing_keeps_unknown_measurements_unknown() {
+        let (_dir, project) = project();
+        let asset_id = "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e71";
+        model3d_asset(&project, asset_id);
+        let mut job = create_processing(&project, asset_id, "generic", "master");
+        let blind = facts_with(blind_snapshot(), None);
+        attach_new(
+            &project,
+            &mut job,
+            &processing_inputs("generic", "master"),
+            "local.blender",
+            None,
+            &blind,
+        );
+        let stored = jobs::resource_admission(&project, &job.job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.availability.physical_free_mib, None);
+        assert_eq!(stored.availability.vram_free_mib, None);
+        assert_ne!(
+            stored.admission.state,
+            resource_pressure::AdmissionState::Safe,
+            "unmeasured is never safe"
+        );
+        // The job itself was created regardless: admission stays advisory.
+        assert_eq!(
+            jobs::get(&project, &job.job_id).unwrap().status.as_str(),
+            "queued"
+        );
+    }
+
+    #[test]
+    fn blender_processing_attachment_failure_keeps_the_created_job() {
+        let (_dir, project) = project();
+        let asset_id = "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e72";
+        model3d_asset(&project, asset_id);
+        let mut job = create_processing(&project, asset_id, "vehicle", "master");
+        project
+            .with_db(|db| db.execute_batch("PRAGMA query_only=ON"))
+            .unwrap();
+        let outcome = attach_new(
+            &project,
+            &mut job,
+            &processing_inputs("vehicle", "master"),
+            "local.blender",
+            None,
+            &facts(),
+        );
+        assert!(matches!(outcome, AttachOutcome::Failed(_)));
+        assert!(job.resource_admission.is_none());
+    }
+
+    #[test]
+    fn cancelling_a_processing_job_keeps_its_evidence_intact() {
+        let (_dir, project) = project();
+        let asset_id = "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e73";
+        model3d_asset(&project, asset_id);
+        let mut job = create_processing(&project, asset_id, "vehicle", "master");
+        attach_new(
+            &project,
+            &mut job,
+            &processing_inputs("vehicle", "master"),
+            "local.blender",
+            None,
+            &facts(),
+        );
+        let recorded = jobs::resource_admission(&project, &job.job_id)
+            .unwrap()
+            .unwrap();
+        let cancelled = jobs::request_cancellation(&project, &job.job_id).unwrap();
+        assert!(cancelled.cancellation_requested);
+        assert_eq!(
+            jobs::resource_admission(&project, &job.job_id).unwrap(),
+            Some(recorded),
+            "cancellation must not rewrite the recorded decision"
+        );
+    }
+
+    #[test]
+    fn reprocessing_attaches_to_the_new_job_and_preserves_history() {
+        let (_dir, project) = project();
+        let asset_id = "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e74";
+        model3d_asset(&project, asset_id);
+        let mut original = create_processing(&project, asset_id, "vehicle", "master");
+        attach_new(
+            &project,
+            &mut original,
+            &processing_inputs("vehicle", "master"),
+            "local.blender",
+            None,
+            &facts(),
+        );
+        let original_record = jobs::resource_admission(&project, &original.job_id)
+            .unwrap()
+            .unwrap();
+
+        // What the reprocess command does: reuse the original's quality, take
+        // the new profile, then attach to the newly created job only.
+        let mut reprocessed = jobs::reprocess_model3d_asset(
+            &project,
+            &processing_registry(),
+            &processing_hardware(),
+            asset_id,
+            &original.job_id,
+            Some("generic".into()),
+            None,
+        )
+        .unwrap()
+        .job;
+        assert_ne!(reprocessed.job_id, original.job_id);
+        attach_new(
+            &project,
+            &mut reprocessed,
+            &processing_inputs("generic", "unchanged"),
+            "local.blender",
+            None,
+            &facts(),
+        );
+
+        let new_record = jobs::resource_admission(&project, &reprocessed.job_id)
+            .unwrap()
+            .expect("reprocessed job has its own evidence");
+        assert_eq!(
+            new_record.parameters,
+            vec![
+                job_admission_param("profile", "generic"),
+                job_admission_param("quality", "unchanged"),
+            ]
+        );
+        assert_eq!(
+            jobs::resource_admission(&project, &original.job_id).unwrap(),
+            Some(original_record),
+            "the original job's record is history and must not move"
+        );
+        assert_eq!(
+            jobs::get(&project, &original.job_id).unwrap().job_type,
+            "model3d.processing"
+        );
+        assert_eq!(
+            jobs::get(&project, &reprocessed.job_id).unwrap().job_type,
+            "model3d.processing"
+        );
+    }
+
+    #[test]
+    fn a_failed_reprocess_creates_no_evidence_or_cross_link() {
+        let (_dir, project) = project();
+        let asset_id = "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e75";
+        model3d_asset(&project, asset_id);
+        let original = create_processing(&project, asset_id, "vehicle", "master");
+        let jobs_before = jobs::list(&project).unwrap().len();
+        let error = jobs::reprocess_model3d_asset(
+            &project,
+            &processing_registry(),
+            &processing_hardware(),
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e99",
+            &original.job_id,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("asset not found"));
+        assert_eq!(jobs::list(&project).unwrap().len(), jobs_before);
+
+        let error = jobs::reprocess_model3d_asset(
+            &project,
+            &processing_registry(),
+            &processing_hardware(),
+            asset_id,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e98",
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("processing job not found"));
+        assert_eq!(jobs::list(&project).unwrap().len(), jobs_before);
+        assert!(
+            jobs::resource_admission(&project, &original.job_id)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
