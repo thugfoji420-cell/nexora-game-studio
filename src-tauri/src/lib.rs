@@ -14,6 +14,7 @@ mod code_workspace;
 mod comfy_progress;
 mod command_exec;
 mod connectivity;
+pub mod cost_evidence;
 mod diagnostics;
 mod engine_state;
 mod engine_timeline;

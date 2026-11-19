@@ -2,12 +2,22 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   CoverageStatus,
   AttemptCounts,
+  CompletedJobCost,
+  CostCoverage,
+  CostCoverageState,
+  CostIntegrity,
+  CostOutcome,
+  CostReport,
+  CostStratum,
+  CurrencyDistribution,
+  CurrencyTotal,
   FailureCounts,
   FirstAttemptCounts,
   EvidenceLevel,
   LatencyMetric,
   LatencyReport,
   OutputEvaluation,
+  OutcomeCost,
   Ratio,
   RouteCandidate,
   RouteIntent,
@@ -445,4 +455,149 @@ export const retryIntegrityLine = (integrity: RetryIntegrity, jobs: number): str
   return parts.length > 0
     ? `Evidence integrity: ${parts.join(" · ")}`
     : "Evidence integrity: attempt history complete for every job";
+};
+
+/**
+ * Phase 2A.18 — cost evidence presentation.
+ *
+ * The rules the copy enforces: a missing charge is never a zero charge, a
+ * coverage ratio describes the population rather than the spending, currencies
+ * are never added together, and an estimate is never shown as actual cost.
+ */
+
+/** Non-negotiable copy: nothing was captured, so no total exists. */
+export const COST_EVIDENCE_UNAVAILABLE =
+  "Actual cost data unavailable — no verified financial records exist in the current evidence.";
+
+const costCoverageStateLabels: Record<CostCoverageState, string> = {
+  no_source: "NO COST SOURCE",
+  no_jobs: "NO JOBS",
+  insufficient_data: "INSUFFICIENT DATA",
+  complete: "COMPLETE",
+  low: "LOW COVERAGE",
+  partial: "PARTIAL",
+};
+
+export const costCoverageStateLabel = (state: CostCoverageState | string): string =>
+  costCoverageStateLabels[state as CostCoverageState] ?? "NO COST SOURCE";
+
+/** The report's one-line status: unavailable is stated, never rendered as 0.00. */
+export const costStatusLine = (report: CostReport): string => {
+  if (!report.sourceAvailable) return COST_EVIDENCE_UNAVAILABLE;
+  if (report.population.jobs === 0) return "No jobs recorded yet, so there is no cost population.";
+  return costCoverageLine(report.coverage);
+};
+
+/**
+ * "Cost coverage: 50% (3 of 6 jobs) · PARTIAL". Coverage is a population fact:
+ * the denominator is every job row, and no source at all is a capability gap,
+ * not a spending figure.
+ */
+export const costCoverageLine = (coverage: CostCoverage): string => {
+  if (coverage.state === "no_source") return COST_EVIDENCE_UNAVAILABLE;
+  if (coverage.state === "no_jobs" || coverage.denominator === 0) {
+    return "Cost coverage: no jobs in the population";
+  }
+  const counted = `${coverage.covered} of ${coverage.denominator} job${
+    coverage.denominator === 1 ? "" : "s"
+  }`;
+  const head =
+    coverage.ratio.percent === null
+      ? `Cost coverage: ${counted}`
+      : `Cost coverage: ${coverage.ratio.percent}% (${counted})`;
+  return `${head} · ${costCoverageStateLabel(coverage.state)}`;
+};
+
+/** "USD 12.34 · 3 records · 2 jobs" — the backend's exact decimal text. */
+export const currencyTotalLine = (total: CurrencyTotal): string => {
+  const amount = total.total === null ? "total unavailable" : `${total.currency} ${total.total}`;
+  const records = `${total.records} record${total.records === 1 ? "" : "s"}`;
+  const jobs = `${total.jobs} job${total.jobs === 1 ? "" : "s"}`;
+  return `${amount} · ${records} · ${jobs}${total.overflowed ? " · sum overflowed, excluded" : ""}`;
+};
+
+/** One distribution, already gated by the backend's sample policy. */
+export const costDistributionLine = (distribution: CurrencyDistribution): string =>
+  `${distribution.currency} ${distribution.minimum}–${distribution.maximum} · median ${distribution.median} · mean ${distribution.mean} · ${distribution.samples} samples`;
+
+/** Cost per completed job is shown only when the sample policy publishes it. */
+export const completedJobCostLine = (entry: CompletedJobCost): string => {
+  const jobs = `${entry.completedJobs} completed job${entry.completedJobs === 1 ? "" : "s"}`;
+  const covered = `${entry.coveredCompletedJobs} of ${jobs} carry a verified cost`;
+  if (entry.perCompletedJob === null) {
+    return `Cost per completed job (${entry.currency}): not published · ${covered} · ${evidenceLevelLabel(entry.status)}`;
+  }
+  return `Cost per completed job (${entry.currency}): ${entry.perCompletedJob} · ${covered} · ${evidenceLevelLabel(entry.status)}`;
+};
+
+/** One task/provider/model slice. An unmeasured slice says so. */
+export const costStratumLine = (label: string, stratum: CostStratum): string => {
+  const totals =
+    stratum.totals.length > 0
+      ? stratum.totals.map(currencyTotalLine).join(" · ")
+      : "no verified cost";
+  return `${label} · ${stratum.jobs} job${stratum.jobs === 1 ? "" : "s"} · ${
+    stratum.covered
+  } cost-covered · ${totals}`;
+};
+
+const costOutcomeLabels: Record<CostOutcome, string> = {
+  completed: "Completed jobs",
+  failed: "Failed jobs",
+  cancelled: "Cancelled jobs",
+  open: "Unfinished jobs",
+};
+
+/** A failed or cancelled job is not assumed free: it shows its own totals. */
+export const costOutcomeLine = (entry: OutcomeCost): string => {
+  const totals =
+    entry.totals.length > 0 ? entry.totals.map(currencyTotalLine).join(" · ") : "no verified cost";
+  return `${costOutcomeLabels[entry.outcome]} · ${entry.jobs} job${
+    entry.jobs === 1 ? "" : "s"
+  } · ${entry.covered} cost-covered · ${totals}`;
+};
+
+/** "3 missing · 1 conflicting" — only the buckets that hold jobs. */
+export const costEvidenceExclusions = (coverage: CostCoverage): string =>
+  ([
+    ["missing", coverage.missing],
+    ["pending", coverage.pending],
+    ["invalid", coverage.invalid],
+    ["conflicting", coverage.conflicting],
+    ["unattributable", coverage.unattributable],
+    ["unknown", coverage.unknown],
+    ["legacy", coverage.legacy],
+    ["estimated", coverage.estimated],
+  ] as const)
+    .filter(([, count]) => count > 0)
+    .map(([label, count]) => `${count} ${label}`)
+    .join(" · ");
+
+export const costIntegrityLine = (integrity: CostIntegrity): string => {
+  if (integrity.records === 0) return "Financial integrity: no cost record exists to check";
+  const parts = [
+    integrity.duplicates > 0 ? `${integrity.duplicates} duplicate` : "",
+    integrity.conflictingRecords > 0 ? `${integrity.conflictingRecords} conflicting` : "",
+    integrity.invalidAmounts > 0 ? `${integrity.invalidAmounts} invalid amount` : "",
+    integrity.negativeAmounts > 0 ? `${integrity.negativeAmounts} negative` : "",
+    integrity.missingCurrency > 0 ? `${integrity.missingCurrency} without a currency` : "",
+    integrity.unknownCurrency > 0 ? `${integrity.unknownCurrency} with an unknown currency` : "",
+    integrity.missingJobAttribution > 0
+      ? `${integrity.missingJobAttribution} without a job`
+      : "",
+    integrity.deletedJob > 0 ? `${integrity.deletedJob} for a deleted job` : "",
+    integrity.providerAttributionUncertain > 0
+      ? `${integrity.providerAttributionUncertain} with unverified provider attribution`
+      : "",
+    integrity.modelAttributionUncertain > 0
+      ? `${integrity.modelAttributionUncertain} with unverified model attribution`
+      : "",
+    integrity.pendingRecords > 0 ? `${integrity.pendingRecords} pending` : "",
+    integrity.legacyRecords > 0 ? `${integrity.legacyRecords} legacy` : "",
+    integrity.unknownSourceRecords > 0 ? `${integrity.unknownSourceRecords} of unknown source` : "",
+    integrity.overflowedGroups > 0 ? `${integrity.overflowedGroups} overflowed` : "",
+  ].filter(Boolean);
+  return parts.length > 0
+    ? `Financial integrity: ${parts.join(" · ")}`
+    : "Financial integrity: every cost record reconciles";
 };

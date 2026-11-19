@@ -1243,6 +1243,9 @@ pub struct QualityReport {
     /// Phase 2A.17 — retry and attempt evidence. Descriptive only: no retry
     /// policy, ranking or admission path reads it.
     pub retries: crate::retry_evidence::RetryReport,
+    /// Phase 2A.18 — cost evidence. Descriptive only: no routing, pricing or
+    /// execution path reads it, and nothing here can change what a job costs.
+    pub cost: crate::cost_evidence::CostReport,
     pub by_task: Vec<TaskQuality>,
     pub by_provider: Vec<ProviderQuality>,
     pub notes: Vec<String>,
@@ -1734,6 +1737,8 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
         .map_err(|error| FeedbackError::Database(error.to_string()))?;
     let retries = crate::retry_evidence::report(project)
         .map_err(|error| FeedbackError::Database(error.to_string()))?;
+    let cost = crate::cost_evidence::report(project)
+        .map_err(|error| FeedbackError::Database(error.to_string()))?;
 
     Ok(QualityReport {
         generated_at_ms: now_ms,
@@ -1752,6 +1757,7 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
         coverage: coverage(&records, &job_rows, &job_providers, jobs_without_decision),
         latency,
         retries,
+        cost,
         by_task: by_task.into_values().collect(),
         by_provider,
         notes,
@@ -3680,5 +3686,66 @@ mod retry_report_tests {
         assert!(!retry.contains("prompt"));
         assert!(!retry.contains("payload"));
         assert!(!retry.contains("errorCode"));
+    }
+}
+
+/// Phase 2A.18 — cost evidence reads the same stored rows, reports actual cost
+/// as unavailable rather than zero, and carries no identifier or payload.
+#[cfg(test)]
+mod cost_report_tests {
+    use super::*;
+
+    fn project() -> (tempfile::TempDir, ProjectState) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(&dir.path().join("project"), "Costs").unwrap();
+        (dir, project)
+    }
+
+    fn diagnostic(project: &ProjectState) -> jobs::JobInfo {
+        jobs::create(
+            project,
+            jobs::CreateDiagnosticJobInput {
+                duration_ms: 10,
+                failure_mode: jobs::FailureMode::None,
+                max_attempts: 1,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_store_with_no_financial_records_reports_cost_unavailable() {
+        let (_dir, project) = project();
+        let job = diagnostic(&project);
+        let report = super::report(&project, 1_700_000_000_000).unwrap();
+        assert_eq!(job.status, "queued");
+        assert_eq!(report.cost.population.jobs, 1);
+        assert_eq!(report.cost.population.missing, 1);
+        assert_eq!(report.cost.population.with_verified_cost, 0);
+        assert!(!report.cost.source_available);
+        assert!(report.cost.actual.is_empty());
+        assert_eq!(
+            report.cost.coverage.state,
+            crate::cost_evidence::CostCoverageState::NoSource
+        );
+        assert_eq!(report.cost.queries, crate::cost_evidence::COST_QUERY_COUNT);
+        // Nothing was invented, and the earlier dimensions still read the job.
+        assert_eq!(report.latency.jobs, 1);
+        assert_eq!(report.retries.jobs, 1);
+        assert_eq!(report.decisions, 0);
+    }
+
+    #[test]
+    fn the_cost_report_serializes_without_prompt_or_identifiers() {
+        let (_dir, project) = project();
+        let _job = diagnostic(&project);
+        let report = super::report(&project, 1_700_000_000_000).unwrap();
+        let json = serde_json::to_string(&report).unwrap();
+        let cost = serde_json::to_string(&report.cost).unwrap();
+        assert!(json.contains("\"cost\""));
+        assert!(cost.contains("\"sourceAvailable\""));
+        assert!(!cost.contains("jobId"));
+        assert!(!cost.contains("prompt"));
+        assert!(!cost.contains("payload"));
     }
 }

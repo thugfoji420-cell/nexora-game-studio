@@ -7,6 +7,16 @@ import {
   candidateStatusLabel,
   candidateTitle,
   coverageExclusions,
+  COST_EVIDENCE_UNAVAILABLE,
+  completedJobCostLine,
+  costCoverageLine,
+  costDistributionLine,
+  costEvidenceExclusions,
+  costIntegrityLine,
+  costOutcomeLine,
+  costStratumLine,
+  costStatusLine,
+  currencyTotalLine,
   coverageLine,
   coverageStatusLabel,
   decisionLinkLine,
@@ -34,6 +44,14 @@ import {
 } from "./routing";
 import type {
   AttemptCounts,
+  CompletedJobCost,
+  CostCoverage,
+  CostIntegrity,
+  CostReport,
+  CostStratum,
+  CurrencyDistribution,
+  CurrencyTotal,
+  OutcomeCost,
   FailureCounts,
   FirstAttemptCounts,
   LatencyMetric,
@@ -668,3 +686,253 @@ describe("retry and attempt evidence presentation", () => {
 function firstAttemptLinesEmpty(): string {
   return firstAttemptLine(firstAttempts());
 }
+
+const costTotal = (overrides: Partial<CurrencyTotal> = {}): CurrencyTotal => ({
+  currency: "USD",
+  records: 1,
+  jobs: 1,
+  total: "12.34",
+  scale: 2,
+  overflowed: false,
+  sources: ["provider_reported"],
+  ...overrides,
+});
+
+const costCoverage = (overrides: Partial<CostCoverage> = {}): CostCoverage => ({
+  covered: 0,
+  denominator: 0,
+  ratio: ratio(0, 0),
+  state: "no_source",
+  missing: 0,
+  unknown: 0,
+  invalid: 0,
+  conflicting: 0,
+  unattributable: 0,
+  legacy: 0,
+  pending: 0,
+  estimated: 0,
+  denominatorDefinition: "Every job row in the store.",
+  ...overrides,
+});
+
+const costIntegrity = (overrides: Partial<CostIntegrity> = {}): CostIntegrity => ({
+  records: 0,
+  duplicates: 0,
+  conflictingRecords: 0,
+  conflictingJobs: 0,
+  invalidAmounts: 0,
+  negativeAmounts: 0,
+  missingCurrency: 0,
+  unknownCurrency: 0,
+  missingJobAttribution: 0,
+  deletedJob: 0,
+  providerAttributionUncertain: 0,
+  modelAttributionUncertain: 0,
+  pendingRecords: 0,
+  estimatedRecords: 0,
+  legacyRecords: 0,
+  unknownSourceRecords: 0,
+  zeroAmountRecords: 0,
+  overflowedGroups: 0,
+  ...overrides,
+});
+
+const costReport = (overrides: Partial<CostReport> = {}): CostReport => ({
+  schemaVersion: 1,
+  queries: 1,
+  sourceAvailable: false,
+  sources: [],
+  population: {
+    jobs: 0,
+    completed: 0,
+    failed: 0,
+    cancelled: 0,
+    open: 0,
+    withVerifiedCost: 0,
+    estimated: 0,
+    pending: 0,
+    missing: 0,
+    unknown: 0,
+    invalid: 0,
+    conflicting: 0,
+    unattributable: 0,
+    legacy: 0,
+    records: 0,
+    buckets: [],
+  },
+  coverage: costCoverage(),
+  actual: [],
+  estimated: [],
+  distribution: [],
+  perCompletedJob: [],
+  byTask: [],
+  byProvider: [],
+  byModel: [],
+  byOutcome: [],
+  integrity: costIntegrity(),
+  futureRequirements: [],
+  notes: [],
+  ...overrides,
+});
+
+const costStratum = (overrides: Partial<CostStratum> = {}): CostStratum => ({
+  task: "text_to_image",
+  provider: "provider-a",
+  model: "model-a",
+  jobs: 2,
+  covered: 0,
+  coverage: ratio(0, 2),
+  totals: [],
+  ...overrides,
+});
+
+describe("cost evidence presentation", () => {
+  it("states that actual cost is unavailable instead of rendering zero", () => {
+    const line = costStatusLine(costReport());
+    expect(line).toBe(COST_EVIDENCE_UNAVAILABLE);
+    expect(line).toContain("Actual cost data unavailable");
+    expect(line).not.toContain("0.00");
+    expect(line).not.toContain("$");
+  });
+
+  it("never presents a missing source as a coverage result", () => {
+    const line = costCoverageLine(
+      costCoverage({ state: "no_source", denominator: 4, ratio: ratio(0, 4) }),
+    );
+    expect(line).toBe(COST_EVIDENCE_UNAVAILABLE);
+    expect(line).not.toContain("0%");
+  });
+
+  it("reports coverage with its denominator and state", () => {
+    expect(
+      costCoverageLine(
+        costCoverage({ covered: 5, denominator: 5, ratio: ratio(5, 5), state: "complete" }),
+      ),
+    ).toBe("Cost coverage: 100% (5 of 5 jobs) · COMPLETE");
+    expect(
+      costCoverageLine(
+        costCoverage({ covered: 3, denominator: 6, ratio: ratio(3, 6), state: "partial" }),
+      ),
+    ).toBe("Cost coverage: 50% (3 of 6 jobs) · PARTIAL");
+  });
+
+  it("never renders a zero denominator as zero percent", () => {
+    const line = costCoverageLine(
+      costCoverage({ state: "no_jobs", covered: 0, denominator: 0, ratio: ratio(0, 0) }),
+    );
+    expect(line).toBe("Cost coverage: no jobs in the population");
+    expect(line).not.toContain("0%");
+  });
+
+  it("shows an exact recorded total with its record and job counts", () => {
+    expect(currencyTotalLine(costTotal())).toBe("USD 12.34 · 1 record · 1 job");
+    expect(currencyTotalLine(costTotal({ records: 3, jobs: 2 }))).toBe(
+      "USD 12.34 · 3 records · 2 jobs",
+    );
+  });
+
+  it("keeps currencies apart and never adds them together", () => {
+    const usd = currencyTotalLine(costTotal({ currency: "USD", total: "5.00" }));
+    const eur = currencyTotalLine(costTotal({ currency: "EUR", total: "7.50" }));
+    expect(usd).toContain("USD 5.00");
+    expect(eur).toContain("EUR 7.50");
+    expect(usd).not.toBe(eur);
+    expect(usd).not.toContain("EUR");
+  });
+
+  it("says a total is unavailable rather than showing a fabricated zero", () => {
+    const line = currencyTotalLine(costTotal({ total: null, overflowed: true, records: 2 }));
+    expect(line).toContain("total unavailable");
+    expect(line).toContain("sum overflowed, excluded");
+    expect(line).not.toContain("0.00");
+  });
+
+  it("publishes cost per completed job only at the sample policy", () => {
+    const entry: CompletedJobCost = {
+      currency: "USD",
+      completedJobs: 5,
+      coveredCompletedJobs: 5,
+      total: "5.00",
+      perCompletedJob: "1",
+      status: "preliminary",
+      denominatorDefinition: "Completed jobs with a verified actual cost record.",
+    };
+    expect(completedJobCostLine(entry)).toBe(
+      "Cost per completed job (USD): 1 · 5 of 5 completed jobs carry a verified cost · preliminary only",
+    );
+    expect(completedJobCostLine({ ...entry, perCompletedJob: null, coveredCompletedJobs: 2 })).toBe(
+      "Cost per completed job (USD): not published · 2 of 5 completed jobs carry a verified cost · preliminary only",
+    );
+  });
+
+  it("formats a distribution with its sample count", () => {
+    const distribution: CurrencyDistribution = {
+      currency: "USD",
+      samples: 5,
+      minimum: "1.00",
+      median: "3.00",
+      maximum: "5.00",
+      mean: "3",
+      method: "exact decimal",
+    };
+    expect(costDistributionLine(distribution)).toBe(
+      "USD 1.00–5.00 · median 3.00 · mean 3 · 5 samples",
+    );
+  });
+
+  it("counts only the exclusion buckets that hold jobs", () => {
+    expect(costEvidenceExclusions(costCoverage({ missing: 3, conflicting: 1 }))).toBe(
+      "3 missing · 1 conflicting",
+    );
+    expect(costEvidenceExclusions(costCoverage())).toBe("");
+  });
+
+  it("reports integrity honestly, including the empty case", () => {
+    expect(costIntegrityLine(costIntegrity())).toBe(
+      "Financial integrity: no cost record exists to check",
+    );
+    expect(
+      costIntegrityLine(costIntegrity({ records: 4, duplicates: 1, conflictingRecords: 2 })),
+    ).toBe("Financial integrity: 1 duplicate · 2 conflicting");
+  });
+
+  it("marks an unmeasured stratum as such instead of as zero cost", () => {
+    const line = costStratumLine("provider-a · model unknown", costStratum({ model: null }));
+    expect(line).toContain("2 jobs · 0 cost-covered · no verified cost");
+  });
+
+  it("does not assume failed jobs are free", () => {
+    const entry: OutcomeCost = {
+      outcome: "failed",
+      jobs: 2,
+      covered: 1,
+      coverage: ratio(1, 2),
+      totals: [costTotal({ total: "2.00" })],
+    };
+    expect(costOutcomeLine(entry)).toBe(
+      "Failed jobs · 2 jobs · 1 cost-covered · USD 2.00 · 1 record · 1 job",
+    );
+  });
+
+  it("keeps estimates out of the actual-cost list", () => {
+    const report = costReport({
+      estimated: [costTotal({ total: "9.00", sources: ["estimated"] })],
+    });
+    expect(report.actual).toHaveLength(0);
+    expect(currencyTotalLine(report.estimated[0])).toContain("9.00");
+  });
+
+  it("renders null and empty reports without a fabricated figure", () => {
+    const report = costReport();
+    const lines = [
+      costStatusLine(report),
+      costCoverageLine(report.coverage),
+      costIntegrityLine(report.integrity),
+      costEvidenceExclusions(report.coverage),
+    ];
+    for (const line of lines) {
+      expect(line).not.toContain("$0.00");
+      expect(line).not.toContain("0.00");
+    }
+  });
+});

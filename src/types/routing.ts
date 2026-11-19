@@ -334,6 +334,8 @@ export interface RoutingQualityReport {
   latency: LatencyReport;
   /** Phase 2A.17 — reconciled retry and attempt evidence. */
   retries: RetryReport;
+  /** Phase 2A.18 — cost evidence: actual cost unavailable without a source. */
+  cost: CostReport;
   byTask: TaskQuality[];
   byProvider: ProviderQuality[];
   notes: string[];
@@ -494,5 +496,176 @@ export interface RetryReport {
   byTask: RetryStratum[];
   byProvider: RetryStratum[];
   byModel: RetryStratum[];
+  notes: string[];
+}
+
+/** Phase 2A.18 — what a candidate financial source actually is. */
+export type CostSourceClass =
+  | "provider_reported"
+  | "stored_amount"
+  | "public_price_list"
+  | "app_estimate"
+  | "token_count"
+  | "free_text"
+  | "absent";
+
+export interface CostSourceAudit {
+  name: string;
+  location: string;
+  classification: CostSourceClass;
+  available: boolean;
+  attributable: boolean;
+  usableForActualCost: boolean;
+  reason: string;
+}
+
+export type CostBucket =
+  | "verified"
+  | "estimated"
+  | "pending"
+  | "missing"
+  | "unknown"
+  | "invalid"
+  | "conflicting"
+  | "unattributable"
+  | "legacy";
+
+export interface CostBucketCount {
+  bucket: CostBucket;
+  jobs: number;
+}
+
+export interface CostPopulation {
+  jobs: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+  open: number;
+  withVerifiedCost: number;
+  estimated: number;
+  pending: number;
+  missing: number;
+  unknown: number;
+  invalid: number;
+  conflicting: number;
+  unattributable: number;
+  legacy: number;
+  records: number;
+  buckets: CostBucketCount[];
+}
+
+export type CostCoverageState =
+  | "no_source"
+  | "no_jobs"
+  | "insufficient_data"
+  | "complete"
+  | "low"
+  | "partial";
+
+export interface CostCoverage {
+  covered: number;
+  denominator: number;
+  ratio: Ratio;
+  state: CostCoverageState;
+  missing: number;
+  unknown: number;
+  invalid: number;
+  conflicting: number;
+  unattributable: number;
+  legacy: number;
+  pending: number;
+  estimated: number;
+  denominatorDefinition: string;
+}
+
+/** Verified actual cost for one currency. Currencies are never combined. */
+export interface CurrencyTotal {
+  currency: string;
+  records: number;
+  jobs: number;
+  total: string | null;
+  scale: number;
+  overflowed: boolean;
+  sources: string[];
+}
+
+export interface CurrencyDistribution {
+  currency: string;
+  samples: number;
+  minimum: string;
+  median: string;
+  maximum: string;
+  mean: string;
+  method: string;
+}
+
+export interface CompletedJobCost {
+  currency: string;
+  completedJobs: number;
+  coveredCompletedJobs: number;
+  total: string | null;
+  perCompletedJob: string | null;
+  status: EvidenceLevel;
+  denominatorDefinition: string;
+}
+
+export interface CostStratum {
+  task: string;
+  provider: string | null;
+  model: string | null;
+  jobs: number;
+  covered: number;
+  coverage: Ratio;
+  totals: CurrencyTotal[];
+}
+
+export type CostOutcome = "completed" | "failed" | "cancelled" | "open";
+
+export interface OutcomeCost {
+  outcome: CostOutcome;
+  jobs: number;
+  covered: number;
+  coverage: Ratio;
+  totals: CurrencyTotal[];
+}
+
+export interface CostIntegrity {
+  records: number;
+  duplicates: number;
+  conflictingRecords: number;
+  conflictingJobs: number;
+  invalidAmounts: number;
+  negativeAmounts: number;
+  missingCurrency: number;
+  unknownCurrency: number;
+  missingJobAttribution: number;
+  deletedJob: number;
+  providerAttributionUncertain: number;
+  modelAttributionUncertain: number;
+  pendingRecords: number;
+  estimatedRecords: number;
+  legacyRecords: number;
+  unknownSourceRecords: number;
+  zeroAmountRecords: number;
+  overflowedGroups: number;
+}
+
+export interface CostReport {
+  schemaVersion: number;
+  queries: number;
+  sourceAvailable: boolean;
+  sources: CostSourceAudit[];
+  population: CostPopulation;
+  coverage: CostCoverage;
+  actual: CurrencyTotal[];
+  estimated: CurrencyTotal[];
+  distribution: CurrencyDistribution[];
+  perCompletedJob: CompletedJobCost[];
+  byTask: CostStratum[];
+  byProvider: CostStratum[];
+  byModel: CostStratum[];
+  byOutcome: OutcomeCost[];
+  integrity: CostIntegrity;
+  futureRequirements: string[];
   notes: string[];
 }

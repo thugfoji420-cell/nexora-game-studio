@@ -7,6 +7,15 @@ import {
   candidateScoreLine,
   candidateStatusLabel,
   candidateTitle,
+  completedJobCostLine,
+  costCoverageLine,
+  costDistributionLine,
+  costEvidenceExclusions,
+  costIntegrityLine,
+  costOutcomeLine,
+  costStratumLine,
+  costStatusLine,
+  currencyTotalLine,
   coverageExclusions,
   coverageLine,
   decisionLinkLine,
@@ -583,6 +592,104 @@ export function SmartRoutingPanel() {
           ))}
           {report.retries.notes.map((note) => (
             <p className="smart-routing__line smart-routing__line--unknown" key={note}>{note}</p>
+          ))}
+        </div>
+      )}
+      {report && (
+        <div className="smart-routing__list">
+          <div className="panel-label">COST EVIDENCE</div>
+          <p className="smart-routing__line">{costStatusLine(report.cost)}</p>
+          <p className="smart-routing__line">
+            {report.cost.population.jobs} job{report.cost.population.jobs === 1 ? "" : "s"} ·{" "}
+            {report.cost.population.withVerifiedCost} with verified cost ·{" "}
+            {report.cost.population.missing} missing · {report.cost.integrity.records} cost record
+            {report.cost.integrity.records === 1 ? "" : "s"}
+          </p>
+          <p className="smart-routing__line">{costCoverageLine(report.cost.coverage)}</p>
+          {costEvidenceExclusions(report.cost.coverage) && (
+            <p className="smart-routing__line smart-routing__line--unknown">
+              Not in verified cost: {costEvidenceExclusions(report.cost.coverage)}
+            </p>
+          )}
+          {report.cost.actual.length > 0 && (
+            <p className="smart-routing__line">Recorded actual cost:</p>
+          )}
+          {report.cost.actual.map((total) => (
+            <p className="smart-routing__line" key={`cost-actual-${total.currency}`}>
+              {currencyTotalLine(total)}
+            </p>
+          ))}
+          {report.cost.estimated.length > 0 && (
+            <p className="smart-routing__line smart-routing__line--unknown">
+              Estimates — kept apart from actual cost:
+            </p>
+          )}
+          {report.cost.estimated.map((total) => (
+            <p className="smart-routing__line" key={`cost-estimate-${total.currency}`}>
+              {currencyTotalLine(total)}
+            </p>
+          ))}
+          {report.cost.distribution.map((distribution) => (
+            <p className="smart-routing__line" key={`cost-distribution-${distribution.currency}`}>
+              {costDistributionLine(distribution)}
+            </p>
+          ))}
+          {report.cost.perCompletedJob.map((entry) => (
+            <p className="smart-routing__line" key={`cost-completed-${entry.currency}`}>
+              {completedJobCostLine(entry)}
+            </p>
+          ))}
+          {report.cost.sourceAvailable &&
+            report.cost.byProvider.map((stratum) => (
+              <p
+                className="smart-routing__line"
+                key={`cost-provider-${stratum.task}-${stratum.provider}`}
+              >
+                {costStratumLine(
+                  `${stratum.provider} · ${taskCategoryLabel(stratum.task as RoutingTaskCategory)}`,
+                  stratum,
+                )}
+              </p>
+            ))}
+          {report.cost.sourceAvailable &&
+            report.cost.byModel.map((stratum) => (
+              <p
+                className="smart-routing__line"
+                key={`cost-model-${stratum.task}-${stratum.provider}-${stratum.model ?? "unknown"}`}
+              >
+                {costStratumLine(
+                  `${stratum.provider} · ${stratum.model ?? "model unknown"} · ${taskCategoryLabel(
+                    stratum.task as RoutingTaskCategory,
+                  )}`,
+                  stratum,
+                )}
+              </p>
+            ))}
+          {report.cost.sourceAvailable &&
+            report.cost.byTask.map((stratum) => (
+              <p className="smart-routing__line" key={`cost-task-${stratum.task}`}>
+                {costStratumLine(taskCategoryLabel(stratum.task as RoutingTaskCategory), stratum)}
+              </p>
+            ))}
+          {report.cost.sourceAvailable &&
+            report.cost.byOutcome.map((entry) => (
+              <p className="smart-routing__line" key={`cost-outcome-${entry.outcome}`}>
+                {costOutcomeLine(entry)}
+              </p>
+            ))}
+          <p className="smart-routing__line smart-routing__line--unknown">
+            {costIntegrityLine(report.cost.integrity)}
+          </p>
+          {!report.cost.sourceAvailable &&
+            report.cost.futureRequirements.map((requirement) => (
+              <p className="smart-routing__line smart-routing__line--unknown" key={requirement}>
+                To record actual cost: {requirement}
+              </p>
+            ))}
+          {report.cost.notes.map((note) => (
+            <p className="smart-routing__line smart-routing__line--unknown" key={note}>
+              {note}
+            </p>
           ))}
         </div>
       )}
