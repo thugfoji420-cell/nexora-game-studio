@@ -3,7 +3,24 @@ import { listen } from "@tauri-apps/api/event";
 import { getReaStatus } from "../services/reaIntegration";
 import type { ReaStatus } from "../services/reaIntegration";
 import {
-  capabilities,
+  eligibilityLabel,
+  eligibilityTone,
+  evidenceLabel,
+  healthLabel,
+  loadCapabilityEligibility,
+  loadCapabilityRegistry,
+  presentCapabilityError,
+  registryCapabilities,
+  requirementSummary,
+  statusLabel,
+  statusTone,
+  supportedCount,
+} from "../services/capabilityRegistry";
+import type {
+  CapabilityEligibility,
+  CapabilityRegistry,
+} from "../services/capabilityRegistry";
+import {
   formatCapability,
   formatMemory,
   formatUnknownHardwareValue,
@@ -161,6 +178,11 @@ export function ProvidersPage() {
   const [savingConfig, setSavingConfig] = useState<string | null>(null);
   const [configMessage, setConfigMessage] = useState("");
   const [rea, setRea] = useState<ReaStatus | null>(null);
+  // Phase 2A.9: the backend owns every capability claim and its evidence.
+  const [capabilityRegistry, setCapabilityRegistry] = useState<CapabilityRegistry | null>(null);
+  const [capabilityError, setCapabilityError] = useState("");
+  const [taskCapability, setTaskCapability] = useState<Capability | "">("");
+  const [taskEligibility, setTaskEligibility] = useState<CapabilityEligibility[]>([]);
 
   useEffect(() => {
     // REA is an optional agent tool — a missing CLI is a normal state shown
@@ -230,6 +252,49 @@ export function ProvidersPage() {
     };
   }, []);
 
+  // A registry failure is a note, never a page error: the provider list is
+  // still usable without capability detail.
+  const loadCapabilityEvidence = useCallback(async () => {
+    try {
+      const registry = await loadCapabilityRegistry();
+      setCapabilityRegistry(registry);
+      setCapabilityError("");
+    } catch (nextError) {
+      setCapabilityError(presentCapabilityError(nextError));
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCapabilityEvidence();
+  }, [loadCapabilityEvidence]);
+
+  // Pick a sensible task once the registry arrives, without overriding a
+  // choice the user already made.
+  useEffect(() => {
+    if (!capabilityRegistry || taskCapability) return;
+    const options = registryCapabilities(capabilityRegistry);
+    // Image generation is the most familiar task; otherwise take the first.
+    const preferred = options.includes("text_to_image" as Capability)
+      ? ("text_to_image" as Capability)
+      : options[0];
+    if (preferred) setTaskCapability(preferred);
+  }, [capabilityRegistry, taskCapability]);
+
+  useEffect(() => {
+    if (!taskCapability) return;
+    let mounted = true;
+    loadCapabilityEligibility(taskCapability)
+      .then((rows) => {
+        if (mounted) setTaskEligibility(rows);
+      })
+      .catch((nextError: unknown) => {
+        if (mounted) setCapabilityError(presentCapabilityError(nextError));
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [taskCapability, capabilityRegistry]);
+
   const handleRefresh = async () => {
     setRefreshing(true);
     setError("");
@@ -243,6 +308,7 @@ export function ProvidersPage() {
       setHardware(nextHardware);
       setProviders(nextProviders);
       setEngineReport(nextEngineReport);
+      await loadCapabilityEvidence();
       setMessage("Provider status refreshed.");
     } catch (nextError) {
       setError(presentError(nextError));
@@ -311,8 +377,7 @@ export function ProvidersPage() {
     { key: "offline", label: "Unavailable" },
   ];
 
-  // Get unique capabilities from providers
-  const uniqueCapabilities = [...new Set(providers.flatMap(p => p.manifest.capabilities))];
+  const taskOptions = capabilityRegistry ? registryCapabilities(capabilityRegistry) : [];
 
   if (loading) {
     return (
@@ -519,25 +584,105 @@ export function ProvidersPage() {
         </div>
       </div>
 
-      {/* Capabilities */}
+      {/* Capability registry (Phase 2A.9): every claim comes from the backend
+          with its evidence, and readiness never implies a capability. */}
       <div className="providers-section">
         <div className="providers-section__header">
-          <div className="panel-label">CAPABILITIES</div>
-          <h3>Available Features</h3>
+          <div className="panel-label">CAPABILITY REGISTRY</div>
+          <h3>What each engine can actually do</h3>
         </div>
 
-        <div className="capabilities-grid">
-          {uniqueCapabilities.slice(0, 12).map((cap) => (
-            <div key={cap} className="capability-chip">
-              {formatCapability(cap)}
+        {capabilityError && <div className="providers-health__note">{capabilityError}</div>}
+
+        {!capabilityRegistry ? (
+          <div className="capability-registry__empty">Reading capability evidence…</div>
+        ) : capabilityRegistry.providers.length === 0 ? (
+          <div className="capability-registry__empty">No provider has registered a capability yet.</div>
+        ) : (
+          <>
+            <div className="capability-registry">
+              {capabilityRegistry.providers.map((provider) => (
+                <details className="capability-registry__provider" key={provider.providerId}>
+                  <summary>
+                    <span className="capability-registry__name">{provider.displayName}</span>
+                    <span className="capability-registry__meta">
+                      {supportedCount(provider)} supported
+                      <span className="capability-registry__sep">·</span>
+                      {provider.demandStart ? "starts on demand" : healthLabel(provider.health)}
+                    </span>
+                  </summary>
+                  <ul className="capability-registry__list">
+                    {provider.capabilities.map((entry) => {
+                      const requirements = requirementSummary(entry);
+                      return (
+                        <li className="capability-row" key={entry.capability}>
+                          <div className="capability-row__head">
+                            <span className="capability-row__name">
+                              {formatCapability(entry.capability)}
+                            </span>
+                            <span className={`capability-badge capability-badge--${statusTone(entry.status)}`}>
+                              {statusLabel(entry.status)}
+                            </span>
+                          </div>
+                          <p className="capability-row__detail">{entry.detail}</p>
+                          {entry.status !== "unsupported" && (
+                            <p className="capability-row__meta">
+                              Evidence: {evidenceLabel(entry.evidence)}
+                              {entry.configurationDependent && " · configuration-dependent"}
+                              {requirements.length > 0 && ` · ${requirements.join(" · ")}`}
+                            </p>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </details>
+              ))}
             </div>
-          ))}
-          {uniqueCapabilities.length > 12 && (
-            <div className="capability-chip capability-chip--more">
-              +{uniqueCapabilities.length - 12} more
+
+            <div className="capability-task">
+              <label className="panel-label" htmlFor="capability-task-select">
+                TASK ELIGIBILITY
+              </label>
+              <select
+                id="capability-task-select"
+                className="select"
+                value={taskCapability}
+                onChange={(event) => setTaskCapability(event.target.value as Capability)}
+              >
+                {taskOptions.map((option) => (
+                  <option key={option} value={option}>
+                    {formatCapability(option)}
+                  </option>
+                ))}
+              </select>
+              {taskEligibility.length === 0 ? (
+                <p className="capability-task__empty">No provider implements this task.</p>
+              ) : (
+                <ul className="capability-task__list">
+                  {taskEligibility.map((row) => (
+                    <li className="capability-task__row" key={row.providerId}>
+                      <span className="capability-task__provider">{row.displayName}</span>
+                      <span className={`capability-badge capability-badge--${eligibilityTone(row.state)}`}>
+                        {eligibilityLabel(row.state)}
+                      </span>
+                      {row.state !== "eligible" && row.blockers.length > 0 && (
+                        <span className="capability-task__reason">
+                          {row.blockers.map((blocker) => blocker.detail).join(" · ")}
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
-          )}
-        </div>
+          </>
+        )}
+
+        <p className="providers-health__note">
+          Support, configuration, evidence and eligibility are separate answers. A provider that is
+          ready is not automatically able to do every task.
+        </p>
       </div>
 
       {/* Capability availability ladder (Smart Brain Phase 2, opt-in) */}

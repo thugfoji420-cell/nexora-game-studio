@@ -6,6 +6,7 @@ mod autopilot;
 mod batch_queue;
 mod blender;
 mod blender_adapter;
+mod capability_registry;
 mod chat_history;
 mod code_agent;
 mod code_agent_protocol;
@@ -2037,6 +2038,122 @@ fn refresh_hardware_snapshot(state: State<'_, AppState>) -> hardware::HardwareSn
         .lock()
         .unwrap()
         .refresh(project_root.as_deref())
+}
+
+/// Cheap facts for the capability registry: discovery results, saved
+/// configuration and finished-job evidence. Deliberately no probes, process
+/// spawns, model reads or directory walks — a registry query must stay as
+/// light as a status read.
+fn capability_context(state: &State<'_, AppState>) -> capability_registry::CapabilityContext {
+    let settings = state.settings.lock().unwrap().clone();
+    let image = state.image_provider_config.lock().unwrap().clone();
+    let video = state.video_provider_config.lock().unwrap().clone();
+    let llm_config = state.llm_config.lock().unwrap().clone();
+
+    let mut credentials = std::collections::BTreeMap::new();
+    credentials.insert(
+        image_generation::CLOUD_PROVIDER_ID.to_string(),
+        image
+            .gemini_api_key
+            .as_ref()
+            .is_some_and(|key| !key.trim().is_empty()),
+    );
+    for (provider_id, provider) in [
+        (llm::GEMINI_CHAT_PROVIDER_ID, llm::LlmProvider::Gemini),
+        (llm::OPENAI_CHAT_PROVIDER_ID, llm::LlmProvider::OpenAI),
+        (llm::ANTHROPIC_CHAT_PROVIDER_ID, llm::LlmProvider::Anthropic),
+    ] {
+        let configured = llm_config
+            .providers
+            .get(&provider)
+            .and_then(|config| config.api_key.as_ref())
+            .is_some_and(|key| !key.trim().is_empty());
+        credentials.insert(provider_id.to_string(), configured);
+    }
+
+    // A configured path wins; otherwise use the same cheap discovery the
+    // Blender status command uses (fixed candidate paths, no process spawn).
+    let blender_executable = match settings.blender.executable_path.as_ref() {
+        Some(path) => Some(!path.trim().is_empty() && std::path::Path::new(path).exists()),
+        None => Some(!blender::discover_blender().is_empty()),
+    };
+
+    // Successful-job evidence per provider, under the exact configuration it
+    // would run now. Best effort: no project open simply yields no evidence.
+    let mut tested = std::collections::BTreeMap::new();
+    let candidates = [
+        image_generation::PROVIDER_ID,
+        image_generation::CLOUD_PROVIDER_ID,
+        video_generation::PROVIDER_ID,
+        video_generation::BACKUP_PROVIDER_ID,
+        "local.hunyuan",
+        "local.blender",
+    ];
+    for provider_id in candidates {
+        // Read the version under the registry lock, then drop it: building the
+        // configuration takes the settings/config locks, and this must never
+        // nest the registry lock above them.
+        let version = state
+            .provider_registry
+            .lock()
+            .unwrap()
+            .manifest(provider_id)
+            .map(|manifest| manifest.version.clone());
+        if let Some(configuration) =
+            provider_test_configuration(state, provider_id, version.as_deref())
+            && let Some(evidence) = successful_job_for_provider(state, &configuration)
+        {
+            tested.insert(provider_id.to_string(), evidence);
+        }
+    }
+
+    capability_registry::CapabilityContext {
+        installed_engines: installed_demand_engines().into_iter().collect(),
+        blender_executable,
+        mesh_script_present: blender_adapter::resolve_script_path(None).is_ok(),
+        hunyuan_texture_addon: settings.hunyuan.texture_generation,
+        checkpoint_pinned: image
+            .local_checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| !checkpoint.trim().is_empty()),
+        backup_endpoint_configured: video
+            .for_provider(video_generation::BACKUP_PROVIDER_ID)
+            .is_some(),
+        credentials,
+        tested,
+    }
+}
+
+/// The capability registry for every registered real provider.
+fn build_capability_registry(
+    state: &State<'_, AppState>,
+) -> capability_registry::CapabilityRegistryView {
+    let snapshot = current_hardware_snapshot(state);
+    let views = state
+        .provider_registry
+        .lock()
+        .unwrap()
+        .list(None, &snapshot);
+    capability_registry::build(&mark_demand_startable(views), &capability_context(state))
+}
+
+/// Phase 2A.9: every provider/capability pair with the evidence behind it.
+#[tauri::command]
+fn get_capability_registry(
+    state: State<'_, AppState>,
+) -> capability_registry::CapabilityRegistryView {
+    build_capability_registry(&state)
+}
+
+/// Phase 2A.9: which providers can serve `capability`, and why not when they
+/// cannot. Reads the same registry; never selects or launches anything.
+#[tauri::command]
+fn get_capability_eligibility(
+    capability: Capability,
+    state: State<'_, AppState>,
+) -> Vec<capability_registry::CapabilityEligibility> {
+    let registry = build_capability_registry(&state);
+    capability_registry::eligibility_for(&registry, capability)
 }
 
 #[tauri::command]
@@ -6306,6 +6423,8 @@ pub fn run() {
             get_hardware_snapshot,
             refresh_hardware_snapshot,
             list_providers,
+            get_capability_registry,
+            get_capability_eligibility,
             provider_availability_report,
             refresh_provider_health,
             select_provider,
