@@ -514,10 +514,13 @@ pub fn select(
     };
     {
         let db = project.db.lock().unwrap();
-        db.execute(
+        // `job_id IS NULL` makes the lock explicit in the same statement: a
+        // link that lands between the read and this write cannot be silently
+        // overwritten by a late selection.
+        let changed = db.execute(
             "UPDATE routing_decisions
              SET selection=?2, selected_provider_id=?3, selected_model_id=?4, updated_at_ms=?5
-             WHERE decision_id=?1",
+             WHERE decision_id=?1 AND job_id IS NULL",
             rusqlite::params![
                 decision_id,
                 selection.as_str(),
@@ -530,6 +533,12 @@ pub fn select(
                 now_ms,
             ],
         )?;
+        if changed == 0 {
+            return Err(FeedbackError::Conflict(
+                "decision was linked to a job while you were choosing; its selection is now history"
+                    .into(),
+            ));
+        }
     }
     read(project, decision_id)?.ok_or_else(|| FeedbackError::NotFound("routing decision".into()))
 }
@@ -910,11 +919,12 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
             Selection::Alternative => task.selection.alternative += 1,
             Selection::Dismissed => task.selection.dismissed += 1,
         }
-        let provider_entry = record
+        let provider_id = record
             .selected
             .as_ref()
             .map(|identity| identity.provider_id.clone());
-        if let (Some(provider_id), Some(identity)) = (provider_entry, record.selected.as_ref()) {
+        if let (Some(provider_id), Some(identity)) = (provider_id.clone(), record.selected.as_ref())
+        {
             let entry =
                 by_provider
                     .entry(provider_id)
@@ -924,28 +934,35 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
             }
         }
 
-        let Some(job) = record
-            .job_id
-            .as_deref()
-            .and_then(|job_id| jobs::get(project, job_id).ok())
-        else {
+        let Some(job_id) = record.job_id.as_deref() else {
             continue;
         };
+        // A linked decision is counted even when its job row has since been
+        // deleted: the association is still evidence, and its outcome is
+        // Unknown rather than quietly excluded.
         linked += 1;
         task.linked_jobs += 1;
-        let outcome = JobOutcome::from_status(&job.status);
+        let job = jobs::get(project, job_id).ok();
+        let outcome = job
+            .as_ref()
+            .map(|job| JobOutcome::from_status(&job.status))
+            .unwrap_or(JobOutcome::Unknown);
         outcomes.add(outcome);
         task.outcomes.add(outcome);
-        let attempt = job.attempt_count > 1;
-        if outcome.terminal() && attempt {
+        let attempt = job
+            .as_ref()
+            .is_some_and(|job| job.attempt_count > 1 && outcome.terminal());
+        if attempt {
             retried += 1;
         }
-        if let Some(duration) = duration(&job) {
+        if let Some(duration) = job.as_ref().and_then(duration) {
             durations.push(duration);
         }
-        if let Some(identity) = record.selected.as_ref()
-            && let Some(entry) = by_provider.get_mut(&identity.provider_id)
-        {
+        if let (Some(provider_id), Some(entry)) = (
+            provider_id.as_deref(),
+            by_provider.get_mut(provider_id.as_deref().unwrap_or("")),
+        ) {
+            let _ = provider_id;
             entry.0 += 1;
             entry.2.add(outcome);
             if attempt {
@@ -1746,6 +1763,79 @@ mod tests {
         let gemini = &report.by_provider[0];
         assert_eq!(gemini.unknown_model_identities, 1);
         assert_eq!(gemini.provider_id, "cloud.gemini");
+    }
+
+    #[test]
+    fn a_deleted_job_keeps_its_association_and_reads_as_unknown() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        record(&project, DECISION, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION);
+        link_job(&project, DECISION, &job.job_id, 2_000).unwrap();
+        project
+            .with_db(|db| db.execute("DELETE FROM jobs WHERE job_id=?1", [&job.job_id]))
+            .unwrap();
+
+        let stored = read(&project, DECISION).unwrap().unwrap();
+        assert_eq!(stored.job_id.as_deref(), Some(job.job_id.as_str()));
+        assert_eq!(stored.job_outcome, JobOutcome::Unknown);
+        let report = super::report(&project, 3_000).unwrap();
+        assert_eq!(report.linked_jobs, 1);
+        assert_eq!(report.outcomes.unknown, 1);
+        assert_eq!(
+            report.job_success.denominator, 0,
+            "unknown is not a failure"
+        );
+    }
+
+    #[test]
+    fn a_damaged_decision_table_is_an_error_not_an_empty_history() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        project
+            .with_db(|db| db.execute_batch("DROP TABLE routing_decisions;"))
+            .unwrap();
+        assert!(list(&project, 10, 0).is_err());
+        assert!(super::report(&project, 1_000).is_err());
+        assert!(read(&project, DECISION).is_err());
+    }
+
+    #[test]
+    fn the_command_payload_uses_the_frontend_field_names() {
+        let (_dir, project) = project();
+        let weight = image_job(&project);
+        record(&project, DECISION, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION);
+        let stored = link_job(&project, DECISION, &weight.job_id, 2_000).unwrap();
+        let json = serde_json::to_value(&stored).unwrap();
+        for key in [
+            "decisionId",
+            "taskCategory",
+            "outputEvaluation",
+            "jobOutcome",
+            "jobStatus",
+            "recommended",
+            "selected",
+            "summary",
+        ] {
+            assert!(json.get(key).is_some(), "missing {key}");
+        }
+        assert_eq!(json["jobOutcome"], "queued");
+        assert_eq!(json["selection"], "recommended");
+        let raw = json.to_string();
+        assert!(!raw.contains("a lighthouse"), "no prompt may be stored");
+        assert!(!raw.contains("prompt"), "no prompt field may be stored");
+    }
+
+    #[test]
+    fn feedback_never_renders_silence_as_acceptance() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        let stored = read(&project, DECISION).unwrap().unwrap();
+        assert_eq!(stored.output_evaluation, OutputEvaluation::Unreviewed);
+        assert_eq!(stored.rating, None);
+        let report = super::report(&project, 2_000).unwrap();
+        assert_eq!(report.output_acceptance.percent, None);
     }
 
     #[test]

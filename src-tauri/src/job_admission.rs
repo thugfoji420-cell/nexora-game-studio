@@ -701,6 +701,7 @@ mod tests {
             queue_position: None,
             not_before_ms: None,
             resource_admission: None,
+            routing_decision: crate::jobs::JobRoutingLink::unknown(),
         }
     }
 

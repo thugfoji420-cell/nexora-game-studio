@@ -13,6 +13,7 @@ import {
   deleteJob,
   formatJobProgress,
   getJobDetails,
+  jobRoutingBadge,
   jobWaitLabel,
   jobWaitReason,
   listJobs,
@@ -40,6 +41,39 @@ const job = (overrides: Partial<JobInfo> = {}): JobInfo => ({
   payloadVersion: 1,
   retryable: false,
   ...overrides,
+});
+
+describe("job routing evidence badge", () => {
+  it("marks a job with a recorded decision, including the selection", () => {
+    const badge = jobRoutingBadge({
+      routingDecision: {
+        state: "recorded",
+        decisionId: "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e60",
+        selection: "recommended",
+      },
+    });
+    expect(badge.label).toBe("ROUTING RECORDED");
+    expect(badge.tone).toBe("recorded");
+    expect(badge.title).toContain("RECOMMENDED");
+    expect(badge.title).toContain("0192f1c9");
+  });
+
+  it("calls a job with no decision history, not a failure", () => {
+    const badge = jobRoutingBadge({ routingDecision: { state: "none", decisionId: null, selection: null } });
+    expect(badge.label).toBe("NO ROUTING RECORD");
+    expect(badge.title).toContain("not a failed recommendation");
+  });
+
+  it("never reports an unreadable record as legacy", () => {
+    const badge = jobRoutingBadge({ routingDecision: { state: "unknown", decisionId: null, selection: null } });
+    expect(badge.label).toBe("ROUTING UNKNOWN");
+    expect(badge.tone).toBe("unknown");
+    expect(badge.title).toContain("could not be read");
+  });
+
+  it("treats an older payload without the field as unknown", () => {
+    expect(jobRoutingBadge({}).label).toBe("ROUTING UNKNOWN");
+  });
 });
 
 describe("jobs service", () => {

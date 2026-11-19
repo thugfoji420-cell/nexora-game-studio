@@ -3098,6 +3098,31 @@ a {
   font-style: italic;
 }
 
+/* Compact routing-evidence badge under the job id. Recorded, absent and
+   unreadable are three different tones: a legacy job must not look like a
+   failed recommendation, and an unreadable record must not look like legacy. */
+.job-routing {
+  display: inline-block;
+  margin-top: 4px;
+  margin-right: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--nx-border);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  color: var(--nx-text-tertiary);
+}
+
+.job-routing--recorded {
+  border-color: var(--nx-accent);
+  color: var(--nx-accent);
+}
+
+.job-routing--unknown {
+  border-style: dashed;
+  font-style: italic;
+}
+
 .job-timestamps {
   display: flex;
   flex-direction: column;

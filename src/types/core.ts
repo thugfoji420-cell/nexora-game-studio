@@ -107,6 +107,8 @@ export type {
   JobOutcome,
   JobOutcomeKind,
   JobResourceAdmission,
+  JobRoutingDecision,
+  JobRoutingDecisionState,
   JobStatus,
   JobType,
   ResourceAdmission,

@@ -134,6 +134,17 @@ export interface JobOutcome {
   errorCode: string | null;
 }
 
+/** Phase 2A.14.1: whether a Smart Routing decision is recorded for a job.
+ *  "none" is legacy/untracked; "unknown" means the lookup itself failed, so
+ *  the two are never conflated. */
+export type JobRoutingDecisionState = "recorded" | "none" | "unknown";
+
+export interface JobRoutingDecision {
+  state: JobRoutingDecisionState;
+  decisionId: string | null;
+  selection: string | null;
+}
+
 export interface JobInfo {
   jobId: string;
   jobType: JobType;
@@ -159,6 +170,9 @@ export interface JobInfo {
   /** Historical resource decision for this job; null for jobs created before
    *  the record existed. Never means "safe" when absent. */
   resourceAdmission?: JobResourceAdmission | null;
+  /** Routing-decision link read live from the decision store. Absent from an
+   *  older payload, which reads as unknown rather than as "no decision". */
+  routingDecision?: JobRoutingDecision | null;
 }
 
 export interface JobEvent {

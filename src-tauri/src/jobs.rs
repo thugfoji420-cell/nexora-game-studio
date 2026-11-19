@@ -213,6 +213,49 @@ pub struct JobInfo {
     /// Historical evidence, never a live reading; `None` for jobs created
     /// before the record existed or when nothing could be measured.
     pub resource_admission: Option<JobAdmissionRecord>,
+    /// Phase 2A.14.1: whether a Smart Routing decision is recorded for this
+    /// job. Read live from the decision table, never stored on the job.
+    pub routing_decision: JobRoutingLink,
+}
+
+/// The routing-decision evidence attached to a job, as the Jobs page needs it.
+///
+/// Three states exist because "no decision" and "could not tell" are different
+/// facts: a legacy job genuinely has no decision, while a failed lookup must
+/// not be reported as one. Only `recorded` carries identifiers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobRoutingLink {
+    /// `recorded`, `none` or `unknown`.
+    pub state: String,
+    pub decision_id: Option<String>,
+    pub selection: Option<String>,
+}
+
+impl JobRoutingLink {
+    pub fn recorded(decision_id: String, selection: String) -> Self {
+        Self {
+            state: "recorded".into(),
+            decision_id: Some(decision_id),
+            selection: Some(selection),
+        }
+    }
+
+    pub fn none() -> Self {
+        Self {
+            state: "none".into(),
+            decision_id: None,
+            selection: None,
+        }
+    }
+
+    pub fn unknown() -> Self {
+        Self {
+            state: "unknown".into(),
+            decision_id: None,
+            selection: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1053,7 +1096,58 @@ fn row_to_info(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobInfo> {
         resource_admission: row
             .get::<_, Option<String>>(17)?
             .and_then(|json| job_admission::decode(&json)),
+        // Filled by the caller from the decision table; until then nothing is
+        // claimed about routing.
+        routing_decision: JobRoutingLink::unknown(),
     })
+}
+
+/// Read the decision links for `job_ids` in one query. A missing table (an
+/// unmigrated or damaged project) is an error the caller turns into `unknown`,
+/// never into "no decision".
+fn routing_links(
+    db: &rusqlite::Connection,
+    job_ids: &[String],
+) -> Result<std::collections::HashMap<String, (String, String)>, rusqlite::Error> {
+    if job_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let placeholders = vec!["?"; job_ids.len()].join(",");
+    let mut statement = db.prepare(&format!(
+        "SELECT job_id, decision_id, selection FROM routing_decisions WHERE job_id IN ({placeholders})"
+    ))?;
+    let rows = statement.query_map(rusqlite::params_from_iter(job_ids.iter()), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            (row.get::<_, String>(1)?, row.get::<_, String>(2)?),
+        ))
+    })?;
+    rows.collect()
+}
+
+fn attach_routing_decisions(project: &ProjectState, jobs: &mut [JobInfo]) {
+    let ids: Vec<String> = jobs.iter().map(|job| job.job_id.clone()).collect();
+    let links = {
+        let db = project.db.lock().unwrap();
+        routing_links(&db, &ids)
+    };
+    match links {
+        Ok(links) => {
+            for job in jobs.iter_mut() {
+                job.routing_decision = links
+                    .get(&job.job_id)
+                    .map(|(decision_id, selection)| {
+                        JobRoutingLink::recorded(decision_id.clone(), selection.clone())
+                    })
+                    .unwrap_or_else(JobRoutingLink::none);
+            }
+        }
+        Err(_) => {
+            for job in jobs.iter_mut() {
+                job.routing_decision = JobRoutingLink::unknown();
+            }
+        }
+    }
 }
 
 /// `queue_position` is computed, never stored: the queue is whatever the jobs
@@ -1062,24 +1156,32 @@ fn row_to_info(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobInfo> {
 const INFO_COLUMNS: &str = "job_id, job_type, status, created_at_ms, updated_at_ms, started_at_ms, completed_at_ms, progress, attempt_count, max_attempts, error_code, error_message, cancellation_requested, payload_version, retryable, CASE WHEN status='queued' THEN (SELECT COUNT(*) FROM jobs ahead WHERE ahead.job_id <> jobs.job_id AND (ahead.status='running' OR (ahead.status='queued' AND (ahead.created_at_ms < jobs.created_at_ms OR (ahead.created_at_ms = jobs.created_at_ms AND ahead.job_id < jobs.job_id))))) END AS queue_position, not_before_ms, (SELECT record_json FROM job_resource_admissions WHERE job_id = jobs.job_id) AS resource_admission_json";
 
 pub fn list(project: &ProjectState) -> Result<Vec<JobInfo>, JobError> {
-    let db = project.db.lock().unwrap();
-    let mut statement = db.prepare(&format!(
-        "SELECT {INFO_COLUMNS} FROM jobs ORDER BY created_at_ms DESC, job_id DESC"
-    ))?;
-    let rows = statement.query_map([], row_to_info)?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut jobs = {
+        let db = project.db.lock().unwrap();
+        let mut statement = db.prepare(&format!(
+            "SELECT {INFO_COLUMNS} FROM jobs ORDER BY created_at_ms DESC, job_id DESC"
+        ))?;
+        let rows = statement.query_map([], row_to_info)?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    attach_routing_decisions(project, &mut jobs);
+    Ok(jobs)
 }
 
 pub fn get(project: &ProjectState, job_id: &str) -> Result<JobInfo, JobError> {
     validate_job_id(job_id)?;
-    let db = project.db.lock().unwrap();
-    db.query_row(
-        &format!("SELECT {INFO_COLUMNS} FROM jobs WHERE job_id=?1"),
-        [job_id],
-        row_to_info,
-    )
-    .optional()?
-    .ok_or_else(|| JobError::NotFound(job_id.into()))
+    let mut job = {
+        let db = project.db.lock().unwrap();
+        db.query_row(
+            &format!("SELECT {INFO_COLUMNS} FROM jobs WHERE job_id=?1"),
+            [job_id],
+            row_to_info,
+        )
+        .optional()?
+        .ok_or_else(|| JobError::NotFound(job_id.into()))?
+    };
+    attach_routing_decisions(project, std::slice::from_mut(&mut job));
+    Ok(job)
 }
 
 pub fn details(project: &ProjectState, job_id: &str) -> Result<JobDetails, JobError> {
@@ -4262,6 +4364,55 @@ mod tests {
         let dir = tempdir().unwrap();
         let state = ProjectState::create(&dir.path().join("project"), "Jobs").unwrap();
         (dir, state)
+    }
+
+    #[test]
+    fn routing_decision_state_is_three_way_and_read_live() {
+        let (_dir, project) = project();
+        let job_id = Uuid::now_v7().to_string();
+        let decision_id = Uuid::now_v7().to_string();
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts) VALUES (?1,'diagnostic.delay','queued','{}',1,1,1,1)",
+                    [&job_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // A job with no decision row is legacy evidence, not a failed routing.
+        let legacy = get(&project, &job_id).unwrap();
+        assert_eq!(legacy.routing_decision.state, "none");
+        assert!(legacy.routing_decision.decision_id.is_none());
+
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO routing_decisions (decision_id,schema_version,decided_at_ms,task_category,outcome,confidence,selection,job_id,output_evaluation,updated_at_ms,record_json) VALUES (?1,1,10,'text_to_image','recommended','high','recommended',?2,'unreviewed',10,'{}')",
+                    params![decision_id, job_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let linked = list(&project).unwrap().pop().unwrap();
+        assert_eq!(linked.routing_decision.state, "recorded");
+        assert_eq!(
+            linked.routing_decision.decision_id.as_deref(),
+            Some(decision_id.as_str())
+        );
+        assert_eq!(
+            linked.routing_decision.selection.as_deref(),
+            Some("recommended")
+        );
+
+        // A damaged decision table must read as unknown, never as legacy.
+        project
+            .with_db(|db| db.execute_batch("DROP TABLE routing_decisions;"))
+            .unwrap();
+        let unknown = get(&project, &job_id).unwrap();
+        assert_eq!(unknown.routing_decision.state, "unknown");
+        assert_eq!(list(&project).unwrap()[0].routing_decision.state, "unknown");
     }
 
     #[test]

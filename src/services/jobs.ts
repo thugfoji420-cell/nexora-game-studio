@@ -7,6 +7,7 @@ import type {
   JobDetails,
   JobInfo,
   JobResourceAdmission,
+  JobRoutingDecision,
   JobStatus,
 } from "../types/core";
 
@@ -221,4 +222,45 @@ export const presentJobServiceError = (error: unknown): string => {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
   return "The job operation could not be completed.";
+};
+
+// ---- Phase 2A.14.1: routing-decision visibility on a job -------------------
+
+export interface JobRoutingBadge {
+  label: string;
+  tone: "recorded" | "none" | "unknown";
+  title: string;
+}
+
+/**
+ * How a job's routing evidence is shown. "No routing record" and "could not
+ * read the record" are deliberately different badges: a legacy job must not be
+ * reported as a failed recommendation, and a lookup failure must not be
+ * reported as a legacy job.
+ */
+export const jobRoutingBadge = (job: Pick<JobInfo, "routingDecision">): JobRoutingBadge => {
+  const decision: JobRoutingDecision | null | undefined = job.routingDecision;
+  if (decision?.state === "recorded") {
+    const selection = decision.selection ? decision.selection.toUpperCase() : "RECORDED";
+    return {
+      label: "ROUTING RECORDED",
+      tone: "recorded",
+      title: `Smart Routing decision recorded · ${selection}${
+        decision.decisionId ? ` · ${decision.decisionId.slice(0, 8)}` : ""
+      }`,
+    };
+  }
+  if (decision?.state === "none") {
+    return {
+      label: "NO ROUTING RECORD",
+      tone: "none",
+      title:
+        "This job has no Smart Routing decision: it was started outside the router or predates decision tracking. That is history, not a failed recommendation.",
+    };
+  }
+  return {
+    label: "ROUTING UNKNOWN",
+    tone: "unknown",
+    title: "The routing-decision record could not be read, so this job's association is unknown.",
+  };
 };
