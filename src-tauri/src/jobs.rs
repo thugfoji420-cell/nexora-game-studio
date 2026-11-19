@@ -5,6 +5,7 @@ use crate::{
         self, HUNYUAN_JOB_TYPE, HunyuanGenerationRequest, HunyuanJobPayload, HunyuanMode,
     },
     image_generation::{self, ImageGenerationRequest, ImageJobPayload},
+    job_admission::{self, JobAdmissionRecord, JobOutcome},
     model3d_generation::{self, Model3dGenerationRequest, Model3dJobPayload},
     project::ProjectState,
     providers::{
@@ -208,6 +209,10 @@ pub struct JobInfo {
     /// stuck at 0%. `None` for anything not waiting on a window: `claim` and
     /// `retry` both clear it, so only a parked queued row carries one.
     pub not_before_ms: Option<i64>,
+    /// Phase 2A.12: what the resource advisor said when this job was created.
+    /// Historical evidence, never a live reading; `None` for jobs created
+    /// before the record existed or when nothing could be measured.
+    pub resource_admission: Option<JobAdmissionRecord>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -228,6 +233,9 @@ pub struct JobDetails {
     #[serde(flatten)]
     pub job: JobInfo,
     pub events: Vec<JobEvent>,
+    /// How the job ended, derived from its own lifecycle row. Present only
+    /// when an admission record exists, so old jobs keep their old shape.
+    pub resource_outcome: Option<JobOutcome>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1042,13 +1050,16 @@ fn row_to_info(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobInfo> {
             .get::<_, Option<i64>>(15)?
             .map(|ahead| ahead.clamp(0, u32::MAX as i64) as u32),
         not_before_ms: row.get(16)?,
+        resource_admission: row
+            .get::<_, Option<String>>(17)?
+            .and_then(|json| job_admission::decode(&json)),
     })
 }
 
 /// `queue_position` is computed, never stored: the queue is whatever the jobs
 /// table says it is at read time. Only a queued row has one — the count is the
 /// jobs that must finish first (the running job plus any older queued row).
-const INFO_COLUMNS: &str = "job_id, job_type, status, created_at_ms, updated_at_ms, started_at_ms, completed_at_ms, progress, attempt_count, max_attempts, error_code, error_message, cancellation_requested, payload_version, retryable, CASE WHEN status='queued' THEN (SELECT COUNT(*) FROM jobs ahead WHERE ahead.job_id <> jobs.job_id AND (ahead.status='running' OR (ahead.status='queued' AND (ahead.created_at_ms < jobs.created_at_ms OR (ahead.created_at_ms = jobs.created_at_ms AND ahead.job_id < jobs.job_id))))) END AS queue_position, not_before_ms";
+const INFO_COLUMNS: &str = "job_id, job_type, status, created_at_ms, updated_at_ms, started_at_ms, completed_at_ms, progress, attempt_count, max_attempts, error_code, error_message, cancellation_requested, payload_version, retryable, CASE WHEN status='queued' THEN (SELECT COUNT(*) FROM jobs ahead WHERE ahead.job_id <> jobs.job_id AND (ahead.status='running' OR (ahead.status='queued' AND (ahead.created_at_ms < jobs.created_at_ms OR (ahead.created_at_ms = jobs.created_at_ms AND ahead.job_id < jobs.job_id))))) END AS queue_position, not_before_ms, (SELECT record_json FROM job_resource_admissions WHERE job_id = jobs.job_id) AS resource_admission_json";
 
 pub fn list(project: &ProjectState) -> Result<Vec<JobInfo>, JobError> {
     let db = project.db.lock().unwrap();
@@ -1087,9 +1098,71 @@ pub fn details(project: &ProjectState, job_id: &str) -> Result<JobDetails, JobEr
         })
     })?;
     Ok(JobDetails {
+        // Only jobs that carry admission evidence report an outcome: an old
+        // job must keep exactly the shape it had before this phase.
+        resource_outcome: job
+            .resource_admission
+            .as_ref()
+            .map(|_| job_admission::outcome_for(&job)),
         job,
         events: rows.collect::<Result<Vec<_>, _>>()?,
     })
+}
+
+/// Phase 2A.12: attach the resource admission record to an existing job.
+///
+/// Called right after creation, so a measurement failure or an unsupported
+/// provider can never block the job itself: the job already exists and simply
+/// keeps `resource_admission: None`. The record is bounded (`job_admission::
+/// encode`) and tied to a job that exists, so evidence cannot be written for
+/// a made-up or another job's id.
+pub fn record_resource_admission(
+    project: &ProjectState,
+    job_id: &str,
+    record: &JobAdmissionRecord,
+) -> Result<(), JobError> {
+    validate_job_id(job_id)?;
+    let Some(json) = job_admission::encode(record) else {
+        return Err(JobError::InvalidInput(
+            "resource admission record exceeds its size bound".into(),
+        ));
+    };
+    let db = project.db.lock().unwrap();
+    let exists: bool = db
+        .query_row("SELECT 1 FROM jobs WHERE job_id=?1", [job_id], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !exists {
+        return Err(JobError::NotFound(job_id.into()));
+    }
+    db.execute(
+        "INSERT INTO job_resource_admissions (job_id, schema_version, recorded_at_ms, record_json) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(job_id) DO UPDATE SET schema_version=excluded.schema_version, recorded_at_ms=excluded.recorded_at_ms, record_json=excluded.record_json",
+        params![
+            job_id,
+            record.schema_version as i64,
+            record.recorded_at_ms as i64,
+            json
+        ],
+    )?;
+    Ok(())
+}
+
+/// The stored admission record for one job, read straight from the table (the
+/// list/detail paths carry it on [`JobInfo`] already).
+pub fn resource_admission(
+    project: &ProjectState,
+    job_id: &str,
+) -> Result<Option<JobAdmissionRecord>, JobError> {
+    validate_job_id(job_id)?;
+    let db = project.db.lock().unwrap();
+    let json: Option<String> = db
+        .query_row(
+            "SELECT record_json FROM job_resource_admissions WHERE job_id=?1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(json.and_then(|json| job_admission::decode(&json)))
 }
 
 /// Record the exact provider/model/endpoint configuration a job was created
@@ -8670,5 +8743,357 @@ mod vram_preflight_tests {
         assert!(hunyuan_vram_preflight(&request("high"), &snapshot_with(vec![])).is_ok());
         let snapshot = snapshot_with(vec![gpu("nvidia", None, Confidence::High)]);
         assert!(hunyuan_vram_preflight(&request("high"), &snapshot).is_ok());
+    }
+
+    // ---- Phase 2A.12: resource admission evidence on jobs -------------------
+
+    fn project() -> (tempfile::TempDir, crate::project::ProjectState) {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            crate::project::ProjectState::create(&dir.path().join("project"), "Jobs").unwrap();
+        (dir, state)
+    }
+
+    fn admission_snapshot() -> crate::resource_pressure::ResourceSnapshot {
+        use crate::resource_pressure::{
+            CommitPressure, CpuPressure, MeasurementConfidence, MemoryPressure, ResourceSnapshot,
+        };
+        ResourceSnapshot {
+            schema_version: 1,
+            captured_at_ms: 1_000,
+            age_ms: 0,
+            stale: false,
+            memory: MemoryPressure::default(),
+            commit: CommitPressure::default(),
+            gpus: Vec::new(),
+            cpu: CpuPressure::default(),
+            engines: Vec::new(),
+            busy_engines: Vec::new(),
+            active_jobs: 0,
+            heavy_work_active: false,
+            confidence: MeasurementConfidence::Reported,
+            errors: Vec::new(),
+        }
+    }
+
+    fn admission_record(
+        job: &JobInfo,
+        state: crate::resource_pressure::AdmissionState,
+    ) -> JobAdmissionRecord {
+        use crate::resource_pressure::{
+            Admission, EstimateConfidence, JobScale, JobTask, ResourceEstimate,
+        };
+        let estimate = ResourceEstimate {
+            ram_mib: Some(4_096),
+            commit_mib: Some(18_432),
+            vram_mib: Some(3_800),
+            confidence: EstimateConfidence::Estimated,
+            sources: vec!["observed engine demand".into()],
+            missing_inputs: vec!["model requirement is unknown".into()],
+            explanation: "engine footprint".into(),
+        };
+        let admission = Admission {
+            state,
+            task: JobTask::TextToImage,
+            provider_id: "local.a1111".into(),
+            provider_label: "Local Automatic1111".into(),
+            estimate,
+            blockers: Vec::new(),
+            explanation: "fixture decision".into(),
+            snapshot_age_ms: 0,
+            snapshot_stale: false,
+            decided_at_ms: 1_500,
+        };
+        crate::job_admission::build(
+            1_500,
+            &job.job_type,
+            JobTask::TextToImage,
+            Some("local.a1111"),
+            None,
+            &JobScale::default(),
+            vec![("steps".into(), "10".into())],
+            admission,
+            &admission_snapshot(),
+        )
+    }
+
+    fn fixture_job(project: &ProjectState, job_type: &str, attempts: u32) -> JobInfo {
+        insert_job(
+            project,
+            job_type,
+            "{\"providerId\":\"local.a1111\"}".into(),
+            attempts,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn admission_evidence_is_stored_for_the_intended_job_only() {
+        use crate::resource_pressure::AdmissionState;
+        let (_dir, project) = project();
+        let first = fixture_job(&project, IMAGE_GENERATION_JOB_TYPE, 1);
+        let second = fixture_job(&project, IMAGE_GENERATION_JOB_TYPE, 1);
+        record_resource_admission(
+            &project,
+            &first.job_id,
+            &admission_record(&first, AdmissionState::WaitForResources),
+        )
+        .unwrap();
+
+        assert!(
+            get(&project, &first.job_id)
+                .unwrap()
+                .resource_admission
+                .is_some()
+        );
+        assert!(
+            get(&project, &second.job_id)
+                .unwrap()
+                .resource_admission
+                .is_none()
+        );
+        let listed = list(&project).unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|job| job.resource_admission.is_some())
+                .count(),
+            1,
+            "evidence must never attach itself to a neighbouring job"
+        );
+
+        // A second write for the same job is an upsert, not a duplicate row.
+        record_resource_admission(
+            &project,
+            &first.job_id,
+            &admission_record(&first, AdmissionState::SafeWithWarning),
+        )
+        .unwrap();
+        assert_eq!(
+            resource_admission(&project, &first.job_id)
+                .unwrap()
+                .unwrap()
+                .admission
+                .state,
+            AdmissionState::SafeWithWarning
+        );
+        let rows: i64 = project
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM job_resource_admissions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn evidence_can_only_be_recorded_for_a_job_that_exists() {
+        use crate::resource_pressure::AdmissionState;
+        let (_dir, project) = project();
+        let job = fixture_job(&project, IMAGE_GENERATION_JOB_TYPE, 1);
+        let record = admission_record(&job, AdmissionState::Safe);
+        let missing = "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e6f";
+        let error = record_resource_admission(&project, missing, &record).unwrap_err();
+        assert!(matches!(error, JobError::NotFound(_)));
+        // Nothing was written for the made-up id.
+        assert!(resource_admission(&project, missing).unwrap().is_none());
+    }
+
+    #[test]
+    fn jobs_without_evidence_keep_their_old_shape() {
+        let (_dir, project) = project();
+        let job = fixture_job(&project, IMAGE_GENERATION_JOB_TYPE, 1);
+        let details = details(&project, &job.job_id).unwrap();
+        assert!(details.job.resource_admission.is_none());
+        assert!(details.resource_outcome.is_none());
+        let json = serde_json::to_value(&details).unwrap();
+        assert!(json["resourceAdmission"].is_null());
+        // No fabricated outcome for a job that never had an admission record.
+        assert!(json["resourceOutcome"].is_null());
+    }
+
+    #[test]
+    fn every_real_job_category_accepts_admission_evidence() {
+        use crate::resource_pressure::AdmissionState;
+        let (_dir, project) = project();
+        // The four categories the app really creates, plus the Hunyuan variant
+        // of 3D generation (its own job type, same evidence shape).
+        let categories = [
+            IMAGE_GENERATION_JOB_TYPE,
+            VIDEO_GENERATION_JOB_TYPE,
+            MODEL3D_GENERATION_JOB_TYPE,
+            MODEL3D_PROCESSING_JOB_TYPE,
+            HUNYUAN_JOB_TYPE,
+        ];
+        for job_type in categories {
+            let job = fixture_job(&project, job_type, 1);
+            record_resource_admission(
+                &project,
+                &job.job_id,
+                &admission_record(&job, AdmissionState::SafeWithWarning),
+            )
+            .unwrap();
+            let stored = get(&project, &job.job_id)
+                .unwrap()
+                .resource_admission
+                .expect("evidence attached");
+            assert_eq!(stored.job_type, job_type);
+            assert_eq!(
+                stored.admission.state,
+                AdmissionState::SafeWithWarning,
+                "{job_type} must keep the decision it was given"
+            );
+            assert_eq!(stored.admission.estimate.vram_mib, Some(3_800));
+        }
+    }
+
+    #[test]
+    fn history_reads_the_recorded_snapshot_and_the_derived_outcome() {
+        use crate::job_admission::JobOutcomeKind;
+        use crate::resource_pressure::AdmissionState;
+        let (_dir, project) = project();
+        let job = fixture_job(&project, IMAGE_GENERATION_JOB_TYPE, 2);
+        let record = admission_record(&job, AdmissionState::WaitForResources);
+        record_resource_admission(&project, &job.job_id, &record).unwrap();
+
+        // Complete the job through the normal lifecycle.
+        {
+            let db = project.db.lock().unwrap();
+            db.execute(
+                "UPDATE jobs SET status='completed', started_at_ms=2000, completed_at_ms=3500, progress=100 WHERE job_id=?1",
+                [&job.job_id],
+            )
+            .unwrap();
+        }
+        let details = details(&project, &job.job_id).unwrap();
+        let outcome = details.resource_outcome.clone().expect("outcome derived");
+        assert_eq!(outcome.kind, JobOutcomeKind::Completed);
+        assert_eq!(outcome.duration_ms, Some(1_500));
+        // The decision is the historical one, not a fresh reading.
+        assert_eq!(
+            details.job.resource_admission.as_ref().unwrap(),
+            &record,
+            "reading history must not re-decide the job"
+        );
+        let json = serde_json::to_value(&details).unwrap();
+        assert_eq!(
+            json["resourceAdmission"]["admission"]["state"],
+            "wait_for_resources"
+        );
+        assert_eq!(
+            json["resourceAdmission"]["admission"]["estimate"]["confidence"],
+            "estimated"
+        );
+        assert_eq!(json["resourceOutcome"]["kind"], "completed");
+    }
+
+    #[test]
+    fn retry_and_cancellation_never_rewrite_the_decision() {
+        use crate::job_admission::JobOutcomeKind;
+        use crate::resource_pressure::AdmissionState;
+        let (_dir, project) = project();
+        let job = fixture_job(&project, IMAGE_GENERATION_JOB_TYPE, 2);
+        let record = admission_record(&job, AdmissionState::Safe);
+        record_resource_admission(&project, &job.job_id, &record).unwrap();
+
+        // Failed → retry re-queues the same job (same provider/config).
+        project
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE jobs SET status='failed', retryable=1, completed_at_ms=2000 WHERE job_id=?1",
+                [&job.job_id],
+            )
+            .unwrap();
+        let retried = retry(&project, &job.job_id).unwrap();
+        assert_eq!(retried.status, "queued");
+        assert_eq!(
+            resource_admission(&project, &job.job_id).unwrap().unwrap(),
+            record,
+            "a retry keeps the original decision, it does not invent a new one"
+        );
+
+        // Queued → cancellation is a cancellation, never a failure.
+        let cancelled = request_cancellation(&project, &job.job_id).unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert!(cancelled.cancellation_requested);
+        let details = details(&project, &job.job_id).unwrap();
+        let outcome = details.resource_outcome.expect("outcome derived");
+        assert_eq!(outcome.kind, JobOutcomeKind::Cancelled);
+        assert_ne!(outcome.kind, JobOutcomeKind::Failed);
+        assert_eq!(
+            details.job.resource_admission.as_ref().unwrap(),
+            &record,
+            "cancellation preserves the admission record"
+        );
+    }
+
+    #[test]
+    fn a_failed_evidence_write_leaves_the_job_fully_usable() {
+        use crate::resource_pressure::AdmissionState;
+        let (_dir, project) = project();
+        let job = fixture_job(&project, IMAGE_GENERATION_JOB_TYPE, 1);
+        // Simulate a storage failure for writes only; reads keep working, which
+        // is what a degraded metadata store looks like to the UI.
+        project
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only=ON")
+            .unwrap();
+        let error = record_resource_admission(
+            &project,
+            &job.job_id,
+            &admission_record(&job, AdmissionState::Safe),
+        );
+        assert!(error.is_err(), "a failed write must be reported");
+        let readable = get(&project, &job.job_id).unwrap();
+        assert_eq!(readable.job_id, job.job_id);
+        assert!(readable.resource_admission.is_none());
+        project
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only=OFF")
+            .unwrap();
+    }
+
+    #[test]
+    fn stored_evidence_stays_bounded_and_keeps_a_stale_snapshot_stale() {
+        use crate::resource_pressure::AdmissionState;
+        let (_dir, project) = project();
+        let job = fixture_job(&project, VIDEO_GENERATION_JOB_TYPE, 1);
+        let mut snapshot = admission_snapshot();
+        snapshot.stale = true;
+        snapshot.age_ms = 90_000;
+        let mut record = admission_record(&job, AdmissionState::WaitForResources);
+        record.snapshot.stale = true;
+        record.snapshot.age_ms = 90_000;
+        record.admission.explanation = "why ".repeat(20_000);
+        record_resource_admission(&project, &job.job_id, &record).unwrap();
+
+        let stored = resource_admission(&project, &job.job_id).unwrap().unwrap();
+        assert!(stored.snapshot.stale);
+        assert_eq!(stored.snapshot.age_ms, 90_000);
+        assert!(
+            stored.truncated,
+            "an oversized record must be marked shortened"
+        );
+        let raw: String = project
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT record_json FROM job_resource_admissions WHERE job_id=?1",
+                [&job.job_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(raw.len() <= crate::job_admission::MAX_RECORD_BYTES);
+        // Stored evidence never carries a measured-usage claim.
+        assert!(!raw.contains("measuredUsage"));
     }
 }

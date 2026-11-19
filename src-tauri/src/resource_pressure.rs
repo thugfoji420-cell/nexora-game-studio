@@ -499,7 +499,8 @@ impl JobTask {
 }
 
 /// Scale inputs. All are optional because a caller may not know them yet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct JobScale {
     pub batch: Option<u32>,
     pub width: Option<u32>,

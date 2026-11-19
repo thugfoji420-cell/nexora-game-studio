@@ -89,7 +89,29 @@ export interface AppSettings {
 }
 
 export type { AssetInfo, DuplicateAssetResult, AssetStatus, IntegrityResult, Model3dMetadata, PreviewInfo } from "./assets";
-export type { CreateDiagnosticJobInput, DeleteJobReport, DiagnosticFailureMode, JobDetails, JobEvent, JobInfo, JobStatus, JobType } from "./jobs";
+export type {
+  AdmissionBlocker,
+  AdmissionBlockerKind,
+  AdmissionConfidence,
+  AdmissionParameter,
+  AdmissionSnapshotEvidence,
+  AdmissionState,
+  AdmissionTask,
+  CreateDiagnosticJobInput,
+  DecisionAvailability,
+  DeleteJobReport,
+  DiagnosticFailureMode,
+  JobDetails,
+  JobEvent,
+  JobInfo,
+  JobOutcome,
+  JobOutcomeKind,
+  JobResourceAdmission,
+  JobStatus,
+  JobType,
+  ResourceAdmission,
+  ResourceEstimate,
+} from "./jobs";
 export type {
   CreateImageGenerationJobInput,
   CreateImageGenerationJobResult,

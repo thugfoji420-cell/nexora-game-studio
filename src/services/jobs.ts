@@ -1,5 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { CreateDiagnosticJobInput, DeleteJobReport, JobDetails, JobInfo, JobStatus } from "../types/core";
+import type {
+  AdmissionConfidence,
+  AdmissionState,
+  CreateDiagnosticJobInput,
+  DeleteJobReport,
+  JobDetails,
+  JobInfo,
+  JobResourceAdmission,
+  JobStatus,
+} from "../types/core";
 
 export const createDiagnosticJob = (input: CreateDiagnosticJobInput): Promise<JobInfo> =>
   invoke<JobInfo>("create_diagnostic_job", { input });
@@ -88,6 +97,110 @@ export const presentJobFailure = (job: JobInfo): string | null => {
   if (job.errorCode && job.errorMessage) return `${job.errorCode}: ${job.errorMessage}`;
   return job.errorMessage ?? job.errorCode ?? "Job failed without error details.";
 };
+
+// ---- Phase 2A.12: resource admission evidence on a job ---------------------
+
+const admissionStateLabels: Record<AdmissionState, string> = {
+  safe: "SAFE",
+  safe_with_warning: "SAFE WITH WARNING",
+  wait_for_resources: "WAIT FOR RESOURCES",
+  blocked: "BLOCKED",
+  unknown: "UNKNOWN",
+  already_running: "ALREADY RUNNING",
+  unsupported: "UNSUPPORTED",
+};
+
+/** Badge text for a recorded decision. The backend enum is the source of
+ *  truth; an unseen value renders as itself rather than as "safe". */
+export const admissionStateLabel = (state: AdmissionState | string): string =>
+  admissionStateLabels[state as AdmissionState] ?? String(state).toUpperCase().replace(/_/g, " ");
+
+/** Estimates are labelled; an Unknown estimate is never dressed as a number. */
+export const admissionConfidenceLabel = (confidence: AdmissionConfidence | string): string => {
+  if (confidence === "reported") return "REPORTED";
+  if (confidence === "estimated") return "ESTIMATE";
+  return "UNKNOWN";
+};
+
+/** MiB as a short human figure; `null` stays the word Unknown. */
+export const formatResourceMib = (mib: number | null | undefined): string => {
+  if (mib === null || mib === undefined || !Number.isFinite(mib)) return "Unknown";
+  if (mib >= 1024) {
+    const gb = mib / 1024;
+    return `${gb >= 10 ? gb.toFixed(1) : gb.toFixed(2)} GB`;
+  }
+  return `${Math.round(mib)} MB`;
+};
+
+/** One compact line: the three estimated figures and how they were obtained. */
+export const admissionEstimateLine = (record: JobResourceAdmission): string => {
+  const estimate = record.admission.estimate;
+  return [
+    `RAM ${formatResourceMib(estimate.ramMib)}`,
+    `Commit ${formatResourceMib(estimate.commitMib)}`,
+    `VRAM ${formatResourceMib(estimate.vramMib)}`,
+    admissionConfidenceLabel(estimate.confidence),
+  ].join(" · ");
+};
+
+/** No figure at all was available: the decision is Unknown, not zero cost. */
+export const admissionHasNoNumbers = (record: JobResourceAdmission): boolean => {
+  const estimate = record.admission.estimate;
+  return estimate.ramMib === null && estimate.commitMib === null && estimate.vramMib === null;
+};
+
+/** The machine reading a decision was based on is only labelled stale when it
+ *  really was stale at decision time. */
+export const admissionSnapshotLabel = (record: JobResourceAdmission): string => {
+  if (record.snapshot.stale || record.admission.snapshotStale) return "STALE SNAPSHOT";
+  const ageMs = Math.max(record.snapshot.ageMs, record.admission.snapshotAgeMs);
+  if (ageMs < 1000) return "fresh snapshot";
+  return `snapshot ${Math.round(ageMs / 1000)}s old`;
+};
+
+/** When the decision was made, so a reader can tell it from the present. */
+export const admissionDecidedLabel = (record: JobResourceAdmission): string => {
+  const at = record.admission.decidedAtMs || record.recordedAtMs;
+  return `Decided ${new Date(at).toLocaleString()}`;
+};
+
+/** Blocker lines, bounded for display. */
+export const admissionBlockerLines = (record: JobResourceAdmission): string[] =>
+  record.admission.blockers.slice(0, 4).map((blocker) => {
+    const numbers =
+      blocker.requiredMib !== null || blocker.availableMib !== null
+        ? ` (needs ${formatResourceMib(blocker.requiredMib)}, ${formatResourceMib(blocker.availableMib)} available)`
+        : "";
+    return `${blocker.detail}${numbers}`;
+  });
+
+/** The job's own outcome, phrased as history rather than as a live state. */
+export const jobOutcomeLabel = (job: JobInfo): string => {
+  const labels: Record<JobStatus, string> = {
+    queued: "QUEUED",
+    running: "RUNNING",
+    completed: "COMPLETED",
+    failed: "FAILED",
+    cancelled: "CANCELLED",
+  };
+  return labels[job.status] ?? String(job.status).toUpperCase();
+};
+
+/** Duration from the lifecycle timestamps, when both exist. */
+export const formatJobDuration = (durationMs: number | null | undefined): string | null => {
+  if (durationMs === null || durationMs === undefined || !Number.isFinite(durationMs)) {
+    return null;
+  }
+  if (durationMs < 1000) return `${Math.max(0, Math.round(durationMs))} ms`;
+  const seconds = durationMs / 1000;
+  if (seconds < 60) return `${seconds.toFixed(1)} s`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes} min ${Math.round(seconds % 60)} s`;
+};
+
+/** Non-negotiable copy: a recorded decision never authorizes a start. */
+export const ADMISSION_ADVISORY_NOTE =
+  "Advisory only — the existing resource gate still decides at execution, and per-job usage is not measured.";
 
 export const presentJobServiceError = (error: unknown): string => {
   if (error instanceof Error) return error.message;

@@ -11957,3 +11957,131 @@ textarea:focus,
     flex: 1 1 100%;
   }
 }
+
+/* --- PHASE 2A.12: resource admission evidence on jobs --- */
+.job-resource-cell {
+  max-width: 320px;
+  min-width: 210px;
+  vertical-align: top;
+}
+
+.job-admission summary {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.job-admission summary::-webkit-details-marker {
+  display: none;
+}
+
+.admission-badge {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #c3cbdb;
+}
+
+.admission-badge--safe {
+  color: #5ff5c8;
+  border-color: rgba(95, 245, 200, 0.4);
+  background: rgba(95, 245, 200, 0.08);
+}
+
+.admission-badge--safe_with_warning {
+  color: #ffd479;
+  border-color: rgba(255, 212, 121, 0.4);
+  background: rgba(255, 212, 121, 0.08);
+}
+
+.admission-badge--wait_for_resources {
+  color: #7cc4ff;
+  border-color: rgba(124, 196, 255, 0.4);
+  background: rgba(124, 196, 255, 0.08);
+}
+
+.admission-badge--blocked {
+  color: #ff8f9c;
+  border-color: rgba(255, 143, 156, 0.4);
+  background: rgba(255, 143, 156, 0.08);
+}
+
+.admission-badge--already_running {
+  color: #c9a7ff;
+  border-color: rgba(201, 167, 255, 0.4);
+  background: rgba(201, 167, 255, 0.08);
+}
+
+.admission-badge--unknown,
+.admission-badge--unsupported {
+  color: #9aa7bd;
+  border-color: rgba(154, 167, 189, 0.35);
+  background: rgba(154, 167, 189, 0.08);
+}
+
+.job-admission__numbers {
+  color: #9aa7bd;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.job-admission__numbers--unknown {
+  color: #8b93a7;
+  font-style: italic;
+}
+
+.job-admission__body {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-left: 2px solid rgba(0, 240, 255, 0.25);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  color: #c3cbdb;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.job-admission__body ul {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.job-admission__meta {
+  color: #8b93a7;
+  font-size: 11px;
+}
+
+.job-admission__outcome {
+  color: #9fe8ff;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.job-admission__note {
+  color: #7f8aa3;
+  font-size: 11px;
+  font-style: italic;
+}
+
+.job-admission__none {
+  color: #7f8aa3;
+  font-size: 12px;
+  font-style: italic;
+}

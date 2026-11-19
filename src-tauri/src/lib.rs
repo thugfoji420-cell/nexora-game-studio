@@ -29,6 +29,7 @@ mod logging;
 pub static MODEL_DOWNLOAD_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 pub mod engine_logs;
+mod job_admission;
 pub mod llm;
 mod maintenance;
 mod model3d_generation;
@@ -2498,6 +2499,7 @@ async fn admission_request_for(
     state: &State<'_, AppState>,
     task: resource_pressure::JobTask,
     provider_id: &str,
+    scale: &resource_pressure::JobScale,
 ) -> Result<resource_pressure::AdmissionRequest, String> {
     let snapshot = resource_pressure_snapshot(state, false).await;
     let hardware = current_hardware_snapshot(state);
@@ -2569,7 +2571,7 @@ async fn admission_request_for(
         existing_gate,
         estimate: resource_pressure::estimate(
             task,
-            &resource_pressure::JobScale::default(),
+            scale,
             match view.manifest.classification {
                 providers::Classification::Remote => None,
                 providers::Classification::Local => task.local_engine(),
@@ -2605,7 +2607,13 @@ async fn evaluate_resource_admission(
     provider_id: String,
     state: State<'_, AppState>,
 ) -> Result<resource_pressure::Admission, String> {
-    let request = admission_request_for(&state, task, &provider_id).await?;
+    let request = admission_request_for(
+        &state,
+        task,
+        &provider_id,
+        &resource_pressure::JobScale::default(),
+    )
+    .await?;
     let snapshot = resource_pressure_snapshot(&state, false).await;
     Ok(resource_pressure::admit(
         &snapshot,
@@ -2622,7 +2630,13 @@ async fn enqueue_resource_review(
     provider_id: String,
     state: State<'_, AppState>,
 ) -> Result<resource_pressure::QueueEntryView, String> {
-    let request = admission_request_for(&state, task, &provider_id).await?;
+    let request = admission_request_for(
+        &state,
+        task,
+        &provider_id,
+        &resource_pressure::JobScale::default(),
+    )
+    .await?;
     let snapshot = resource_pressure_snapshot(&state, false).await;
     let now = resource_pressure::now_ms();
     state
@@ -2643,6 +2657,51 @@ async fn get_resource_review_queue(
     let mut queue = state.resource_review.lock().unwrap();
     queue.refresh(&snapshot, now);
     Ok(queue.views())
+}
+
+/// Phase 2A.12: attach what the resource advisor said to a job that already
+/// exists.
+///
+/// Best-effort by construction: an unregistered provider, an unmeasurable
+/// machine or a storage failure leaves the job without evidence instead of
+/// failing it. Nothing here starts an engine, reserves memory, advances the
+/// job or re-evaluates the existing gate.
+#[allow(clippy::too_many_arguments)]
+async fn attach_job_admission(
+    state: &State<'_, AppState>,
+    project: &ProjectState,
+    job: &mut jobs::JobInfo,
+    task: resource_pressure::JobTask,
+    provider_id: Option<String>,
+    model_id: Option<&str>,
+    scale: resource_pressure::JobScale,
+    parameters: Vec<(String, String)>,
+) {
+    let Some(provider_id) = provider_id else {
+        // A job with no provider (delay diagnostics) has no AI footprint to
+        // estimate; inventing one would be worse than recording nothing.
+        return;
+    };
+    let Ok(request) = admission_request_for(state, task, &provider_id, &scale).await else {
+        return;
+    };
+    let snapshot = resource_pressure_snapshot(state, false).await;
+    let now = resource_pressure::now_ms();
+    let admission = resource_pressure::admit(&snapshot, &request, now);
+    let record = job_admission::build(
+        now,
+        &job.job_type,
+        task,
+        Some(&provider_id),
+        model_id,
+        &scale,
+        parameters,
+        admission,
+        &snapshot,
+    );
+    if jobs::record_resource_admission(project, &job.job_id, &record).is_ok() {
+        job.resource_admission = Some(record);
+    }
 }
 
 #[tauri::command]
@@ -3278,18 +3337,45 @@ async fn create_image_generation_job(
     let project = ensure_project_for_jobs(&state)?;
     let test_configuration =
         test_configuration_for(&state, &registry, image_generation::PROVIDER_ID);
+    // The estimate is scaled by the request the job will actually run, captured
+    // before the request moves into the worker closure.
+    let scale = resource_pressure::JobScale {
+        batch: Some(input.request.output_count),
+        width: Some(input.request.width),
+        height: Some(input.request.height),
+        frames: None,
+    };
+    let parameters = vec![
+        ("steps".to_string(), input.request.steps.to_string()),
+        ("guidance".to_string(), input.request.guidance.to_string()),
+    ];
+    let worker_project = project.clone();
     // Blocking validation/DB work stays off the async runtime (same reason as
     // the cloud branch above).
-    tauri::async_runtime::spawn_blocking(move || {
-        let created = jobs::create_image_generation(&project, &registry, &snapshot, input);
+    let mut created = tauri::async_runtime::spawn_blocking(move || {
+        let created = jobs::create_image_generation(&worker_project, &registry, &snapshot, input);
         if let (Ok(result), Some(configuration)) = (&created, test_configuration.as_ref()) {
-            let _ = jobs::record_job_configuration(&project, &result.job.job_id, configuration);
+            let _ =
+                jobs::record_job_configuration(&worker_project, &result.job.job_id, configuration);
         }
         created
     })
     .await
     .map_err(|error| error.to_string())?
-    .map_err(|error| command_error(&state, "image_generation_job_create_failed", error))
+    .map_err(|error| command_error(&state, "image_generation_job_create_failed", error))?;
+    let provider_id = jobs::stored_job_provider_id(&project, &created.job.job_id);
+    attach_job_admission(
+        &state,
+        &project,
+        &mut created.job,
+        resource_pressure::JobTask::TextToImage,
+        provider_id,
+        None,
+        scale,
+        parameters,
+    )
+    .await;
+    Ok(created)
 }
 
 /// Whether a create request runs on cloud.gemini instead of the local engine.
@@ -3374,17 +3460,48 @@ async fn create_cloud_image_job(
     // The create pipeline validates against the provider over blocking HTTP —
     // run it off the async runtime so its clients never drop here (drop-in-async
     // panics used to kill this command and hang the job card at "creating").
-    tauri::async_runtime::spawn_blocking(move || {
-        let created =
-            jobs::create_image_generation_with_key(&project, &registry, &snapshot, input, key);
+    let scale = resource_pressure::JobScale {
+        batch: Some(input.request.output_count),
+        width: Some(input.request.width),
+        height: Some(input.request.height),
+        frames: None,
+    };
+    let parameters = vec![
+        ("steps".to_string(), input.request.steps.to_string()),
+        ("guidance".to_string(), input.request.guidance.to_string()),
+        ("provider".to_string(), "cloud".to_string()),
+    ];
+    let worker_project = project.clone();
+    let mut created = tauri::async_runtime::spawn_blocking(move || {
+        let created = jobs::create_image_generation_with_key(
+            &worker_project,
+            &registry,
+            &snapshot,
+            input,
+            key,
+        );
         if let (Ok(result), Some(configuration)) = (&created, test_configuration.as_ref()) {
-            let _ = jobs::record_job_configuration(&project, &result.job.job_id, configuration);
+            let _ =
+                jobs::record_job_configuration(&worker_project, &result.job.job_id, configuration);
         }
         created
     })
     .await
     .map_err(|error| error.to_string())?
-    .map_err(|error| command_error(state, "image_generation_job_create_failed", error))
+    .map_err(|error| command_error(state, "image_generation_job_create_failed", error))?;
+    let provider_id = jobs::stored_job_provider_id(&project, &created.job.job_id);
+    attach_job_admission(
+        state,
+        &project,
+        &mut created.job,
+        resource_pressure::JobTask::TextToImage,
+        provider_id,
+        None,
+        scale,
+        parameters,
+    )
+    .await;
+    Ok(created)
 }
 
 #[tauri::command]
@@ -3804,9 +3921,36 @@ async fn create_video_generation_job(
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
-    let created = jobs::create_video_generation(&project, &registry, &snapshot, input)
+    let task = if matches!(input.request.mode, video_generation::VideoMode::TextToVideo) {
+        resource_pressure::JobTask::TextToVideo
+    } else {
+        resource_pressure::JobTask::ImageToVideo
+    };
+    let scale = resource_pressure::JobScale {
+        batch: Some(1),
+        width: Some(input.request.width),
+        height: Some(input.request.height),
+        frames: Some(input.request.frame_count),
+    };
+    let parameters = vec![
+        ("frames".to_string(), input.request.frame_count.to_string()),
+        ("fps".to_string(), input.request.fps.to_string()),
+    ];
+    let mut created = jobs::create_video_generation(&project, &registry, &snapshot, input)
         .map_err(|error| command_error(&state, "video_generation_job_create_failed", error))?;
     record_test_configuration(&state, &project, &created.job.job_id);
+    let provider_id = jobs::stored_job_provider_id(&project, &created.job.job_id);
+    attach_job_admission(
+        &state,
+        &project,
+        &mut created.job,
+        task,
+        provider_id,
+        None,
+        scale,
+        parameters,
+    )
+    .await;
     Ok(created)
 }
 
@@ -3820,16 +3964,41 @@ fn get_video_generation_result(
 }
 
 #[tauri::command]
-fn create_model3d_generation_job(
+async fn create_model3d_generation_job(
     input: jobs::CreateModel3dGenerationJobInput,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateModel3dGenerationJobResult, String> {
+    let task = if matches!(
+        input.request.mode,
+        model3d_generation::Model3dMode::TextTo3d
+    ) {
+        resource_pressure::JobTask::TextTo3d
+    } else {
+        resource_pressure::JobTask::ImageTo3d
+    };
+    let parameters = vec![("quality".to_string(), input.request.quality.clone())];
+    let scale = resource_pressure::JobScale {
+        batch: Some(1),
+        ..Default::default()
+    };
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
-    let created = jobs::create_model3d_generation(&project, &registry, &snapshot, input)
+    let mut created = jobs::create_model3d_generation(&project, &registry, &snapshot, input)
         .map_err(|error| command_error(&state, "model3d_generation_job_create_failed", error))?;
     record_test_configuration(&state, &project, &created.job.job_id);
+    let provider_id = jobs::stored_job_provider_id(&project, &created.job.job_id);
+    attach_job_admission(
+        &state,
+        &project,
+        &mut created.job,
+        task,
+        provider_id,
+        None,
+        scale,
+        parameters,
+    )
+    .await;
     Ok(created)
 }
 
@@ -3843,7 +4012,7 @@ fn get_model3d_generation_result(
 }
 
 #[tauri::command]
-fn create_model3d_processing_job(
+async fn create_model3d_processing_job(
     input: jobs::CreateModel3dProcessingJobInput,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateModel3dProcessingJobResult, String> {
@@ -3870,12 +4039,28 @@ fn create_model3d_processing_job(
             ),
         ));
     }
+    let parameters = vec![
+        ("profile".to_string(), input.profile.clone()),
+        ("quality".to_string(), input.quality.clone()),
+    ];
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
-    let created = jobs::create_model3d_processing(&project, &registry, &snapshot, input)
+    let mut created = jobs::create_model3d_processing(&project, &registry, &snapshot, input)
         .map_err(|error| command_error(&state, "model3d_processing_job_create_failed", error))?;
     record_test_configuration(&state, &project, &created.job.job_id);
+    let provider_id = jobs::stored_job_provider_id(&project, &created.job.job_id);
+    attach_job_admission(
+        &state,
+        &project,
+        &mut created.job,
+        resource_pressure::JobTask::MeshProcessing,
+        provider_id,
+        None,
+        resource_pressure::JobScale::default(),
+        parameters,
+    )
+    .await;
     Ok(created)
 }
 
@@ -3923,17 +4108,27 @@ fn reject_model3d_asset(
 }
 
 #[tauri::command]
-fn reprocess_model3d_asset(
+async fn reprocess_model3d_asset(
     asset_id: String,
     processing_job_id: String,
     profile: Option<String>,
     quality: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateModel3dProcessingJobResult, String> {
+    let parameters = vec![
+        (
+            "profile".to_string(),
+            profile.clone().unwrap_or_else(|| "unchanged".into()),
+        ),
+        (
+            "quality".to_string(),
+            quality.clone().unwrap_or_else(|| "unchanged".into()),
+        ),
+    ];
     let project = ensure_project_for_jobs(&state)?;
     let registry = state.provider_registry.lock().unwrap().clone();
     let snapshot = current_hardware_snapshot(&state);
-    let created = jobs::reprocess_model3d_asset(
+    let mut created = jobs::reprocess_model3d_asset(
         &project,
         &registry,
         &snapshot,
@@ -3944,20 +4139,67 @@ fn reprocess_model3d_asset(
     )
     .map_err(|error| command_error(&state, "model3d_asset_reprocess_failed", error))?;
     record_test_configuration(&state, &project, &created.job.job_id);
+    let provider_id = jobs::stored_job_provider_id(&project, &created.job.job_id);
+    attach_job_admission(
+        &state,
+        &project,
+        &mut created.job,
+        resource_pressure::JobTask::MeshProcessing,
+        provider_id,
+        None,
+        resource_pressure::JobScale::default(),
+        parameters,
+    )
+    .await;
     Ok(created)
 }
 
 #[tauri::command]
-fn create_hunyuan_generation_job(
+async fn create_hunyuan_generation_job(
     input: jobs::CreateHunyuanGenerationJobInput,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateHunyuanGenerationJobResult, String> {
+    let task = if matches!(
+        input.request.mode,
+        hunyuan_generation::HunyuanMode::TextTo3d
+    ) {
+        resource_pressure::JobTask::TextTo3d
+    } else {
+        resource_pressure::JobTask::ImageTo3d
+    };
+    let parameters = vec![
+        ("quality".to_string(), input.request.quality.clone()),
+        (
+            "texture".to_string(),
+            input
+                .request
+                .generate_texture
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "default".into()),
+        ),
+    ];
+    let scale = resource_pressure::JobScale {
+        batch: Some(1),
+        ..Default::default()
+    };
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
-    let created = jobs::create_hunyuan_generation(&project, &registry, &snapshot, input)
+    let mut created = jobs::create_hunyuan_generation(&project, &registry, &snapshot, input)
         .map_err(|error| command_error(&state, "hunyuan_generation_job_create_failed", error))?;
     record_test_configuration(&state, &project, &created.job.job_id);
+    let provider_id = jobs::stored_job_provider_id(&project, &created.job.job_id);
+    attach_job_admission(
+        &state,
+        &project,
+        &mut created.job,
+        task,
+        provider_id,
+        None,
+        scale,
+        parameters,
+    )
+    .await;
     Ok(created)
 }
 

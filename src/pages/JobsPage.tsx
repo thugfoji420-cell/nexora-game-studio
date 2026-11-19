@@ -1,11 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  ADMISSION_ADVISORY_NOTE,
+  admissionBlockerLines,
+  admissionDecidedLabel,
+  admissionEstimateLine,
+  admissionHasNoNumbers,
+  admissionSnapshotLabel,
+  admissionStateLabel,
   canCancelJob,
   canDeleteJob,
   canRetryJob,
   createDiagnosticJob,
   deleteJob,
   formatJobProgress,
+  jobOutcomeLabel,
   jobWaitLabel,
   jobWaitReason,
   listJobs,
@@ -166,7 +174,7 @@ export function JobsPage() {
         ) : (
           <div className="jobs-table-wrap">
             <table className="jobs-table">
-              <thead><tr><th>Job</th><th>Status</th><th>Progress</th><th>Attempts</th><th>Timeline</th><th aria-label="Actions" /></tr></thead>
+              <thead><tr><th>Job</th><th>Status</th><th>Progress</th><th>Attempts</th><th>Resources</th><th>Timeline</th><th aria-label="Actions" /></tr></thead>
               <tbody>
                 {jobs.map((job) => {
                   const failure = presentJobFailure(job);
@@ -184,6 +192,47 @@ export function JobsPage() {
                       <td><span className={`status-badge status-badge--job-${job.status}`}>{job.cancellationRequested && job.status === "running" ? "Cancelling" : renderJobStatus(job.status)}</span>{wait && <span className="job-wait">{wait}</span>}</td>
                       <td><div className="job-progress"><span style={{ width: formatJobProgress(job.progress) }} /><small>{formatJobProgress(job.progress)}</small></div></td>
                       <td>{job.attemptCount} / {job.maxAttempts}</td>
+                      <td className="job-resource-cell">
+                        {job.resourceAdmission ? (
+                          <details className="job-admission">
+                            <summary>
+                              <span className={`admission-badge admission-badge--${job.resourceAdmission.admission.state}`}>
+                                {admissionStateLabel(job.resourceAdmission.admission.state)}
+                              </span>
+                              <small className={admissionHasNoNumbers(job.resourceAdmission) ? "job-admission__numbers job-admission__numbers--unknown" : "job-admission__numbers"}>
+                                {admissionEstimateLine(job.resourceAdmission)}
+                              </small>
+                            </summary>
+                            <div className="job-admission__body">
+                              <p>{job.resourceAdmission.admission.explanation}</p>
+                              {admissionBlockerLines(job.resourceAdmission).length > 0 && (
+                                <ul>
+                                  {admissionBlockerLines(job.resourceAdmission).map((line) => (
+                                    <li key={line}>{line}</li>
+                                  ))}
+                                </ul>
+                              )}
+                              <p className="job-admission__meta">
+                                {job.resourceAdmission.admission.providerLabel}
+                                {job.resourceAdmission.modelId ? ` · ${job.resourceAdmission.modelId}` : ""}
+                                {" · "}{admissionSnapshotLabel(job.resourceAdmission)}
+                                {" · "}{admissionDecidedLabel(job.resourceAdmission)}
+                              </p>
+                              {job.resourceAdmission.missingMeasurements.length > 0 && (
+                                <p className="job-admission__meta">
+                                  Unmeasured: {job.resourceAdmission.missingMeasurements.join(" · ")}
+                                </p>
+                              )}
+                              <p className="job-admission__outcome">Job outcome: {jobOutcomeLabel(job)}</p>
+                              <p className="job-admission__note">{ADMISSION_ADVISORY_NOTE}</p>
+                            </div>
+                          </details>
+                        ) : (
+                          <span className="job-admission__none" title="This job has no recorded resource decision. It was created before admission evidence existed, so nothing is claimed about it.">
+                            Not recorded
+                          </span>
+                        )}
+                      </td>
                       <td className="job-timestamps"><span>Created {formatTimestamp(job.createdAtMs)}</span><span>Updated {formatTimestamp(job.updatedAtMs)}</span></td>
                       <td className="job-actions">{canCancelJob(job) && <button className="btn btn--secondary" type="button" disabled={pending} onClick={() => void handleAction(job, "cancel")}>Cancel</button>}{canRetryJob(job) && <button className="btn btn--secondary" type="button" disabled={pending} onClick={() => void handleAction(job, "retry")}>Retry</button>}{canDeleteJob(job) && <button className="btn btn--secondary" type="button" disabled={pending} onClick={() => void handleDelete(job)}>Delete</button>}</td>
                     </tr>
