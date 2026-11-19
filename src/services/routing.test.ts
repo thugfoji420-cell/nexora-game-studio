@@ -5,6 +5,9 @@ import {
   candidateScoreLine,
   candidateStatusLabel,
   candidateTitle,
+  coverageExclusions,
+  coverageLine,
+  coverageStatusLabel,
   decisionLinkLine,
   evidenceFreshnessLine,
   evidenceLevelLabel,
@@ -348,5 +351,66 @@ describe("output quality feedback availability", () => {
     expect(outputFeedbackAvailability(waiting).available).toBe(false);
     expect(outputEvaluationLabel(waiting.outputEvaluation)).toBe("OUTPUT UNREVIEWED");
     expect(decisionLinkLine(waiting)).toContain("JOB QUEUED");
+  });
+});
+
+describe("evidence coverage presentation", () => {
+  const ratio = (numerator: number, denominator: number, percent: number | null): Ratio => ({
+    numerator,
+    denominator,
+    percent,
+    level: denominator < 5 ? "insufficient" : denominator < 20 ? "preliminary" : "usable",
+  });
+
+  it("reports complete coverage with its own counts", () => {
+    expect(coverageLine("Provider identity", ratio(5, 5, 100), "complete")).toBe(
+      "Provider identity: 100% (5/5) · COMPLETE",
+    );
+  });
+
+  it("reports partial and low coverage without inflating them", () => {
+    expect(coverageLine("Model identity", ratio(8, 10, 80), "partial")).toBe(
+      "Model identity: 80% (8/10) · PARTIAL",
+    );
+    expect(coverageLine("Job correlation", ratio(2, 9, 22), "low")).toContain("LOW COVERAGE");
+  });
+
+  it("labels a small sample as insufficient instead of a result", () => {
+    expect(coverageLine("Measured duration", ratio(3, 3, 100), "insufficient_data")).toBe(
+      "Measured duration: 100% (3/3) · INSUFFICIENT DATA",
+    );
+  });
+
+  it("never renders a zero denominator as zero percent", () => {
+    const line = coverageLine("Output reviewed", ratio(0, 0, null), "unavailable");
+    expect(line).toBe("Output reviewed: no eligible evidence");
+    expect(line).not.toContain("0%");
+    expect(line).not.toContain("100");
+  });
+
+  it("keeps unknown, unverifiable and invalid counts visible", () => {
+    const line = coverageExclusions([
+      { label: "unknown", count: 2 },
+      { label: "unverifiable", count: 1 },
+      { label: "invalid", count: 0 },
+    ]);
+    expect(line).toBe("2 unknown · 1 unverifiable");
+    expect(line).not.toContain("invalid");
+    expect(coverageExclusions([{ label: "unknown", count: 0 }])).toBe("");
+  });
+
+  it("names the coverage state and falls back honestly", () => {
+    expect(coverageStatusLabel("complete")).toBe("COMPLETE");
+    expect(coverageStatusLabel("insufficient_data")).toBe("INSUFFICIENT DATA");
+    expect(coverageStatusLabel("unavailable")).toBe("NO ELIGIBLE EVIDENCE");
+    expect(coverageStatusLabel("nonsense")).toBe("NO ELIGIBLE EVIDENCE");
+  });
+
+  it("renders separate task strata from separate inputs", () => {
+    const image = coverageLine("providers verified", ratio(12, 15, 80), "partial");
+    const mesh = coverageLine("providers verified", ratio(3, 4, 75), "insufficient_data");
+    expect(image).toBe("providers verified: 80% (12/15) · PARTIAL");
+    expect(mesh).toBe("providers verified: 75% (3/4) · INSUFFICIENT DATA");
+    expect(image).not.toBe(mesh);
   });
 });

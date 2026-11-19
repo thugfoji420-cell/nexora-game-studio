@@ -7,6 +7,8 @@ import {
   candidateScoreLine,
   candidateStatusLabel,
   candidateTitle,
+  coverageExclusions,
+  coverageLine,
   decisionLinkLine,
   evidenceFreshnessLine,
   getRoutingQualityReport,
@@ -128,6 +130,73 @@ export function SmartRoutingPanel() {
     providerId: candidate.providerId,
     modelId: candidate.modelId,
   });
+
+  const coverageRows = report
+    ? [
+        {
+          label: "Provider identity",
+          ratio: report.coverage.provider.ratio,
+          status: report.coverage.provider.status,
+          exclusions: [
+            { label: "unknown", count: report.coverage.provider.unknown },
+            { label: "unverifiable", count: report.coverage.provider.unverifiable },
+            { label: "invalid", count: report.coverage.provider.invalid },
+            { label: "no choice recorded", count: report.coverage.provider.notRecorded },
+          ],
+        },
+        {
+          label: "Model identity",
+          ratio: report.coverage.model.ratio,
+          status: report.coverage.model.status,
+          exclusions: [
+            { label: "model unknown", count: report.coverage.model.unknown },
+            { label: "unverifiable", count: report.coverage.model.unverifiable },
+            { label: "invalid", count: report.coverage.model.invalid },
+            { label: "no choice recorded", count: report.coverage.model.notRecorded },
+          ],
+        },
+        {
+          label: "Job correlation",
+          ratio: report.coverage.correlation.ratio,
+          status: report.coverage.correlation.status,
+          exclusions: [
+            { label: "not linked", count: report.coverage.correlation.unlinked },
+            { label: "job deleted", count: report.coverage.correlation.deletedJob },
+            { label: "unverifiable link", count: report.coverage.correlation.unverifiable },
+          ],
+        },
+        {
+          label: "Known job outcome",
+          ratio: report.coverage.outcomes.ratio,
+          status: report.coverage.outcomes.status,
+          exclusions: [
+            { label: "still running", count: report.coverage.outcomes.nonTerminal },
+            { label: "outcome unknown", count: report.coverage.outcomes.unknown },
+            { label: "job deleted", count: report.coverage.outcomes.deletedJob },
+          ],
+        },
+        {
+          label: "Measured duration",
+          ratio: report.coverage.duration.ratio,
+          status: report.coverage.duration.status,
+          exclusions: [
+            { label: "timestamps missing", count: report.coverage.duration.missing },
+            { label: "timestamps unusable", count: report.coverage.duration.invalid },
+            { label: "still running", count: report.coverage.duration.pending },
+          ],
+        },
+        {
+          label: "Output reviewed",
+          ratio: report.coverage.outputs.ratio,
+          status: report.coverage.outputs.status,
+          exclusions: [
+            { label: "unreviewed", count: report.coverage.outputs.unreviewed },
+            { label: "declared unknown", count: report.coverage.outputs.declaredUnknown },
+            { label: "unattributable judgement", count: report.coverage.outputs.invalid },
+          ],
+        },
+      ]
+    : [];
 
   const outputFeedback = outputFeedbackAvailability(recorded);
 
@@ -352,6 +421,51 @@ export function SmartRoutingPanel() {
             </p>
           ))}
           {report.notes.map((note) => (
+            <p className="smart-routing__line smart-routing__line--unknown" key={note}>{note}</p>
+          ))}
+        </div>
+      )}
+      {report && (
+        <div className="smart-routing__list">
+          <div className="panel-label">HOW MUCH OF THIS EVIDENCE IS USABLE</div>
+          <p className="smart-routing__line">
+            {report.coverage.decisions} recorded decision
+            {report.coverage.decisions === 1 ? "" : "s"}
+            {report.coverage.jobsWithoutDecision > 0
+              ? ` · ${report.coverage.jobsWithoutDecision} job${
+                  report.coverage.jobsWithoutDecision === 1 ? "" : "s"
+                } without a routing decision (excluded)`
+              : ""}
+          </p>
+          {coverageRows.map((row) => (
+            <p className="smart-routing__line" key={row.label}>
+              {coverageLine(row.label, row.ratio, row.status)}
+              {coverageExclusions(row.exclusions) ? ` · ${coverageExclusions(row.exclusions)}` : ""}
+            </p>
+          ))}
+          {report.coverage.byTask.map((task) => (
+            <p className="smart-routing__line" key={task.taskCategory}>
+              {taskCategoryLabel(task.taskCategory as RoutingTaskCategory)} ·{" "}
+              {coverageLine(
+                `${task.decisions} decision${task.decisions === 1 ? "" : "s"}, providers verified`,
+                task.providerRatio,
+                task.providerStatus,
+              )}
+              {task.providers.length > 0
+                ? ` · ${task.providers
+                    .map(
+                      (provider) =>
+                        `${provider.providerId} (${provider.verifiedModelIdentities}/${provider.decisions} models known${
+                          provider.unknownModelIdentities > 0
+                            ? `, ${provider.unknownModelIdentities} unknown`
+                            : ""
+                        })`,
+                    )
+                    .join(" · ")}`
+                : ""}
+            </p>
+          ))}
+          {report.coverage.notes.map((note) => (
             <p className="smart-routing__line smart-routing__line--unknown" key={note}>{note}</p>
           ))}
         </div>

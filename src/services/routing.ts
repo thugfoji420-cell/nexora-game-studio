@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  CoverageStatus,
   EvidenceLevel,
   OutputEvaluation,
   Ratio,
@@ -258,6 +259,45 @@ export const ratioLine = (label: string, ratio: Ratio): string => {
   }
   return `${label}: ${ratio.percent}% (${ratio.numerator}/${ratio.denominator}, ${evidenceLevelLabel(ratio.level)})`;
 };
+
+const coverageStatusLabels: Record<CoverageStatus, string> = {
+  unavailable: "NO ELIGIBLE EVIDENCE",
+  insufficient_data: "INSUFFICIENT DATA",
+  complete: "COMPLETE",
+  low: "LOW COVERAGE",
+  partial: "PARTIAL",
+};
+
+export const coverageStatusLabel = (status: CoverageStatus | string): string =>
+  coverageStatusLabels[status as CoverageStatus] ?? "NO ELIGIBLE EVIDENCE";
+
+/**
+ * "Provider identity: 60% (3/5) · LOW COVERAGE", or an explicit "no eligible
+ * evidence" when nothing could be measured. A zero denominator never renders
+ * as 0 %, and a status can never contradict its own counts.
+ */
+export const coverageLine = (
+  label: string,
+  ratio: Ratio,
+  status: CoverageStatus | string,
+): string => {
+  if (status === "unavailable" || ratio.denominator === 0 || ratio.percent === null) {
+    return `${label}: no eligible evidence`;
+  }
+  return `${label}: ${ratio.percent}% (${ratio.numerator}/${ratio.denominator}) · ${coverageStatusLabel(status)}`;
+};
+
+export interface CoverageExclusion {
+  label: string;
+  count: number;
+}
+
+/** "2 unknown · 1 unverifiable" — only buckets that actually hold evidence. */
+export const coverageExclusions = (parts: CoverageExclusion[]): string =>
+  parts
+    .filter((part) => part.count > 0)
+    .map((part) => `${part.count} ${part.label}`)
+    .join(" · ");
 
 /** A job with no recorded decision is history, not a failure. */
 export const decisionLinkLine = (decision: RoutingDecision | null | undefined): string =>

@@ -1184,6 +1184,69 @@ pub fn get(project: &ProjectState, job_id: &str) -> Result<JobInfo, JobError> {
     Ok(job)
 }
 
+/// Largest number of ids bound into one `IN (...)` statement. Well below
+/// SQLite's bound-parameter limit, so a report stays a bounded number of
+/// queries no matter how much history exists.
+const MAX_ID_CHUNK: usize = 400;
+
+/// Read many jobs by id in bounded chunks. The routing-link lookup is not
+/// attached: a read-only reporting pass that already knows its ids gets the
+/// rows it asked for and nothing else. An absent id is simply absent, so a
+/// deleted job can never be fabricated into evidence.
+pub fn get_many(
+    project: &ProjectState,
+    job_ids: &[String],
+) -> Result<std::collections::HashMap<String, JobInfo>, JobError> {
+    let mut jobs = std::collections::HashMap::new();
+    if job_ids.is_empty() {
+        return Ok(jobs);
+    }
+    let db = project.db.lock().unwrap();
+    for chunk in job_ids.chunks(MAX_ID_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let mut statement = db.prepare(&format!(
+            "SELECT {INFO_COLUMNS} FROM jobs WHERE job_id IN ({placeholders})"
+        ))?;
+        let rows = statement.query_map(rusqlite::params_from_iter(chunk.iter()), row_to_info)?;
+        for row in rows {
+            let job = row?;
+            jobs.insert(job.job_id.clone(), job);
+        }
+    }
+    Ok(jobs)
+}
+
+/// The provider each job was created for, extracted inside SQLite with its JSON
+/// functions so a job payload (which may contain a prompt) never has to be
+/// loaded into memory to answer the question. A job whose payload names no
+/// provider is absent from the map rather than guessed.
+pub fn provider_ids(
+    project: &ProjectState,
+    job_ids: &[String],
+) -> Result<std::collections::HashMap<String, String>, JobError> {
+    let mut providers = std::collections::HashMap::new();
+    if job_ids.is_empty() {
+        return Ok(providers);
+    }
+    let db = project.db.lock().unwrap();
+    for chunk in job_ids.chunks(MAX_ID_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let mut statement = db.prepare(&format!(
+            "SELECT job_id, json_extract(payload_json, '$.providerId') FROM jobs WHERE job_id IN ({placeholders})"
+        ))?;
+        let rows = statement.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (job_id, provider) = row?;
+            if let Some(provider) = provider.filter(|provider| !provider.trim().is_empty()) {
+                providers.insert(job_id, provider);
+            }
+        }
+    }
+    Ok(providers)
+}
+
 pub fn details(project: &ProjectState, job_id: &str) -> Result<JobDetails, JobError> {
     let job = get(project, job_id)?;
     let db = project.db.lock().unwrap();

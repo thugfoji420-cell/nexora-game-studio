@@ -386,105 +386,134 @@ pub fn record(
         .ok_or_else(|| FeedbackError::Database("the decision record vanished after insert".into()))
 }
 
+const DECISION_COLUMNS: &str = "decision_id, schema_version, decided_at_ms, task_category, outcome, confidence, recommended_provider_id, recommended_model_id, selected_provider_id, selected_model_id, selection, job_id, output_evaluation, rating, feedback_note, updated_at_ms, record_json";
+
+/// A decision row exactly as stored. The job it points at is resolved
+/// separately, so a whole-project report loads every row once and attaches jobs
+/// in bulk instead of issuing a query per record.
+struct StoredDecision {
+    decision_id: String,
+    schema_version: u32,
+    decided_at_ms: i64,
+    task_category: String,
+    outcome: String,
+    confidence: String,
+    recommended_provider_id: Option<String>,
+    recommended_model_id: Option<String>,
+    selected_provider_id: Option<String>,
+    selected_model_id: Option<String>,
+    selection: String,
+    job_id: Option<String>,
+    evaluation: String,
+    rating: Option<u8>,
+    feedback_note: Option<String>,
+    updated_at_ms: i64,
+    record_json: String,
+}
+
+fn decode_stored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredDecision> {
+    Ok(StoredDecision {
+        decision_id: row.get(0)?,
+        schema_version: row.get(1)?,
+        decided_at_ms: row.get(2)?,
+        task_category: row.get(3)?,
+        outcome: row.get(4)?,
+        confidence: row.get(5)?,
+        recommended_provider_id: row.get(6)?,
+        recommended_model_id: row.get(7)?,
+        selected_provider_id: row.get(8)?,
+        selected_model_id: row.get(9)?,
+        selection: row.get(10)?,
+        job_id: row.get(11)?,
+        evaluation: row.get(12)?,
+        rating: row.get(13)?,
+        feedback_note: row.get(14)?,
+        updated_at_ms: row.get(15)?,
+        record_json: row.get(16)?,
+    })
+}
+
+impl StoredDecision {
+    /// Build the record the UI sees. The job status is passed in from the jobs
+    /// table (single row or bulk), which stays the only authority on whether the
+    /// job exists and how it ended.
+    fn decode(self, job_status: Option<String>) -> Result<DecisionRecord, FeedbackError> {
+        let summary: DecisionSummary = serde_json::from_str(&self.record_json)
+            .map_err(|error| FeedbackError::Database(error.to_string()))?;
+        let recommended = self.recommended_provider_id.map(|provider_id| Identity {
+            provider_id,
+            model_id: self.recommended_model_id,
+        });
+        let selected = self.selected_provider_id.map(|provider_id| Identity {
+            provider_id,
+            model_id: self.selected_model_id,
+        });
+        let job_outcome = job_status
+            .as_deref()
+            .map(JobOutcome::from_status)
+            .unwrap_or(JobOutcome::Unknown);
+        Ok(DecisionRecord {
+            decision_id: self.decision_id,
+            schema_version: self.schema_version,
+            decided_at_ms: self.decided_at_ms,
+            task_category: self.task_category,
+            outcome: self.outcome,
+            confidence: self.confidence,
+            recommended,
+            selected,
+            selection: Selection::parse(&self.selection).unwrap_or(Selection::None),
+            job_id: self.job_id,
+            job_status,
+            job_outcome,
+            output_evaluation: OutputEvaluation::parse(&self.evaluation)
+                .unwrap_or(OutputEvaluation::Unknown),
+            rating: self.rating,
+            feedback_note: self.feedback_note,
+            updated_at_ms: self.updated_at_ms,
+            summary,
+        })
+    }
+}
+
+fn read_stored(
+    db: &rusqlite::Connection,
+    decision_id: &str,
+) -> Result<Option<StoredDecision>, FeedbackError> {
+    db.query_row(
+        &format!("SELECT {DECISION_COLUMNS} FROM routing_decisions WHERE decision_id=?1"),
+        [decision_id],
+        decode_stored_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn load_stored(db: &rusqlite::Connection) -> Result<Vec<StoredDecision>, FeedbackError> {
+    let mut statement = db.prepare(&format!(
+        "SELECT {DECISION_COLUMNS} FROM routing_decisions ORDER BY decided_at_ms ASC, decision_id ASC"
+    ))?;
+    let rows = statement.query_map([], decode_stored_row)?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 pub fn read(
     project: &ProjectState,
     decision_id: &str,
 ) -> Result<Option<DecisionRecord>, FeedbackError> {
     validate_decision_id(decision_id)?;
-    let row = project
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT decision_id, schema_version, decided_at_ms, task_category, outcome,
-                    confidence, recommended_provider_id, recommended_model_id,
-                    selected_provider_id, selected_model_id, selection, job_id,
-                    output_evaluation, rating, feedback_note, updated_at_ms, record_json
-             FROM routing_decisions WHERE decision_id=?1",
-            [decision_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, u32>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, Option<String>>(11)?,
-                    row.get::<_, String>(12)?,
-                    row.get::<_, Option<u8>>(13)?,
-                    row.get::<_, Option<String>>(14)?,
-                    row.get::<_, i64>(15)?,
-                    row.get::<_, String>(16)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((
-        decision_id,
-        schema_version,
-        decided_at_ms,
-        task_category,
-        outcome,
-        confidence,
-        recommended_provider_id,
-        recommended_model_id,
-        selected_provider_id,
-        selected_model_id,
-        selection,
-        job_id,
-        evaluation,
-        rating,
-        feedback_note,
-        updated_at_ms,
-        record_json,
-    )) = row
-    else {
+    let stored = {
+        let db = project.db.lock().unwrap();
+        read_stored(&db, decision_id)?
+    };
+    let Some(stored) = stored else {
         return Ok(None);
     };
-    let summary: DecisionSummary = serde_json::from_str(&record_json)
-        .map_err(|error| FeedbackError::Database(error.to_string()))?;
-    let recommended = recommended_provider_id.map(|provider_id| Identity {
-        provider_id,
-        model_id: recommended_model_id,
-    });
-    let selected = selected_provider_id.map(|provider_id| Identity {
-        provider_id,
-        model_id: selected_model_id,
-    });
-    let job_status = job_id
+    let job_status = stored
+        .job_id
         .as_deref()
         .and_then(|job_id| jobs::get(project, job_id).ok())
         .map(|job| job.status);
-    let job_outcome = job_status
-        .as_deref()
-        .map(JobOutcome::from_status)
-        .unwrap_or(JobOutcome::Unknown);
-    Ok(Some(DecisionRecord {
-        decision_id,
-        schema_version,
-        decided_at_ms,
-        task_category,
-        outcome,
-        confidence,
-        recommended,
-        selected,
-        selection: Selection::parse(&selection).unwrap_or(Selection::None),
-        job_id,
-        job_status,
-        job_outcome,
-        output_evaluation: OutputEvaluation::parse(&evaluation)
-            .unwrap_or(OutputEvaluation::Unknown),
-        rating,
-        feedback_note,
-        updated_at_ms,
-        summary,
-    }))
+    Ok(Some(stored.decode(job_status)?))
 }
 
 /// Record which candidate the user chose. The pair must be one that was on the
@@ -822,7 +851,7 @@ pub fn list(
 
 /// A ratio with its own denominator and evidence level. `percent` is `None`
 /// when the denominator is zero — never 0 %.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ratio {
     pub numerator: i64,
@@ -831,9 +860,10 @@ pub struct Ratio {
     pub level: EvidenceLevel,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceLevel {
+    #[default]
     Insufficient,
     Preliminary,
     Usable,
@@ -853,6 +883,271 @@ fn ratio(numerator: i64, denominator: i64) -> Ratio {
         percent: (denominator > 0)
             .then(|| ((numerator as f64 / denominator as f64) * 100.0).round() as u32),
         level,
+    }
+}
+
+/// How much of the eligible evidence a coverage metric actually covers.
+/// `Unavailable` is not 0 %: nothing eligible was recorded, so no ratio exists.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageStatus {
+    #[default]
+    Unavailable,
+    InsufficientData,
+    Complete,
+    Low,
+    Partial,
+}
+
+/// The status is derived from the same counts the ratio is derived from, so a
+/// label can never disagree with the numbers. A tiny sample is labelled as such
+/// even when it is complete: 2 of 2 is not proof of anything.
+pub fn coverage_status(verified: i64, eligible: i64) -> CoverageStatus {
+    if eligible <= 0 {
+        CoverageStatus::Unavailable
+    } else if eligible < MIN_SAMPLE {
+        CoverageStatus::InsufficientData
+    } else if verified == eligible {
+        CoverageStatus::Complete
+    } else if verified * 2 < eligible {
+        CoverageStatus::Low
+    } else {
+        CoverageStatus::Partial
+    }
+}
+
+/// Identity coverage for one dimension (provider or model). Every decision that
+/// makes an identity claim lands in exactly one of `verified`, `unknown`,
+/// `unverifiable` or `invalid`; `not_recorded` covers decisions that made no
+/// claim at all, so it is reported but excluded from the ratio.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityCoverage {
+    pub verified: i64,
+    /// Present but genuinely unidentifiable (the registry named no model).
+    pub unknown: i64,
+    /// Recorded, but the decision kept no candidate snapshot to check it against.
+    pub unverifiable: i64,
+    /// Recorded but contradicting the decision's own candidate snapshot.
+    pub invalid: i64,
+    pub not_recorded: i64,
+    pub ratio: Ratio,
+    pub status: CoverageStatus,
+}
+
+impl IdentityCoverage {
+    pub fn eligible(&self) -> i64 {
+        self.verified + self.unknown + self.unverifiable + self.invalid
+    }
+
+    fn finish(&mut self) {
+        self.ratio = ratio(self.verified, self.eligible());
+        self.status = coverage_status(self.verified, self.eligible());
+    }
+}
+
+/// Whether a chosen decision actually became an attributable job.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CorrelationCoverage {
+    pub linked_verified: i64,
+    /// Chosen, but no job was ever attributed. History, never a failure.
+    pub unlinked: i64,
+    pub deleted_job: i64,
+    /// The linked job is not a routed task for this category, or its payload
+    /// names no provider to attribute it to.
+    pub unverifiable: i64,
+    /// No candidate was chosen, so no job could legitimately be linked.
+    pub not_applicable: i64,
+    pub ratio: Ratio,
+    pub status: CoverageStatus,
+}
+
+impl CorrelationCoverage {
+    pub fn eligible(&self) -> i64 {
+        self.linked_verified + self.unlinked + self.deleted_job + self.unverifiable
+    }
+
+    fn finish(&mut self) {
+        self.ratio = ratio(self.linked_verified, self.eligible());
+        self.status = coverage_status(self.linked_verified, self.eligible());
+    }
+}
+
+/// Whether a linked job's own lifecycle result is known.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutcomeCoverage {
+    pub succeeded: i64,
+    pub failed: i64,
+    pub cancelled: i64,
+    /// The job exists but its stored status is not recognised.
+    pub unknown: i64,
+    /// Queued or running: no outcome exists yet, so it is not an evidence gap.
+    pub non_terminal: i64,
+    /// Linked, but the job row was deleted. Never a success and never a failure.
+    pub deleted_job: i64,
+    pub ratio: Ratio,
+    pub status: CoverageStatus,
+}
+
+impl OutcomeCoverage {
+    fn known(&self) -> i64 {
+        self.succeeded + self.failed + self.cancelled
+    }
+
+    fn eligible(&self) -> i64 {
+        self.known() + self.unknown
+    }
+
+    fn finish(&mut self) {
+        self.ratio = ratio(self.known(), self.eligible());
+        self.status = coverage_status(self.known(), self.eligible());
+    }
+}
+
+/// Whether a finished job has a usable measured duration.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurationCoverage {
+    pub valid: i64,
+    pub missing: i64,
+    /// Both timestamps exist but the result is unusable (ended before it began).
+    pub invalid: i64,
+    /// Not finished yet: nothing to measure, so excluded from the ratio.
+    pub pending: i64,
+    /// Linked job row deleted.
+    pub deleted_job: i64,
+    pub ratio: Ratio,
+    pub status: CoverageStatus,
+}
+
+impl DurationCoverage {
+    pub fn eligible(&self) -> i64 {
+        self.valid + self.missing + self.invalid
+    }
+
+    fn finish(&mut self) {
+        self.ratio = ratio(self.valid, self.eligible());
+        self.status = coverage_status(self.valid, self.eligible());
+    }
+}
+
+/// Whether a successful output was actually reviewed.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputCoverage {
+    pub reviewed: i64,
+    pub accepted: i64,
+    pub rejected: i64,
+    pub declared_unknown: i64,
+    pub unreviewed: i64,
+    /// A judgement that cannot be attached to a successful output.
+    pub invalid: i64,
+    /// No reviewable output exists (no job, deleted job, unfinished or failed).
+    pub no_reviewable_output: i64,
+    pub ratio: Ratio,
+    pub status: CoverageStatus,
+}
+
+impl OutputCoverage {
+    pub fn eligible(&self) -> i64 {
+        self.reviewed + self.declared_unknown + self.unreviewed
+    }
+
+    fn finish(&mut self) {
+        self.ratio = ratio(self.reviewed, self.eligible());
+        self.status = coverage_status(self.reviewed, self.eligible());
+    }
+}
+
+/// One model inside a provider stratum. `model_id: None` is the honest unknown
+/// bucket; an unknown model is never placed under a known one.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCoverage {
+    pub model_id: Option<String>,
+    pub decisions: i64,
+    pub linked_jobs: i64,
+    pub succeeded_jobs: i64,
+    /// Model identity could not be confirmed against the decision's snapshot.
+    pub unverified: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCoverage {
+    pub provider_id: String,
+    pub decisions: i64,
+    pub verified_model_identities: i64,
+    pub unknown_model_identities: i64,
+    pub unverified_model_identities: i64,
+    pub models: Vec<ModelCoverage>,
+}
+
+/// One task category's identity strata. Tasks are never pooled.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCoverage {
+    pub task_category: String,
+    pub decisions: i64,
+    pub provider_verified: i64,
+    pub provider_not_recorded: i64,
+    pub provider_unverified: i64,
+    pub provider_ratio: Ratio,
+    pub provider_status: CoverageStatus,
+    pub providers: Vec<ProviderCoverage>,
+}
+
+/// The whole read-only coverage view of the recorded routing evidence.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceCoverage {
+    pub decisions: i64,
+    pub provider: IdentityCoverage,
+    pub model: IdentityCoverage,
+    pub correlation: CorrelationCoverage,
+    pub outcomes: OutcomeCoverage,
+    pub duration: DurationCoverage,
+    pub outputs: OutputCoverage,
+    /// Jobs with no routing decision at all: history, excluded from every
+    /// decision-scoped ratio by definition.
+    pub jobs_without_decision: i64,
+    pub by_task: Vec<TaskCoverage>,
+    pub notes: Vec<String>,
+}
+
+/// How a recorded output judgement relates to the job it claims to describe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputClass {
+    Unreviewed,
+    Accepted,
+    Rejected,
+    Unknown,
+    Unattributable,
+}
+
+/// One classifier for output evidence, shared by the metrics and by coverage so
+/// the two can never disagree about what counts.
+pub fn classify_output(evaluation: OutputEvaluation, job: Option<&JobInfo>) -> OutputClass {
+    match evaluation {
+        OutputEvaluation::Unreviewed => OutputClass::Unreviewed,
+        OutputEvaluation::Unknown => match job {
+            Some(_) => OutputClass::Unknown,
+            None => OutputClass::Unattributable,
+        },
+        OutputEvaluation::Accepted | OutputEvaluation::Rejected => {
+            let succeeded = job
+                .is_some_and(|job| JobOutcome::from_status(&job.status) == JobOutcome::Succeeded);
+            if !succeeded {
+                return OutputClass::Unattributable;
+            }
+            if evaluation == OutputEvaluation::Accepted {
+                OutputClass::Accepted
+            } else {
+                OutputClass::Rejected
+            }
+        }
     }
 }
 
@@ -939,6 +1234,9 @@ pub struct QualityReport {
     pub output_acceptance: Ratio,
     pub average_duration_ms: Option<i64>,
     pub duration_samples: i64,
+    /// Phase 2A.15 — how much of the evidence behind these numbers is actually
+    /// verified. Descriptive only: nothing reads it back into ranking.
+    pub coverage: EvidenceCoverage,
     pub by_task: Vec<TaskQuality>,
     pub by_provider: Vec<ProviderQuality>,
     pub notes: Vec<String>,
@@ -963,24 +1261,320 @@ fn duration(job: &JobInfo) -> Option<i64> {
     }
 }
 
+/// Jobs that carry no routing decision at all. Counted with one aggregate so a
+/// large history never has to be loaded to answer the question.
+fn jobs_without_decisions(project: &ProjectState) -> Result<i64, FeedbackError> {
+    let db = project.db.lock().unwrap();
+    let count: i64 = db.query_row(
+        "SELECT COUNT(*) FROM jobs WHERE NOT EXISTS (
+             SELECT 1 FROM routing_decisions WHERE routing_decisions.job_id = jobs.job_id
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count)
+}
+
+/// Compute the coverage view from records that were already loaded. Pure and
+/// deterministic: the same evidence always produces the same coverage, and no
+/// extra query is issued while counting.
+pub fn coverage(
+    decisions: &[DecisionRecord],
+    jobs: &std::collections::HashMap<String, JobInfo>,
+    job_providers: &std::collections::HashMap<String, String>,
+    jobs_without_decision: i64,
+) -> EvidenceCoverage {
+    #[derive(Default)]
+    struct ModelAgg {
+        decisions: i64,
+        linked: i64,
+        succeeded: i64,
+        unverified: i64,
+    }
+    #[derive(Default)]
+    struct ProviderAgg {
+        decisions: i64,
+        verified_models: i64,
+        unknown_models: i64,
+        unverified_models: i64,
+        models: std::collections::BTreeMap<Option<String>, ModelAgg>,
+    }
+    #[derive(Default)]
+    struct TaskAgg {
+        decisions: i64,
+        verified: i64,
+        not_recorded: i64,
+        unverified: i64,
+        providers: std::collections::BTreeMap<String, ProviderAgg>,
+    }
+
+    let mut provider = IdentityCoverage::default();
+    let mut model = IdentityCoverage::default();
+    let mut correlation = CorrelationCoverage::default();
+    let mut outcomes = OutcomeCoverage::default();
+    let mut durations = DurationCoverage::default();
+    let mut outputs = OutputCoverage::default();
+    let mut by_task: std::collections::BTreeMap<String, TaskAgg> =
+        std::collections::BTreeMap::new();
+
+    for record in decisions {
+        let job = record.job_id.as_deref().and_then(|job_id| jobs.get(job_id));
+        let outcome = job
+            .map(|job| JobOutcome::from_status(&job.status))
+            .unwrap_or(JobOutcome::Unknown);
+        let task = by_task.entry(record.task_category.clone()).or_default();
+        task.decisions += 1;
+
+        // Identity: provider first, because a model only means something once
+        // the provider it belongs to has been confirmed.
+        match record.selected.as_ref() {
+            None => {
+                provider.not_recorded += 1;
+                model.not_recorded += 1;
+                task.not_recorded += 1;
+            }
+            Some(identity) => {
+                let candidates = &record.summary.candidates;
+                if candidates.is_empty() {
+                    // Recorded without a candidate snapshot: nothing to check the
+                    // claim against, so it is unverifiable rather than wrong.
+                    provider.unverifiable += 1;
+                    model.unverifiable += 1;
+                    task.unverified += 1;
+                } else if !candidates
+                    .iter()
+                    .any(|candidate| candidate.provider_id == identity.provider_id)
+                {
+                    provider.invalid += 1;
+                    model.unverifiable += 1;
+                    task.unverified += 1;
+                } else {
+                    provider.verified += 1;
+                    task.verified += 1;
+                    let entry = task
+                        .providers
+                        .entry(identity.provider_id.clone())
+                        .or_default();
+                    entry.decisions += 1;
+                    let model_agg = entry.models.entry(identity.model_id.clone()).or_default();
+                    model_agg.decisions += 1;
+                    if job.is_some() {
+                        model_agg.linked += 1;
+                    }
+                    if outcome == JobOutcome::Succeeded {
+                        model_agg.succeeded += 1;
+                    }
+                    match identity.model_id.as_deref() {
+                        None => {
+                            model.unknown += 1;
+                            entry.unknown_models += 1;
+                        }
+                        Some(model_id) => {
+                            let confirmed = candidates.iter().any(|candidate| {
+                                candidate.provider_id == identity.provider_id
+                                    && candidate.model_id.as_deref() == Some(model_id)
+                            });
+                            if confirmed {
+                                model.verified += 1;
+                                entry.verified_models += 1;
+                            } else {
+                                model.invalid += 1;
+                                entry.unverified_models += 1;
+                                model_agg.unverified += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Correlation: only a chosen candidate could legitimately be linked.
+        match record.selection {
+            Selection::Recommended | Selection::Alternative => match record.job_id.as_deref() {
+                None => correlation.unlinked += 1,
+                Some(job_id) => match jobs.get(job_id) {
+                    None => correlation.deleted_job += 1,
+                    Some(linked) => {
+                        let type_matches =
+                            job_type_supports_category(&linked.job_type, &record.task_category);
+                        let provider_matches = match (
+                            record
+                                .selected
+                                .as_ref()
+                                .map(|identity| &identity.provider_id),
+                            job_providers.get(job_id),
+                        ) {
+                            (Some(selected), Some(ran)) => selected == ran,
+                            _ => false,
+                        };
+                        if type_matches && provider_matches {
+                            correlation.linked_verified += 1;
+                        } else {
+                            correlation.unverifiable += 1;
+                        }
+                    }
+                },
+            },
+            Selection::None | Selection::Dismissed => correlation.not_applicable += 1,
+        }
+
+        // Outcome, duration and output evidence all need the job row.
+        let Some(linked) = job else {
+            if record.job_id.is_some() {
+                outcomes.deleted_job += 1;
+                durations.deleted_job += 1;
+            }
+            match classify_output(record.output_evaluation, None) {
+                OutputClass::Unattributable => outputs.invalid += 1,
+                _ => outputs.no_reviewable_output += 1,
+            }
+            continue;
+        };
+
+        match outcome {
+            JobOutcome::Succeeded => outcomes.succeeded += 1,
+            JobOutcome::Failed => outcomes.failed += 1,
+            JobOutcome::Cancelled => outcomes.cancelled += 1,
+            JobOutcome::Queued | JobOutcome::Running => outcomes.non_terminal += 1,
+            JobOutcome::Unknown => outcomes.unknown += 1,
+        }
+
+        if outcome.terminal() {
+            if duration(linked).is_some() {
+                durations.valid += 1;
+            } else if linked.started_at_ms.is_some() && linked.completed_at_ms.is_some() {
+                durations.invalid += 1;
+            } else {
+                durations.missing += 1;
+            }
+        } else {
+            durations.pending += 1;
+        }
+
+        match classify_output(record.output_evaluation, Some(linked)) {
+            OutputClass::Unreviewed => {
+                if outcome == JobOutcome::Succeeded {
+                    outputs.unreviewed += 1;
+                } else {
+                    outputs.no_reviewable_output += 1;
+                }
+            }
+            OutputClass::Unknown => outputs.declared_unknown += 1,
+            OutputClass::Accepted => {
+                outputs.accepted += 1;
+                outputs.reviewed += 1;
+            }
+            OutputClass::Rejected => {
+                outputs.rejected += 1;
+                outputs.reviewed += 1;
+            }
+            OutputClass::Unattributable => outputs.invalid += 1,
+        }
+    }
+
+    provider.finish();
+    model.finish();
+    correlation.finish();
+    outcomes.finish();
+    durations.finish();
+    outputs.finish();
+
+    let by_task: Vec<TaskCoverage> = by_task
+        .into_iter()
+        .map(|(task_category, agg)| {
+            let eligible = agg.verified + agg.unverified;
+            TaskCoverage {
+                task_category,
+                decisions: agg.decisions,
+                provider_verified: agg.verified,
+                provider_not_recorded: agg.not_recorded,
+                provider_unverified: agg.unverified,
+                provider_ratio: ratio(agg.verified, eligible),
+                provider_status: coverage_status(agg.verified, eligible),
+                providers: agg
+                    .providers
+                    .into_iter()
+                    .map(|(provider_id, provider_agg)| ProviderCoverage {
+                        provider_id,
+                        decisions: provider_agg.decisions,
+                        verified_model_identities: provider_agg.verified_models,
+                        unknown_model_identities: provider_agg.unknown_models,
+                        unverified_model_identities: provider_agg.unverified_models,
+                        models: provider_agg
+                            .models
+                            .into_iter()
+                            .map(|(model_id, model_agg)| ModelCoverage {
+                                model_id,
+                                decisions: model_agg.decisions,
+                                linked_jobs: model_agg.linked,
+                                succeeded_jobs: model_agg.succeeded,
+                                unverified: model_agg.unverified,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+
+    let mut notes = vec![
+        "Coverage counts only evidence that exists: a decision with no chosen candidate is excluded from the identity and correlation ratios instead of being counted as a gap."
+            .to_string(),
+        "An unknown model identity keeps its own bucket and is never counted as a known model."
+            .to_string(),
+        "A deleted job is counted apart; it is never treated as a successful or a failed outcome."
+            .to_string(),
+        "Only a job that completed successfully can carry an output review.".to_string(),
+        format!(
+            "Fewer than {MIN_SAMPLE} eligible records is reported as insufficient data, never as a coverage rate."
+        ),
+    ];
+    if jobs_without_decision > 0 {
+        notes.push(format!(
+            "{jobs_without_decision} job(s) have no routing decision and are excluded from every decision-scoped ratio."
+        ));
+    }
+    if decisions.is_empty() {
+        notes.push("No routing decisions have been recorded yet.".into());
+    }
+
+    EvidenceCoverage {
+        decisions: decisions.len() as i64,
+        provider,
+        model,
+        correlation,
+        outcomes,
+        duration: durations,
+        outputs,
+        jobs_without_decision,
+        by_task,
+        notes,
+    }
+}
+
 /// Read-only aggregate. Every ratio names its own scope; tiny samples are
 /// labelled instead of being presented as a result.
 pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, FeedbackError> {
-    let ids: Vec<String> = {
+    let stored = {
         let db = project.db.lock().unwrap();
-        let mut statement = db.prepare(
-            "SELECT decision_id FROM routing_decisions
-             ORDER BY decided_at_ms ASC, decision_id ASC",
-        )?;
-        statement
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?
+        load_stored(&db)?
     };
-    let mut records: Vec<DecisionRecord> = Vec::new();
-    for id in &ids {
-        if let Some(record) = read(project, id)? {
-            records.push(record);
-        }
+    // Two bounded queries attach everything the records point at, instead of one
+    // round trip per record.
+    let job_ids: Vec<String> = stored.iter().filter_map(|row| row.job_id.clone()).collect();
+    let job_rows = jobs::get_many(project, &job_ids)
+        .map_err(|error| FeedbackError::Database(error.to_string()))?;
+    let job_providers = jobs::provider_ids(project, &job_ids)
+        .map_err(|error| FeedbackError::Database(error.to_string()))?;
+    let jobs_without_decision = jobs_without_decisions(project)?;
+    let mut records: Vec<DecisionRecord> = Vec::with_capacity(stored.len());
+    for row in stored {
+        let job_status = row
+            .job_id
+            .as_deref()
+            .and_then(|job_id| job_rows.get(job_id))
+            .map(|job| job.status.clone());
+        records.push(row.decode(job_status)?);
     }
 
     let mut selection = SelectionCounts::default();
@@ -1043,42 +1637,24 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
         }
 
         // The jobs table stays the only authority on whether the linked job
-        // still exists and how it ended.
+        // still exists and how it ended; those rows were read in bulk above.
         let job = record
             .job_id
             .as_deref()
-            .and_then(|job_id| jobs::get(project, job_id).ok());
+            .and_then(|job_id| job_rows.get(job_id));
         let outcome = job
-            .as_ref()
             .map(|job| JobOutcome::from_status(&job.status))
             .unwrap_or(JobOutcome::Unknown);
         // A judgement is counted only while it can be attributed to a real,
         // successful output. One whose job was deleted, never succeeded or was
         // never linked is evidence of an invalid association — not an
         // acceptance and not a rejection — so it is counted apart.
-        match record.output_evaluation {
-            OutputEvaluation::Unreviewed => outputs.unreviewed += 1,
-            OutputEvaluation::Unknown => {
-                if job.is_some() {
-                    outputs.unknown += 1;
-                } else {
-                    outputs.invalid += 1;
-                }
-            }
-            OutputEvaluation::Accepted => {
-                if job.is_some() && outcome == JobOutcome::Succeeded {
-                    outputs.accepted += 1;
-                } else {
-                    outputs.invalid += 1;
-                }
-            }
-            OutputEvaluation::Rejected => {
-                if job.is_some() && outcome == JobOutcome::Succeeded {
-                    outputs.rejected += 1;
-                } else {
-                    outputs.invalid += 1;
-                }
-            }
+        match classify_output(record.output_evaluation, job) {
+            OutputClass::Unreviewed => outputs.unreviewed += 1,
+            OutputClass::Unknown => outputs.unknown += 1,
+            OutputClass::Accepted => outputs.accepted += 1,
+            OutputClass::Rejected => outputs.rejected += 1,
+            OutputClass::Unattributable => outputs.invalid += 1,
         }
 
         if record.job_id.is_none() {
@@ -1091,13 +1667,11 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
         task.linked_jobs += 1;
         outcomes.add(outcome);
         task.outcomes.add(outcome);
-        let attempt = job
-            .as_ref()
-            .is_some_and(|job| job.attempt_count > 1 && outcome.terminal());
+        let attempt = job.is_some_and(|job| job.attempt_count > 1 && outcome.terminal());
         if attempt {
             retried += 1;
         }
-        if let Some(duration) = job.as_ref().and_then(duration) {
+        if let Some(duration) = job.and_then(duration) {
             durations.push(duration);
         }
         if let (Some(provider_id), Some(entry)) = (
@@ -1164,6 +1738,7 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
         unknown_model_identities: unknown_models,
         average_duration_ms,
         duration_samples: durations.len() as i64,
+        coverage: coverage(&records, &job_rows, &job_providers, jobs_without_decision),
         by_task: by_task.into_values().collect(),
         by_provider,
         notes,
@@ -2405,5 +2980,538 @@ mod tests {
             OutputAvailability::of(&project, &read(&project, DECISION).unwrap().unwrap()),
             OutputAvailability::UnknownOutcome
         );
+    }
+
+    /// Create an image job, link it to `decision`, and give it a lifecycle state.
+    fn linked_job_in(
+        project: &ProjectState,
+        decision: &str,
+        status: &str,
+        started: bool,
+        completed: bool,
+    ) -> JobInfo {
+        let job = image_job(project);
+        record(project, decision, TaskCategory::TextToImage);
+        select_recommended(project, decision);
+        link_job(project, decision, &job.job_id, 2_000).unwrap();
+        set_job(project, &job.job_id, status, 1, started, completed);
+        job
+    }
+
+    #[test]
+    fn coverage_of_an_empty_project_is_unavailable_not_zero() {
+        let (_dir, project) = project();
+        let report = super::report(&project, 1_000).unwrap();
+        let coverage = &report.coverage;
+        assert_eq!(coverage.decisions, 0);
+        assert_eq!(coverage.provider.status, CoverageStatus::Unavailable);
+        assert_eq!(coverage.provider.ratio.percent, None, "0 of 0 is not 0 %");
+        assert_eq!(coverage.model.status, CoverageStatus::Unavailable);
+        assert_eq!(coverage.correlation.status, CoverageStatus::Unavailable);
+        assert_eq!(coverage.outcomes.status, CoverageStatus::Unavailable);
+        assert_eq!(coverage.duration.status, CoverageStatus::Unavailable);
+        assert_eq!(coverage.outputs.status, CoverageStatus::Unavailable);
+        assert!(coverage.by_task.is_empty());
+        assert!(
+            coverage
+                .notes
+                .iter()
+                .any(|note| note.contains("No routing decisions"))
+        );
+    }
+
+    #[test]
+    fn a_decision_without_a_choice_is_not_counted_as_a_coverage_gap() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        let coverage = super::report(&project, 2_000).unwrap().coverage;
+        assert_eq!(coverage.provider.not_recorded, 1);
+        assert_eq!(coverage.provider.eligible(), 0);
+        assert_eq!(coverage.provider.status, CoverageStatus::Unavailable);
+        assert_eq!(coverage.model.not_recorded, 1);
+        assert_eq!(coverage.outputs.no_reviewable_output, 1);
+        assert_eq!(coverage.by_task[0].provider_not_recorded, 1);
+    }
+
+    #[test]
+    fn verified_and_unknown_model_identities_are_counted_separately() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION);
+        let mut unnamed = recommendation(TaskCategory::TextToImage);
+        unnamed.alternatives = vec![candidate("cloud.gemini", None, 2, true)];
+        super::record(&project, DECISION_B, &unnamed, 1_000).unwrap();
+        super::select(
+            &project,
+            DECISION_B,
+            Selection::Alternative,
+            Some("cloud.gemini"),
+            None,
+            2_000,
+        )
+        .unwrap();
+
+        let coverage = super::report(&project, 3_000).unwrap().coverage;
+        assert_eq!(coverage.provider.verified, 2);
+        assert_eq!(coverage.provider.eligible(), 2);
+        assert_eq!(coverage.model.verified, 1);
+        assert_eq!(coverage.model.unknown, 1, "an unnamed model stays unknown");
+        assert_eq!(coverage.model.eligible(), 2);
+        assert_eq!(coverage.model.ratio.percent, Some(50));
+        assert_eq!(coverage.model.status, CoverageStatus::InsufficientData);
+    }
+
+    /// Replace the stored evidence summary, simulating a record written before
+    /// candidate snapshots were kept.
+    fn strip_candidates(project: &ProjectState, decision: &str) {
+        let empty = DecisionSummary {
+            candidates: Vec::new(),
+            blocked_count: 0,
+            reasons: Vec::new(),
+            unknowns: Vec::new(),
+            snapshot_age_ms: 0,
+            snapshot_stale: false,
+            snapshot_available: false,
+            models_discovered: false,
+        };
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE routing_decisions SET record_json=?2 WHERE decision_id=?1",
+                    rusqlite::params![decision, serde_json::to_string(&empty).unwrap()],
+                )
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn evidence_without_a_candidate_snapshot_is_unverifiable_not_invalid() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION);
+        strip_candidates(&project, DECISION);
+
+        let coverage = super::report(&project, 3_000).unwrap().coverage;
+        assert_eq!(coverage.provider.unverifiable, 1);
+        assert_eq!(
+            coverage.provider.invalid, 0,
+            "nothing contradicts the record"
+        );
+        assert_eq!(coverage.provider.eligible(), 1);
+        assert_eq!(coverage.provider.ratio.percent, Some(0));
+        assert_eq!(coverage.model.unverifiable, 1);
+    }
+
+    #[test]
+    fn an_identity_outside_the_snapshot_is_invalid() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION);
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE routing_decisions SET selected_provider_id='local.ghost' WHERE decision_id=?1",
+                    [DECISION],
+                )
+            })
+            .unwrap();
+
+        let coverage = super::report(&project, 3_000).unwrap().coverage;
+        assert_eq!(coverage.provider.invalid, 1);
+        assert_eq!(coverage.provider.verified, 0);
+        assert_eq!(coverage.model.unverifiable, 1, "model follows its provider");
+        assert_eq!(coverage.provider.ratio.percent, Some(0));
+    }
+
+    #[test]
+    fn correlation_separates_verified_unlinked_and_deleted() {
+        let (_dir, project) = project();
+        let job = linked_job_in(&project, DECISION, "completed", true, true);
+        record(&project, DECISION_B, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION_B);
+        let third = linked_job_in(
+            &project,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e71",
+            "completed",
+            true,
+            true,
+        );
+        project
+            .with_db(|db| db.execute("DELETE FROM jobs WHERE job_id=?1", [&third.job_id]))
+            .unwrap();
+        assert!(job.job_id != third.job_id);
+
+        let coverage = super::report(&project, 4_000).unwrap().coverage;
+        assert_eq!(coverage.correlation.linked_verified, 1);
+        assert_eq!(coverage.correlation.unlinked, 1);
+        assert_eq!(coverage.correlation.deleted_job, 1);
+        assert_eq!(coverage.correlation.eligible(), 3);
+        assert_eq!(coverage.correlation.ratio.percent, Some(33));
+        assert_eq!(
+            coverage.outcomes.deleted_job, 1,
+            "a deleted job is never a success"
+        );
+        assert_eq!(coverage.outcomes.succeeded, 1);
+    }
+
+    #[test]
+    fn a_dismissed_decision_is_not_applicable_for_correlation() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        super::select(&project, DECISION, Selection::Dismissed, None, None, 1_000).unwrap();
+        let coverage = super::report(&project, 2_000).unwrap().coverage;
+        assert_eq!(coverage.correlation.not_applicable, 1);
+        assert_eq!(coverage.correlation.eligible(), 0);
+        assert_eq!(coverage.correlation.status, CoverageStatus::Unavailable);
+    }
+
+    #[test]
+    fn a_link_that_no_longer_matches_its_task_is_unverifiable() {
+        let (_dir, project) = project();
+        linked_job_in(&project, DECISION, "completed", true, true);
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE routing_decisions SET task_category='mesh_processing' WHERE decision_id=?1",
+                    [DECISION],
+                )
+            })
+            .unwrap();
+        let coverage = super::report(&project, 3_000).unwrap().coverage;
+        assert_eq!(coverage.correlation.linked_verified, 0);
+        assert_eq!(coverage.correlation.unverifiable, 1);
+        assert_eq!(coverage.correlation.ratio.percent, Some(0));
+    }
+
+    #[test]
+    fn outcome_coverage_counts_known_results_and_keeps_gaps_apart() {
+        let (_dir, project) = project();
+        linked_job_in(&project, DECISION, "completed", true, true);
+        linked_job_in(
+            &project,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e72",
+            "failed",
+            true,
+            true,
+        );
+        linked_job_in(
+            &project,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e73",
+            "cancelled",
+            true,
+            false,
+        );
+        linked_job_in(
+            &project,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e74",
+            "running",
+            true,
+            false,
+        );
+
+        let coverage = super::report(&project, 3_000).unwrap().coverage;
+        assert_eq!(coverage.outcomes.succeeded, 1);
+        assert_eq!(coverage.outcomes.failed, 1);
+        assert_eq!(coverage.outcomes.cancelled, 1);
+        assert_eq!(coverage.outcomes.non_terminal, 1);
+        assert_eq!(coverage.outcomes.unknown, 0);
+        assert_eq!(coverage.outcomes.eligible(), 3, "a running job is pending");
+        assert_eq!(coverage.outcomes.ratio.percent, Some(100));
+        assert_eq!(coverage.outcomes.status, CoverageStatus::InsufficientData);
+        assert_eq!(coverage.duration.pending, 1);
+    }
+
+    #[test]
+    fn duration_coverage_separates_valid_missing_and_invalid() {
+        let (_dir, project) = project();
+        linked_job_in(&project, DECISION, "completed", true, true);
+        let missing = linked_job_in(
+            &project,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e75",
+            "completed",
+            true,
+            true,
+        );
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET started_at_ms=NULL, completed_at_ms=NULL WHERE job_id=?1",
+                    [&missing.job_id],
+                )
+            })
+            .unwrap();
+        let invalid = linked_job_in(
+            &project,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e76",
+            "completed",
+            true,
+            true,
+        );
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET started_at_ms=6000, completed_at_ms=1000 WHERE job_id=?1",
+                    [&invalid.job_id],
+                )
+            })
+            .unwrap();
+
+        let coverage = super::report(&project, 4_000).unwrap().coverage;
+        assert_eq!(coverage.duration.valid, 1);
+        assert_eq!(coverage.duration.missing, 1);
+        assert_eq!(coverage.duration.invalid, 1);
+        assert_eq!(coverage.duration.eligible(), 3);
+        assert_eq!(coverage.duration.ratio.percent, Some(33));
+    }
+
+    #[test]
+    fn output_review_coverage_only_counts_reviewable_outputs() {
+        let (_dir, project) = project();
+        let reviewed = linked_job_in(&project, DECISION, "completed", true, true);
+        super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Accepted,
+            None,
+            None,
+            3_000,
+        )
+        .unwrap();
+        let unreviewed = linked_job_in(&project, DECISION_B, "completed", true, true);
+        linked_job_in(
+            &project,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e77",
+            "running",
+            true,
+            false,
+        );
+        assert!(reviewed.job_id != unreviewed.job_id);
+
+        let report = super::report(&project, 4_000).unwrap();
+        let coverage = &report.coverage;
+        assert_eq!(coverage.outputs.reviewed, 1);
+        assert_eq!(coverage.outputs.accepted, 1);
+        assert_eq!(coverage.outputs.unreviewed, 1);
+        assert_eq!(
+            coverage.outputs.no_reviewable_output, 1,
+            "a running job has nothing to review"
+        );
+        assert_eq!(coverage.outputs.eligible(), 2);
+        assert_eq!(coverage.outputs.ratio.percent, Some(50));
+                assert_eq!(
+            report.outputs.unreviewed, 2,
+            "the metric counts decisions, the coverage ratio counts reviewable outputs"
+        );
+        assert_eq!(report.outputs.accepted, 1);
+    }
+
+    #[test]
+    fn an_unknown_model_keeps_its_own_stratum() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION);
+        let mut unnamed = recommendation(TaskCategory::TextToImage);
+        unnamed.alternatives = vec![candidate("cloud.gemini", None, 2, true)];
+        super::record(&project, DECISION_B, &unnamed, 1_000).unwrap();
+        super::select(
+            &project,
+            DECISION_B,
+            Selection::Alternative,
+            Some("cloud.gemini"),
+            None,
+            2_000,
+        )
+        .unwrap();
+
+        let coverage = super::report(&project, 3_000).unwrap().coverage;
+        let task = &coverage.by_task[0];
+        assert_eq!(task.task_category, "text_to_image");
+        assert_eq!(task.provider_verified, 2);
+        let cloud = task
+            .providers
+            .iter()
+            .find(|provider| provider.provider_id == "cloud.gemini")
+            .unwrap();
+        assert_eq!(cloud.unknown_model_identities, 1);
+        assert_eq!(cloud.verified_model_identities, 0);
+        assert_eq!(cloud.models.len(), 1);
+        assert_eq!(cloud.models[0].model_id, None, "unknown stays unknown");
+        assert!(
+            !cloud
+                .models
+                .iter()
+                .any(|model| model.model_id.as_deref().is_some_and(str::is_empty)),
+            "no empty placeholder model id"
+        );
+        let local = task
+            .providers
+            .iter()
+            .find(|provider| provider.provider_id == "local.a1111")
+            .unwrap();
+        assert_eq!(local.verified_model_identities, 1);
+        assert_eq!(
+            local.models[0].model_id.as_deref(),
+            Some("sdxl.safetensors")
+        );
+    }
+
+    #[test]
+    fn task_strata_are_never_pooled() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION);
+        record(&project, DECISION_B, TaskCategory::MeshProcessing);
+        super::select(
+            &project,
+            DECISION_B,
+            Selection::Recommended,
+            Some("cloud.gemini"),
+            Some("gemini-nano-banana-2.1"),
+            2_000,
+        )
+        .unwrap();
+
+        let coverage = super::report(&project, 3_000).unwrap().coverage;
+        assert_eq!(coverage.by_task.len(), 2);
+        let image = coverage
+            .by_task
+            .iter()
+            .find(|task| task.task_category == "text_to_image")
+            .unwrap();
+        let mesh = coverage
+            .by_task
+            .iter()
+            .find(|task| task.task_category == "mesh_processing")
+            .unwrap();
+        assert_eq!(image.providers.len(), 1);
+        assert_eq!(image.providers[0].provider_id, "local.a1111");
+        assert_eq!(mesh.providers.len(), 1);
+        assert_eq!(mesh.providers[0].provider_id, "cloud.gemini");
+        assert_eq!(image.provider_verified, 1);
+        assert_eq!(mesh.provider_verified, 1);
+    }
+
+    #[test]
+    fn coverage_counts_stay_within_their_bounds() {
+        let (_dir, project) = project();
+        linked_job_in(&project, DECISION, "completed", true, true);
+        record(&project, DECISION_B, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION_B);
+        record(
+            &project,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e78",
+            TaskCategory::TextToImage,
+        );
+        super::select(
+            &project,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e78",
+            Selection::Dismissed,
+            None,
+            None,
+            2_000,
+        )
+        .unwrap();
+        record(
+            &project,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e79",
+            TaskCategory::TextToImage,
+        );
+
+        let coverage = super::report(&project, 3_000).unwrap().coverage;
+        assert_eq!(coverage.decisions, 4);
+        assert_eq!(
+            coverage.provider.eligible() + coverage.provider.not_recorded,
+            coverage.decisions,
+            "every decision lands in exactly one identity bucket"
+        );
+        assert_eq!(
+            coverage.correlation.eligible() + coverage.correlation.not_applicable,
+            coverage.decisions
+        );
+        for metric in [&coverage.provider, &coverage.model] {
+            assert!(metric.ratio.numerator <= metric.ratio.denominator);
+            assert!(metric.ratio.percent.unwrap_or(0) <= 100);
+        }
+        for dimension in [
+            coverage.correlation.ratio.clone(),
+            coverage.outcomes.ratio.clone(),
+            coverage.duration.ratio.clone(),
+            coverage.outputs.ratio.clone(),
+        ] {
+            assert!(dimension.numerator <= dimension.denominator);
+            assert!(dimension.percent.unwrap_or(0) <= 100);
+        }
+    }
+
+    #[test]
+    fn coverage_reports_jobs_that_have_no_decision() {
+        let (_dir, project) = project();
+        image_job(&project);
+        let coverage = super::report(&project, 2_000).unwrap().coverage;
+        assert_eq!(coverage.decisions, 0);
+        assert_eq!(coverage.jobs_without_decision, 1);
+        assert!(
+            coverage
+                .notes
+                .iter()
+                .any(|note| note.contains("no routing decision"))
+        );
+    }
+
+    #[test]
+    fn coverage_serializes_with_the_frontend_field_names_and_no_prompt() {
+        let (_dir, project) = project();
+        linked_job_in(&project, DECISION, "completed", true, true);
+        let json = serde_json::to_value(super::report(&project, 3_000).unwrap()).unwrap();
+        let coverage = &json["coverage"];
+        for key in [
+            "decisions",
+            "provider",
+            "model",
+            "correlation",
+            "outcomes",
+            "duration",
+            "outputs",
+            "jobsWithoutDecision",
+            "byTask",
+            "notes",
+        ] {
+            assert!(coverage.get(key).is_some(), "missing coverage.{key}");
+        }
+        for key in [
+            "verified",
+            "unknown",
+            "unverifiable",
+            "invalid",
+            "notRecorded",
+            "ratio",
+            "status",
+        ] {
+            assert!(
+                coverage["provider"].get(key).is_some(),
+                "missing provider.{key}"
+            );
+        }
+        assert_eq!(coverage["provider"]["status"], "insufficient_data");
+        assert_eq!(coverage["correlation"]["linkedVerified"], 1);
+        assert_eq!(coverage["byTask"][0]["taskCategory"], "text_to_image");
+        let task = &coverage["byTask"][0];
+        assert!(task["providers"][0].get("models").is_some());
+        assert!(
+            !json.to_string().contains("a lighthouse"),
+            "no prompt may reach the report"
+        );
+    }
+
+    #[test]
+    fn repeated_reporting_is_stable_and_does_not_double_count() {
+        let (_dir, project) = project();
+        linked_job_in(&project, DECISION, "completed", true, true);
+        let first = super::report(&project, 3_000).unwrap();
+        let second = super::report(&project, 3_000).unwrap();
+        assert_eq!(first.coverage, second.coverage);
+        assert_eq!(first.coverage.provider.verified, 1);
+        assert_eq!(first.coverage.provider.eligible(), 1);
+        assert_eq!(first.coverage.correlation.linked_verified, 1);
     }
 }

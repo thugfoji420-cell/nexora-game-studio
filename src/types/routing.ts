@@ -217,6 +217,104 @@ export interface ProviderQuality {
   retry: Ratio;
 }
 
+/** Phase 2A.15 — how much of the recorded evidence is verified. Read-only. */
+export type CoverageStatus = "unavailable" | "insufficient_data" | "complete" | "low" | "partial";
+
+export interface IdentityCoverage {
+  verified: number;
+  unknown: number;
+  unverifiable: number;
+  invalid: number;
+  notRecorded: number;
+  ratio: Ratio;
+  status: CoverageStatus;
+}
+
+export interface CorrelationCoverage {
+  linkedVerified: number;
+  unlinked: number;
+  deletedJob: number;
+  unverifiable: number;
+  notApplicable: number;
+  ratio: Ratio;
+  status: CoverageStatus;
+}
+
+export interface OutcomeCoverage {
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  unknown: number;
+  nonTerminal: number;
+  deletedJob: number;
+  ratio: Ratio;
+  status: CoverageStatus;
+}
+
+export interface DurationCoverage {
+  valid: number;
+  missing: number;
+  invalid: number;
+  pending: number;
+  deletedJob: number;
+  ratio: Ratio;
+  status: CoverageStatus;
+}
+
+export interface OutputCoverage {
+  reviewed: number;
+  accepted: number;
+  rejected: number;
+  declaredUnknown: number;
+  unreviewed: number;
+  invalid: number;
+  noReviewableOutput: number;
+  ratio: Ratio;
+  status: CoverageStatus;
+}
+
+export interface ModelCoverage {
+  /** `null` is the genuine unknown model bucket, never a placeholder id. */
+  modelId: string | null;
+  decisions: number;
+  linkedJobs: number;
+  succeededJobs: number;
+  unverified: number;
+}
+
+export interface ProviderCoverage {
+  providerId: string;
+  decisions: number;
+  verifiedModelIdentities: number;
+  unknownModelIdentities: number;
+  unverifiedModelIdentities: number;
+  models: ModelCoverage[];
+}
+
+export interface TaskCoverage {
+  taskCategory: string;
+  decisions: number;
+  providerVerified: number;
+  providerNotRecorded: number;
+  providerUnverified: number;
+  providerRatio: Ratio;
+  providerStatus: CoverageStatus;
+  providers: ProviderCoverage[];
+}
+
+export interface EvidenceCoverage {
+  decisions: number;
+  provider: IdentityCoverage;
+  model: IdentityCoverage;
+  correlation: CorrelationCoverage;
+  outcomes: OutcomeCoverage;
+  duration: DurationCoverage;
+  outputs: OutputCoverage;
+  jobsWithoutDecision: number;
+  byTask: TaskCoverage[];
+  notes: string[];
+}
+
 export interface RoutingQualityReport {
   generatedAtMs: number;
   decisions: number;
@@ -231,6 +329,7 @@ export interface RoutingQualityReport {
   outputAcceptance: Ratio;
   averageDurationMs: number | null;
   durationSamples: number;
+  coverage: EvidenceCoverage;
   byTask: TaskQuality[];
   byProvider: ProviderQuality[];
   notes: string[];
