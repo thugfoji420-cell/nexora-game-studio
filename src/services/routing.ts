@@ -192,6 +192,41 @@ const outputLabels: Record<OutputEvaluation, string> = {
 export const outputEvaluationLabel = (evaluation: OutputEvaluation | string): string =>
   outputLabels[evaluation as OutputEvaluation] ?? "OUTPUT UNKNOWN";
 
+export interface OutputFeedbackAvailability {
+  available: boolean;
+  reason: string;
+}
+
+/**
+ * Output quality is a claim about a produced artifact, so it is only offered
+ * for a job that is linked and finished successfully. Recommendation feedback
+ * — choosing a candidate or dismissing the advice — never depends on this.
+ * A missing or unknown job never becomes a positive judgement.
+ */
+export const outputFeedbackAvailability = (
+  decision: RoutingDecision | null | undefined,
+): OutputFeedbackAvailability => {
+  if (!decision) {
+    return { available: false, reason: "No routing decision recorded" };
+  }
+  if (!decision.jobId) {
+    return { available: false, reason: "Link a finished job before judging its output" };
+  }
+  switch (decision.jobOutcome) {
+    case "succeeded":
+      return { available: true, reason: "" };
+    case "queued":
+    case "running":
+      return { available: false, reason: "This job has not finished, so there is no output to judge yet" };
+    case "cancelled":
+      return { available: false, reason: "This job was cancelled, so it produced no output to judge" };
+    case "failed":
+      return { available: false, reason: "This job failed, so it produced no output to judge" };
+    default:
+      return { available: false, reason: "This job's outcome is unknown, so its output cannot be judged" };
+  }
+};
+
 const jobOutcomeLabels: Record<RecordedJobOutcome, string> = {
   queued: "JOB QUEUED",
   running: "JOB RUNNING",

@@ -10,6 +10,7 @@ import {
   evidenceLevelLabel,
   jobOutcomeLabel,
   outputEvaluationLabel,
+  outputFeedbackAvailability,
   ratioLine,
   selectionLabel,
   presentRoutingError,
@@ -246,5 +247,106 @@ describe("routing presenters", () => {
   it("keeps the advisory boundary visible", () => {
     expect(recommendation().advisory).toContain("Recommendation only");
     expect(recommendation().advisory).toContain("has not started an engine");
+  });
+});
+
+describe("output quality feedback availability", () => {
+  const recorded = (overrides: Partial<RoutingDecision> = {}): RoutingDecision => ({
+    decisionId: "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e60",
+    schemaVersion: 1,
+    decidedAtMs: 1_700_000_000_000,
+    taskCategory: "text_to_image",
+    outcome: "recommended",
+    confidence: "high",
+    recommended: { providerId: "local.a1111", modelId: "sdxl.safetensors" },
+    selected: { providerId: "local.a1111", modelId: "sdxl.safetensors" },
+    selection: "recommended",
+    jobId: null,
+    jobStatus: null,
+    jobOutcome: "unknown",
+    outputEvaluation: "unreviewed",
+    rating: null,
+    feedbackNote: null,
+    updatedAtMs: 1_700_000_000_000,
+    summary: {
+      candidates: [{ providerId: "local.a1111", modelId: "sdxl.safetensors" }],
+      blockedCount: 0,
+      reasons: ["sdxl.safetensors matches text to image"],
+      unknowns: [],
+      snapshotAgeMs: 400,
+      snapshotStale: false,
+      snapshotAvailable: true,
+      modelsDiscovered: true,
+    },
+    ...overrides,
+  });
+
+  it("offers output feedback only for a linked job that succeeded", () => {
+    const ready = outputFeedbackAvailability(
+      recorded({ jobId: "job-1", jobStatus: "completed", jobOutcome: "succeeded" }),
+    );
+    expect(ready.available).toBe(true);
+    expect(ready.reason).toBe("");
+  });
+
+  it("refuses output feedback when no valid job exists", () => {
+    const none = outputFeedbackAvailability(null);
+    expect(none.available).toBe(false);
+    expect(none.reason).toBe("No routing decision recorded");
+
+    const unlinked = outputFeedbackAvailability(recorded());
+    expect(unlinked.available).toBe(false);
+    expect(unlinked.reason).toBe("Link a finished job before judging its output");
+
+    const queued = outputFeedbackAvailability(
+      recorded({ jobId: "job-1", jobStatus: "queued", jobOutcome: "queued" }),
+    );
+    expect(queued.available).toBe(false);
+    expect(queued.reason).toContain("has not finished");
+
+    const running = outputFeedbackAvailability(
+      recorded({ jobId: "job-1", jobStatus: "running", jobOutcome: "running" }),
+    );
+    expect(running.available).toBe(false);
+    expect(running.reason).toContain("has not finished");
+
+    const failed = outputFeedbackAvailability(
+      recorded({ jobId: "job-1", jobStatus: "failed", jobOutcome: "failed" }),
+    );
+    expect(failed.available).toBe(false);
+    expect(failed.reason).toContain("failed");
+
+    const cancelled = outputFeedbackAvailability(
+      recorded({ jobId: "job-1", jobStatus: "cancelled", jobOutcome: "cancelled" }),
+    );
+    expect(cancelled.available).toBe(false);
+    expect(cancelled.reason).toContain("cancelled");
+
+    const unknown = outputFeedbackAvailability(
+      recorded({ jobId: "job-1", jobStatus: null, jobOutcome: "unknown" }),
+    );
+    expect(unknown.available).toBe(false);
+    expect(unknown.reason).toContain("unknown");
+  });
+
+  it("keeps recommendation feedback available without a job", () => {
+    const dismissed = recorded({ selection: "dismissed", selected: null, jobId: null });
+    expect(selectionLabel(dismissed.selection)).toBe("DISMISSED");
+    expect(outputFeedbackAvailability(dismissed).available).toBe(false);
+
+    const alternative = recorded({
+      selection: "alternative",
+      selected: { providerId: "cloud.gemini", modelId: "gemini-nano-banana-2.1" },
+      jobId: null,
+    });
+    expect(selectionLabel(alternative.selection)).toBe("ALTERNATIVE CHOSEN");
+    expect(outputFeedbackAvailability(alternative).available).toBe(false);
+  });
+
+  it("never reports unavailable output as accepted or rejected", () => {
+    const waiting = recorded({ jobId: "job-1", jobStatus: "queued", jobOutcome: "queued" });
+    expect(outputFeedbackAvailability(waiting).available).toBe(false);
+    expect(outputEvaluationLabel(waiting.outputEvaluation)).toBe("OUTPUT UNREVIEWED");
+    expect(decisionLinkLine(waiting)).toContain("JOB QUEUED");
   });
 });

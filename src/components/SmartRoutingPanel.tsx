@@ -14,6 +14,7 @@ import {
   linkRoutingDecisionJob,
   listRoutingDecisions,
   outputEvaluationLabel,
+  outputFeedbackAvailability,
   presentRoutingError,
   ratioLine,
   recommendRoute,
@@ -128,6 +129,8 @@ export function SmartRoutingPanel() {
     modelId: candidate.modelId,
   });
 
+  const outputFeedback = outputFeedbackAvailability(recorded);
+
   const evidenceSection = recommendation?.decisionId && (
     <div className="smart-routing__list">
       <div className="panel-label">RECORD THE OUTCOME (OPTIONAL)</div>
@@ -171,14 +174,20 @@ export function SmartRoutingPanel() {
               <p className="smart-routing__line">
                 Linked job {recorded.jobStatus ?? "unknown"} · {jobOutcomeLabel(recorded.jobOutcome)}
               </p>
-              <div className="smart-routing__actions">
-                <button className="btn btn--secondary" type="button" onClick={() => void judgeOutput("accepted")}>
-                  Output accepted
-                </button>
-                <button className="btn btn--secondary" type="button" onClick={() => void judgeOutput("rejected")}>
-                  Output rejected
-                </button>
-              </div>
+              {outputFeedback.available ? (
+                <div className="smart-routing__actions">
+                  <button className="btn btn--secondary" type="button" onClick={() => void judgeOutput("accepted")}>
+                    Output accepted
+                  </button>
+                  <button className="btn btn--secondary" type="button" onClick={() => void judgeOutput("rejected")}>
+                    Output rejected
+                  </button>
+                </div>
+              ) : (
+                <p className="smart-routing__line smart-routing__line--unknown" data-output-feedback="unavailable">
+                  {outputFeedback.reason}
+                </p>
+              )}
               <p className="smart-routing__line">{outputEvaluationLabel(recorded.outputEvaluation)}</p>
             </>
           ) : (
@@ -331,6 +340,11 @@ export function SmartRoutingPanel() {
           </p>
           <p className="smart-routing__line">{ratioLine("Job success", report.jobSuccess)}</p>
           <p className="smart-routing__line">{ratioLine("Output acceptance", report.outputAcceptance)}</p>
+          {report.outputs.invalid > 0 && (
+            <p className="smart-routing__line smart-routing__line--unknown">
+              {report.outputs.invalid} output judgement{report.outputs.invalid === 1 ? "" : "s"} excluded: the linked job is missing or did not succeed.
+            </p>
+          )}
           {report.byTask.map((task) => (
             <p className="smart-routing__line" key={task.taskCategory}>
               {taskCategoryLabel(task.taskCategory as RoutingTaskCategory)} · {task.decisions} decisions ·{" "}

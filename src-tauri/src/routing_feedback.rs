@@ -16,6 +16,21 @@
 //! Never stored: prompts, generated content, API keys, headers, tokens,
 //! credentials, file contents or anything derived as a personal attribute.
 //!
+//! ## Three feedback categories, never merged
+//!
+//! * Recommendation feedback — what the user did with the advice (`none` ·
+//!   `recommended` · `alternative` · `dismissed`). It needs no job: choosing an
+//!   alternative or dismissing the advice before starting anything is real
+//!   evidence, and stays available.
+//! * Job outcome — the job's own lifecycle result, read from the jobs table.
+//! * Output quality — `accepted`/`rejected` with an optional 1–5 rating and a
+//!   short note. It is a claim about a produced artifact, so it requires a job
+//!   linked to *this* decision that still exists and whose stored status is
+//!   `completed`. A queued, failed, cancelled or deleted job has no output to
+//!   judge, and the attempt is refused with an explicit error instead of
+//!   succeeding silently. `unreviewed` retracts a judgement; `unknown` records
+//!   that the user could not judge a real job's output.
+//!
 //! ## Separate states (deliberately not one success boolean)
 //!
 //! * routing: `none` · `recommended` · `alternative` · `dismissed`
@@ -633,7 +648,74 @@ pub fn link_job(
     read(project, decision_id)?.ok_or_else(|| FeedbackError::NotFound("routing decision".into()))
 }
 
-/// Optional, lightweight output feedback. It never modifies the job.
+/// Whether a decision has an output that can actually be judged. Output
+/// feedback is a claim about a produced artifact, so presenting, choosing or
+/// dismissing a recommendation is never enough on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputAvailability {
+    /// A linked job that exists and completed: its output can be judged.
+    Ready,
+    /// No job is linked at all.
+    NoJob,
+    /// A job was linked, but its row no longer exists.
+    JobMissing,
+    /// The job exists and has not finished.
+    Unfinished,
+    /// The job ended without producing an output.
+    NoOutput,
+    /// The job exists but its stored status is not recognised.
+    UnknownOutcome,
+}
+
+impl OutputAvailability {
+    /// Resolve the claim from the jobs table, which stays the only authority on
+    /// whether a job exists and how it ended.
+    pub fn of(project: &ProjectState, decision: &DecisionRecord) -> Self {
+        let Some(job_id) = decision.job_id.as_deref() else {
+            return OutputAvailability::NoJob;
+        };
+        let Ok(job) = jobs::get(project, job_id) else {
+            return OutputAvailability::JobMissing;
+        };
+        match JobOutcome::from_status(&job.status) {
+            JobOutcome::Succeeded => OutputAvailability::Ready,
+            JobOutcome::Queued | JobOutcome::Running => OutputAvailability::Unfinished,
+            JobOutcome::Failed | JobOutcome::Cancelled => OutputAvailability::NoOutput,
+            JobOutcome::Unknown => OutputAvailability::UnknownOutcome,
+        }
+    }
+
+    /// Why this state cannot carry an output judgement, phrased for the user.
+    pub fn reason(self) -> &'static str {
+        match self {
+            OutputAvailability::Ready => "the linked job completed, so its output can be judged",
+            OutputAvailability::NoJob => {
+                "this decision has no linked job, so there is no output to judge"
+            }
+            OutputAvailability::JobMissing => {
+                "the linked job no longer exists, so its output cannot be judged"
+            }
+            OutputAvailability::Unfinished => {
+                "the linked job has not finished, so there is no output to judge yet"
+            }
+            OutputAvailability::NoOutput => {
+                "the linked job finished without producing an output to judge"
+            }
+            OutputAvailability::UnknownOutcome => {
+                "the linked job's outcome is unknown, so its output stays unknown"
+            }
+        }
+    }
+}
+
+/// Optional output-quality feedback. It never modifies the job, and it never
+/// succeeds when its prerequisites are absent: an accepted or rejected output
+/// needs a job linked to this decision that still exists and completed.
+///
+/// Recommendation-level feedback does not come through here — choosing or
+/// dismissing a recommendation is [`select`], which is available before any job
+/// exists. `unreviewed` retracts a judgement and clears the rating and note;
+/// `unknown` records that the user could not judge a real job's output.
 pub fn feedback(
     project: &ProjectState,
     decision_id: &str,
@@ -642,7 +724,7 @@ pub fn feedback(
     note: Option<&str>,
     now_ms: i64,
 ) -> Result<DecisionRecord, FeedbackError> {
-    read(project, decision_id)?
+    let current = read(project, decision_id)?
         .ok_or_else(|| FeedbackError::NotFound("routing decision".into()))?;
     if let Some(rating) = rating
         && !(1..=5).contains(&rating)
@@ -652,6 +734,35 @@ pub fn feedback(
     let note = note.map(|note| clean(note, MAX_NOTE_CHARS));
     if note.as_deref().is_some_and(str::is_empty) {
         return Err(FeedbackError::Invalid("note must not be empty".into()));
+    }
+    let availability = OutputAvailability::of(project, &current);
+    match evaluation {
+        OutputEvaluation::Unreviewed => {
+            if rating.is_some() || note.is_some() {
+                return Err(FeedbackError::Invalid(
+                    "retracting output feedback clears the rating and note; send neither".into(),
+                ));
+            }
+        }
+        OutputEvaluation::Unknown => {
+            if rating.is_some() || note.is_some() {
+                return Err(FeedbackError::Invalid(
+                    "a rating or note is a judgement; record the output as accepted or rejected"
+                        .into(),
+                ));
+            }
+            if matches!(
+                availability,
+                OutputAvailability::NoJob | OutputAvailability::JobMissing
+            ) {
+                return Err(FeedbackError::Conflict(availability.reason().into()));
+            }
+        }
+        OutputEvaluation::Accepted | OutputEvaluation::Rejected => {
+            if availability != OutputAvailability::Ready {
+                return Err(FeedbackError::Conflict(availability.reason().into()));
+            }
+        }
     }
     {
         let db = project.db.lock().unwrap();
@@ -840,6 +951,9 @@ pub struct OutputCounts {
     pub accepted: i64,
     pub rejected: i64,
     pub unknown: i64,
+    /// Judgements that can no longer be attributed to a real, successful
+    /// output. Counted apart and kept out of the acceptance ratio.
+    pub invalid: i64,
 }
 
 fn duration(job: &JobInfo) -> Option<i64> {
@@ -888,12 +1002,6 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
             Selection::Alternative => selection.alternative += 1,
             Selection::Dismissed => selection.dismissed += 1,
         }
-        match record.output_evaluation {
-            OutputEvaluation::Unreviewed => outputs.unreviewed += 1,
-            OutputEvaluation::Accepted => outputs.accepted += 1,
-            OutputEvaluation::Rejected => outputs.rejected += 1,
-            OutputEvaluation::Unknown => outputs.unknown += 1,
-        }
         if record
             .selected
             .as_ref()
@@ -934,19 +1042,53 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
             }
         }
 
-        let Some(job_id) = record.job_id.as_deref() else {
+        // The jobs table stays the only authority on whether the linked job
+        // still exists and how it ended.
+        let job = record
+            .job_id
+            .as_deref()
+            .and_then(|job_id| jobs::get(project, job_id).ok());
+        let outcome = job
+            .as_ref()
+            .map(|job| JobOutcome::from_status(&job.status))
+            .unwrap_or(JobOutcome::Unknown);
+        // A judgement is counted only while it can be attributed to a real,
+        // successful output. One whose job was deleted, never succeeded or was
+        // never linked is evidence of an invalid association — not an
+        // acceptance and not a rejection — so it is counted apart.
+        match record.output_evaluation {
+            OutputEvaluation::Unreviewed => outputs.unreviewed += 1,
+            OutputEvaluation::Unknown => {
+                if job.is_some() {
+                    outputs.unknown += 1;
+                } else {
+                    outputs.invalid += 1;
+                }
+            }
+            OutputEvaluation::Accepted => {
+                if job.is_some() && outcome == JobOutcome::Succeeded {
+                    outputs.accepted += 1;
+                } else {
+                    outputs.invalid += 1;
+                }
+            }
+            OutputEvaluation::Rejected => {
+                if job.is_some() && outcome == JobOutcome::Succeeded {
+                    outputs.rejected += 1;
+                } else {
+                    outputs.invalid += 1;
+                }
+            }
+        }
+
+        if record.job_id.is_none() {
             continue;
-        };
+        }
         // A linked decision is counted even when its job row has since been
         // deleted: the association is still evidence, and its outcome is
         // Unknown rather than quietly excluded.
         linked += 1;
         task.linked_jobs += 1;
-        let job = jobs::get(project, job_id).ok();
-        let outcome = job
-            .as_ref()
-            .map(|job| JobOutcome::from_status(&job.status))
-            .unwrap_or(JobOutcome::Unknown);
         outcomes.add(outcome);
         task.outcomes.add(outcome);
         let attempt = job
@@ -999,6 +1141,12 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
     ];
     if records.is_empty() {
         notes.push("No routing decisions have been recorded yet.".into());
+    }
+    if outputs.invalid > 0 {
+        notes.push(
+            "Output judgements whose linked job is missing or did not succeed are counted as invalid and excluded from output acceptance."
+                .into(),
+        );
     }
     let average_duration_ms = (!durations.is_empty())
         .then(|| durations.iter().copied().sum::<i64>() / durations.len() as i64);
@@ -1440,6 +1588,7 @@ mod tests {
         record(&project, DECISION, TaskCategory::TextToImage);
         select_recommended(&project, DECISION);
         link_job(&project, DECISION, &job.job_id, 2_000).unwrap();
+        set_job(&project, &job.job_id, "completed", 1, true, true);
         let before = jobs::get(&project, &job.job_id).unwrap();
 
         let reviewed = super::feedback(
@@ -1498,7 +1647,11 @@ mod tests {
     #[test]
     fn notes_are_bounded() {
         let (_dir, project) = project();
+        let job = image_job(&project);
         record(&project, DECISION, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION);
+        link_job(&project, DECISION, &job.job_id, 2_000).unwrap();
+        set_job(&project, &job.job_id, "completed", 1, true, true);
         let long = "x".repeat(MAX_NOTE_CHARS + 50);
         let stored = super::feedback(
             &project,
@@ -1825,6 +1978,15 @@ mod tests {
         let raw = json.to_string();
         assert!(!raw.contains("a lighthouse"), "no prompt may be stored");
         assert!(!raw.contains("prompt"), "no prompt field may be stored");
+
+        let quality = serde_json::to_value(super::report(&project, 3_000).unwrap()).unwrap();
+        for key in ["unreviewed", "accepted", "rejected", "unknown", "invalid"] {
+            assert!(
+                quality["outputs"].get(key).is_some(),
+                "missing outputs.{key}"
+            );
+        }
+        assert_eq!(quality["outputs"]["invalid"], 0);
     }
 
     #[test]
@@ -1842,5 +2004,406 @@ mod tests {
     fn a_decision_cannot_be_read_with_a_bad_id() {
         let (_dir, project) = project();
         assert!(read(&project, "nope").is_err());
+    }
+
+    fn settled_job(project: &ProjectState, decision: &str) -> JobInfo {
+        let job = image_job(project);
+        record(project, decision, TaskCategory::TextToImage);
+        select_recommended(project, decision);
+        link_job(project, decision, &job.job_id, 2_000).unwrap();
+        set_job(project, &job.job_id, "completed", 1, true, true);
+        job
+    }
+
+    #[test]
+    fn output_feedback_requires_a_linked_job() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        for evaluation in [OutputEvaluation::Accepted, OutputEvaluation::Rejected] {
+            let error =
+                super::feedback(&project, DECISION, evaluation, None, None, 1_000).unwrap_err();
+            assert!(matches!(error, FeedbackError::Conflict(_)), "{error}");
+            assert!(error.to_string().contains("no linked job"), "{error}");
+        }
+        let stored = read(&project, DECISION).unwrap().unwrap();
+        assert_eq!(
+            stored.output_evaluation,
+            OutputEvaluation::Unreviewed,
+            "a refused claim must not be stored"
+        );
+        let report = super::report(&project, 2_000).unwrap();
+        assert_eq!(report.outputs.accepted, 0);
+        assert_eq!(report.outputs.rejected, 0);
+        assert_eq!(report.output_acceptance.denominator, 0);
+    }
+
+    #[test]
+    fn recommendation_feedback_needs_no_job_and_stays_separate() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        record(&project, DECISION_B, TaskCategory::TextToImage);
+        let dismissed =
+            super::select(&project, DECISION, Selection::Dismissed, None, None, 1_000).unwrap();
+        assert_eq!(dismissed.selection, Selection::Dismissed);
+        assert!(dismissed.job_id.is_none());
+        let alternative = super::select(
+            &project,
+            DECISION_B,
+            Selection::Alternative,
+            Some("cloud.gemini"),
+            Some("gemini-nano-banana-2.1"),
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(alternative.selection, Selection::Alternative);
+        assert!(alternative.job_id.is_none());
+
+        // A choice is not an output: output feedback stays refused.
+        let error = super::feedback(
+            &project,
+            DECISION_B,
+            OutputEvaluation::Accepted,
+            None,
+            None,
+            2_000,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("no linked job"), "{error}");
+
+        let report = super::report(&project, 3_000).unwrap();
+        assert_eq!(report.selection.alternative, 1);
+        assert_eq!(report.selection.dismissed, 1);
+        assert_eq!(report.linked_jobs, 0);
+        assert_eq!(report.outputs.unreviewed, 2);
+        assert_eq!(report.outputs.accepted, 0);
+    }
+
+    #[test]
+    fn a_queued_or_running_job_has_no_output_to_evaluate() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        record(&project, DECISION, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION);
+        link_job(&project, DECISION, &job.job_id, 2_000).unwrap();
+
+        let queued = super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Accepted,
+            None,
+            None,
+            3_000,
+        )
+        .unwrap_err();
+        assert!(queued.to_string().contains("has not finished"), "{queued}");
+        set_job(&project, &job.job_id, "running", 1, true, false);
+        let running = super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Rejected,
+            None,
+            None,
+            4_000,
+        )
+        .unwrap_err();
+        assert!(
+            running.to_string().contains("has not finished"),
+            "{running}"
+        );
+
+        let stored = read(&project, DECISION).unwrap().unwrap();
+        assert_eq!(stored.output_evaluation, OutputEvaluation::Unreviewed);
+        // "I cannot judge this yet" remains recordable for a real job.
+        let unknown = super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Unknown,
+            None,
+            None,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(unknown.output_evaluation, OutputEvaluation::Unknown);
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_job_never_becomes_an_output_rejection() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        record(&project, DECISION, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION);
+        link_job(&project, DECISION, &job.job_id, 2_000).unwrap();
+        set_job(&project, &job.job_id, "failed", 2, true, true);
+        let failed = super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Rejected,
+            None,
+            None,
+            3_000,
+        )
+        .unwrap_err();
+        assert!(matches!(failed, FeedbackError::Conflict(_)), "{failed}");
+        assert!(
+            failed.to_string().contains("without producing an output"),
+            "{failed}"
+        );
+
+        let cancelled_job = image_job(&project);
+        record(&project, DECISION_B, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION_B);
+        link_job(&project, DECISION_B, &cancelled_job.job_id, 2_000).unwrap();
+        set_job(&project, &cancelled_job.job_id, "cancelled", 1, true, false);
+        let cancelled = super::feedback(
+            &project,
+            DECISION_B,
+            OutputEvaluation::Accepted,
+            None,
+            None,
+            3_000,
+        )
+        .unwrap_err();
+        assert!(
+            cancelled
+                .to_string()
+                .contains("without producing an output"),
+            "{cancelled}"
+        );
+
+        let report = super::report(&project, 4_000).unwrap();
+        assert_eq!(report.outcomes.failed, 1);
+        assert_eq!(report.outcomes.cancelled, 1);
+        assert_eq!(report.outputs.rejected, 0);
+        assert_eq!(report.outputs.accepted, 0);
+        assert_eq!(report.outputs.invalid, 0);
+        assert_eq!(report.output_acceptance.denominator, 0);
+        assert_eq!(report.job_success.percent, Some(0));
+    }
+
+    #[test]
+    fn a_deleted_job_cannot_have_its_output_judged() {
+        let (_dir, project) = project();
+        let job = settled_job(&project, DECISION);
+        project
+            .with_db(|db| db.execute("DELETE FROM jobs WHERE job_id=?1", [&job.job_id]))
+            .unwrap();
+        let error = super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Accepted,
+            None,
+            None,
+            3_000,
+        )
+        .unwrap_err();
+        assert!(matches!(error, FeedbackError::Conflict(_)), "{error}");
+        assert!(error.to_string().contains("no longer exists"), "{error}");
+        assert_eq!(
+            read(&project, DECISION).unwrap().unwrap().output_evaluation,
+            OutputEvaluation::Unreviewed
+        );
+    }
+
+    #[test]
+    fn output_feedback_cannot_borrow_another_decisions_job() {
+        let (_dir, project) = project();
+        let job = settled_job(&project, DECISION);
+        record(&project, DECISION_B, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION_B);
+        let error = super::feedback(
+            &project,
+            DECISION_B,
+            OutputEvaluation::Accepted,
+            None,
+            None,
+            3_000,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("no linked job"), "{error}");
+        assert_eq!(
+            read(&project, DECISION).unwrap().unwrap().job_id.as_deref(),
+            Some(job.job_id.as_str()),
+            "the owning decision keeps its job"
+        );
+        let report = super::report(&project, 4_000).unwrap();
+        assert_eq!(report.linked_jobs, 1);
+        assert_eq!(report.outputs.accepted, 0);
+    }
+
+    #[test]
+    fn repeated_feedback_is_last_write_wins() {
+        let (_dir, project) = project();
+        let _job = settled_job(&project, DECISION);
+        super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Accepted,
+            Some(5),
+            Some("first"),
+            3_000,
+        )
+        .unwrap();
+        let stored = super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Rejected,
+            Some(2),
+            Some("second"),
+            4_000,
+        )
+        .unwrap();
+        assert_eq!(stored.output_evaluation, OutputEvaluation::Rejected);
+        assert_eq!(stored.rating, Some(2));
+        assert_eq!(stored.feedback_note.as_deref(), Some("second"));
+        assert_eq!(stored.updated_at_ms, 4_000);
+        let report = super::report(&project, 5_000).unwrap();
+        assert_eq!(report.outputs.accepted, 0);
+        assert_eq!(report.outputs.rejected, 1);
+        assert_eq!(report.output_acceptance.percent, Some(0));
+    }
+
+    #[test]
+    fn retracting_feedback_clears_the_judgement() {
+        let (_dir, project) = project();
+        let _job = settled_job(&project, DECISION);
+        super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Accepted,
+            Some(4),
+            Some("good"),
+            3_000,
+        )
+        .unwrap();
+        let retracted = super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Unreviewed,
+            None,
+            None,
+            4_000,
+        )
+        .unwrap();
+        assert_eq!(retracted.output_evaluation, OutputEvaluation::Unreviewed);
+        assert_eq!(retracted.rating, None);
+        assert_eq!(retracted.feedback_note, None);
+        let report = super::report(&project, 5_000).unwrap();
+        assert_eq!(report.outputs.unreviewed, 1);
+        assert_eq!(report.outputs.accepted, 0);
+        assert_eq!(report.output_acceptance.denominator, 0);
+    }
+
+    #[test]
+    fn a_rating_or_note_requires_an_explicit_judgement() {
+        let (_dir, project) = project();
+        let _job = settled_job(&project, DECISION);
+        let rated_unknown = super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Unknown,
+            Some(3),
+            None,
+            3_000,
+        )
+        .unwrap_err();
+        assert!(
+            rated_unknown.to_string().contains("is a judgement"),
+            "{rated_unknown}"
+        );
+        let noted_unknown = super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Unknown,
+            None,
+            Some("wobbly"),
+            3_000,
+        )
+        .unwrap_err();
+        assert!(
+            noted_unknown.to_string().contains("is a judgement"),
+            "{noted_unknown}"
+        );
+        let rated_retraction = super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Unreviewed,
+            Some(3),
+            None,
+            3_000,
+        )
+        .unwrap_err();
+        assert!(
+            rated_retraction.to_string().contains("clears the rating"),
+            "{rated_retraction}"
+        );
+        assert_eq!(
+            read(&project, DECISION).unwrap().unwrap().output_evaluation,
+            OutputEvaluation::Unreviewed
+        );
+    }
+
+    #[test]
+    fn a_judgement_whose_job_disappears_leaves_the_ratio_alone() {
+        let (_dir, project) = project();
+        let job = settled_job(&project, DECISION);
+        super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Accepted,
+            None,
+            None,
+            3_000,
+        )
+        .unwrap();
+        let before = super::report(&project, 4_000).unwrap();
+        assert_eq!(before.outputs.accepted, 1);
+        assert_eq!(before.output_acceptance.percent, Some(100));
+
+        project
+            .with_db(|db| db.execute("DELETE FROM jobs WHERE job_id=?1", [&job.job_id]))
+            .unwrap();
+        let after = super::report(&project, 5_000).unwrap();
+        assert_eq!(after.linked_jobs, 1, "the association is still history");
+        assert_eq!(after.outcomes.unknown, 1);
+        assert_eq!(
+            after.outputs.accepted, 0,
+            "a deleted job is not a successful output"
+        );
+        assert_eq!(after.outputs.invalid, 1);
+        assert_eq!(after.output_acceptance.denominator, 0);
+        assert_eq!(after.output_acceptance.percent, None);
+        assert!(after.notes.iter().any(|note| note.contains("invalid")));
+    }
+
+    #[test]
+    fn a_linked_job_with_an_unknown_status_offers_no_output() {
+        let (_dir, project) = project();
+        let job = settled_job(&project, DECISION);
+        // A stored status the schema would not accept normally: the defensive
+        // mapping must report it as unknown rather than as a success.
+        project
+            .with_db(|db| {
+                db.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+                db.execute(
+                    "UPDATE jobs SET status='teleported' WHERE job_id=?1",
+                    [&job.job_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let error = super::feedback(
+            &project,
+            DECISION,
+            OutputEvaluation::Accepted,
+            None,
+            None,
+            3_000,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("outcome is unknown"), "{error}");
+        assert_eq!(
+            OutputAvailability::of(&project, &read(&project, DECISION).unwrap().unwrap()),
+            OutputAvailability::UnknownOutcome
+        );
     }
 }

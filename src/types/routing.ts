@@ -190,6 +190,8 @@ export interface OutcomeCounts {
 }
 
 export interface OutputCounts {
+  /** Judgements that can no longer be attached to a real, successful output. */
+  invalid: number;
   unreviewed: number;
   accepted: number;
   rejected: number;
