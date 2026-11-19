@@ -1,5 +1,19 @@
 import { useEffect, useState, useCallback } from "react";
 import { listen } from "@tauri-apps/api/event";
+import {
+  discoveryStateLabel,
+  discoveryTone,
+  evidenceLabel as modelEvidenceLabel,
+  evidenceTone,
+  installedLabel,
+  loadModelRegistry,
+  modelKindLabel,
+  presentModelRegistryError,
+  providerModelSummary,
+  resourceSummary,
+  supportedClaims,
+} from "../services/modelRegistry";
+import type { ModelRegistryView } from "../services/modelRegistry";
 import { getReaStatus } from "../services/reaIntegration";
 import type { ReaStatus } from "../services/reaIntegration";
 import {
@@ -183,6 +197,10 @@ export function ProvidersPage() {
   const [capabilityError, setCapabilityError] = useState("");
   const [taskCapability, setTaskCapability] = useState<Capability | "">("");
   const [taskEligibility, setTaskEligibility] = useState<CapabilityEligibility[]>([]);
+  // Phase 2A.10: the backend owns the model inventory and every claim about it.
+  const [modelRegistry, setModelRegistry] = useState<ModelRegistryView | null>(null);
+  const [modelRegistryError, setModelRegistryError] = useState("");
+  const [scanningModels, setScanningModels] = useState(false);
 
   useEffect(() => {
     // REA is an optional agent tool — a missing CLI is a normal state shown
@@ -294,6 +312,35 @@ export function ProvidersPage() {
       mounted = false;
     };
   }, [taskCapability, capabilityRegistry]);
+
+  // The first read never scans: it shows cached or configured knowledge at once.
+  useEffect(() => {
+    let mounted = true;
+    loadModelRegistry(false)
+      .then((registry) => {
+        if (mounted) setModelRegistry(registry);
+      })
+      .catch((nextError: unknown) => {
+        if (mounted) setModelRegistryError(presentModelRegistryError(nextError));
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // An explicit scan reads installed engines' own metadata (bounded, read-only,
+  // cached); it never starts an engine or loads a model.
+  const handleScanModels = async () => {
+    setScanningModels(true);
+    setModelRegistryError("");
+    try {
+      setModelRegistry(await loadModelRegistry(true));
+    } catch (nextError) {
+      setModelRegistryError(presentModelRegistryError(nextError));
+    } finally {
+      setScanningModels(false);
+    }
+  };
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -683,6 +730,152 @@ export function ProvidersPage() {
           Support, configuration, evidence and eligibility are separate answers. A provider that is
           ready is not automatically able to do every task.
         </p>
+      </div>
+
+      {/* Model registry (Phase 2A.10): the inventory behind the capability
+          registry. Existence, installation, configuration, availability and
+          task support are separate columns, and resources only appear when a
+          provider actually reported them. */}
+      <div className="providers-section">
+        <div className="providers-section__header model-registry__header">
+          <div>
+            <div className="panel-label">MODEL REGISTRY</div>
+            <h3>Which models exist, and what is known about them</h3>
+          </div>
+          <button
+            className="btn btn--secondary btn--sm"
+            type="button"
+            disabled={scanningModels}
+            onClick={() => void handleScanModels()}
+          >
+            {scanningModels ? "Scanning…" : "Scan models"}
+          </button>
+        </div>
+
+        {modelRegistryError && (
+          <div className="providers-health__note">{modelRegistryError}</div>
+        )}
+
+        {!modelRegistry ? (
+          <div className="capability-registry__empty">Reading model inventory…</div>
+        ) : modelRegistry.providers.length === 0 ? (
+          <div className="capability-registry__empty">
+            No model source has been inspected yet. Scan to list models from the installed engines.
+          </div>
+        ) : (
+          <>
+            <p className="model-registry__meta">
+              Scanned {new Date(modelRegistry.generatedAtMs).toLocaleString()}
+              {modelRegistry.fromCache ? " · from cache" : ""}
+            </p>
+            <div className="capability-registry">
+              {modelRegistry.providers.map((provider) => {
+                const summary = providerModelSummary(provider);
+                return (
+                  <details
+                    className="capability-registry__provider"
+                    key={provider.providerId}
+                    open={provider.providerId === "local.a1111"}
+                  >
+                    <summary>
+                      <span className="capability-registry__name">{provider.displayName}</span>
+                      <span className="capability-registry__meta">
+                        {summary.total} model{summary.total === 1 ? "" : "s"}
+                        <span className="capability-registry__sep">·</span>
+                        <span
+                          className={`capability-badge capability-badge--${discoveryTone(provider.state)}`}
+                        >
+                          {discoveryStateLabel(provider.state)}
+                        </span>
+                        <span className="capability-registry__sep">·</span>
+                        {provider.platform === "local" ? "local" : "cloud"}
+                      </span>
+                    </summary>
+                    {provider.detail && (
+                      <p className="capability-row__meta">{provider.detail}</p>
+                    )}
+                    {provider.error && (
+                      <p className="capability-row__meta">Last error: {provider.error}</p>
+                    )}
+                    {provider.models.length === 0 ? (
+                      <p className="capability-row__meta">
+                        This provider has not reported any model yet.
+                      </p>
+                    ) : (
+                      <ul className="capability-registry__list">
+                        {provider.models.map((model) => {
+                          const claims = supportedClaims(model);
+                          return (
+                            <li className="capability-row model-row" key={model.id}>
+                              <div className="capability-row__head">
+                                <span className="capability-row__name">{model.displayName}</span>
+                                <span className="model-row__badges">
+                                  <span className="model-badge">{modelKindLabel(model.kind)}</span>
+                                  <span
+                                    className={`model-badge model-badge--${model.installed === false ? "bad" : model.installed === true ? "good" : "muted"}`}
+                                  >
+                                    {installedLabel(model.installed)}
+                                  </span>
+                                  {model.configured && (
+                                    <span className="model-badge model-badge--muted">configured</span>
+                                  )}
+                                  {model.available === true && (
+                                    <span className="model-badge model-badge--good">available</span>
+                                  )}
+                                </span>
+                              </div>
+                              <p className="model-row__id" title={model.id}>
+                                {model.id}
+                              </p>
+                              {claims.length === 0 ? (
+                                <p className="capability-row__meta">
+                                  No verified task support yet — this model is listed, not certified.
+                                </p>
+                              ) : (
+                                <ul className="model-row__claims">
+                                  {claims.map((claim) => (
+                                    <li className="model-row__claim" key={claim.capability}>
+                                      <span
+                                        className={`capability-badge capability-badge--${evidenceTone(claim.evidence)}`}
+                                      >
+                                        {modelEvidenceLabel(claim.evidence)}
+                                      </span>
+                                      <span className="model-row__claim-name">
+                                        {formatCapability(claim.capability)}
+                                      </span>
+                                      <span className="model-row__detail">{claim.detail}</span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
+                              <p className="capability-row__meta">
+                                Resources: {resourceSummary(model.resource).join(" · ")}
+                              </p>
+                              {model.requirements.length > 0 && (
+                                <p className="capability-row__meta">
+                                  Needs: {model.requirements.join(" · ")}
+                                </p>
+                              )}
+                              <p className="capability-row__meta">
+                                Source: {model.discovery.source}
+                                {model.discovery.detail ? ` · ${model.discovery.detail}` : ""}
+                              </p>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </details>
+                );
+              })}
+            </div>
+            <p className="providers-health__note">
+              A listed model is not an installed one, an installed one is not configured, and a
+              configured one is not proven to support a task. Unknown resource figures stay
+              unknown; NEXORA does not estimate VRAM from a filename.
+            </p>
+          </>
+        )}
       </div>
 
       {/* Capability availability ladder (Smart Brain Phase 2, opt-in) */}

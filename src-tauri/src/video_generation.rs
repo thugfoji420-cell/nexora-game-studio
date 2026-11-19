@@ -469,6 +469,65 @@ fn get_json(config: &VideoProviderConfig, path: &str) -> Result<serde_json::Valu
         .map_err(|_| VideoError::Malformed("invalid JSON response".into()))
 }
 
+/// One model file ComfyUI reports in a loader node's combo list.
+///
+/// A name in `/object_info` means the file is installed on the ComfyUI side —
+/// it does not mean the shipped Wan workflow uses it, and it is not a task
+/// capability claim. The registry records both facts separately.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComfyModelFile {
+    /// Loader node that lists it (`UNETLoader`, `CLIPLoader`, `VAELoader`).
+    pub node: String,
+    /// Loader input the list belongs to (`unet_name`, `clip_name`, `vae_name`).
+    pub field: String,
+    pub name: String,
+}
+
+/// Installed model files as reported by ComfyUI's read-only `/object_info`.
+///
+/// Never executes a workflow and never asks for a model to be loaded: this is
+/// the same endpoint `compatibility` already reads. The caller supplies a
+/// short-timeout config clone so a hung engine cannot stall the UI.
+pub fn installed_models(config: &VideoProviderConfig) -> Result<Vec<ComfyModelFile>, VideoError> {
+    let value = get_json(config, "/object_info")?;
+    let mut files: Vec<ComfyModelFile> = Vec::new();
+    for (node, field) in [
+        ("UNETLoader", "unet_name"),
+        ("CLIPLoader", "clip_name"),
+        ("VAELoader", "vae_name"),
+    ] {
+        let Some(list) = value
+            .get(node)
+            .and_then(|entry| entry.get("input"))
+            .and_then(|input| input.get("required"))
+            .and_then(|required| required.get(field))
+            .and_then(|spec| spec.get(0))
+            .and_then(|options| options.as_array())
+        else {
+            continue;
+        };
+        for item in list {
+            let Some(name) = item.as_str().map(str::trim).filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            if name.len() > 200 || name.chars().any(char::is_control) {
+                continue;
+            }
+            files.push(ComfyModelFile {
+                node: node.to_string(),
+                field: field.to_string(),
+                name: name.to_string(),
+            });
+        }
+    }
+    files.sort_by(|left, right| {
+        (left.node.clone(), left.name.clone()).cmp(&(right.node.clone(), right.name.clone()))
+    });
+    files.dedup();
+    Ok(files)
+}
+
 fn response_json(
     mut response: reqwest::blocking::Response,
 ) -> Result<serde_json::Value, VideoError> {

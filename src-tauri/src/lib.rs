@@ -35,6 +35,7 @@ mod model3d_generation;
 mod model3d_import;
 mod model3d_processing;
 mod model3d_validation;
+mod model_registry;
 mod model_strategy;
 pub mod probe_error;
 mod project;
@@ -577,6 +578,9 @@ struct AppState {
     provider_orchestrator: Arc<Mutex<provider_orchestrator::ProviderOrchestrator>>,
     /// Durable engine lifecycle history (see `engine_timeline.rs`).
     engine_timeline: Arc<engine_timeline::EngineTimeline>,
+    /// In-memory model discovery cache with a single-flight scan guard
+    /// (Phase 2A.10); never consulted on the startup path.
+    model_registry_cache: Arc<model_registry::ModelRegistryCache>,
     active_batch: batch_queue::ActiveBatch,
     /// Live mirror of `settings.cloud_execution_consent` for the job worker,
     /// which must not take the settings lock on every tick.
@@ -2154,6 +2158,208 @@ fn get_capability_eligibility(
 ) -> Vec<capability_registry::CapabilityEligibility> {
     let registry = build_capability_registry(&state);
     capability_registry::eligibility_for(&registry, capability)
+}
+
+/// Facts the model registry can gather with no network call: installed
+/// engines, saved configuration and the persisted chat catalog. `a1111` and
+/// `comfyui` are `None` — those need an explicit, bounded scan.
+fn model_facts_without_scan(state: &State<'_, AppState>) -> model_registry::ModelFacts {
+    let settings = state.settings.lock().unwrap().clone();
+    let llm_config = state.llm_config.lock().unwrap().clone();
+    let catalog = autopilot::load_catalog(&autopilot::catalog_path());
+    let installed = installed_demand_engines();
+    let blender_executable = match settings.blender.executable_path.as_ref() {
+        Some(path) => !path.trim().is_empty() && std::path::Path::new(path).exists(),
+        None => !blender::discover_blender().is_empty(),
+    };
+    let custom_base = llm::custom_base_url(&llm_config);
+    let catalog_updated_ms = u64::try_from(catalog.updated_at_ms)
+        .ok()
+        .filter(|value| *value > 0);
+    let chat = llm::LlmProvider::all()
+        .iter()
+        .map(|provider| {
+            let key = llm::catalog_key(provider, custom_base.as_deref());
+            let discovered = catalog.providers.get(&key).cloned().unwrap_or_default();
+            let has_api_key = llm_config
+                .providers
+                .get(provider)
+                .and_then(|config| config.api_key.as_ref())
+                .is_some_and(|key| !key.trim().is_empty());
+            let provider_id = match provider {
+                llm::LlmProvider::OpenAI => llm::OPENAI_CHAT_PROVIDER_ID.to_string(),
+                llm::LlmProvider::Anthropic => llm::ANTHROPIC_CHAT_PROVIDER_ID.to_string(),
+                llm::LlmProvider::Gemini => llm::GEMINI_CHAT_PROVIDER_ID.to_string(),
+                llm::LlmProvider::Custom => "cloud.custom.chat".to_string(),
+                llm::LlmProvider::Local => "local.llm".to_string(),
+            };
+            let local_runtime = matches!(provider, llm::LlmProvider::Local)
+                || custom_base
+                    .as_deref()
+                    .is_some_and(llm::is_loopback_endpoint);
+            model_registry::ChatFacts {
+                provider_id,
+                display_name: provider.display_name().to_string(),
+                curated: llm::provider_models(provider),
+                discovered,
+                credential_configured: has_api_key || local_runtime,
+                catalog_updated_ms,
+                local_runtime,
+            }
+        })
+        .collect();
+    model_registry::ModelFacts {
+        a1111: None,
+        comfyui: None,
+        hunyuan_installed: installed.iter().any(|engine| engine == "hunyuan3d"),
+        hunyuan_texture_addon: settings.hunyuan.texture_generation,
+        blender: Some(model_registry::BlenderFacts {
+            executable_present: blender_executable,
+            script_present: blender_adapter::resolve_script_path(None::<&std::path::Path>).is_ok(),
+            version: settings
+                .blender
+                .version
+                .clone()
+                .filter(|value| !value.trim().is_empty()),
+        }),
+        chat,
+        now_ms: model_registry::now_ms(),
+    }
+}
+
+/// Strip query strings (they can carry keys on some endpoints) and control
+/// characters from a provider error before it reaches a model record.
+fn sanitize_model_error(message: String) -> String {
+    let without_query = message.split('?').next().unwrap_or_default().trim();
+    model_registry::clean_identifier(without_query, 200)
+}
+
+/// Bounded, read-only scan of the already-installed local engines. Never
+/// starts an engine and never touches model files; each source has its own
+/// short timeout and its own error, so one offline provider cannot hide the
+/// other's inventory.
+fn model_facts_with_scan(state: &State<'_, AppState>) -> model_registry::ModelFacts {
+    let mut facts = model_facts_without_scan(state);
+    let now = model_registry::now_ms();
+
+    let image = state.image_provider_config.lock().unwrap().clone();
+    let mut bounded_image = image.clone();
+    bounded_image.timeout_seconds = bounded_image.timeout_seconds.clamp(1, 5);
+    let configured = image
+        .local_checkpoint
+        .clone()
+        .filter(|value| !value.trim().is_empty());
+    facts.a1111 = Some(match image_generation::list_checkpoints(&bounded_image) {
+        Ok(checkpoints) => model_registry::A1111Facts {
+            online: true,
+            error: None,
+            checkpoints: checkpoints
+                .iter()
+                .map(|checkpoint| model_registry::CheckpointFact {
+                    name: checkpoint.name.clone(),
+                    family: checkpoint.sd1_family.then(|| "sd1".to_string()),
+                    license: Some(checkpoint.license.clone()),
+                })
+                .collect(),
+            configured,
+            last_discovered_ms: Some(now),
+        },
+        Err(error) => model_registry::A1111Facts {
+            online: false,
+            error: Some(sanitize_model_error(error.to_string())),
+            checkpoints: Vec::new(),
+            configured,
+            last_discovered_ms: Some(now),
+        },
+    });
+
+    let video = state.video_provider_config.lock().unwrap().clone();
+    let mut bounded_video = video.clone();
+    bounded_video.timeout_seconds = bounded_video.timeout_seconds.clamp(1, 5);
+    let workflow_models = vec![
+        video_generation::DIFFUSION_MODEL.to_string(),
+        video_generation::TEXT_ENCODER_MODEL.to_string(),
+        video_generation::VAE_MODEL.to_string(),
+    ];
+    facts.comfyui = Some(match video_generation::installed_models(&bounded_video) {
+        Ok(models) => model_registry::ComfyFacts {
+            online: true,
+            error: None,
+            models: models
+                .into_iter()
+                .map(|file| model_registry::ComfyModelFact {
+                    node: file.node,
+                    field: file.field,
+                    name: file.name,
+                })
+                .collect(),
+            workflow_models,
+            last_discovered_ms: Some(now),
+        },
+        Err(error) => model_registry::ComfyFacts {
+            online: false,
+            error: Some(sanitize_model_error(error.to_string())),
+            models: Vec::new(),
+            workflow_models,
+            last_discovered_ms: Some(now),
+        },
+    });
+    facts
+}
+
+fn model_registry_view(
+    state: &State<'_, AppState>,
+    refresh: bool,
+) -> model_registry::ModelRegistryView {
+    let now = model_registry::now_ms();
+    if !refresh {
+        // Never blocks: cached inventory or the configuration-only view.
+        return state
+            .model_registry_cache
+            .cached()
+            .unwrap_or_else(|| model_registry::build(&model_facts_without_scan(state)));
+    }
+    let Some(_guard) = state.model_registry_cache.try_begin_discovery() else {
+        // Another scan is running: answer with what is already known instead
+        // of starting a duplicate.
+        return state
+            .model_registry_cache
+            .cached()
+            .unwrap_or_else(|| model_registry::not_discovered_view(now));
+    };
+    // Repeat scans inside the freshness window reuse the cache instead of
+    // hitting every provider again (the UI can be clicked freely).
+    if state.model_registry_cache.is_fresh(now)
+        && let Some(cached) = state.model_registry_cache.cached()
+    {
+        return cached;
+    }
+    let facts = model_facts_with_scan(state);
+    let view = model_registry::build(&facts);
+    state.model_registry_cache.store(&view);
+    view
+}
+
+/// Phase 2A.10: the model inventory. `refresh=false` never touches the
+/// network; `refresh=true` runs the bounded read-only scan once (cached).
+#[tauri::command]
+fn get_model_registry(
+    refresh: bool,
+    state: State<'_, AppState>,
+) -> model_registry::ModelRegistryView {
+    model_registry_view(&state, refresh)
+}
+
+/// Phase 2A.10 typed task query: which models can perform `capability`, best
+/// evidence first. Read-only — it selects nothing and launches nothing.
+#[tauri::command]
+fn list_models_for_capability(
+    capability: Capability,
+    refresh: bool,
+    state: State<'_, AppState>,
+) -> Vec<model_registry::ModelTaskFit> {
+    let view = model_registry_view(&state, refresh);
+    model_registry::models_for_capability(&view, capability)
 }
 
 #[tauri::command]
@@ -6370,6 +6576,7 @@ pub fn run() {
                 runtime_manager,
                 provider_orchestrator,
                 engine_timeline,
+                model_registry_cache: Arc::new(model_registry::ModelRegistryCache::new()),
                 active_batch: Arc::new(Mutex::new(None)),
                 cloud_consent,
             });
@@ -6425,6 +6632,8 @@ pub fn run() {
             list_providers,
             get_capability_registry,
             get_capability_eligibility,
+            get_model_registry,
+            list_models_for_capability,
             provider_availability_report,
             refresh_provider_health,
             select_provider,

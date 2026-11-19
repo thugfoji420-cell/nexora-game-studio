@@ -2416,6 +2416,10 @@ pub fn provider_models(provider: &LlmProvider) -> Vec<String> {
 /// endpoint-scoped: discoveries are only valid for the endpoint that served
 /// them (an OpenRouter `:free` id is meaningless on NVIDIA NIM), so its key
 /// embeds the configured base URL.
+pub fn catalog_key(provider: &LlmProvider, custom_base: Option<&str>) -> String {
+    catalog_key_for(provider, custom_base)
+}
+
 fn catalog_key_for(provider: &LlmProvider, custom_base: Option<&str>) -> String {
     match provider {
         LlmProvider::OpenAI => "openai".into(),
