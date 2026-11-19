@@ -734,6 +734,218 @@ fn run_exit_cleanup(handle: &tauri::AppHandle) {
     });
 }
 
+/// How long a shutdown may stay in the exit phase before recovery is allowed.
+/// Healthy WebView2 teardown takes well under a second; the bound only exists
+/// so a stalled event loop cannot keep the executable locked forever.
+const EXIT_WATCHDOG_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Shutdown lifecycle of this process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExitState {
+    /// Normal runtime: no shutdown has been requested.
+    Running,
+    /// `ExitRequested` was handled: cleanup ran, exit is expected to complete.
+    Closing,
+    /// The runtime delivered `Exit`; termination is normal, recovery is off.
+    Exited,
+    /// Recovery already ended the process. Terminal: never re-armed.
+    Recovered,
+}
+
+/// Gate for shutdown recovery.
+///
+/// `Exit` is the runtime's own completion signal. Recovery is only eligible
+/// while the process is still `Closing` and has never seen `Exit`, so a normal
+/// shutdown is never intercepted, and repeated exit events cannot arm a second
+/// recovery. Every transition happens under one mutex, which also decides the
+/// race at the deadline: whichever of "normal completion" and "recovery"
+/// arrives first wins, deterministically.
+struct ExitWatchdog {
+    state: std::sync::Mutex<ExitState>,
+}
+
+impl ExitWatchdog {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(ExitState::Running),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ExitState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Claims the first exit request of this lifecycle. Returns `true` exactly
+    /// once, so cleanup and the watchdog run at most once per shutdown.
+    fn begin(&self) -> bool {
+        let mut state = self.lock();
+        if *state == ExitState::Running {
+            *state = ExitState::Closing;
+            return true;
+        }
+        false
+    }
+
+    /// Records the runtime's `Exit`. Returns `true` when this completed a
+    /// shutdown that was still in progress.
+    fn complete(&self) -> bool {
+        let mut state = self.lock();
+        match *state {
+            ExitState::Running | ExitState::Closing => {
+                *state = ExitState::Exited;
+                true
+            }
+            ExitState::Exited | ExitState::Recovered => false,
+        }
+    }
+
+    /// Decides, at the deadline, whether recovery is still warranted.
+    fn recover(&self) -> bool {
+        let mut state = self.lock();
+        if *state == ExitState::Closing {
+            *state = ExitState::Recovered;
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn state(&self) -> ExitState {
+        *self.lock()
+    }
+}
+
+static EXIT_WATCHDOG: ExitWatchdog = ExitWatchdog::new();
+
+/// Starts the shutdown once per process: cleanup, then one recovery timer.
+///
+/// The timer is not an unconditional hard exit: `Exit` is the runtime's own
+/// completion signal and cancels recovery, so a shutdown that completes is
+/// never intercepted. Only a process still in its exit phase when the timer
+/// wakes is recovered. On this tao/WRY version the runtime's exit request can
+/// fail outright ("failed to send message to the webview"), which is the stall
+/// the timer exists for.
+fn begin_shutdown(handle: &tauri::AppHandle) {
+    if !EXIT_WATCHDOG.begin() {
+        return;
+    }
+    run_exit_cleanup(handle);
+    #[cfg(windows)]
+    std::thread::spawn(|| {
+        std::thread::sleep(EXIT_WATCHDOG_DELAY);
+        if EXIT_WATCHDOG.recover() {
+            tracing::warn!(
+                "shutdown: Exit was not delivered within {:?}; ending the process",
+                EXIT_WATCHDOG_DELAY
+            );
+            std::process::exit(0);
+        }
+        tracing::info!("shutdown: normal exit passed the deadline check");
+    });
+}
+
+#[cfg(test)]
+mod shutdown_watchdog_tests {
+    use super::{ExitState, ExitWatchdog};
+
+    #[test]
+    fn watchdog_is_not_armed_during_normal_runtime() {
+        let watchdog = ExitWatchdog::new();
+        assert_eq!(watchdog.state(), ExitState::Running);
+        assert!(!watchdog.recover(), "nothing to recover before a shutdown");
+    }
+
+    #[test]
+    fn exit_without_a_close_request_completes_normally() {
+        // The runtime may deliver Exit without a preceding ExitRequested.
+        let watchdog = ExitWatchdog::new();
+        assert!(watchdog.complete());
+        assert_eq!(watchdog.state(), ExitState::Exited);
+        assert!(!watchdog.recover());
+    }
+
+    #[test]
+    fn normal_close_completes_without_recovery() {
+        let watchdog = ExitWatchdog::new();
+        assert!(watchdog.begin());
+        assert!(watchdog.complete(), "Exit completes the closing shutdown");
+        assert!(!watchdog.recover(), "normal exit must never be recovered");
+        assert_eq!(watchdog.state(), ExitState::Exited);
+    }
+
+    #[test]
+    fn completed_shutdown_invalidates_a_later_watchdog_wakeup() {
+        let watchdog = ExitWatchdog::new();
+        assert!(watchdog.begin());
+        assert!(watchdog.complete());
+        // The watchdog thread may wake up after the runtime already exited.
+        assert!(!watchdog.recover());
+        assert_eq!(watchdog.state(), ExitState::Exited);
+    }
+
+    #[test]
+    fn genuine_stall_recovers_exactly_once() {
+        let watchdog = ExitWatchdog::new();
+        assert!(watchdog.begin());
+        assert!(watchdog.recover(), "no Exit before the deadline is a stall");
+        assert!(!watchdog.recover(), "recovery is terminal, never repeated");
+        assert_eq!(watchdog.state(), ExitState::Recovered);
+    }
+
+    #[test]
+    fn recovery_after_completion_is_refused() {
+        let watchdog = ExitWatchdog::new();
+        assert!(watchdog.begin());
+        assert!(watchdog.complete());
+        assert!(!watchdog.recover());
+        assert!(!watchdog.complete(), "completion is idempotent");
+    }
+
+    #[test]
+    fn repeated_exit_requests_arm_one_watchdog() {
+        let watchdog = ExitWatchdog::new();
+        assert!(watchdog.begin(), "first exit request arms recovery");
+        assert!(!watchdog.begin(), "second exit request is ignored");
+        assert!(!watchdog.begin());
+        assert!(watchdog.recover(), "still exactly one recovery");
+        assert!(!watchdog.recover());
+        assert!(!watchdog.begin(), "a recovered process never re-arms");
+    }
+
+    #[test]
+    fn normal_completion_wins_the_deadline_race() {
+        // Serialized by the mutex: when Exit lands first, recovery is refused
+        // no matter when the watchdog thread wakes up.
+        for _ in 0..1_000 {
+            let watchdog = ExitWatchdog::new();
+            assert!(watchdog.begin());
+            assert!(watchdog.complete());
+            assert!(!watchdog.recover());
+        }
+    }
+
+    #[test]
+    fn recovery_wins_when_the_deadline_arrives_first() {
+        let watchdog = ExitWatchdog::new();
+        assert!(watchdog.begin());
+        assert!(watchdog.recover());
+        assert!(
+            !watchdog.complete(),
+            "a recovered exit cannot be re-completed"
+        );
+    }
+
+    #[test]
+    fn cleanup_claim_survives_a_recovered_process() {
+        let watchdog = ExitWatchdog::new();
+        assert!(watchdog.begin());
+        assert!(watchdog.recover());
+        assert!(!watchdog.begin(), "cleanup already ran for this process");
+    }
+}
+
 /// Storage root for the auto-created scratch project.
 fn scratch_project_root() -> PathBuf {
     config_dir().join("scratch")
@@ -7407,20 +7619,13 @@ pub fn run() {
     app.run(|handle, event| {
         tracing::info!(?event, "Tauri event received");
         match &event {
-            RunEvent::ExitRequested { .. } => {
-                // tao/WRY can emit ExitRequested and then never deliver Exit on
-                // Windows: the window is gone, the process lingers and keeps the
-                // installed executable locked, so every update sees a locked
-                // binary. Run the cleanup here and make sure the process ends.
+            RunEvent::ExitRequested { .. } => begin_shutdown(handle),
+            RunEvent::Exit => {
+                // Authoritative normal completion: make recovery ineligible
+                // before the process terminates.
+                EXIT_WATCHDOG.complete();
                 run_exit_cleanup(handle);
-                #[cfg(windows)]
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_secs(3));
-                    tracing::warn!("Exit event was never delivered; ending the process");
-                    std::process::exit(0);
-                });
             }
-            RunEvent::Exit => run_exit_cleanup(handle),
             _ => {}
         }
     });
