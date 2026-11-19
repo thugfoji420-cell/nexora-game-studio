@@ -332,6 +332,8 @@ export interface RoutingQualityReport {
   coverage: EvidenceCoverage;
   /** Phase 2A.16 — measured latency, from stored job timestamps only. */
   latency: LatencyReport;
+  /** Phase 2A.17 — reconciled retry and attempt evidence. */
+  retries: RetryReport;
   byTask: TaskQuality[];
   byProvider: ProviderQuality[];
   notes: string[];
@@ -390,5 +392,107 @@ export interface LatencyReport {
   byTask: LatencyStratum[];
   byProvider: LatencyStratum[];
   byModel: LatencyStratum[];
+  notes: string[];
+}
+export interface FirstAttemptCounts {
+  completed: number;
+  failed: number;
+  cancelled: number;
+  running: number;
+  waitingForQuota: number;
+  unverified: number;
+  contradictory: number;
+}
+
+export interface RetryCounts {
+  jobsWithRetries: number;
+  retries: number;
+  jobsWithMultipleRetries: number;
+  requeueEvents: number;
+  parkRequeues: number;
+  unverifiedRequeues: number;
+  completedAfterRetry: number;
+  failedAfterRetry: number;
+  cancelledAfterRetry: number;
+}
+
+export interface AttemptCounts {
+  observed: number;
+  open: number;
+  closed: number;
+  claimEvents: number;
+  failedEvents: number;
+  completedEvents: number;
+  cancelledEvents: number;
+  missingTerminalEvidence: number;
+  duplicateEvents: number;
+  outOfOrderEvents: number;
+}
+
+export interface FailureCounts {
+  failedJobs: number;
+  retryable: number;
+  nonRetryable: number;
+  unclassified: number;
+  retryAvailable: number;
+  exhausted: number;
+  exhaustedShare: Ratio;
+}
+
+export interface QuotaCounts {
+  parks: number;
+  parkedJobs: number;
+  parkedThenCompleted: number;
+  parkedThenFailed: number;
+  parkedStillWaiting: number;
+}
+
+export interface RetryWait {
+  samples: number;
+  invalid: number;
+  unverified: number;
+  distribution: LatencyDistribution | null;
+  status: EvidenceLevel;
+}
+
+export interface RetryIntegrity {
+  jobsWithoutEvents: number;
+  legacyJobs: number;
+  missingHistoryJobs: number;
+  contradictoryJobs: number;
+  duplicateEvents: number;
+  outOfOrderEvents: number;
+  unverifiedRequeues: number;
+}
+
+export interface RetryStratum {
+  task: string;
+  provider: string | null;
+  model: string | null;
+  jobs: number;
+  eligible: number;
+  retried: number;
+  retryRate: Ratio;
+  firstAttemptCompleted: number;
+  exhausted: number;
+}
+
+export interface RetryReport {
+  schemaVersion: number;
+  jobs: number;
+  eligible: number;
+  neverStarted: number;
+  firstAttempt: FirstAttemptCounts;
+  retries: RetryCounts;
+  retryRate: Ratio;
+  firstAttemptCompletion: Ratio;
+  attempts: AttemptCounts;
+  failures: FailureCounts;
+  quota: QuotaCounts;
+  retryWait: RetryWait;
+  integrity: RetryIntegrity;
+  byTask: RetryStratum[];
+  byProvider: RetryStratum[];
+  byModel: RetryStratum[];
   notes: string[];
 }

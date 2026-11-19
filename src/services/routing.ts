@@ -1,6 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   CoverageStatus,
+  AttemptCounts,
+  FailureCounts,
+  FirstAttemptCounts,
   EvidenceLevel,
   LatencyMetric,
   LatencyReport,
@@ -10,6 +13,8 @@ import type {
   RouteIntent,
   RouteRecommendation,
   RouteRequirements,
+  RetryIntegrity,
+  RetryWait,
   RecordedJobOutcome,
   RoutingConfidence,
   RoutingDecision,
@@ -362,3 +367,82 @@ export const stageEvidenceLine = (stages: StageEvidence): string =>
   stages.available && stages.stages.length > 0
     ? `Stages: ${stages.stages.join(" · ")}`
     : `Stages: unavailable — ${stages.reason}`;
+/**
+ * "Retry rate: 33% (2/6, preliminary only) · 4 never started excluded". The
+ * denominator is every job that ran an attempt, and it is always shown.
+ */
+export const retryRateLine = (ratio: Ratio, neverStarted: number): string =>
+  `${ratioLine("Retry rate", ratio)}${
+    neverStarted > 0 ? ` · ${neverStarted} never started excluded` : ""
+  }`;
+
+/** "First attempt: 4 completed · 2 failed · 1 unverified" — only real buckets. */
+export const firstAttemptLine = (counts: FirstAttemptCounts): string => {
+  const parts = [
+    `${counts.completed} completed`,
+    `${counts.failed} failed`,
+    `${counts.cancelled} cancelled`,
+    `${counts.running} still running`,
+    `${counts.waitingForQuota} waiting on quota`,
+    `${counts.unverified} unverified`,
+    `${counts.contradictory} contradictory`,
+  ].filter((part) => !part.startsWith("0 "));
+  return `First attempt: ${parts.length > 0 ? parts.join(" · ") : "no attempt yet"}`;
+};
+
+export const attemptsLine = (counts: AttemptCounts): string => {
+  const open = counts.open > 0 ? `, ${counts.open} in progress` : "";
+  const missing =
+    counts.missingTerminalEvidence > 0
+      ? ` · ${counts.missingTerminalEvidence} without a closing event`
+      : "";
+  return `Attempts: ${counts.observed} observed (${counts.closed} closed${open}) · ${counts.claimEvents} claims recorded${missing}`;
+};
+
+export const failureLine = (counts: FailureCounts): string => {
+  const parts = [
+    `${counts.retryable} retryable`,
+    `${counts.nonRetryable} non-retryable`,
+    `${counts.unclassified} unclassified`,
+  ];
+  return `Failed jobs: ${counts.failedJobs} · ${parts.join(" · ")} · ${counts.exhausted} spent every attempt`;
+};
+
+/** A retry wait is only shown when the sample policy permits it. */
+export const retryWaitLine = (wait: RetryWait): string => {
+  const excluded = [
+    wait.unverified > 0 ? `${wait.unverified} unverified` : "",
+    wait.invalid > 0 ? `${wait.invalid} invalid` : "",
+  ].filter(Boolean);
+  const suffix = excluded.length > 0 ? ` · ${excluded.join(" · ")} excluded` : "";
+  if (wait.samples === 0) {
+    return `Retry wait: no measurement${suffix}`;
+  }
+  const samples = `${wait.samples} sample${wait.samples === 1 ? "" : "s"}`;
+  if (!wait.distribution) {
+    return `Retry wait: ${samples} · insufficient data${suffix}`;
+  }
+  return `Retry wait: ${formatDuration(wait.distribution.medianMs)} median · ${samples}${suffix}`;
+};
+
+/** "Retry history missing for 2 jobs" — the honest integrity summary. */
+export const retryIntegrityLine = (integrity: RetryIntegrity, jobs: number): string => {
+  if (jobs === 0) return "Evidence integrity: no jobs recorded yet";
+  const parts = [
+    integrity.legacyJobs > 0 ? `${integrity.legacyJobs} legacy` : "",
+    integrity.missingHistoryJobs > 0
+      ? `${integrity.missingHistoryJobs} with retry history missing`
+      : "",
+    integrity.contradictoryJobs > 0
+      ? `${integrity.contradictoryJobs} contradictory`
+      : "",
+    integrity.duplicateEvents > 0 ? `${integrity.duplicateEvents} duplicate events` : "",
+    integrity.outOfOrderEvents > 0 ? `${integrity.outOfOrderEvents} out of order` : "",
+    integrity.unverifiedRequeues > 0
+      ? `${integrity.unverifiedRequeues} unverifiable requeues`
+      : "",
+  ].filter(Boolean);
+  return parts.length > 0
+    ? `Evidence integrity: ${parts.join(" · ")}`
+    : "Evidence integrity: attempt history complete for every job";
+};

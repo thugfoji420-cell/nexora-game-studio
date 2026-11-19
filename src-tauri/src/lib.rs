@@ -25,6 +25,7 @@ pub mod jobs;
 pub mod latency_evidence;
 pub mod llama_local;
 mod logging;
+pub mod retry_evidence;
 
 /// Concurrent-download gate for the managed GGUF model.
 pub static MODEL_DOWNLOAD_ACTIVE: std::sync::atomic::AtomicBool =

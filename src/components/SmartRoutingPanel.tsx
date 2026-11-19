@@ -11,6 +11,9 @@ import {
   coverageLine,
   decisionLinkLine,
   evidenceFreshnessLine,
+  attemptsLine,
+  failureLine,
+  firstAttemptLine,
   getRoutingQualityReport,
   jobOutcomeLabel,
   latencyLine,
@@ -22,6 +25,9 @@ import {
   ratioLine,
   recommendRoute,
   recordRoutingFeedback,
+  retryIntegrityLine,
+  retryRateLine,
+  retryWaitLine,
   routingConfidenceLabel,
   routingOutcomeLabel,
   routingOutcomeTone,
@@ -513,6 +519,69 @@ export function SmartRoutingPanel() {
             </p>
           ))}
           {report.latency.notes.map((note) => (
+            <p className="smart-routing__line smart-routing__line--unknown" key={note}>{note}</p>
+          ))}
+        </div>
+      )}
+      {report && (
+        <div className="smart-routing__list">
+          <div className="panel-label">RETRY &amp; ATTEMPT EVIDENCE</div>
+          <p className="smart-routing__line">
+            {report.retries.jobs} job{report.retries.jobs === 1 ? "" : "s"} ·{" "}
+            {report.retries.eligible} ran at least one attempt ·{" "}
+            {report.retries.neverStarted} never started
+          </p>
+          <p className="smart-routing__line">
+            {retryRateLine(report.retries.retryRate, report.retries.neverStarted)}
+          </p>
+          <p className="smart-routing__line">
+            {ratioLine("Completed on first attempt", report.retries.firstAttemptCompletion)}
+          </p>
+          <p className="smart-routing__line">{firstAttemptLine(report.retries.firstAttempt)}</p>
+          <p className="smart-routing__line">{attemptsLine(report.retries.attempts)}</p>
+          {report.retries.failures.failedJobs > 0 && (
+            <p className="smart-routing__line">{failureLine(report.retries.failures)}</p>
+          )}
+          <p className="smart-routing__line">{retryWaitLine(report.retries.retryWait)}</p>
+          {report.retries.quota.parks > 0 && (
+            <p className="smart-routing__line">
+              Quota: {report.retries.quota.parks} park
+              {report.retries.quota.parks === 1 ? "" : "s"} across{" "}
+              {report.retries.quota.parkedJobs} job
+              {report.retries.quota.parkedJobs === 1 ? "" : "s"} — waiting, not failures
+            </p>
+          )}
+          <p className="smart-routing__line smart-routing__line--unknown">
+            {retryIntegrityLine(report.retries.integrity, report.retries.jobs)}
+          </p>
+          {report.retries.byTask.map((stratum) => (
+            <p className="smart-routing__line" key={`retry-task-${stratum.task}`}>
+              {taskCategoryLabel(stratum.task as RoutingTaskCategory)} · {stratum.jobs} job
+              {stratum.jobs === 1 ? "" : "s"} ·{" "}
+              {ratioLine("retried", stratum.retryRate)} · {stratum.firstAttemptCompleted}{" "}
+              completed first try · {stratum.exhausted} exhausted
+            </p>
+          ))}
+          {report.retries.byProvider.map((stratum) => (
+            <p
+              className="smart-routing__line"
+              key={`retry-provider-${stratum.task}-${stratum.provider}`}
+            >
+              {stratum.provider} · {taskCategoryLabel(stratum.task as RoutingTaskCategory)} ·
+              {" "}
+              {ratioLine("retried", stratum.retryRate)}
+            </p>
+          ))}
+          {report.retries.byModel.map((stratum) => (
+            <p
+              className="smart-routing__line"
+              key={`retry-model-${stratum.task}-${stratum.provider}-${stratum.model ?? "unknown"}`}
+            >
+              {stratum.provider} · {stratum.model ?? "model unknown"} ·{" "}
+              {ratioLine("retried", stratum.retryRate)}
+            </p>
+          ))}
+          {report.retries.notes.map((note) => (
             <p className="smart-routing__line smart-routing__line--unknown" key={note}>{note}</p>
           ))}
         </div>

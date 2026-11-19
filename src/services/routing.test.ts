@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  attemptsLine,
   candidateBlockerLines,
   candidateMissingLines,
   candidateScoreLine,
@@ -11,6 +12,8 @@ import {
   decisionLinkLine,
   evidenceFreshnessLine,
   evidenceLevelLabel,
+  failureLine,
+  firstAttemptLine,
   formatDuration,
   jobOutcomeLabel,
   latencyExclusions,
@@ -18,6 +21,9 @@ import {
   outputEvaluationLabel,
   outputFeedbackAvailability,
   ratioLine,
+  retryIntegrityLine,
+  retryRateLine,
+  retryWaitLine,
   selectionLabel,
   stageEvidenceLine,
   presentRoutingError,
@@ -27,8 +33,13 @@ import {
   taskCategoryLabel,
 } from "./routing";
 import type {
+  AttemptCounts,
+  FailureCounts,
+  FirstAttemptCounts,
   LatencyMetric,
   Ratio,
+  RetryIntegrity,
+  RetryWait,
   RouteCandidate,
   RouteRecommendation,
   RoutingDecision,
@@ -511,3 +522,149 @@ describe("latency evidence presentation", () => {
     );
   });
 });
+
+const ratio = (numerator: number, denominator: number): Ratio => ({
+  numerator,
+  denominator,
+  percent: denominator > 0 ? Math.round((numerator / denominator) * 100) : null,
+  level: denominator >= 20 ? "usable" : denominator >= 5 ? "preliminary" : "insufficient",
+});
+
+const firstAttempts = (overrides: Partial<FirstAttemptCounts> = {}): FirstAttemptCounts => ({
+  completed: 0,
+  failed: 0,
+  cancelled: 0,
+  running: 0,
+  waitingForQuota: 0,
+  unverified: 0,
+  contradictory: 0,
+  ...overrides,
+});
+
+const attemptCounts = (overrides: Partial<AttemptCounts> = {}): AttemptCounts => ({
+  observed: 0,
+  open: 0,
+  closed: 0,
+  claimEvents: 0,
+  failedEvents: 0,
+  completedEvents: 0,
+  cancelledEvents: 0,
+  missingTerminalEvidence: 0,
+  duplicateEvents: 0,
+  outOfOrderEvents: 0,
+  ...overrides,
+});
+
+const failures = (overrides: Partial<FailureCounts> = {}): FailureCounts => ({
+  failedJobs: 0,
+  retryable: 0,
+  nonRetryable: 0,
+  unclassified: 0,
+  retryAvailable: 0,
+  exhausted: 0,
+  exhaustedShare: ratio(0, 0),
+  ...overrides,
+});
+
+const integrity = (overrides: Partial<RetryIntegrity> = {}): RetryIntegrity => ({
+  jobsWithoutEvents: 0,
+  legacyJobs: 0,
+  missingHistoryJobs: 0,
+  contradictoryJobs: 0,
+  duplicateEvents: 0,
+  outOfOrderEvents: 0,
+  unverifiedRequeues: 0,
+  ...overrides,
+});
+
+const retryWait = (overrides: Partial<RetryWait> = {}): RetryWait => ({
+  samples: 0,
+  invalid: 0,
+  unverified: 0,
+  distribution: null,
+  status: "insufficient",
+  ...overrides,
+});
+
+describe("retry and attempt evidence presentation", () => {
+  it("shows the retry rate with its denominator and exclusions", () => {
+    expect(retryRateLine(ratio(2, 6), 4)).toBe(
+      "Retry rate: 33% (2/6, preliminary only) · 4 never started excluded",
+    );
+    expect(retryRateLine(ratio(0, 3), 0)).toContain("0% (0/3");
+  });
+  it("never renders a zero denominator as a percentage", () => {
+    const line = retryRateLine(ratio(0, 0), 2);
+    expect(line).toContain("insufficient evidence (0 of 0)");
+    expect(line).not.toContain("0%");
+  });
+  it("lists first-attempt outcomes and drops empty buckets", () => {
+    expect(firstAttemptLine(firstAttempts({ completed: 4, failed: 2 }))).toBe(
+      "First attempt: 4 completed · 2 failed",
+    );
+    expect(firstAttemptLinesEmpty()).toBe("First attempt: no attempt yet");
+  });
+  it("separates unverified and contradictory first attempts", () => {
+    const line = firstAttemptLine(firstAttempts({ completed: 1, unverified: 2, contradictory: 1 }));
+    expect(line).toContain("2 unverified");
+    expect(line).toContain("1 contradictory");
+  });
+  it("states attempts, claims and missing closing events", () => {
+    const line = attemptsLine(
+      attemptCounts({ observed: 9, closed: 8, open: 1, claimEvents: 8, missingTerminalEvidence: 2 }),
+    );
+    expect(line).toBe(
+      "Attempts: 9 observed (8 closed, 1 in progress) · 8 claims recorded · 2 without a closing event",
+    );
+  });
+  it("distinguishes retryable, non-retryable and unclassified failures", () => {
+    const line = failureLine(failures({ failedJobs: 5, retryable: 2, nonRetryable: 2, unclassified: 1, exhausted: 3 }));
+    expect(line).toBe(
+      "Failed jobs: 5 · 2 retryable · 2 non-retryable · 1 unclassified · 3 spent every attempt",
+    );
+  });
+  it("shows a retry wait only at the sample policy", () => {
+    expect(retryWaitLine(retryWait())).toBe("Retry wait: no measurement");
+    expect(retryWaitLine(retryWait({ samples: 2 }))).toBe(
+      "Retry wait: 2 samples · insufficient data",
+    );
+    const measured = retryWait({
+      samples: 6,
+      status: "preliminary",
+      distribution: {
+        samples: 6,
+        minimumMs: 900,
+        medianMs: 2_400,
+        p75Ms: 3_000,
+        p90Ms: 4_000,
+        maximumMs: 4_000,
+        meanMs: 2_500,
+        method: "nearest rank",
+      },
+    });
+    expect(retryWaitLine(measured)).toBe("Retry wait: 2.4 s median · 6 samples");
+  });
+  it("counts invalid and unverified waits as exclusions", () => {
+    expect(retryWaitLine(retryWait({ samples: 0, invalid: 1, unverified: 2 }))).toBe(
+      "Retry wait: no measurement · 2 unverified · 1 invalid excluded",
+    );
+  });
+  it("reports integrity honestly, including the clean case", () => {
+    expect(retryIntegrityLine(integrity(), 3)).toBe(
+      "Evidence integrity: attempt history complete for every job",
+    );
+    expect(retryIntegrityLine(integrity(), 0)).toBe("Evidence integrity: no jobs recorded yet");
+    const line = retryIntegrityLine(
+      integrity({ legacyJobs: 1, missingHistoryJobs: 2, contradictoryJobs: 1, duplicateEvents: 3 }),
+      6,
+    );
+    expect(line).toContain("1 legacy");
+    expect(line).toContain("2 with retry history missing");
+    expect(line).toContain("1 contradictory");
+    expect(line).toContain("3 duplicate events");
+  });
+});
+
+function firstAttemptLinesEmpty(): string {
+  return firstAttemptLine(firstAttempts());
+}

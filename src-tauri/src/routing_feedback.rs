@@ -1240,6 +1240,9 @@ pub struct QualityReport {
     /// Phase 2A.16 — measured latency from stored job timestamps. Descriptive
     /// only: no ranking or admission path reads it.
     pub latency: crate::latency_evidence::LatencyReport,
+    /// Phase 2A.17 — retry and attempt evidence. Descriptive only: no retry
+    /// policy, ranking or admission path reads it.
+    pub retries: crate::retry_evidence::RetryReport,
     pub by_task: Vec<TaskQuality>,
     pub by_provider: Vec<ProviderQuality>,
     pub notes: Vec<String>,
@@ -1729,6 +1732,8 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
         .then(|| durations.iter().copied().sum::<i64>() / durations.len() as i64);
     let latency = crate::latency_evidence::report(project)
         .map_err(|error| FeedbackError::Database(error.to_string()))?;
+    let retries = crate::retry_evidence::report(project)
+        .map_err(|error| FeedbackError::Database(error.to_string()))?;
 
     Ok(QualityReport {
         generated_at_ms: now_ms,
@@ -1746,6 +1751,7 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
         duration_samples: durations.len() as i64,
         coverage: coverage(&records, &job_rows, &job_providers, jobs_without_decision),
         latency,
+        retries,
         by_task: by_task.into_values().collect(),
         by_provider,
         notes,
@@ -3604,5 +3610,75 @@ mod latency_report_tests {
         assert!(!latency.contains("prompt"));
         assert!(!latency.contains("payload"));
         assert!(!latency.contains("jobId"));
+    }
+}
+
+/// Phase 2A.17 — retry evidence is read from the same stored rows, and the
+/// report never carries a prompt, payload or identifier.
+#[cfg(test)]
+mod retry_report_tests {
+    use super::*;
+
+    fn project() -> (tempfile::TempDir, ProjectState) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(&dir.path().join("project"), "Retries").unwrap();
+        (dir, project)
+    }
+
+    fn diagnostic(project: &ProjectState) -> jobs::JobInfo {
+        jobs::create(
+            project,
+            jobs::CreateDiagnosticJobInput {
+                duration_ms: 10,
+                failure_mode: jobs::FailureMode::None,
+                max_attempts: 1,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_finished_job_between_attempts_is_reported_as_exhausted_not_guessed() {
+        let (_dir, project) = project();
+        let job = diagnostic(&project);
+        {
+            let db = project.db.lock().unwrap();
+            db.execute(
+                "UPDATE jobs SET status='failed', attempt_count=2, max_attempts=2,
+                        retryable=1, error_code='DIAGNOSTIC_RETRY_EXHAUSTED'
+                  WHERE job_id=?1",
+                [&job.job_id],
+            )
+            .unwrap();
+        }
+        let report = super::report(&project, 1_700_000_000_000).unwrap();
+        assert_eq!(report.retries.jobs, 1);
+        assert_eq!(report.retries.eligible, 1);
+        assert_eq!(report.retries.retries.jobs_with_retries, 1);
+        assert_eq!(report.retries.retries.retries, 1);
+        assert_eq!(report.retries.failures.exhausted, 1);
+        assert_eq!(report.retries.failures.retryable, 1);
+        // No requeue event survives, so the first attempt stays unverified.
+        assert_eq!(report.retries.first_attempt.unverified, 1);
+        assert_eq!(report.retries.integrity.missing_history_jobs, 1);
+        // The addition does not disturb the earlier dimensions.
+        assert_eq!(report.decisions, 0);
+        assert_eq!(report.latency.jobs, 1);
+    }
+
+    #[test]
+    fn the_retry_report_serializes_without_prompt_payload_or_identifiers() {
+        let (_dir, project) = project();
+        let _job = diagnostic(&project);
+        let report = super::report(&project, 1_700_000_000_000).unwrap();
+        let json = serde_json::to_string(&report).unwrap();
+        let retry = serde_json::to_string(&report.retries).unwrap();
+        assert!(json.contains("\"retries\""));
+        assert!(retry.contains("\"retryRate\""));
+        assert!(retry.contains("\"firstAttempt\""));
+        assert!(!retry.contains("jobId"));
+        assert!(!retry.contains("prompt"));
+        assert!(!retry.contains("payload"));
+        assert!(!retry.contains("errorCode"));
     }
 }
