@@ -12085,3 +12085,107 @@ textarea:focus,
   font-size: 12px;
   font-style: italic;
 }
+
+/* Phase 2A.13 — Smart Brain routing recommendation (decision only). */
+.smart-routing {
+  margin-bottom: var(--nx-space-2xl);
+  padding: var(--nx-space-xl);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-surface-raised);
+}
+
+.smart-routing__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--nx-space-lg);
+  margin-bottom: var(--nx-space-sm);
+}
+
+.smart-routing__header h2 {
+  font-size: 20px;
+  margin: 4px 0 0;
+}
+
+.smart-routing__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-sm);
+}
+
+.smart-routing__intro {
+  color: var(--nx-text-muted);
+  margin: 0 0 var(--nx-space-md);
+}
+
+.smart-routing__result {
+  display: grid;
+  gap: var(--nx-space-md);
+}
+
+.smart-routing__headline {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-sm);
+  flex-wrap: wrap;
+}
+
+.smart-routing__confidence {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--nx-text-muted);
+}
+
+.smart-routing__candidate {
+  padding: var(--nx-space-sm) 0;
+  border-top: 1px solid var(--nx-border);
+}
+
+.smart-routing__candidate ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+.smart-routing__candidate--blocked {
+  opacity: 0.85;
+}
+
+.smart-routing__meta {
+  color: var(--nx-text-muted);
+  font-size: 13px;
+}
+
+.smart-routing__line {
+  margin: 2px 0;
+  font-size: 13px;
+}
+
+.smart-routing__line--unknown {
+  color: var(--nx-text-muted);
+  font-style: italic;
+}
+
+.smart-routing__advisory {
+  margin: 0;
+  font-size: 12px;
+  color: var(--nx-text-muted);
+}
+
+.smart-routing__error {
+  color: var(--nx-danger);
+}
+
+.routing-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.routing-badge--recommended { background: rgba(60, 200, 120, 0.16); color: #3cc878; }
+.routing-badge--choice { background: rgba(240, 190, 60, 0.16); color: #f0be3c; }
+.routing-badge--blocked { background: rgba(240, 90, 90, 0.16); color: #f05a5a; }
+.routing-badge--unsupported { background: rgba(150, 150, 150, 0.16); color: #9a9a9a; }
+.routing-badge--unknown { background: rgba(120, 150, 240, 0.16); color: #7896f0; }

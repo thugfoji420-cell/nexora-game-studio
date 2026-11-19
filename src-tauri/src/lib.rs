@@ -49,6 +49,7 @@ mod research;
 pub mod resource_guard;
 mod resource_pressure;
 pub mod respan;
+mod routing;
 pub mod runtime_manager;
 mod settings;
 mod source_normalization;
@@ -2368,6 +2369,154 @@ fn list_models_for_capability(
 ) -> Vec<model_registry::ModelTaskFit> {
     let view = model_registry_view(&state, refresh);
     model_registry::models_for_capability(&view, capability)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2A.13 — Smart Brain routing recommendation (decision only)
+// ---------------------------------------------------------------------------
+
+fn routing_job_task(category: routing::TaskCategory) -> resource_pressure::JobTask {
+    use routing::TaskCategory as Category;
+    match category {
+        Category::TextToImage | Category::ImageToImage => resource_pressure::JobTask::TextToImage,
+        Category::TextToVideo => resource_pressure::JobTask::TextToVideo,
+        Category::ImageToVideo => resource_pressure::JobTask::ImageToVideo,
+        Category::TextTo3d => resource_pressure::JobTask::TextTo3d,
+        Category::ImageTo3d => resource_pressure::JobTask::ImageTo3d,
+        Category::MeshProcessing => resource_pressure::JobTask::MeshProcessing,
+        Category::PromptGeneration => resource_pressure::JobTask::PromptGeneration,
+        Category::Chat | Category::Coding => resource_pressure::JobTask::PromptGeneration,
+    }
+}
+
+/// Phase 2A.13: classify a task and recommend a provider/model from the
+/// existing capability, model, availability and admission evidence.
+///
+/// Read-only by construction: no job is created, no engine is started, no
+/// model is loaded or downloaded, no provider is reconfigured and no cloud
+/// call is made. `refreshModels=false` keeps discovery on the in-memory cache.
+#[tauri::command]
+async fn recommend_task_route(
+    intent: routing::RouteIntent,
+    requirements: routing::TaskRequirements,
+    refresh_models: bool,
+    state: State<'_, AppState>,
+) -> Result<routing::Recommendation, String> {
+    let classification = routing::classify(&intent);
+    let requirements = requirements.normalize()?;
+    let hardware = current_hardware_snapshot(&state);
+    let views = mark_demand_startable(
+        state
+            .provider_registry
+            .lock()
+            .unwrap()
+            .list(None, &hardware),
+    );
+    let capability_view = capability_registry::build(&views, &capability_context(&state));
+    let models = model_registry_view(&state, refresh_models);
+
+    let category = classification.category;
+    let capability = category.and_then(routing::TaskCategory::capability);
+    let mut facts = routing::RoutingFacts {
+        decided_at_ms: resource_pressure::now_ms(),
+        models_discovered: models.providers.iter().any(|provider| {
+            matches!(
+                provider.state,
+                model_registry::DiscoveryState::Completed
+                    | model_registry::DiscoveryState::Partial
+                    | model_registry::DiscoveryState::Cached
+            )
+        }),
+        ..Default::default()
+    };
+
+    if let Some(capability) = capability
+        && category.is_some_and(routing::TaskCategory::implemented)
+    {
+        let rows = capability_registry::eligibility_for(&capability_view, capability);
+        facts.capability_known = !rows.is_empty();
+        let admission_facts = admission_facts(&state).await;
+        facts.snapshot_available = admission_facts.snapshot.memory.available_mib.is_some()
+            || admission_facts.snapshot.commit.headroom_mib.is_some();
+        facts.snapshot_age_ms = admission_facts.snapshot.age_ms;
+        facts.snapshot_stale = admission_facts.snapshot.stale;
+        let task = routing_job_task(category.unwrap_or(routing::TaskCategory::TextToImage));
+        let now = facts.decided_at_ms;
+
+        for row in &rows {
+            let Some(provider) = capability_view
+                .providers
+                .iter()
+                .find(|provider| provider.provider_id == row.provider_id)
+            else {
+                continue;
+            };
+            let manifest_view = views
+                .iter()
+                .find(|view| view.manifest.provider_id == row.provider_id);
+            facts.providers.push(routing::ProviderFacts {
+                provider_id: row.provider_id.clone(),
+                label: row.display_name.clone(),
+                enabled: provider.enabled,
+                remote: matches!(provider.classification, providers::Classification::Remote),
+                demand_start: provider.demand_start,
+                availability: manifest_view
+                    .and_then(|view| view.availability.as_ref())
+                    .map(|availability| availability.stage),
+                capability_status: row.capability_status,
+                eligibility: row.state,
+                eligibility_blockers: row
+                    .blockers
+                    .iter()
+                    .map(|blocker| blocker.detail.clone())
+                    .collect(),
+            });
+            if let Ok(request) = job_creation::admission_request(
+                task,
+                &row.provider_id,
+                &resource_pressure::JobScale::default(),
+                &admission_facts,
+            ) {
+                let admission = resource_pressure::admit(&admission_facts.snapshot, &request, now);
+                facts.admission.insert(
+                    row.provider_id.clone(),
+                    routing::AdmissionEvidence {
+                        state: admission.state,
+                        explanation: admission.explanation,
+                        snapshot_age_ms: admission.snapshot_age_ms,
+                        snapshot_stale: admission.snapshot_stale,
+                    },
+                );
+            }
+        }
+
+        for provider in &models.providers {
+            for model in &provider.models {
+                let Some(claim) = model
+                    .compatibility
+                    .iter()
+                    .find(|claim| claim.capability == capability && claim.evidence.supports_task())
+                else {
+                    continue;
+                };
+                let canonical = model.canonical_id.trim();
+                facts.models.push((
+                    model.provider_id.clone(),
+                    routing::ModelOption {
+                        registry_id: model.id.clone(),
+                        // A provider-native identifier is genuine identity; an
+                        // empty one stays unknown instead of borrowing a label.
+                        model_id: (!canonical.is_empty()).then(|| canonical.to_string()),
+                        display_name: model.display_name.clone(),
+                        evidence: claim.evidence,
+                        installed: model.installed,
+                    },
+                ));
+            }
+        }
+    }
+
+    Ok(routing::recommend(&classification, &requirements, &facts))
 }
 
 // ---------------------------------------------------------------------------
@@ -7029,6 +7178,7 @@ pub fn run() {
             approve_image_asset,
             reject_model3d_asset,
             reprocess_model3d_asset,
+            recommend_task_route,
             create_unity_delivery,
             update_unity_delivery_status,
             get_unity_delivery,

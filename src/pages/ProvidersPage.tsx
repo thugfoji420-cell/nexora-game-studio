@@ -1,4 +1,5 @@
 import { useEffect, useState, useCallback } from "react";
+import { SmartRoutingPanel } from "../components/SmartRoutingPanel";
 import { listen } from "@tauri-apps/api/event";
 import {
   discoveryStateLabel,
@@ -557,6 +558,7 @@ export function ProvidersPage() {
 
   return (
     <section className="providers-page">
+      <SmartRoutingPanel />
       {/* Studio Health Overview */}
       <div className="providers-health">
         <div className="providers-health__header">
