@@ -13,6 +13,7 @@ import {
   evidenceFreshnessLine,
   getRoutingQualityReport,
   jobOutcomeLabel,
+  latencyLine,
   linkRoutingDecisionJob,
   listRoutingDecisions,
   outputEvaluationLabel,
@@ -26,6 +27,7 @@ import {
   routingOutcomeTone,
   selectRoutingCandidate,
   selectionLabel,
+  stageEvidenceLine,
   taskCategoryLabel,
 } from "../services/routing";
 import type {
@@ -466,6 +468,51 @@ export function SmartRoutingPanel() {
             </p>
           ))}
           {report.coverage.notes.map((note) => (
+            <p className="smart-routing__line smart-routing__line--unknown" key={note}>{note}</p>
+          ))}
+        </div>
+      )}
+      {report && (
+        <div className="smart-routing__list">
+          <div className="panel-label">LATENCY EVIDENCE</div>
+          <p className="smart-routing__line">
+            {report.latency.jobs} job{report.latency.jobs === 1 ? "" : "s"} measured from stored
+            timestamps only
+          </p>
+          <p className="smart-routing__line">{latencyLine("Queue wait", report.latency.queue)}</p>
+          <p className="smart-routing__line">{latencyLine("Execution", report.latency.execution)}</p>
+          <p className="smart-routing__line">{latencyLine("End to end", report.latency.endToEnd)}</p>
+          <p className="smart-routing__line smart-routing__line--unknown">
+            {stageEvidenceLine(report.latency.stages)}
+          </p>
+          {report.latency.byTask.map((stratum) => (
+            <p className="smart-routing__line" key={`task-${stratum.task}`}>
+              {taskCategoryLabel(stratum.task as RoutingTaskCategory)} · {stratum.jobs} job
+              {stratum.jobs === 1 ? "" : "s"} · {latencyLine("queue", stratum.queue)} ·
+              {" "}
+              {latencyLine("execution", stratum.execution)}
+            </p>
+          ))}
+          {report.latency.byProvider.map((stratum) => (
+            <p className="smart-routing__line" key={`provider-${stratum.task}-${stratum.provider}`}>
+              {stratum.provider} · {taskCategoryLabel(stratum.task as RoutingTaskCategory)} ·
+              {" "}
+              {latencyLine("execution", stratum.execution)} ·
+              {" "}
+              {latencyLine("end to end", stratum.endToEnd)}
+            </p>
+          ))}
+          {report.latency.byModel.map((stratum) => (
+            <p
+              className="smart-routing__line"
+              key={`model-${stratum.task}-${stratum.provider}-${stratum.model ?? "unknown"}`}
+            >
+              {stratum.provider} · {stratum.model ?? "model unknown"} ·
+              {" "}
+              {latencyLine("execution", stratum.execution)}
+            </p>
+          ))}
+          {report.latency.notes.map((note) => (
             <p className="smart-routing__line smart-routing__line--unknown" key={note}>{note}</p>
           ))}
         </div>

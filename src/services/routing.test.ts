@@ -11,18 +11,28 @@ import {
   decisionLinkLine,
   evidenceFreshnessLine,
   evidenceLevelLabel,
+  formatDuration,
   jobOutcomeLabel,
+  latencyExclusions,
+  latencyLine,
   outputEvaluationLabel,
   outputFeedbackAvailability,
   ratioLine,
   selectionLabel,
+  stageEvidenceLine,
   presentRoutingError,
   routingConfidenceLabel,
   routingOutcomeLabel,
   routingOutcomeTone,
   taskCategoryLabel,
 } from "./routing";
-import type { Ratio, RouteCandidate, RouteRecommendation, RoutingDecision } from "../types/routing";
+import type {
+  LatencyMetric,
+  Ratio,
+  RouteCandidate,
+  RouteRecommendation,
+  RoutingDecision,
+} from "../types/routing";
 
 const candidate = (overrides: Partial<RouteCandidate> = {}): RouteCandidate => ({
   providerId: "local.a1111",
@@ -412,5 +422,92 @@ describe("evidence coverage presentation", () => {
     expect(image).toBe("providers verified: 80% (12/15) · PARTIAL");
     expect(mesh).toBe("providers verified: 75% (3/4) · INSUFFICIENT DATA");
     expect(image).not.toBe(mesh);
+  });
+});
+
+const metric = (overrides: Partial<LatencyMetric> = {}): LatencyMetric => ({
+  samples: 0,
+  pending: 0,
+  missing: 0,
+  invalid: 0,
+  unmeasurable: 0,
+  distribution: null,
+  status: "insufficient",
+  ...overrides,
+});
+
+const measured = (samples: number, medianMs = 3200): LatencyMetric =>
+  metric({
+    samples,
+    status: samples >= 20 ? "usable" : "preliminary",
+    distribution: {
+      samples,
+      minimumMs: 1200,
+      medianMs,
+      p75Ms: 4000,
+      p90Ms: 9800,
+      maximumMs: 9800,
+      meanMs: 3600,
+      method: "nearest rank",
+    },
+  });
+
+describe("latency evidence presentation", () => {
+  it("formats milliseconds, seconds and minutes without false precision", () => {
+    expect(formatDuration(820)).toBe("820 ms");
+    expect(formatDuration(3_400)).toBe("3.4 s");
+    expect(formatDuration(12_400)).toBe("12 s");
+    expect(formatDuration(125_000)).toBe("2 min 5 s");
+    expect(formatDuration(120_000)).toBe("2 min");
+    expect(formatDuration(-1)).toBe("unavailable");
+  });
+
+  it("never renders an unmeasured metric as zero", () => {
+    const line = latencyLine("Queue wait", metric({ pending: 2 }));
+    expect(line).toBe("Queue wait: no measurement · 2 pending excluded");
+    expect(line).not.toContain("0 ms");
+    expect(line).not.toContain("0 s");
+    expect(latencyLine("Execution", metric())).toBe("Execution: no measurement (no eligible job)");
+  });
+
+  it("reports a small sample as insufficient instead of a percentile", () => {
+    const line = latencyLine("Execution", metric({ samples: 3, status: "insufficient" }));
+    expect(line).toBe("Execution: 3 samples · insufficient data");
+    expect(line).not.toContain("median");
+  });
+
+  it("shows median, sample count and range when the policy permits", () => {
+    const line = latencyLine("Execution", measured(8));
+    expect(line).toContain("3.2 s median");
+    expect(line).toContain("8 samples");
+    expect(line).toContain("1.2 s–9.8 s");
+    expect(line).toContain("preliminary only");
+    expect(line).not.toContain("p90");
+  });
+
+  it("counts every excluded bucket that holds a job", () => {
+    const line = latencyExclusions(metric({ pending: 2, missing: 1, invalid: 3 }));
+    expect(line).toBe("2 pending · 1 missing · 3 invalid");
+    expect(latencyExclusions(metric())).toBe("");
+  });
+
+  it("separates a usable sample from insufficient data", () => {
+    expect(latencyLine("Execution", measured(25))).toContain("usable sample");
+    expect(latencyLine("Execution", measured(6))).toContain("preliminary only");
+  });
+
+  it("declares stage timing unavailable instead of inventing stages", () => {
+    expect(
+      stageEvidenceLine({ available: false, stages: [], reason: "free-text progress only" }),
+    ).toBe("Stages: unavailable — free-text progress only");
+    expect(stageEvidenceLine({ available: true, stages: ["generate 1.2 s"], reason: "" })).toBe(
+      "Stages: generate 1.2 s",
+    );
+  });
+
+  it("keeps separate strata separate", () => {
+    expect(latencyLine("execution", measured(8, 3200))).not.toBe(
+      latencyLine("execution", measured(8, 6400)),
+    );
   });
 });

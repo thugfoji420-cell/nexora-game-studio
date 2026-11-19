@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   CoverageStatus,
   EvidenceLevel,
+  LatencyMetric,
+  LatencyReport,
   OutputEvaluation,
   Ratio,
   RouteCandidate,
@@ -16,6 +18,7 @@ import type {
   RoutingQualityReport,
   RoutingSelection,
   RoutingTaskCategory,
+  StageEvidence,
 } from "../types/routing";
 
 /**
@@ -304,3 +307,58 @@ export const decisionLinkLine = (decision: RoutingDecision | null | undefined): 
   decision
     ? `decision ${decision.decisionId.slice(0, 8)} · ${selectionLabel(decision.selection)} · ${jobOutcomeLabel(decision.jobOutcome)}`
     : "No routing decision recorded";
+/**
+ * "820 ms", "3.4 s", "12 s", "2 min 5 s". Sub-second values keep whole
+ * milliseconds, single-digit seconds keep one decimal, and longer values
+ * drop the false precision a measurement does not have.
+ */
+export const formatDuration = (milliseconds: number): string => {
+  if (!Number.isFinite(milliseconds) || milliseconds < 0) return "unavailable";
+  if (milliseconds < 1000) return `${Math.round(milliseconds)} ms`;
+  const seconds = milliseconds / 1000;
+  if (seconds < 10) return `${seconds.toFixed(1)} s`;
+  if (seconds < 60) return `${Math.round(seconds)} s`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = Math.round(seconds - minutes * 60);
+  return rest > 0 ? `${minutes} min ${rest} s` : `${minutes} min`;
+};
+
+/** "2 pending · 1 invalid" — only the buckets that actually hold jobs. */
+export const latencyExclusions = (metric: LatencyMetric): string =>
+  ([
+    ["pending", metric.pending],
+    ["missing", metric.missing],
+    ["invalid", metric.invalid],
+    ["unmeasurable", metric.unmeasurable],
+  ] as const)
+    .filter(([, count]) => count > 0)
+    .map(([label, count]) => `${count} ${label}`)
+    .join(" · ");
+
+/**
+ * "Queue wait: 3.4 s median · 8 samples · 1.2 s–9.8 s · usable sample".
+ * Without the sample policy the line reports the count and "insufficient
+ * data" instead of a percentile, and a metric with no valid sample never
+ * renders as 0 ms.
+ */
+export const latencyLine = (label: string, metric: LatencyMetric): string => {
+  const excluded = latencyExclusions(metric);
+  const suffix = excluded ? ` · ${excluded} excluded` : "";
+  if (metric.samples === 0) {
+    return `${label}: no measurement${suffix || " (no eligible job)"}`;
+  }
+  const samples = `${metric.samples} sample${metric.samples === 1 ? "" : "s"}`;
+  const distribution = metric.distribution;
+  if (!distribution) {
+    return `${label}: ${samples} · insufficient data${suffix}`;
+  }
+  return `${label}: ${formatDuration(distribution.medianMs)} median · ${samples} · ${formatDuration(
+    distribution.minimumMs,
+  )}–${formatDuration(distribution.maximumMs)} · ${evidenceLevelLabel(metric.status)}${suffix}`;
+};
+
+/** A stage duration is shown only when the backend calls it authoritative. */
+export const stageEvidenceLine = (stages: StageEvidence): string =>
+  stages.available && stages.stages.length > 0
+    ? `Stages: ${stages.stages.join(" · ")}`
+    : `Stages: unavailable — ${stages.reason}`;

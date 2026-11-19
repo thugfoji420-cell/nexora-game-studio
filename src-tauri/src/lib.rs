@@ -22,6 +22,7 @@ pub mod hardware;
 pub mod hunyuan_generation;
 mod image_generation;
 pub mod jobs;
+pub mod latency_evidence;
 pub mod llama_local;
 mod logging;
 

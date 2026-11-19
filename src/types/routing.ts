@@ -330,7 +330,65 @@ export interface RoutingQualityReport {
   averageDurationMs: number | null;
   durationSamples: number;
   coverage: EvidenceCoverage;
+  /** Phase 2A.16 — measured latency, from stored job timestamps only. */
+  latency: LatencyReport;
   byTask: TaskQuality[];
   byProvider: ProviderQuality[];
+  notes: string[];
+}
+/** One measured interval's distribution. Present only at the sample policy. */
+export interface LatencyDistribution {
+  samples: number;
+  minimumMs: number;
+  medianMs: number;
+  p75Ms: number;
+  p90Ms: number;
+  maximumMs: number;
+  meanMs: number;
+  method: string;
+}
+
+/**
+ * Valid samples, and every reason a job did not produce one. A metric with
+ * no samples is not a zero: it is an absence, and the counts say why.
+ */
+export interface LatencyMetric {
+  samples: number;
+  pending: number;
+  missing: number;
+  invalid: number;
+  unmeasurable: number;
+  distribution: LatencyDistribution | null;
+  status: EvidenceLevel;
+}
+
+/** A task, provider or model slice. `model: null` is the honest unknown. */
+export interface LatencyStratum {
+  task: string;
+  provider: string | null;
+  model: string | null;
+  jobs: number;
+  queue: LatencyMetric;
+  execution: LatencyMetric;
+  endToEnd: LatencyMetric;
+}
+
+/** Stage timing is reported unavailable when no boundary is authoritative. */
+export interface StageEvidence {
+  available: boolean;
+  stages: string[];
+  reason: string;
+}
+
+export interface LatencyReport {
+  schemaVersion: number;
+  jobs: number;
+  queue: LatencyMetric;
+  execution: LatencyMetric;
+  endToEnd: LatencyMetric;
+  stages: StageEvidence;
+  byTask: LatencyStratum[];
+  byProvider: LatencyStratum[];
+  byModel: LatencyStratum[];
   notes: string[];
 }

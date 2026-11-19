@@ -1237,6 +1237,9 @@ pub struct QualityReport {
     /// Phase 2A.15 — how much of the evidence behind these numbers is actually
     /// verified. Descriptive only: nothing reads it back into ranking.
     pub coverage: EvidenceCoverage,
+    /// Phase 2A.16 — measured latency from stored job timestamps. Descriptive
+    /// only: no ranking or admission path reads it.
+    pub latency: crate::latency_evidence::LatencyReport,
     pub by_task: Vec<TaskQuality>,
     pub by_provider: Vec<ProviderQuality>,
     pub notes: Vec<String>,
@@ -1724,6 +1727,9 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
     }
     let average_duration_ms = (!durations.is_empty())
         .then(|| durations.iter().copied().sum::<i64>() / durations.len() as i64);
+    let latency = crate::latency_evidence::report(project)
+        .map_err(|error| FeedbackError::Database(error.to_string()))?;
+
     Ok(QualityReport {
         generated_at_ms: now_ms,
         decisions: records.len() as i64,
@@ -1739,6 +1745,7 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
         average_duration_ms,
         duration_samples: durations.len() as i64,
         coverage: coverage(&records, &job_rows, &job_providers, jobs_without_decision),
+        latency,
         by_task: by_task.into_values().collect(),
         by_provider,
         notes,
@@ -3298,7 +3305,7 @@ mod tests {
         );
         assert_eq!(coverage.outputs.eligible(), 2);
         assert_eq!(coverage.outputs.ratio.percent, Some(50));
-                assert_eq!(
+        assert_eq!(
             report.outputs.unreviewed, 2,
             "the metric counts decisions, the coverage ratio counts reviewable outputs"
         );
@@ -3513,5 +3520,89 @@ mod tests {
         assert_eq!(first.coverage.provider.verified, 1);
         assert_eq!(first.coverage.provider.eligible(), 1);
         assert_eq!(first.coverage.correlation.linked_verified, 1);
+    }
+}
+
+/// Phase 2A.16 — latency is read from the same stored rows the rest of the
+/// report reads, and no duration is invented when the evidence cannot carry one.
+#[cfg(test)]
+mod latency_report_tests {
+    use super::*;
+
+    fn project() -> (tempfile::TempDir, ProjectState) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(&dir.path().join("project"), "Latency").unwrap();
+        (dir, project)
+    }
+
+    fn diagnostic(project: &ProjectState) -> jobs::JobInfo {
+        jobs::create(
+            project,
+            jobs::CreateDiagnosticJobInput {
+                duration_ms: 10,
+                failure_mode: jobs::FailureMode::None,
+                max_attempts: 1,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_queued_job_is_pending_rather_than_zero_latency() {
+        let (_dir, project) = project();
+        let job = diagnostic(&project);
+        let report = super::report(&project, 1_700_000_000_000).unwrap();
+        assert_eq!(report.latency.jobs, 1);
+        assert_eq!(job.status, "queued");
+        assert_eq!(report.latency.queue.samples, 0);
+        assert_eq!(report.latency.queue.pending, 1);
+        assert!(report.latency.queue.distribution.is_none());
+        assert_eq!(report.latency.execution.pending, 1);
+        assert_eq!(report.latency.by_task.len(), 1);
+        assert_eq!(report.latency.by_task[0].task, "diagnostic.delay");
+        assert_eq!(report.latency.by_task[0].queue.samples, 0);
+        // A job with no provider stays out of the provider strata.
+        assert!(report.latency.by_provider.is_empty());
+    }
+
+    #[test]
+    fn a_backwards_timestamp_is_counted_invalid_and_kept_out_of_the_stats() {
+        let (_dir, project) = project();
+        let job = diagnostic(&project);
+        {
+            let db = project.db.lock().unwrap();
+            db.execute(
+                "UPDATE jobs SET status='completed', attempt_count=1,
+                        started_at_ms=created_at_ms-5000,
+                        completed_at_ms=created_at_ms+1000
+                  WHERE job_id=?1",
+                [&job.job_id],
+            )
+            .unwrap();
+        }
+        let report = super::report(&project, 1_700_000_000_000).unwrap();
+        assert_eq!(report.latency.queue.samples, 0);
+        assert_eq!(report.latency.queue.invalid, 1);
+        assert_eq!(report.latency.execution.samples, 1);
+        assert!(report.latency.execution.distribution.is_none());
+        assert_eq!(report.latency.end_to_end.samples, 1);
+        // The rest of the report is unaffected by the added dimension.
+        assert_eq!(report.decisions, 0);
+        assert_eq!(report.coverage.decisions, 0);
+    }
+
+    #[test]
+    fn the_latency_report_serializes_without_prompt_or_payload() {
+        let (_dir, project) = project();
+        let _job = diagnostic(&project);
+        let report = super::report(&project, 1_700_000_000_000).unwrap();
+        let json = serde_json::to_string(&report).unwrap();
+        let latency = serde_json::to_string(&report.latency).unwrap();
+        assert!(json.contains("\"latency\""));
+        assert!(latency.contains("\"endToEnd\""));
+        assert!(latency.contains("\"stages\""));
+        assert!(!latency.contains("prompt"));
+        assert!(!latency.contains("payload"));
+        assert!(!latency.contains("jobId"));
     }
 }
