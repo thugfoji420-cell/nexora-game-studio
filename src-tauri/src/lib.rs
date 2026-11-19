@@ -714,6 +714,26 @@ fn retire_current_project(guard: &mut Option<Arc<ProjectState>>) -> Result<(), S
     Ok(())
 }
 
+/// Best-effort, idempotent shutdown cleanup shared by the exit events.
+fn run_exit_cleanup(handle: &tauri::AppHandle) {
+    static CLEANUP: std::sync::Once = std::sync::Once::new();
+    CLEANUP.call_once(|| {
+        let Some(state) = handle.try_state::<AppState>() else {
+            return;
+        };
+        state.job_worker.stop();
+        if let Ok(mut guard) = state.current_project.lock() {
+            let _ = retire_current_project(&mut guard);
+        }
+        // Shutdown Nexora-owned runtime processes
+        let runtime_manager_arc = (*state.runtime_manager.lock().unwrap()).clone();
+        let _ = tauri::async_runtime::block_on(runtime_manager_arc.shutdown_all());
+        state
+            .logger
+            .info("application_shutdown", "Nexora Game Studio closed cleanly");
+    });
+}
+
 /// Storage root for the auto-created scratch project.
 fn scratch_project_root() -> PathBuf {
     config_dir().join("scratch")
@@ -7386,19 +7406,22 @@ pub fn run() {
 
     app.run(|handle, event| {
         tracing::info!(?event, "Tauri event received");
-        if let RunEvent::Exit = event
-            && let Some(state) = handle.try_state::<AppState>()
-        {
-            state.job_worker.stop();
-            if let Ok(mut guard) = state.current_project.lock() {
-                let _ = retire_current_project(&mut guard);
+        match &event {
+            RunEvent::ExitRequested { .. } => {
+                // tao/WRY can emit ExitRequested and then never deliver Exit on
+                // Windows: the window is gone, the process lingers and keeps the
+                // installed executable locked, so every update sees a locked
+                // binary. Run the cleanup here and make sure the process ends.
+                run_exit_cleanup(handle);
+                #[cfg(windows)]
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    tracing::warn!("Exit event was never delivered; ending the process");
+                    std::process::exit(0);
+                });
             }
-            // Shutdown Nexora-owned runtime processes
-            let runtime_manager_arc = (*state.runtime_manager.lock().unwrap()).clone();
-            let _ = tauri::async_runtime::block_on(runtime_manager_arc.shutdown_all());
-            state
-                .logger
-                .info("application_shutdown", "Nexora Game Studio closed cleanly");
+            RunEvent::Exit => run_exit_cleanup(handle),
+            _ => {}
         }
     });
 }

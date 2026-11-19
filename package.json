@@ -21,6 +21,7 @@
     "server": "node server/index.ts",
     "lint:rust": "cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
     "fmt:check": "cargo fmt --manifest-path src-tauri/Cargo.toml -- --check && cargo fmt --manifest-path src-tauri/test-support/Cargo.toml -- --check",
+    "install:release": "python scripts/install_release.py",
     "tauri": "tauri",
     "health:ollama": "python scripts/health_check_ollama.py"
   },
