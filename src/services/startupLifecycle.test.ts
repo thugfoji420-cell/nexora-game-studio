@@ -3,11 +3,16 @@ import type { OrchestratorStatus, ProviderInfo, ProviderState } from "./provider
 import {
   computeStartupProgress,
   isNewerStatus,
+  startupBudgetText,
   startupStateLabel,
   startupStatusText,
 } from "./startupLifecycle";
 
-function provider(id: string, state: ProviderState): ProviderInfo {
+function provider(
+  id: string,
+  state: ProviderState,
+  overrides: Partial<ProviderInfo> = {},
+): ProviderInfo {
   return {
     providerId: id,
     displayName: id,
@@ -16,6 +21,11 @@ function provider(id: string, state: ProviderState): ProviderInfo {
     startedAt: null,
     readyAt: null,
     healthCheckCount: 0,
+    elapsedMs: 0,
+    evaluatedAtMs: null,
+    background: false,
+    probeFailureKind: null,
+    ...overrides,
   };
 }
 
@@ -34,6 +44,11 @@ function status(
     settledCount: providers.length,
     totalCount: providers.length,
     startupComplete: true,
+    startupBudgetExpired: false,
+    deferredEngineIds: [],
+    backgroundCount: 0,
+    budgetMs: 45_000,
+    elapsedMs: 12_000,
     sequence: 1,
     ...overrides,
   };
@@ -93,20 +108,70 @@ describe("computeStartupProgress", () => {
   });
 
   it("lets a legitimately starting engine continue in the background", () => {
-    // The backend ended its pass while one engine was still starting.
+    // The backend ended its pass while one engine was still starting, and
+    // handed it to background evaluation: the studio opens, but 100 % would be
+    // a lie about work that is still running.
     const progress = computeStartupProgress(
       status(
         [
           provider("automatic1111", "ready"),
-          provider("hunyuan3d", "starting"),
+          provider("hunyuan3d", "starting", { background: true, elapsedMs: 20_000 }),
           provider("blender", "ready"),
         ],
-        { startupComplete: true, settledCount: 2, totalCount: 3 },
+        {
+          startupComplete: true,
+          settledCount: 2,
+          totalCount: 3,
+          deferredEngineIds: ["hunyuan3d"],
+          backgroundCount: 1,
+        },
       ),
     );
     expect(progress.complete).toBe(true);
+    expect(progress.percent).toBe(67);
+    expect(progress.allSettled).toBe(false);
+    expect(progress.blockingProviders).toEqual([]);
+    expect(progress.backgroundProviders).toEqual(["hunyuan3d"]);
+    expect(startupStatusText(progress)).toContain("1 still checking in the background");
+    expect(startupBudgetText(progress)).toContain("1 engine still checking in the background");
+  });
+
+  it("reports budget expiry without pretending the pass completed", () => {
+    const progress = computeStartupProgress(
+      status(
+        [
+          provider("automatic1111", "idle"),
+          provider("hunyuan3d", "idle"),
+          provider("blender", "idle"),
+          provider("comfyui", "health_checking", { background: true }),
+        ],
+        {
+          startupComplete: true,
+          startupBudgetExpired: true,
+          settledCount: 3,
+          totalCount: 4,
+          backgroundCount: 1,
+          deferredEngineIds: ["comfyui"],
+        },
+      ),
+    );
+    expect(progress.complete).toBe(true);
+    expect(progress.budgetExpired).toBe(true);
+    expect(progress.percent).toBe(75);
+    expect(startupBudgetText(progress)).toContain("Startup budget reached");
+  });
+
+  it("shows a truthful timing line when everything settled inside the budget", () => {
+    const progress = computeStartupProgress(
+      status([
+        provider("automatic1111", "idle", { elapsedMs: 4000 }),
+        provider("blender", "ready", { elapsedMs: 900 }),
+      ]),
+    );
     expect(progress.percent).toBe(100);
-    expect(progress.blockingProviders).toEqual(["hunyuan3d"]);
+    expect(progress.allSettled).toBe(true);
+    expect(startupBudgetText(progress)).toBe("Evaluated in 12s of a 45s budget");
+    expect(progress.backgroundProviders).toEqual([]);
   });
 
   it("waits while the pass is still running", () => {
@@ -172,6 +237,17 @@ describe("computeStartupProgress", () => {
     // An older backend without revisions must not lock the screen forever.
     const legacy = { ...newer, sequence: undefined as unknown as number };
     expect(isNewerStatus(legacy, older)).toBe(true);
+  });
+
+  it("shows the budget while the pass is still running", () => {
+    const progress = computeStartupProgress(
+      status(
+        [provider("automatic1111", "health_checking"), provider("blender", "idle")],
+        { startupComplete: false, settledCount: 1, totalCount: 2, elapsedMs: 0 },
+      ),
+    );
+    expect(progress.complete).toBe(false);
+    expect(startupBudgetText(progress)).toBe("Startup budget 45s");
   });
 
   it("reports waiting text rather than a misleading 0% claim", () => {

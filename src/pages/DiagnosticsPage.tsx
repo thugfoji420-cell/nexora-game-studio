@@ -1,4 +1,20 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  ENGINE_TIMELINE_CATEGORIES,
+  KNOWN_ENGINES,
+  categoryLabel,
+  detailLabel,
+  engineLabel,
+  eventTone,
+  formatDetailValue,
+  formatDurationMs,
+  formatEventTime,
+  getEngineTimeline,
+  ownershipLabel,
+  presentTimelineError,
+  type EngineEventCategory,
+  type EngineTimelineEvent,
+} from "../services/engineTimeline";
 import {
   exportDiagnosticsLog,
   getDiagnosticsLog,
@@ -273,6 +289,183 @@ export function RepairStatsCard({
   );
 }
 
+/**
+ * Durable engine lifecycle history.
+ *
+ * Separate from the log list on purpose: these rows are structured records
+ * (kind, category, ownership, typed probe failure) written to SQLite, not
+ * parsed prose. Newest first, filterable by engine and category, expandable for
+ * the sanitized detail the backend stored.
+ */
+export function EngineTimelineCard() {
+  const [events, setEvents] = useState<EngineTimelineEvent[]>([]);
+  const [engineId, setEngineId] = useState("all");
+  const [category, setCategory] = useState<EngineEventCategory | "all">("all");
+  const [expanded, setExpanded] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    try {
+      const next = await getEngineTimeline({ engineId, category });
+      setEvents(next);
+      setError("");
+    } catch (err) {
+      setEvents([]);
+      setError(presentTimelineError(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [engineId, category]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  // The filter must list an engine even before its first event exists.
+  const engineOptions = useMemo(() => {
+    const seen = new Set(events.map((event) => event.engineId));
+    const known = KNOWN_ENGINES.map((engine) => ({ id: engine.id, label: engine.label }));
+    const extra = [...seen]
+      .filter((id) => !known.some((engine) => engine.id === id))
+      .sort()
+      .map((id) => ({ id, label: engineLabel(id) }));
+    return [...known, ...extra];
+  }, [events]);
+
+  return (
+    <section className="diagnostic-card engine-timeline">
+      <div className="health-line">
+        <span className="status-dot" />
+        <div>
+          <strong>Engine timeline</strong>
+          <p>
+            Durable history of what each engine did: probes, state transitions, startup budget
+            deferrals, watchdog restarts and why a recovery was blocked. Stored locally and bounded;
+            secrets and URL query strings are removed before anything is written.
+          </p>
+        </div>
+      </div>
+
+      <div className="diag-toolbar timeline-toolbar">
+        <div className="timeline-filters">
+          <label className="timeline-filter">
+            <span>Engine</span>
+            <select
+              value={engineId}
+              onChange={(event) => setEngineId(event.target.value)}
+              aria-label="Filter the engine timeline by engine"
+            >
+              <option value="all">All engines</option>
+              {engineOptions.map((engine) => (
+                <option key={engine.id} value={engine.id}>
+                  {engine.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="timeline-filter">
+            <span>Category</span>
+            <select
+              value={category}
+              onChange={(event) => setCategory(event.target.value as EngineEventCategory | "all")}
+              aria-label="Filter the engine timeline by category"
+            >
+              <option value="all">All events</option>
+              {ENGINE_TIMELINE_CATEGORIES.map((entry) => (
+                <option key={entry.id} value={entry.id}>
+                  {entry.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <div className="diag-actions">
+          <button type="button" className="btn" onClick={() => void refresh()} disabled={loading}>
+            {loading ? "Refreshing…" : "Refresh"}
+          </button>
+        </div>
+      </div>
+
+      {error && <p className="muted">Engine timeline unavailable: {error}</p>}
+
+      <div className="timeline-list">
+        {loading && events.length === 0 ? (
+          <p className="muted">Loading engine events…</p>
+        ) : events.length === 0 && !error ? (
+          <p className="muted">
+            {engineId === "all" && category === "all"
+              ? "No engine events recorded yet. Probes from the next startup will appear here."
+              : "No engine events match these filters."}
+          </p>
+        ) : (
+          events.map((event) => {
+            const isOpen = expanded === event.id;
+            const details = Object.entries(event.details ?? {});
+            return (
+              <article
+                key={event.id}
+                className={`timeline-row timeline-row--${eventTone(event.kind)}`}
+              >
+                <button
+                  type="button"
+                  className="timeline-row__head"
+                  onClick={() => setExpanded(isOpen ? null : event.id)}
+                  aria-expanded={isOpen}
+                >
+                  <span className={`timeline-chip timeline-chip--${eventTone(event.kind)}`}>
+                    {categoryLabel(event.category)}
+                  </span>
+                  <strong className="timeline-row__engine">{engineLabel(event.engineId)}</strong>
+                  <span className="timeline-row__summary">{event.summary}</span>
+                  {event.occurrences > 1 && (
+                    <span className="timeline-row__count">×{event.occurrences}</span>
+                  )}
+                  <time
+                    className="timeline-row__time"
+                    dateTime={new Date(event.timestampMs).toISOString()}
+                  >
+                    {formatEventTime(event.timestampMs)}
+                  </time>
+                  <span className="timeline-row__toggle" aria-hidden="true">
+                    {isOpen ? "−" : "+"}
+                  </span>
+                </button>
+                {isOpen && (
+                  <div className="timeline-details">
+                    <div className="timeline-details__meta">
+                      <span>{ownershipLabel(event.ownership)}</span>
+                      <span>source: {event.source}</span>
+                      {event.status && <span>state: {event.status}</span>}
+                      {typeof event.details?.elapsedMs === "number" && (
+                        <span>took {formatDurationMs(event.details.elapsedMs)}</span>
+                      )}
+                    </div>
+                    <code className="timeline-details__kind">{event.kind}</code>
+                    {details.length > 0 ? (
+                      <dl className="timeline-details__list">
+                        {details.map(([key, value]) => (
+                          <div key={key}>
+                            <dt>{detailLabel(key)}</dt>
+                            <dd>{formatDetailValue(value)}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    ) : (
+                      <p className="muted">No additional details were recorded.</p>
+                    )}
+                  </div>
+                )}
+              </article>
+            );
+          })
+        )}
+      </div>
+    </section>
+  );
+}
+
 export function DiagnosticsPage({
   logLocation,
   settings,
@@ -362,6 +555,7 @@ export function DiagnosticsPage({
     <>
       <AutopilotCard settings={settings} onSettingsChange={onSettingsChange} onRan={() => void refresh()} />
       <RepairStatsCard stats={repairStats} message={repairMessage} />
+      <EngineTimelineCard />
       <section className="diagnostic-card">
         <div className="health-line">
           <span className="status-dot" />

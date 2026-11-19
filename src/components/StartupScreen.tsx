@@ -5,6 +5,7 @@ import { getSkipRuntimeStartup } from "../services/core";
 import {
   computeStartupProgress,
   isNewerStatus,
+  startupBudgetText,
   startupStateLabel,
   startupStatusText,
 } from "../services/startupLifecycle";
@@ -44,7 +45,12 @@ function providerRowClass(state: ProviderState): string {
   return "";
 }
 
-function providerStatusText(state: ProviderState, error: string | null): string {
+function providerStatusText(
+  state: ProviderState,
+  error: string | null,
+  background = false,
+): string {
+  if (background) return "Still checking in the background…";
   switch (state) {
     case "ready": return "Operational";
     case "starting": return "Starting service...";
@@ -269,6 +275,16 @@ export function StartupScreen({ onComplete, onContinueToStudio }: StartupScreenP
             <h2>NEXORA</h2>
             <h3>STUDIO READY</h3>
             <p>Your creative environment is ready.</p>
+            {startupBudgetText(progress) && (
+              <p className="startup-screen__budget">{startupBudgetText(progress)}</p>
+            )}
+            {progress.backgroundProviders.length > 0 && (
+              <p className="startup-screen__note" role="status">
+                {progress.backgroundProviders.length} engine
+                {progress.backgroundProviders.length === 1 ? " is" : "s are"} still checking in
+                the background — you can start working now.
+              </p>
+            )}
             {progress.failedCount > 0 && (
               <p className="startup-screen__warning" role="status">
                 {progress.failedCount} engine{progress.failedCount === 1 ? "" : "s"} need
@@ -336,9 +352,17 @@ export function StartupScreen({ onComplete, onContinueToStudio }: StartupScreenP
                   <div className="startup-provider__info">
                     <div className="startup-provider__name">{provider.displayName}</div>
                     <div className="startup-provider__status">
-                      {providerStatusText(provider.state, provider.error)}
+                      {providerStatusText(provider.state, provider.error, provider.background)}
+                      {provider.elapsedMs > 0 && (
+                        <span className="startup-provider__elapsed">
+                          {" · "}{formatElapsed(provider.elapsedMs)}
+                        </span>
+                      )}
                     </div>
                   </div>
+                  {provider.background && (
+                    <span className="startup-provider__background">BACKGROUND</span>
+                  )}
                   <span className={`badge ${getStateClass(provider.state)}`}>
                     {startupStateLabel(provider.state)}
                   </span>
@@ -370,6 +394,14 @@ export function StartupScreen({ onComplete, onContinueToStudio }: StartupScreenP
             </span>
             <span className="startup-screen__progress-divider">·</span>
             <span>{startupStatusText(progress)}</span>
+            {totalElapsedMs > 0 && (
+              <>
+                <span className="startup-screen__progress-divider">·</span>
+                <span className="startup-screen__progress-time">
+                  {formatElapsed(totalElapsedMs)} elapsed
+                </span>
+              </>
+            )}
             {currentProviderInfo && (
               <>
                 <span className="startup-screen__progress-divider">·</span>
@@ -379,6 +411,9 @@ export function StartupScreen({ onComplete, onContinueToStudio }: StartupScreenP
               </>
             )}
           </div>
+          {startupBudgetText(progress) && (
+            <div className="startup-screen__budget">{startupBudgetText(progress)}</div>
+          )}
         </div>
 
         {currentProviderInfo && (

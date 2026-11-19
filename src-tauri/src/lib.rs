@@ -15,6 +15,7 @@ mod command_exec;
 mod connectivity;
 mod diagnostics;
 mod engine_state;
+mod engine_timeline;
 mod gpu_guard;
 pub mod hardware;
 pub mod hunyuan_generation;
@@ -34,8 +35,9 @@ mod model3d_import;
 mod model3d_processing;
 mod model3d_validation;
 mod model_strategy;
+pub mod probe_error;
 mod project;
-pub mod provider_orchestrator;
+mod provider_orchestrator;
 mod provider_probe;
 pub mod providers;
 mod rea_integration;
@@ -45,6 +47,7 @@ pub mod respan;
 pub mod runtime_manager;
 mod settings;
 mod source_normalization;
+mod startup_policy;
 mod unity_scripts;
 mod video_generation;
 mod video_validation;
@@ -571,6 +574,8 @@ struct AppState {
     media_integrity_cache: asset_delivery::IntegrityCache,
     runtime_manager: Arc<Mutex<RuntimeManager>>,
     provider_orchestrator: Arc<Mutex<provider_orchestrator::ProviderOrchestrator>>,
+    /// Durable engine lifecycle history (see `engine_timeline.rs`).
+    engine_timeline: Arc<engine_timeline::EngineTimeline>,
     active_batch: batch_queue::ActiveBatch,
     /// Live mirror of `settings.cloud_execution_consent` for the job worker,
     /// which must not take the settings lock on every tick.
@@ -899,6 +904,26 @@ fn export_diagnostics_log(
     std::fs::write(&destination, bundle)
         .map_err(|error| format!("could not write the export file: {error}"))?;
     Ok(destination)
+}
+
+/// Engine lifecycle timeline for the Diagnostics page.
+///
+/// Reads return an error the page can show; writes never fail a lifecycle
+/// action, so a broken timeline database costs history, not engines.
+#[tauri::command]
+fn get_engine_timeline(
+    engine_id: Option<String>,
+    category: Option<String>,
+    limit: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<Vec<engine_timeline::EngineTimelineEvent>, String> {
+    state
+        .engine_timeline
+        .recent(&engine_timeline::TimelineQuery {
+            engine_id: engine_id.filter(|value| !value.trim().is_empty()),
+            category: category.filter(|value| !value.trim().is_empty()),
+            limit: limit.map(|value| value as usize),
+        })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -4620,6 +4645,20 @@ fn save_a1111_config(
     app_settings.a1111 = config.clone();
     let settings_path = state.settings_path.clone();
     settings::save(&settings_path, &app_settings).map_err(|e| e.to_string())?;
+    drop(app_settings);
+    // A configuration change is part of the engine's story: it explains why a
+    // probe target or a launcher changed between two failures.
+    state.engine_timeline.record_quietly(
+        &engine_timeline::EngineEventDraft::new(
+            "automatic1111",
+            engine_timeline::EngineEventKind::ConfigurationChanged,
+            engine_timeline::EventSource::Settings,
+        )
+        .summary("Automatic1111 configuration saved")
+        .detail("baseUrl", config.base_url.clone())
+        .detail("autoStart", config.auto_start)
+        .detail("launcherConfigured", config.launcher_path.is_some()),
+    );
     Ok(config)
 }
 
@@ -4637,6 +4676,18 @@ fn save_hunyuan_config(
     app_settings.hunyuan = config.clone();
     let settings_path = state.settings_path.clone();
     settings::save(&settings_path, &app_settings).map_err(|e| e.to_string())?;
+    drop(app_settings);
+    state.engine_timeline.record_quietly(
+        &engine_timeline::EngineEventDraft::new(
+            "hunyuan3d",
+            engine_timeline::EngineEventKind::ConfigurationChanged,
+            engine_timeline::EventSource::Settings,
+        )
+        .summary("Hunyuan3D configuration saved")
+        .detail("baseUrl", config.base_url.clone())
+        .detail("autoStart", config.auto_start)
+        .detail("concurrency", config.concurrency),
+    );
     Ok(config)
 }
 
@@ -6061,10 +6112,25 @@ pub fn run() {
             let image_provider_config = Arc::new(Mutex::new(image_provider_config));
             let video_provider_config = Arc::new(Mutex::new(video_provider_config));
             // Initialize RuntimeManager and register discovered runtimes
+            // Durable engine history lives beside the chat database, in the
+            // existing app data directory. A failure here is reported once and
+            // disables recording; it never blocks startup.
+            let engine_timeline = Arc::new(engine_timeline::EngineTimeline::open(
+                &config_dir().join("engine_timeline.db"),
+            ));
+            if let Some(error) = engine_timeline.open_error() {
+                logger.warn("engine_timeline_unavailable", error);
+            } else if let Ok(count) = engine_timeline.count() {
+                logger.info(
+                    "engine_timeline_ready",
+                    &format!("{count} stored engine events"),
+                );
+            }
             let mut runtime_manager = RuntimeManager::new();
             runtime_manager.set_app_handle(app.handle().clone());
             runtime_manager.set_logger(logger.clone());
             runtime_manager.set_log_dir(log_dir.join("engines"));
+            runtime_manager.set_timeline(engine_timeline.clone());
             runtime_manager.set_idle_timeout(std::time::Duration::from_secs(
                 app_settings.engine_idle_timeout_minutes.saturating_mul(60),
             ));
@@ -6139,6 +6205,7 @@ pub fn run() {
             );
             let mut provider_orchestrator = provider_orchestrator::ProviderOrchestrator::new(runtime_manager_arc.clone());
             provider_orchestrator.set_app_handle(app.handle().clone());
+            provider_orchestrator.set_timeline(engine_timeline.clone());
             let provider_orchestrator = Arc::new(Mutex::new(provider_orchestrator));
 
             // GPU watchdog: restarts auto-start services whose health endpoint
@@ -6185,6 +6252,7 @@ pub fn run() {
                 media_integrity_cache: asset_delivery::IntegrityCache::default(),
                 runtime_manager,
                 provider_orchestrator,
+                engine_timeline,
                 active_batch: Arc::new(Mutex::new(None)),
                 cloud_consent,
             });
@@ -6198,6 +6266,7 @@ pub fn run() {
             get_log_location,
             get_diagnostics_log,
             export_diagnostics_log,
+            get_engine_timeline,
             autopilot_run,
             autopilot_self_fix_outcome,
             code_workspace::project_detect_type,

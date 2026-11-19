@@ -1,4 +1,8 @@
 use crate::engine_logs::{EngineLog, spawn_with_logs};
+use crate::engine_timeline::{
+    EngineEventDraft, EngineEventKind, EngineOwnership, EngineTimeline, EventSource,
+};
+use crate::probe_error::ProbeFailure;
 use crate::resource_guard;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -163,6 +167,33 @@ pub enum RuntimeStatus {
     Unavailable,
 }
 
+/// Stable, serialized name for a runtime status. Used in timeline details so a
+/// reader never has to parse a debug format.
+pub fn status_key(status: RuntimeStatus) -> &'static str {
+    match status {
+        RuntimeStatus::NotConfigured => "not_configured",
+        RuntimeStatus::NotInstalled => "not_installed",
+        RuntimeStatus::Stopped => "stopped",
+        RuntimeStatus::Starting => "starting",
+        RuntimeStatus::Ready => "ready",
+        RuntimeStatus::Degraded => "degraded",
+        RuntimeStatus::Failed => "failed",
+        RuntimeStatus::Unavailable => "unavailable",
+    }
+}
+
+/// How a bounded start finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartOutcome {
+    /// The engine answered its health endpoint before the wait expired.
+    Ready,
+    /// The process exists but is still loading. The caller decides whether to
+    /// keep waiting (legacy `start_runtime`) or hand it to background
+    /// evaluation (startup, whose pass must not be held hostage). `pid` is
+    /// `None` when the tracked child was not found in this call.
+    StartedNotReady { pid: Option<u32> },
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeKind {
@@ -246,6 +277,9 @@ pub enum RuntimeError {
     ProcessSpawn(String),
     #[error("health check failed: {0}")]
     HealthCheck(String),
+    /// A health probe failed with a typed, non-string-matched cause.
+    #[error("{0}")]
+    Probe(ProbeFailure),
     #[error("timeout waiting for readiness")]
     Timeout,
     #[error("insufficient resources: {0}")]
@@ -313,6 +347,9 @@ pub struct RuntimeManager {
     start_gate: Arc<AsyncMutex<()>>,
     /// Commit (MiB) reserved by starts that are between preflight and spawn.
     inflight_commit: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    /// Durable lifecycle history. Optional so tests and headless use need no
+    /// database; a missing timeline simply records nothing.
+    timeline: Option<Arc<EngineTimeline>>,
 }
 
 impl RuntimeManager {
@@ -328,6 +365,21 @@ impl RuntimeManager {
             idle_timeout: Arc::new(std::sync::Mutex::new(None)),
             start_gate: Arc::new(AsyncMutex::new(())),
             inflight_commit: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            timeline: None,
+        }
+    }
+
+    /// Attach the durable engine timeline. Called once at app setup; every
+    /// clone of the manager shares it.
+    pub fn set_timeline(&mut self, timeline: Arc<EngineTimeline>) {
+        self.timeline = Some(timeline);
+    }
+
+    /// Record one lifecycle event. Best effort by design: observability must
+    /// never fail a start, a stop, or the watchdog.
+    fn note(&self, draft: EngineEventDraft) {
+        if let Some(timeline) = &self.timeline {
+            timeline.record_quietly(&draft);
         }
     }
 
@@ -405,8 +457,23 @@ impl RuntimeManager {
         if runtimes.contains_key(&config.runtime_id) {
             return Err(RuntimeError::AlreadyRunning);
         }
+        let runtime_id = config.runtime_id.clone();
+        let display_name = config.display_name.clone();
+        let installed = config.launcher_path.is_some() || config.install_path.is_some();
+        let demand_started = resource_guard::is_demand_started(&runtime_id);
         let state = RuntimeState::new(config);
         runtimes.insert(state.config.runtime_id.clone(), state);
+        drop(runtimes);
+        self.note(
+            EngineEventDraft::new(
+                &runtime_id,
+                EngineEventKind::Discovered,
+                EventSource::Runtime,
+            )
+            .summary(format!("{display_name} registered"))
+            .detail("installed", installed)
+            .detail("demandStarted", demand_started),
+        );
         Ok(())
     }
 
@@ -439,9 +506,36 @@ impl RuntimeManager {
         f(state);
         let new_status = state.status;
         let runtime_id_owned = state.config.runtime_id.clone();
+        let ownership = EngineOwnership::from_owned(state.started_by_nexora);
+        let display_name = state.config.display_name.clone();
         if old_status != new_status {
             drop(runtimes);
             self.emit_status_changed(&runtime_id_owned, new_status);
+            // A transition is the authoritative story; probe observations are
+            // recorded separately and never change what the studio reports.
+            // The kind names the resulting state where one exists, so the
+            // Diagnostics timeline reads as lifecycle, not as raw status churn.
+            let kind = match new_status {
+                RuntimeStatus::Ready => EngineEventKind::EngineReady,
+                RuntimeStatus::Degraded => EngineEventKind::EngineDegraded,
+                RuntimeStatus::Unavailable => EngineEventKind::EngineUnavailable,
+                RuntimeStatus::Stopped
+                | RuntimeStatus::NotConfigured
+                | RuntimeStatus::NotInstalled => EngineEventKind::EngineIdle,
+                RuntimeStatus::Starting | RuntimeStatus::Failed => EngineEventKind::StateChanged,
+            };
+            self.note(
+                EngineEventDraft::new(&runtime_id_owned, kind, EventSource::Runtime)
+                    .summary(format!(
+                        "{display_name}: {} → {}",
+                        status_key(old_status),
+                        status_key(new_status)
+                    ))
+                    .status(status_key(new_status))
+                    .ownership(ownership)
+                    .detail("from", status_key(old_status))
+                    .detail("to", status_key(new_status)),
+            );
             let runtimes = self.runtimes.lock().await;
             Ok(runtimes.get(runtime_id).cloned().unwrap())
         } else {
@@ -585,6 +679,7 @@ impl RuntimeManager {
                 }
                 let probe = self.probe_health(&state.config).await;
                 let failure_detail = probe.as_ref().err().map(|error| error.to_string());
+                let failure_kind = probe.as_ref().err().map(|error| error.kind);
                 let action = watchdog_action(&WatchdogInputs {
                     health_ok: probe.is_ok(),
                     has_live_child: self.has_live_child(&runtime_id).await,
@@ -599,6 +694,24 @@ impl RuntimeManager {
                         health_failures.remove(&runtime_id);
                         restart_failures.remove(&runtime_id);
                         observed_serving.insert(runtime_id.clone());
+                        // Only record the adoption once: a serving engine that
+                        // stays serving has no new story to tell.
+                        if !state.started_by_nexora && state.status != RuntimeStatus::Ready {
+                            self.note(
+                                EngineEventDraft::new(
+                                    &runtime_id,
+                                    EngineEventKind::ExternalDetected,
+                                    EventSource::Watchdog,
+                                )
+                                .summary(format!(
+                                    "{} is serving and was started outside Nexora",
+                                    state.config.display_name
+                                ))
+                                .status("ready")
+                                .ownership(EngineOwnership::External)
+                                .detail("previousStatus", status_key(state.status)),
+                            );
+                        }
                         // Adopt (or keep) healthy status — this is also how a
                         // service started outside Nexora is recognised.
                         let _ = self
@@ -613,6 +726,26 @@ impl RuntimeManager {
                     WatchdogAction::TransientFailure => {
                         let failures = health_failures.entry(runtime_id.clone()).or_insert(0);
                         *failures += 1;
+                        // An observation, not a transition: repeated failures
+                        // collapse into one row while the state is unchanged.
+                        self.note(
+                            EngineEventDraft::new(
+                                &runtime_id,
+                                EngineEventKind::ProbeFailed,
+                                EventSource::Watchdog,
+                            )
+                            .summary(format!(
+                                "{} missed a health probe (debounced)",
+                                state.config.display_name
+                            ))
+                            .status(status_key(state.status))
+                            .ownership(EngineOwnership::from_owned(state.started_by_nexora))
+                            .detail("consecutiveFailures", *failures),
+                        );
+                        if let Some(kind) = failure_kind {
+                            // Filled in by the dedup update path.
+                            tracing::debug!(kind = kind.as_str(), "watchdog transient failure");
+                        }
                         // Keep the last known state and stay quiet: this is a
                         // missed probe, not a diagnosis.
                         tracing::debug!(
@@ -637,6 +770,35 @@ impl RuntimeManager {
                             );
                             self.emit_init_log("warn", &message, Some(&runtime_id));
                             self.persist_recovery_log("warn", &message);
+                        }
+                        if *failures == HEALTH_FAILURE_THRESHOLD {
+                            self.note(
+                                EngineEventDraft::new(
+                                    &runtime_id,
+                                    EngineEventKind::RestartBlocked,
+                                    EventSource::Watchdog,
+                                )
+                                .summary(format!(
+                                    "{} is down — restart blocked: Nexora does not own it",
+                                    state.config.display_name
+                                ))
+                                .status("unavailable")
+                                .ownership(EngineOwnership::External)
+                                .detail("reason", "ownership"),
+                            );
+                            self.note(
+                                EngineEventDraft::new(
+                                    &runtime_id,
+                                    EngineEventKind::ExternalDisappeared,
+                                    EventSource::Watchdog,
+                                )
+                                .summary(format!(
+                                    "{} stopped answering its health endpoint",
+                                    state.config.display_name
+                                ))
+                                .status("unavailable")
+                                .ownership(EngineOwnership::External),
+                            );
                         }
                         let error = failure_detail.clone();
                         let _ = self
@@ -664,8 +826,60 @@ impl RuntimeManager {
                             allowed
                         };
                         if !due {
+                            // A restart the backoff still holds back: worth one
+                            // row per window, never one per tick.
+                            self.note(
+                                EngineEventDraft::new(
+                                    &runtime_id,
+                                    EngineEventKind::RestartBlocked,
+                                    EventSource::Watchdog,
+                                )
+                                .summary(format!(
+                                    "{} restart deferred by backoff ({} previous attempts)",
+                                    state.config.display_name, attempts
+                                ))
+                                .status(status_key(state.status))
+                                .ownership(EngineOwnership::Nexora)
+                                .detail("reason", "backoff")
+                                .detail("backoffMs", restart_backoff(attempts).as_millis() as u64),
+                            );
                             continue;
                         }
+                        if crate::gpu_guard::work_active() {
+                            // Defensive: watchdog_action already refuses to
+                            // restart while work is active.
+                            self.note(
+                                EngineEventDraft::new(
+                                    &runtime_id,
+                                    EngineEventKind::RestartBlocked,
+                                    EventSource::Watchdog,
+                                )
+                                .summary(format!(
+                                    "{} restart blocked: an active job owns it",
+                                    state.config.display_name
+                                ))
+                                .status(status_key(state.status))
+                                .ownership(EngineOwnership::Nexora)
+                                .detail("reason", "active_job"),
+                            );
+                            continue;
+                        }
+                        self.note(
+                            EngineEventDraft::new(
+                                &runtime_id,
+                                EngineEventKind::RestartScheduled,
+                                EventSource::Watchdog,
+                            )
+                            .summary(format!(
+                                "{} restart scheduled (attempt {})",
+                                state.config.display_name,
+                                attempts + 1
+                            ))
+                            .status(status_key(state.status))
+                            .ownership(EngineOwnership::Nexora)
+                            .detail("attempt", attempts + 1)
+                            .detail("consecutiveFailures", *failures),
+                        );
                         // An engine that exited on its own leaves its exit code
                         // here; recording it before the restart makes the
                         // Diagnostics trail explain the crash.
@@ -685,6 +899,16 @@ impl RuntimeManager {
                                 }
                             })
                             .await;
+                        self.note(
+                            EngineEventDraft::new(
+                                &runtime_id,
+                                EngineEventKind::RestartAttempted,
+                                EventSource::Watchdog,
+                            )
+                            .summary(format!("{} restart started", state.config.display_name))
+                            .status("starting")
+                            .ownership(EngineOwnership::Nexora),
+                        );
                         match self.start_runtime(&runtime_id).await {
                             Ok(()) => {
                                 restart_failures.remove(&runtime_id);
@@ -695,6 +919,27 @@ impl RuntimeManager {
                             }
                             Err(error) => {
                                 *restart_failures.entry(runtime_id.clone()).or_insert(0) += 1;
+                                let attempt_count =
+                                    restart_failures.get(&runtime_id).copied().unwrap_or(1);
+                                self.note(
+                                    EngineEventDraft::new(
+                                        &runtime_id,
+                                        EngineEventKind::BackoffChanged,
+                                        EventSource::Watchdog,
+                                    )
+                                    .summary(format!(
+                                        "{} restart failed; next attempt in {}s",
+                                        state.config.display_name,
+                                        restart_backoff(attempt_count).as_secs()
+                                    ))
+                                    .status(status_key(state.status))
+                                    .ownership(EngineOwnership::Nexora)
+                                    .detail("failedAttempts", attempt_count)
+                                    .detail(
+                                        "backoffMs",
+                                        restart_backoff(attempt_count).as_millis() as u64,
+                                    ),
+                                );
                                 let failure_message = format!(
                                     "[watchdog] {} restart failed: {error}",
                                     state.config.display_name
@@ -722,6 +967,39 @@ impl RuntimeManager {
         );
 
         let status = self.probe_health(&config).await;
+        let probe_ownership = self
+            .get_runtime(runtime_id)
+            .await
+            .map(|state| EngineOwnership::from_owned(state.started_by_nexora))
+            .unwrap_or(EngineOwnership::None);
+        match &status {
+            Ok(()) => self.note(
+                EngineEventDraft::new(
+                    runtime_id,
+                    EngineEventKind::ProbeSucceeded,
+                    EventSource::Runtime,
+                )
+                .summary(format!("{} answered its health probe", config.display_name))
+                .status("ready")
+                .ownership(probe_ownership),
+            ),
+            Err(failure) => self.note(
+                EngineEventDraft::new(
+                    runtime_id,
+                    EngineEventKind::ProbeFailed,
+                    EventSource::Runtime,
+                )
+                .summary(format!(
+                    "{} probe failed ({})",
+                    config.display_name,
+                    failure.kind.as_str()
+                ))
+                .status("not_answering")
+                .ownership(probe_ownership)
+                .probe_failure(failure.kind)
+                .detail("detail", failure.detail.clone()),
+            ),
+        }
 
         let (new_status, error_str) = match &status {
             Ok(()) => {
@@ -805,13 +1083,16 @@ impl RuntimeManager {
     /// is not Ready stops being probed at all.
     pub async fn probe_runtime(&self, runtime_id: &str) -> Result<(), RuntimeError> {
         let config = self.get_runtime(runtime_id).await?.config;
-        self.probe_health(&config).await
+        self.probe_health(&config)
+            .await
+            .map_err(RuntimeError::Probe)
     }
 
     /// One health probe against a runtime's configured endpoint, with no
     /// state change. Callers decide what a failure means: `check_health`
-    /// classifies it, the watchdog debounces it.
-    async fn probe_health(&self, config: &RuntimeConfig) -> Result<(), RuntimeError> {
+    /// classifies it, the watchdog debounces it. The error is a typed
+    /// [`ProbeFailure`] — nothing downstream inspects its wording.
+    async fn probe_health(&self, config: &RuntimeConfig) -> Result<(), ProbeFailure> {
         match config.runtime_type {
             RuntimeType::Automatic1111 => self.check_a1111_health(config).await,
             RuntimeType::Hunyuan3D => self.check_hunyuan_health(config).await,
@@ -851,60 +1132,73 @@ impl RuntimeManager {
         owned && self.has_live_child(runtime_id).await
     }
 
-    async fn check_a1111_health(&self, config: &RuntimeConfig) -> Result<(), RuntimeError> {
+    async fn check_a1111_health(&self, config: &RuntimeConfig) -> Result<(), ProbeFailure> {
         let base_url = config
             .base_url
             .as_deref()
             .unwrap_or("http://127.0.0.1:7860");
+        let endpoint = format!("{base_url}/sdapi/v1/options");
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
-            .build()?;
+            .build()
+            .map_err(|error| ProbeFailure::from_reqwest(&error))?;
 
         let response = client
-            .get(format!("{}/sdapi/v1/options", base_url))
+            .get(&endpoint)
             .send()
-            .await?;
+            .await
+            .map_err(|error| ProbeFailure::from_reqwest(&error).at(&endpoint))?;
 
         if response.status().is_success() {
             Ok(())
         } else {
-            Err(RuntimeError::HealthCheck(format!(
-                "A1111 returned {}",
-                response.status()
-            )))
+            let status = response.status().as_u16();
+            Err(ProbeFailure::new(
+                crate::probe_error::ProbeFailureKind::HttpStatus,
+                format!("A1111 returned {status}"),
+            )
+            .at(&endpoint)
+            .with_status(status))
         }
     }
 
-    async fn check_comfyui_health(&self, config: &RuntimeConfig) -> Result<(), RuntimeError> {
+    async fn check_comfyui_health(&self, config: &RuntimeConfig) -> Result<(), ProbeFailure> {
         let base_url = config
             .base_url
             .as_deref()
             .unwrap_or("http://127.0.0.1:8188");
         let endpoint = config.health_endpoint.as_deref().unwrap_or("/system_stats");
+        let url = format!("{base_url}{endpoint}");
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
-            .build()?;
+            .build()
+            .map_err(|error| ProbeFailure::from_reqwest(&error))?;
 
         let response = client
-            .get(format!("{}{}", base_url, endpoint))
+            .get(&url)
             .send()
-            .await?;
+            .await
+            .map_err(|error| ProbeFailure::from_reqwest(&error).at(&url))?;
 
         if response.status().is_success() {
             Ok(())
         } else {
-            Err(RuntimeError::HealthCheck(format!(
-                "ComfyUI returned {}",
-                response.status()
-            )))
+            let status = response.status().as_u16();
+            Err(ProbeFailure::new(
+                crate::probe_error::ProbeFailureKind::HttpStatus,
+                format!("ComfyUI returned {status}"),
+            )
+            .at(&url)
+            .with_status(status))
         }
     }
 
-    async fn check_hunyuan_health(&self, config: &RuntimeConfig) -> Result<(), RuntimeError> {
+    async fn check_hunyuan_health(&self, config: &RuntimeConfig) -> Result<(), ProbeFailure> {
         let base_url = config
             .base_url
             .as_deref()
             .unwrap_or("http://127.0.0.1:8081");
+        let health_url = format!("{base_url}/health");
 
         // The /health endpoint can hang while the model is loading or under
         // load, even though the service is listening. Try the HTTP health
@@ -912,14 +1206,18 @@ impl RuntimeManager {
         // is still detected as ready instead of being marked offline.
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
-            .build()?;
-        match client.get(format!("{}/health", base_url)).send().await {
+            .build()
+            .map_err(|error| ProbeFailure::from_reqwest(&error))?;
+        match client.get(&health_url).send().await {
             Ok(response) if response.status().is_success() => return Ok(()),
             Ok(response) => {
-                return Err(RuntimeError::HealthCheck(format!(
-                    "Hunyuan3D returned {}",
-                    response.status()
-                )));
+                let status = response.status().as_u16();
+                return Err(ProbeFailure::new(
+                    crate::probe_error::ProbeFailureKind::HttpStatus,
+                    format!("Hunyuan3D returned {status}"),
+                )
+                .at(&health_url)
+                .with_status(status));
             }
             Err(_) => {
                 // HTTP check failed (timeout or connect error). Fall back to a
@@ -938,24 +1236,17 @@ impl RuntimeManager {
         .await
         {
             Ok(Ok(_)) => Ok(()),
-            Ok(Err(err)) => Err(RuntimeError::HealthCheck(format!(
-                "Hunyuan3D port not reachable: {}",
-                err
-            ))),
-            Err(_) => Err(RuntimeError::HealthCheck(
-                "Hunyuan3D health check timed out".into(),
-            )),
+            Ok(Err(err)) => Err(ProbeFailure::from_io(&err).at(tcp_target)),
+            Err(_) => Err(ProbeFailure::timeout("Hunyuan3D health check timed out").at(tcp_target)),
         }
     }
 
-    async fn check_blender_health(&self, config: &RuntimeConfig) -> Result<(), RuntimeError> {
+    async fn check_blender_health(&self, config: &RuntimeConfig) -> Result<(), ProbeFailure> {
         let executable = config
             .launcher_path
             .as_deref()
             .or(config.install_path.as_deref())
-            .ok_or_else(|| {
-                RuntimeError::HealthCheck("Blender executable not configured".to_string())
-            })?;
+            .ok_or_else(|| ProbeFailure::configuration("Blender executable not configured"))?;
 
         let mut cmd = Command::new(executable);
         cmd.arg("--version");
@@ -967,14 +1258,18 @@ impl RuntimeManager {
         cmd.stderr(Stdio::null());
         #[cfg(windows)]
         cmd.creation_flags(0x08000200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-        let output = cmd.output()?;
+        let output = cmd
+            .output()
+            .map_err(|error| ProbeFailure::from_io(&error).at(executable))?;
 
         if output.status.success() {
             Ok(())
         } else {
-            Err(RuntimeError::HealthCheck(
-                "Blender --version failed".to_string(),
+            Err(ProbeFailure::invalid_response(format!(
+                "Blender --version exited with {}",
+                output.status
             ))
+            .at(executable))
         }
     }
 
@@ -1017,7 +1312,69 @@ impl RuntimeManager {
         })
     }
 
+    /// Start an engine and wait for readiness, with the historical stuck-start
+    /// deadline. Callers that must not block (startup, whose budget is central)
+    /// use [`Self::start_runtime_bounded`] instead.
     pub async fn start_runtime(&self, runtime_id: &str) -> Result<(), RuntimeError> {
+        match self
+            .start_runtime_bounded(runtime_id, ENGINE_STARTUP_TIMEOUT)
+            .await?
+        {
+            StartOutcome::Ready => Ok(()),
+            StartOutcome::StartedNotReady { .. } => {
+                let error_msg = format!(
+                    "Timeout waiting for {} to become ready ({}s)",
+                    self.get_runtime(runtime_id)
+                        .await
+                        .map(|state| state.config.display_name)
+                        .unwrap_or_else(|_| runtime_id.to_string()),
+                    ENGINE_STARTUP_TIMEOUT.as_secs()
+                );
+                self.emit_init_log("error", &error_msg, Some(runtime_id));
+                self.persist_recovery_log("error", &error_msg);
+                self.update_runtime_state(runtime_id, |state| {
+                    state.status = RuntimeStatus::Failed;
+                    state.error = Some(error_msg.clone());
+                })
+                .await?;
+                self.note(
+                    EngineEventDraft::new(
+                        runtime_id,
+                        EngineEventKind::StartupFailed,
+                        EventSource::Runtime,
+                    )
+                    .summary(error_msg.clone())
+                    .status("failed")
+                    .ownership(EngineOwnership::Nexora)
+                    .detail("reason", "readiness_timeout"),
+                );
+                self.stop_runtime(runtime_id).await?;
+                Err(RuntimeError::Timeout)
+            }
+        }
+    }
+
+    /// Start an engine, waiting at most `wait` for its health endpoint.
+    ///
+    /// `StartedNotReady` is deliberately **not** a failure: the process exists,
+    /// Nexora owns it, and it is still loading. The legacy `start_runtime`
+    /// treats it as the stuck-start failure it has always been (and stops the
+    /// child); startup hands it to background evaluation instead so one slow
+    /// engine cannot hold the whole studio.
+    pub async fn start_runtime_bounded(
+        &self,
+        runtime_id: &str,
+        wait: Duration,
+    ) -> Result<StartOutcome, RuntimeError> {
+        self.note(
+            EngineEventDraft::new(
+                runtime_id,
+                EngineEventKind::StartupRequested,
+                EventSource::Runtime,
+            )
+            .summary(format!("Start requested for {runtime_id}"))
+            .detail("waitMs", wait.as_millis() as u64),
+        );
         // Strongest duplicate guard: a live tracked child means the engine is
         // already starting or running, whatever a racing status update says.
         {
@@ -1037,7 +1394,23 @@ impl RuntimeManager {
                             }
                         })
                         .await;
-                    return Ok(());
+                    // A live child is not the same thing as a ready engine: a
+                    // loading A1111 has a child and no answering endpoint.
+                    let status = self
+                        .get_runtime(runtime_id)
+                        .await
+                        .map(|state| state.status)
+                        .unwrap_or(RuntimeStatus::Starting);
+                    let pid = self
+                        .get_runtime(runtime_id)
+                        .await
+                        .ok()
+                        .and_then(|state| state.process_id);
+                    return Ok(if status == RuntimeStatus::Ready {
+                        StartOutcome::Ready
+                    } else {
+                        StartOutcome::StartedNotReady { pid }
+                    });
                 }
                 processes.remove(runtime_id);
             }
@@ -1048,13 +1421,22 @@ impl RuntimeManager {
         };
 
         if matches!(status, RuntimeStatus::Starting | RuntimeStatus::Ready) {
-            return Ok(());
+            let pid = self
+                .get_runtime(runtime_id)
+                .await
+                .ok()
+                .and_then(|state| state.process_id);
+            return Ok(if status == RuntimeStatus::Ready {
+                StartOutcome::Ready
+            } else {
+                StartOutcome::StartedNotReady { pid }
+            });
         }
 
         if config.runtime_type == RuntimeType::Blender {
-            return Err(RuntimeError::HealthCheck(
-                "Blender is on-demand, not a service".to_string(),
-            ));
+            return Err(RuntimeError::Probe(ProbeFailure::configuration(
+                "Blender is on-demand, not a service",
+            )));
         }
 
         // A service already answering its health endpoint is adopted, never
@@ -1078,7 +1460,21 @@ impl RuntimeManager {
                 state.error = None;
             })
             .await?;
-            return Ok(());
+            self.note(
+                EngineEventDraft::new(
+                    runtime_id,
+                    EngineEventKind::ExternalDetected,
+                    EventSource::Runtime,
+                )
+                .summary(format!(
+                    "{} is already serving — adopted, never restarted",
+                    config.display_name
+                ))
+                .status("ready")
+                .ownership(EngineOwnership::External)
+                .detail("reason", "already_running"),
+            );
+            return Ok(StartOutcome::Ready);
         }
 
         // A start is work: this marks the idle clock now and again when the
@@ -1135,6 +1531,18 @@ impl RuntimeManager {
                 let message = refusal.to_string();
                 self.emit_init_log("error", &message, Some(runtime_id));
                 self.persist_recovery_log("error", &message);
+                self.note(
+                    EngineEventDraft::new(
+                        runtime_id,
+                        EngineEventKind::StartupFailed,
+                        EventSource::Runtime,
+                    )
+                    .summary(format!(
+                        "Start refused by the resource preflight: {message}"
+                    ))
+                    .status("failed")
+                    .detail("reason", "insufficient_resources"),
+                );
                 self.update_runtime_state(runtime_id, |state| {
                     state.status = RuntimeStatus::Failed;
                     state.error = Some(message.clone());
@@ -1175,6 +1583,17 @@ impl RuntimeManager {
         if !launcher_path.exists() {
             let error_msg = format!("Launcher not found: {}", launcher_path.display());
             self.emit_init_log("error", &error_msg, Some(runtime_id));
+            self.note(
+                EngineEventDraft::new(
+                    runtime_id,
+                    EngineEventKind::StartupFailed,
+                    EventSource::Runtime,
+                )
+                .summary(format!("{} launcher is missing", config.display_name))
+                .status("failed")
+                .probe_failure(crate::probe_error::ProbeFailureKind::MissingExecutable)
+                .detail("reason", "missing_executable"),
+            );
             self.update_runtime_state(runtime_id, |state| {
                 state.status = RuntimeStatus::Failed;
                 state.error = Some(error_msg.clone());
@@ -1217,7 +1636,20 @@ impl RuntimeManager {
             Some(log) => spawn_with_logs(&mut cmd, &log),
             None => cmd.spawn(),
         }
-        .map_err(|e| RuntimeError::ProcessSpawn(e.to_string()))?;
+        .map_err(|error| {
+            self.note(
+                EngineEventDraft::new(
+                    runtime_id,
+                    EngineEventKind::StartupFailed,
+                    EventSource::Runtime,
+                )
+                .summary(format!("{} could not be launched", config.display_name))
+                .status("failed")
+                .detail("reason", "spawn_failed")
+                .detail("detail", error.to_string()),
+            );
+            RuntimeError::ProcessSpawn(error.to_string())
+        })?;
 
         let pid = child.id();
 
@@ -1225,6 +1657,20 @@ impl RuntimeManager {
             "info",
             &format!("Process started (PID: {})", pid),
             Some(runtime_id),
+        );
+        self.note(
+            EngineEventDraft::new(
+                runtime_id,
+                EngineEventKind::StartupBegan,
+                EventSource::Runtime,
+            )
+            .summary(format!(
+                "{} process started (pid {pid})",
+                config.display_name
+            ))
+            .status("starting")
+            .ownership(EngineOwnership::Nexora)
+            .detail("pid", pid),
         );
 
         {
@@ -1243,7 +1689,7 @@ impl RuntimeManager {
         drop(reservation);
 
         let start_time = Instant::now();
-        let timeout = Duration::from_secs(180);
+        let timeout = wait;
         let poll_interval = Duration::from_secs(2);
         let mut poll_count = 0;
 
@@ -1273,23 +1719,44 @@ impl RuntimeManager {
                     state.readiness_time_ms = Some(readiness_ms);
                 })
                 .await?;
-                return Ok(());
+                self.note(
+                    EngineEventDraft::new(
+                        runtime_id,
+                        EngineEventKind::StartupSucceeded,
+                        EventSource::Runtime,
+                    )
+                    .summary(format!(
+                        "{} ready after {}ms",
+                        config.display_name, readiness_ms
+                    ))
+                    .status("ready")
+                    .ownership(EngineOwnership::Nexora)
+                    .detail("readinessMs", readiness_ms),
+                );
+                return Ok(StartOutcome::Ready);
             }
         }
 
-        let error_msg = format!(
-            "Timeout waiting for {} to become ready (180s)",
-            config.display_name
+        // The wait expired while the child is alive. The engine stays
+        // `Starting`: it is loading, not failed, and a caller with a startup
+        // budget continues in the background instead of reporting a fault.
+        self.emit_init_log(
+            "info",
+            &format!(
+                "{} is still starting after {}s — continuing to evaluate it without blocking",
+                config.display_name,
+                wait.as_secs()
+            ),
+            Some(runtime_id),
         );
-        self.emit_init_log("error", &error_msg, Some(runtime_id));
         self.update_runtime_state(runtime_id, |state| {
-            state.status = RuntimeStatus::Failed;
-            state.error = Some(error_msg);
+            if state.status != RuntimeStatus::Ready {
+                state.status = RuntimeStatus::Starting;
+                state.error = None;
+            }
         })
         .await?;
-
-        self.stop_runtime(runtime_id).await?;
-        Err(RuntimeError::Timeout)
+        Ok(StartOutcome::StartedNotReady { pid: Some(pid) })
     }
 
     /// True when Nexora spawned this runtime and its process is still alive.
@@ -1318,8 +1785,13 @@ impl RuntimeManager {
         }
 
         let mut processes = self.child_processes.lock().await;
+        let mut shutdown_error: Option<String> = None;
+        let mut had_child = false;
         if let Some(mut child) = processes.remove(runtime_id) {
-            let _ = child.kill();
+            had_child = true;
+            if let Err(error) = child.kill() {
+                shutdown_error = Some(error.to_string());
+            }
             if let Ok(status) = child.wait()
                 && let Some(log) = self.engine_log(runtime_id)
             {
@@ -1330,6 +1802,7 @@ impl RuntimeManager {
                 ));
             }
         }
+        drop(processes);
 
         self.update_runtime_state(runtime_id, |state| {
             state.status = RuntimeStatus::Stopped;
@@ -1339,6 +1812,43 @@ impl RuntimeManager {
             state.readiness_time_ms = None;
         })
         .await?;
+
+        self.note(
+            EngineEventDraft::new(
+                runtime_id,
+                EngineEventKind::EngineStopped,
+                EventSource::Runtime,
+            )
+            .summary(format!("Engine {runtime_id} stopped"))
+            .status("stopped")
+            .ownership(EngineOwnership::Nexora)
+            .detail("hadProcess", had_child),
+        );
+        match shutdown_error {
+            Some(error) => self.note(
+                EngineEventDraft::new(
+                    runtime_id,
+                    EngineEventKind::ShutdownFailed,
+                    EventSource::Runtime,
+                )
+                .summary(format!(
+                    "Engine {runtime_id} stopped but the process kill failed"
+                ))
+                .status("stopped")
+                .ownership(EngineOwnership::Nexora)
+                .detail("detail", error),
+            ),
+            None => self.note(
+                EngineEventDraft::new(
+                    runtime_id,
+                    EngineEventKind::ShutdownCompleted,
+                    EventSource::Runtime,
+                )
+                .summary(format!("Engine {runtime_id} shutdown completed"))
+                .status("stopped")
+                .ownership(EngineOwnership::Nexora),
+            ),
+        }
 
         Ok(())
     }
@@ -1393,7 +1903,24 @@ impl RuntimeManager {
             log.note(&format!("idle stop after {}s", timeout.as_secs()));
         }
         match self.stop_runtime(runtime_id).await {
-            Ok(()) => true,
+            Ok(()) => {
+                self.note(
+                    EngineEventDraft::new(
+                        runtime_id,
+                        EngineEventKind::ReturnedToIdle,
+                        EventSource::Watchdog,
+                    )
+                    .summary(format!(
+                        "{} returned to idle after {}s without work",
+                        state.config.display_name,
+                        timeout.as_secs()
+                    ))
+                    .status("stopped")
+                    .ownership(EngineOwnership::Nexora)
+                    .detail("idleSeconds", timeout.as_secs()),
+                );
+                true
+            }
             Err(error) => {
                 self.emit_init_log(
                     "warn",

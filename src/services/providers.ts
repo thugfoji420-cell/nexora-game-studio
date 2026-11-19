@@ -232,6 +232,19 @@ export const diagnosticCapability = (provider: ProviderView): Capability | undef
 // Orchestrator Types
 export type ProviderState = "idle" | "queued" | "starting" | "initializing" | "health_checking" | "ready" | "degraded" | "failed" | "stopping" | "stopped";
 
+/** Typed probe cause — never derived by matching an error message. */
+export type ProbeFailureKind =
+  | "unreachable"
+  | "connection_refused"
+  | "timeout"
+  | "http_status"
+  | "invalid_response"
+  | "parse"
+  | "configuration"
+  | "missing_executable"
+  | "permission"
+  | "unknown";
+
 export interface ProviderInfo {
   providerId: string;
   displayName: string;
@@ -240,6 +253,13 @@ export interface ProviderInfo {
   startedAt: string | null;
   readyAt: string | null;
   healthCheckCount: number;
+  /** How long this engine's evaluation took (pass or background). */
+  elapsedMs: number;
+  /** When the pass finished with it; null while still evaluating. */
+  evaluatedAtMs: number | null;
+  /** Evaluation continues after the pass and no longer blocks the studio. */
+  background: boolean;
+  probeFailureKind: ProbeFailureKind | null;
 }
 
 export interface OrchestratorStatus {
@@ -258,6 +278,16 @@ export interface OrchestratorStatus {
    * starting in the background.
    */
   startupComplete: boolean;
+  /** The total startup budget ran out before every engine was evaluated. */
+  startupBudgetExpired: boolean;
+  /** Engines handed to background evaluation by the pass. */
+  deferredEngineIds: string[];
+  /** Engines still being evaluated right now, after the pass. */
+  backgroundCount: number;
+  /** Total startup budget this pass ran under. */
+  budgetMs: number;
+  /** Time the pass actually took. */
+  elapsedMs: number;
   /** Monotonic revision so clients can drop late duplicate events. */
   sequence: number;
 }

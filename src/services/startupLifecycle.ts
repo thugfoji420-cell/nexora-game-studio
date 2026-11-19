@@ -6,16 +6,16 @@ import type { OrchestratorStatus, ProviderInfo, ProviderState } from "./provider
  * Application startup and engine readiness are different questions. The
  * orchestrator's sequential pass is finished once every engine has been
  * *settled*: ready, degraded, failed (a result, not a wait), or idle (a
- * demand-started engine nobody asked for, which is a normal resting state).
- *
- * An engine that is genuinely `starting` keeps the pass open while it is being
- * initialized, but it must never be the only thing between the user and the
- * studio forever — the backend reports `startupComplete` when its pass ends,
- * and engines that are still starting continue in the background.
+ * demand-started engine nobody asked for, which is a normal resting state) — or
+ * once its startup budget is spent.
  *
  * Being idle is never rewritten to ready: the label says idle, the progress is
  * counted from settled engines, and `readyCount` stays the number of engines
  * that actually answer.
+ *
+ * Phase 2A.8 adds a budget. An engine still being evaluated when the pass ends
+ * is *background* work: the studio may open, the progress bar does not claim
+ * 100 %, and the engine keeps its real state until it settles.
  */
 
 export const settledStates: readonly ProviderState[] = [
@@ -53,10 +53,20 @@ export interface StartupProgress {
   totalCount: number;
   percent: number;
   phase: StartupPhase;
-  /** The studio may open; nothing is still being initialized for it. */
+  /** The studio may open; nothing is still blocking it. */
   complete: boolean;
-  /** Provider ids still being initialized (why the studio is not open). */
+  /** Provider ids still blocking the studio (not background work). */
   blockingProviders: string[];
+  /** Every engine is evaluated: the only state in which 100 % is honest. */
+  allSettled: boolean;
+  /** Engines still being evaluated after the pass ended. */
+  backgroundProviders: string[];
+  /** The total startup budget ran out before every engine was evaluated. */
+  budgetExpired: boolean;
+  /** Total startup budget this pass ran under. */
+  budgetMs: number;
+  /** Time the pass actually took. */
+  elapsedMs: number;
 }
 
 export const emptyProgress: StartupProgress = {
@@ -69,6 +79,11 @@ export const emptyProgress: StartupProgress = {
   phase: "waiting",
   complete: false,
   blockingProviders: [],
+  allSettled: false,
+  backgroundProviders: [],
+  budgetExpired: false,
+  budgetMs: 0,
+  elapsedMs: 0,
 };
 
 function providersOf(status: OrchestratorStatus | null): ProviderInfo[] {
@@ -97,8 +112,13 @@ export function computeStartupProgress(
     (provider) => provider.state === "failed",
   ).length;
   const blockingProviders = providers
-    .filter((provider) => isInProgressState(provider.state))
+    .filter((provider) => isInProgressState(provider.state) && !provider.background)
     .map((provider) => provider.providerId);
+  const backgroundProviders = providers
+    .filter((provider) => provider.background)
+    .map((provider) => provider.providerId);
+
+  const allSettled = settledCount === totalCount && blockingProviders.length === 0;
 
   // The backend's completion flag is authoritative; the settled-count rule
   // keeps the screen usable if an older backend sends no flag at all.
@@ -106,7 +126,9 @@ export function computeStartupProgress(
     status.startupComplete === true ||
     (blockingProviders.length === 0 && settledCount === totalCount);
 
-  const percent = complete
+  // 100 % only when nothing is left to evaluate. A deferred engine is real work
+  // still running, so the bar stops at the evaluated share and the text says so.
+  const percent = allSettled
     ? 100
     : totalCount > 0
       ? Math.round((settledCount / totalCount) * 100)
@@ -122,6 +144,11 @@ export function computeStartupProgress(
     phase: complete ? "complete" : "starting",
     complete,
     blockingProviders,
+    allSettled,
+    backgroundProviders,
+    budgetExpired: status.startupBudgetExpired === true,
+    budgetMs: status.budgetMs ?? 0,
+    elapsedMs: status.elapsedMs ?? 0,
   };
 }
 
@@ -184,8 +211,46 @@ export function startupStatusText(progress: StartupProgress): string {
   if (progress.idleCount > 0) {
     parts.push(`${progress.idleCount} on demand`);
   }
+  if (progress.backgroundProviders.length > 0) {
+    parts.push(
+      `${progress.backgroundProviders.length} still checking in the background`,
+    );
+  }
   if (progress.failedCount > 0) {
     parts.push(`${progress.failedCount} failed`);
   }
   return parts.join(" · ");
+}
+
+const seconds = (ms: number): string => {
+  if (!Number.isFinite(ms) || ms <= 0) return "0s";
+  const value = ms / 1000;
+  return value >= 10 ? `${Math.round(value)}s` : `${value.toFixed(1)}s`;
+};
+
+/**
+ * One honest sentence about startup timing. Never claims a 100 % pass while an
+ * engine is still being evaluated.
+ */
+export function startupBudgetText(progress: StartupProgress): string {
+  if (progress.totalCount === 0) return "";
+  const background = progress.backgroundProviders.length;
+  if (background > 0) {
+    return progress.budgetExpired
+      ? `Startup budget reached (${seconds(progress.budgetMs)}) — ${background} engine${
+          background === 1 ? "" : "s"
+        } still checking in the background`
+      : `${background} engine${background === 1 ? "" : "s"} still checking in the background after ${seconds(
+          progress.elapsedMs,
+        )}`;
+  }
+  if (progress.budgetMs > 0 && progress.elapsedMs > 0) {
+    return `Evaluated in ${seconds(progress.elapsedMs)} of a ${seconds(progress.budgetMs)} budget`;
+  }
+  // Before the pass has finished there is no elapsed figure yet, but the budget
+  // it is running under is already meaningful to show.
+  if (progress.budgetMs > 0) {
+    return `Startup budget ${seconds(progress.budgetMs)}`;
+  }
+  return "";
 }
