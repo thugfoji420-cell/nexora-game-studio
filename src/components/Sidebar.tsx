@@ -159,7 +159,7 @@ export function Sidebar({ active, compact, onNavigate, onToggleCompact }: Sideba
           </button>
         ))}
 
-        {!compact && <div className="sidebar__nav-label">Create</div>}
+        {!compact && createWorkspaces.length > 0 && <div className="sidebar__nav-label">Create</div>}
         {createWorkspaces.map((workspace) => (
           <button
             key={workspace.id}

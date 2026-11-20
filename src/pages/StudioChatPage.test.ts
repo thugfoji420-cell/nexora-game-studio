@@ -713,6 +713,15 @@ describe("composer layout (model bar below the input row, engine buttons gone)",
     expect(html).not.toContain("1 Prompt Pipeline");
     expect(html).not.toContain("3D Generation");
   });
+
+  it("offers file attachment without a mode selector", () => {
+    const html = renderPage();
+    expect(html, "attachment button missing").toContain('aria-label="Attach files"');
+    expect(html, "attach hint missing").toMatch(/drop files to attach/);
+    expect(html, "composer must not classify the task with mode buttons").not.toMatch(
+      /studio-chat__mode-btn/,
+    );
+  });
 });
 
 describe("imageJobCommand / model3dJobCommand / blenderJobCommand (same live-percent mechanism as video)", () => {

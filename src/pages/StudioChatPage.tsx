@@ -90,7 +90,20 @@ import {
   selfFixOutcome,
 } from "../services/autopilot";
 import { localAiStart } from "../services/llm";
-import type { ChatMessage, LlmConfig, LlmProviderConfig, LlmProviderId, ChatResponse } from "../types/llm";
+import type { ChatImage, ChatMessage, LlmConfig, LlmProviderConfig, LlmProviderId, ChatResponse } from "../types/llm";
+import {
+  attachmentImages,
+  attachmentMeta,
+  buildAttachmentContext,
+  discardAttachment,
+  formatAttachmentBytes,
+  ingestAttachment,
+  MAX_ATTACHMENTS,
+  MAX_TOTAL_ATTACHMENT_BYTES,
+  pickAttachmentPaths,
+  type ChatAttachment,
+  type ChatAttachmentMeta,
+} from "../services/chatAttachments";
 import {
   HUNYUAN_GENERATION_PROFILE_ID,
   HUNYUAN_OUTPUT_FORMAT,
@@ -373,6 +386,8 @@ interface ChatMsg {
   id: string;
   role: "user" | "agent" | "system";
   text: string;
+  /** Persisted attachment metadata for a user turn. */
+  attachments?: ChatAttachmentMeta[];
   card?: ResultCard;
   time: number;
   /** UI-only (never persisted): a model switch is active in memory but its
@@ -1030,7 +1045,7 @@ const modeOptions = [
 ];
 
 const AGENT_WELCOME =
-  "## Your next idea starts here\nAsk a question, explore your code, or create a game asset. I’ll choose the right workflow for your request.\n\n- **Code:** open a project to inspect files; enable edits when you’re ready.\n- **Create:** generate images, videos, or 3D assets with your configured tools.\n- **Stay in control:** review AI output before using or deploying it.\n\nWrite in any language. Connect a local model or your own provider in AI Settings.";
+  "## Your next idea starts here\nAsk a question, attach a reference, or describe what to build. One prompt is enough — I choose the workflow, tools and models for you.\n\n- **Understand:** images, PDFs, code and documents can be attached to a message.\n- **Create:** images, video, 3D assets, Blender-ready meshes, complete games and applications.\n- **Work in your project:** inspect, debug, modify and verify real files when a project is open.\n- **Stay in control:** review generated output, file edits and every paid or destructive step.\n\nWrite in any language. Connect a local model or your own provider in AI Settings.";
 
 const MIDJOURNEY_SYSTEM_PROMPT =
   "You are Nexora AI — the built-in all-rounder agent of Nexora Studio. You can create Midjourney prompts and Midjourney-ready image generation plans, and you can guide users through the whole app: images, videos, 3D, Blender, Unity, and code. You answer in markdown: short intro, then clear steps. You never lecture. You always reply in the same language the user used.";
@@ -1143,6 +1158,7 @@ export async function invokeChatStream(
   maxTokens: number,
   temperature: number,
   onDelta: (accumulated: string) => void,
+  images: ChatImage[] = [],
 ): Promise<ChatResponse & { content: string }> {
   const channel = new Channel<ChatStreamEvent>();
   const runId = `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1165,6 +1181,7 @@ export async function invokeChatStream(
       messages,
       maxTokens,
       temperature,
+      ...(images.length ? { images } : {}),
       runId,
       onEvent: channel,
     });
@@ -1183,7 +1200,11 @@ export async function invokeChatStream(
       };
     }
     if (accumulated) throw err;
-    return invokeChatGuarded(messages, maxTokens, temperature);
+    // An image turn already went through the vision-first chain. Retrying the
+    // same turn through the blocking path can reach a text-only endpoint that
+    // cannot accept images; surface the real vision-provider error instead.
+    if (images.length) throw err;
+    return invokeChatGuarded(messages, maxTokens, temperature, images);
   } finally {
     if (activeRunId === runId) activeRunId = null;
   }
@@ -1222,12 +1243,14 @@ export async function invokeChatGuarded(
   messages: ChatMessage[],
   maxTokens: number,
   temperature: number,
+  images: ChatImage[] = [],
 ): Promise<ChatResponse & { content: string }> {
   const call = (tokens: number) =>
     invoke<ChatResponse & { content: string }>("llm_chat_command", {
       messages,
       maxTokens: tokens,
       temperature,
+      ...(images.length ? { images } : {}),
     });
   const attempt = async () => {
     const response = await call(maxTokens);
@@ -1562,6 +1585,16 @@ export function StudioChatPage({
   const [codeDockOpen, setCodeDockOpen] = useState(false);
   const [codeDockKey, setCodeDockKey] = useState(0);
   const [input, setInput] = useState("");
+  /** Files attached to the next message. Ingestion is backend-validated. */
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const attachmentsRef = useRef<ChatAttachment[]>([]);
+  const [attaching, setAttaching] = useState(false);
+  const attachingRef = useRef(false);
+  const [attachmentError, setAttachmentError] = useState("");
+  const [dragActive, setDragActive] = useState(false);
+  useEffect(() => {
+    attachmentsRef.current = attachments;
+  }, [attachments]);
   /** Arrow-key recall: which sent message is shown (null = typing fresh). */
   const [historyPos, setHistoryPos] = useState<number | null>(null);
   /** Text preserved while history navigation is active. */
@@ -1637,6 +1670,75 @@ export function StudioChatPage({
     bar.style.setProperty("--thumb-height", `${heightPct.toFixed(2)}%`);
   };
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  /** Validate and ingest picked/dropped paths. Every failure is shown; none
+   *  is silently swallowed. */
+  const addAttachmentPaths = useCallback(async (paths: string[]) => {
+    if (attachingRef.current || paths.length === 0) return;
+    const current = attachmentsRef.current;
+    const room = MAX_ATTACHMENTS - current.length;
+    if (room <= 0) {
+      setAttachmentError(`You can attach up to ${MAX_ATTACHMENTS} files to one message.`);
+      return;
+    }
+    attachingRef.current = true;
+    setAttaching(true);
+    setAttachmentError("");
+    const errors: string[] = [];
+    let total = current.reduce((sum, file) => sum + file.fileSize, 0);
+    for (const path of paths.slice(0, room)) {
+      try {
+        const file = await ingestAttachment(path);
+        if (total + file.fileSize > MAX_TOTAL_ATTACHMENT_BYTES) {
+          await discardAttachment(file.id).catch(() => undefined);
+          errors.push(`${file.originalName} would push the message over ${MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024)} MB.`);
+          continue;
+        }
+        total += file.fileSize;
+        setAttachments((prev) => [...prev, file]);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        errors.push(message);
+      }
+    }
+    if (paths.length > room) {
+      errors.push(`Only ${room} more file${room === 1 ? "" : "s"} fit in this message.`);
+    }
+    if (errors.length > 0) setAttachmentError(errors.join(" "));
+    attachingRef.current = false;
+    setAttaching(false);
+  }, []);
+  const handlePickAttachments = useCallback(async () => {
+    try {
+      const paths = await pickAttachmentPaths();
+      if (paths) await addAttachmentPaths(paths);
+    } catch (error) {
+      setAttachmentError(error instanceof Error ? error.message : String(error));
+    }
+  }, [addAttachmentPaths]);
+  const removeAttachment = useCallback(async (id: string) => {
+    setAttachments((prev) => prev.filter((file) => file.id !== id));
+    await discardAttachment(id).catch(() => undefined);
+  }, []);
+  // Desktop drag-and-drop delivers absolute paths through Tauri; the file
+  // never passes through a browser upload endpoint.
+  useEffect(() => {
+    let live = true;
+    const unlisten = listen<{ paths?: string[] }>("tauri://drag-drop", (event) => {
+      if (!live) return;
+      setDragActive(false);
+      if (event.payload?.paths?.length) void addAttachmentPaths(event.payload.paths);
+    }).catch(() => () => undefined);
+    const unlistenEnter = listen("tauri://drag-enter", () => { if (live) setDragActive(true); })
+      .catch(() => () => undefined);
+    const unlistenLeave = listen("tauri://drag-leave", () => { if (live) setDragActive(false); })
+      .catch(() => () => undefined);
+    return () => {
+      live = false;
+      unlisten.then((off) => off()).catch(() => undefined);
+      unlistenEnter.then((off) => off()).catch(() => undefined);
+      unlistenLeave.then((off) => off()).catch(() => undefined);
+    };
+  }, [addAttachmentPaths]);
   const messagesRef = useRef<ChatMsg[]>([]);
   useEffect(() => {
     messagesRef.current = messages;
@@ -1864,6 +1966,7 @@ export function StudioChatPage({
           id: row.id,
           role: (row.role === "user" ? "user" : "agent") as ChatMsg["role"],
           text: row.text,
+          ...(row.attachments?.length ? { attachments: row.attachments } : {}),
           card: legacyChat ? undefined : restoredCard(row.card),
           time: row.time,
         }));
@@ -2192,11 +2295,19 @@ export function StudioChatPage({
     return () => window.removeEventListener("resize", syncScrollThumb);
   }, []);
 
-  const pushUser = (text: string) => {
+  const pushUser = (text: string, files: ChatAttachment[] = []) => {
     const id = newId();
     const time = Date.now();
-    setMessages((prev) => [...prev, { id, role: "user", text, time }]);
-    void appendChatHistory({ mode: "agent", role: "user", text, id, time }).catch(() => undefined);
+    const meta = files.map(attachmentMeta);
+    setMessages((prev) => [...prev, { id, role: "user", text, time, ...(meta.length ? { attachments: meta } : {}) }]);
+    void appendChatHistory({
+      mode: "agent",
+      role: "user",
+      text,
+      id,
+      time,
+      ...(meta.length ? { attachments: meta } : {}),
+    }).catch(() => undefined);
   };
   const pushAgent = (text: string, card?: ResultCard): string => {
     const id = newId();
@@ -3045,7 +3156,13 @@ ${graphicsReport}`,
     }
   };
 
-  const runPlan = async (plan: AgentPlan, msgId: string, originalPrompt: string, small = false) => {
+  const runPlan = async (
+    plan: AgentPlan,
+    msgId: string,
+    originalPrompt: string,
+    small = false,
+    files: ChatAttachment[] = [],
+  ) => {
     // Chat/smalltalk messages are pure conversation — never attach a work
     // card (its label echoed the user's question under the reply, reading
     // like a duplicated question). Only media/code intents get a card.
@@ -3179,6 +3296,7 @@ ${graphicsReport}`,
         .filter((m) => m.id !== msgId && m.text !== AGENT_WELCOME && !m.card)
         .slice(-24)
         .map((m) => ({ role: (m.role === "user" ? "user" : "assistant") as "user" | "assistant", content: stripFileCitations(m.text) }));
+      const hasImages = attachmentImages(files).length > 0;
       try {
         // Streamed: the answer builds up in the bubble instead of appearing
         // after the whole reply is generated.
@@ -3199,6 +3317,7 @@ ${graphicsReport}`,
           plan.source === "heuristic" ? 900 : 2200,
           0.7,
           (text) => updateMsg(msgId, { text }),
+          attachmentImages(files),
         );
         const answerText =
           response.isFallback && response.fallbackFrom
@@ -3213,7 +3332,9 @@ ${graphicsReport}`,
       } catch (err) {
         const raw = describeError(err);
         if (thinkId) failWorkStep(msgId, thinkId, raw);
-        const hint = /not reachable|runtime/i.test(raw)
+        const hint = hasImages
+          ? "\n🖼️ Image analysis needs a working vision model (Gemini, OpenAI or Claude). Enable one in ⚙️ AI Settings and check its quota/key — image turns are routed to it automatically; text-only endpoints are not sent your image."
+          : /not reachable|runtime/i.test(raw)
           ? "\n🏠 Your offline engine isn't running — open ⚙️ AI Settings and click 🚀 Set up offline AI once; after that I chat fully offline."
           : "\n(Free Gemini models often return 503 “high demand” — try again in a few seconds, or pick another model above. Verify the key via Test in ⚙️ AI Settings.)";
         updateMsg(msgId, {
@@ -3334,7 +3455,7 @@ ${graphicsReport}`,
       .slice(-16)
       .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.text }));
 
-  const runAgent = async (prompt: string) => {
+  const runAgent = async (prompt: string, files: ChatAttachment[] = []) => {
     // The queue drains itself through this guard: by the time it calls back in,
     // the finished turn has already released `busyRef`.
     if (busyRef.current || !historyReady) return;
@@ -3348,10 +3469,18 @@ ${graphicsReport}`,
     setInput("");
     setHistoryPos(null);
     draftRef.current = "";
+    setAttachments([]);
+    setAttachmentError("");
     busyRef.current = true;
     setBusy(true);
     setBusyStage(CLASSIFY_STAGE);
-    pushUser(prompt);
+    pushUser(prompt, files);
+    // Attachment text is real context, not decoration: it goes to the planner
+    // and every downstream model call. Images travel separately as visual input.
+    const attachmentContext = buildAttachmentContext(files);
+    const workPrompt = attachmentContext
+      ? `${attachmentContext}\n\nUSER REQUEST:\n${prompt}`
+      : prompt;
     // Simple smalltalk/salams skip the plan interpreter AND the work timeline
     // — the agent just answers like a chatbot (no To-dos, no step rows).
     const small = isSmallTalk(prompt);
@@ -3383,7 +3512,7 @@ ${graphicsReport}`,
             fileName: null,
             source: "heuristic",
           }
-        : await invoke<AgentPlan>("agent_interpret_prompt", { prompt, history: buildHistory() });
+        : await invoke<AgentPlan>("agent_interpret_prompt", { prompt: workPrompt, history: buildHistory() });
       const activePid = llmConfig?.activeProvider as LlmProviderId | undefined;
       // Local provider needs no API key — only "enabled" matters.
       const activeConfigured =
@@ -3413,7 +3542,7 @@ ${graphicsReport}`,
       }
       // Code generation works even without an open project (save guides later).
       if (plan.intent === "code") {
-        await runCode(plan, planMsgId, prompt);
+        await runCode(plan, planMsgId, workPrompt);
         return;
       }
       // Midjourney mode: single-purpose window — the user's text becomes a
@@ -3435,7 +3564,7 @@ ${graphicsReport}`,
         await runFullGame(plan, planMsgId, prompt, highEndGraphics);
         return;
       }
-      await runPlan(plan, planMsgId, prompt, small);
+      await runPlan(plan, planMsgId, workPrompt, small, files);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       failRunningSteps(planMsgId, message);
@@ -3504,8 +3633,14 @@ ${graphicsReport}`,
   };
 
   const handleSend = async () => {
-    const prompt = input.trim();
+    const prompt = input.trim() || (attachments.length ? "Analyze the attached files and help me with what they show." : "");
     if (!prompt) return;
+    // The composer queue stores text only. Rather than silently dropping the
+    // files, hold the send until the current reply finishes and say why.
+    if (attachments.length > 0 && busyRef.current) {
+      setAttachmentError("Wait for the current reply to finish before sending attachments — they are still attached to this message.");
+      return;
+    }
     if (busyRef.current) {
       // Not dropped and not blocked: the composer stays usable and this message
       // waits its turn behind the one being answered.
@@ -3515,7 +3650,9 @@ ${graphicsReport}`,
       setHistoryPos(null);
       return;
     }
-    await runAgent(prompt);
+    const sending = attachments;
+    setInput("");
+    await runAgent(prompt, sending);
   };
 
   /** Retry now in an image error bubble: re-run the failed job's exact plan. */
@@ -4114,6 +4251,15 @@ ${graphicsReport}`,
                     <div className="studio-chat__user-chip">
                       <MarkdownText text={msg.text} />
                     </div>
+                    {msg.attachments && msg.attachments.length > 0 && (
+                      <div className="studio-chat__user-attachments">
+                        {msg.attachments.map((file) => (
+                          <span className="studio-chat__user-attachment" key={file.id} title={file.warning ?? file.name}>
+                            {file.kind === "image" ? "🖼" : file.kind === "document" ? "📄" : "📎"} {file.name}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <div className="studio-chat__timestamp">{formatClock(msg.time)}</div>
                   </div>
                 )
@@ -4185,6 +4331,15 @@ ${graphicsReport}`,
         </section>
       )}
       <div className="studio-chat__composer">
+        <div
+          className={`studio-chat__dropzone${dragActive ? " studio-chat__dropzone--active" : ""}`}
+          onDragOver={(event) => { event.preventDefault(); setDragActive(true); }}
+          onDragLeave={() => setDragActive(false)}
+          onDrop={(event) => { event.preventDefault(); setDragActive(false); }}
+          aria-hidden={!dragActive}
+        >
+          {dragActive ? "Drop files to attach them to this message" : ""}
+        </div>
         <div className="studio-chat__permissions">
           <label><input type="checkbox" checked={allowCodeEdits} disabled={busy || !currentProject || browserPreview}
             onChange={(event) => setAllowCodeEdits(event.target.checked)} /> Allow agent to edit project files</label>
@@ -4204,7 +4359,48 @@ ${graphicsReport}`,
             <button className="btn btn--sm" type="button" onClick={() => applyQueue([])}>Clear</button>
           </div>
         )}
+        {(attachments.length > 0 || attaching || attachmentError) && (
+          <div className="studio-chat__attachments" aria-live="polite">
+            {attachments.map((file) => (
+              <div className="studio-chat__attachment" key={file.id}>
+                {file.dataUrl ? (
+                  <img className="studio-chat__attachment-thumb" src={file.dataUrl} alt="" />
+                ) : (
+                  <span className="studio-chat__attachment-icon" aria-hidden="true">
+                    {file.kind === "document" ? "📄" : "📎"}
+                  </span>
+                )}
+                <span className="studio-chat__attachment-copy">
+                  <strong title={file.originalName}>{file.originalName}</strong>
+                  <small>{formatAttachmentBytes(file.fileSize)} · {file.kind}{file.truncated ? " · truncated" : ""}</small>
+                  {file.warning && <em>{file.warning}</em>}
+                </span>
+                <button
+                  type="button"
+                  className="studio-chat__attachment-remove"
+                  aria-label={`Remove ${file.originalName}`}
+                  title={`Remove ${file.originalName}`}
+                  onClick={() => void removeAttachment(file.id)}
+                >✕</button>
+              </div>
+            ))}
+            {attaching && <span className="studio-chat__attachment-status">Reading files…</span>}
+            {attachmentError && (
+              <span className="studio-chat__attachment-error" role="alert">{attachmentError}</span>
+            )}
+          </div>
+        )}
         <div className="studio-chat__inputrow">
+          <button
+            type="button"
+            className="studio-chat__attach"
+            onClick={() => void handlePickAttachments()}
+            disabled={attaching || busy || attachments.length >= MAX_ATTACHMENTS || !historyReady}
+            aria-label="Attach files"
+            title={`Attach images, PDFs, code or documents (up to ${MAX_ATTACHMENTS})`}
+          >
+            {attaching ? "…" : "📎"}
+          </button>
           <textarea
             className="studio-chat__input"
             // Compact by default so more conversation stays visible.
@@ -4215,7 +4411,7 @@ ${graphicsReport}`,
             disabled={!historyReady}
             maxLength={32768}
             value={input}
-            placeholder="Type one prompt for anything: image, video, 3D, an app or website (APK, web, desktop) — or 'full game: neon racing, AAA quality'..."
+            placeholder="Ask anything or describe what to build — attach references first if you have them. Image, video, 3D, a game, an app or website (APK, web, desktop): one prompt."
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -4250,7 +4446,7 @@ ${graphicsReport}`,
           <button
             className="btn btn--primary studio-chat__send studio-chat__send--freebuff"
             onClick={() => void handleSend()}
-            disabled={!input.trim()}
+            disabled={!input.trim() && attachments.length === 0}
             aria-label={busy ? "Queue message" : "Send"}
             title={busy ? "Queue this message — it sends when the current reply finishes" : "Send"}
           >
@@ -4258,7 +4454,7 @@ ${graphicsReport}`,
           </button>
         </div>
         <div className="studio-chat__composer-footer">
-          <span id="composer-hint">Enter to send · Shift+Enter for a new line · a second message queues while the agent replies · AI output needs review</span>
+          <span id="composer-hint">Enter to send · Shift+Enter for a new line · 📎 or drop files to attach · AI output needs review</span>
           {activeCodeRun && <button className="btn btn--sm" onClick={() => {
             void cancelCodeAgent(activeCodeRun).catch((error) => setUiError(`Could not stop the run: ${describeError(error)}`));
           }}>■ Stop code agent</button>}

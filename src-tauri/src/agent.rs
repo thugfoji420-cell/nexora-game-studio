@@ -828,6 +828,7 @@ pub async fn llm_plan(
         messages,
         max_tokens: Some(400),
         temperature: Some(0.2),
+        images: Vec::new(),
     };
     let deadline = Instant::now() + PLAN_TOTAL_BUDGET;
 

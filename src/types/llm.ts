@@ -58,6 +58,12 @@ export interface ChatMessage {
   content: string;
 }
 
+/** Visual input for the last user turn (base64, no data-URI prefix). */
+export interface ChatImage {
+  mimeType: string;
+  dataBase64: string;
+}
+
 export interface ChatResponse {
   content: string;
   model: string;

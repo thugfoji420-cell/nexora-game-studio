@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { ChatAttachmentMeta } from "./chatAttachments";
 
 /** Persisted Dashboard chat message (camelCase, matches Rust serde). */
 export interface ChatHistoryMessage {
@@ -6,6 +7,8 @@ export interface ChatHistoryMessage {
   role: string;
   text: string;
   card?: unknown;
+  /** Attachment names/types only — contents are never stored in history. */
+  attachments?: ChatAttachmentMeta[];
   time: number;
 }
 
@@ -34,6 +37,7 @@ export const appendChatHistory = (message: {
   text: string;
   id?: string;
   card?: unknown;
+  attachments?: ChatAttachmentMeta[];
   time?: number;
 }): Promise<ChatHistoryMessage> => ordered(() => invoke<ChatHistoryMessage>("chat_history_append", message));
 

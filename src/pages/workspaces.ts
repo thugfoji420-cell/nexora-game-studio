@@ -45,7 +45,10 @@ export interface WorkspaceDefinition {
 export const workspaces: WorkspaceDefinition[] = [
   { id: "studio-chat", title: "Dashboard", shortLabel: "Dashboard", icon: "sparkles", description: "One prompt for everything: images, videos, 3D assets, and any application — web, Android APK, Flutter, desktop, games — with the Code Studio (files, editor, build & run) docked right inside. Chat in any language; work runs from a single prompt.", section: "studio", visibleInSidebar: true },
   { id: "code-studio", title: "Code Studio", shortLabel: "Code Studio", icon: "code", description: "Merged into the Dashboard — the same file tree, editor and build/run commands dock inside the Dashboard when you prompt for code. Deep links still open it standalone.", section: "studio", visibleInSidebar: false },
-  { id: "hunyuan-generator", title: "Universal 3D Studio", shortLabel: "3D Studio", icon: "cube", description: "One-prompt game-asset production from concept through Hunyuan3D, Blender optimization, approval, and Unity delivery.", section: "create", visibleInSidebar: true },
+  // Kept as a deep link for existing sessions and the review flow. The
+  // Dashboard is the primary 3D entry now: prompting for a 3D asset runs the
+  // same Hunyuan3D → Blender → review → delivery pipeline there.
+  { id: "hunyuan-generator", title: "Universal 3D Studio", shortLabel: "3D Studio", icon: "cube", description: "One-prompt game-asset production from concept through Hunyuan3D, Blender optimization, approval, and Unity delivery.", section: "create", visibleInSidebar: false },
   { id: "assets", title: "Assets", shortLabel: "Assets", icon: "image", description: "The future library for immutable masters and derived visual assets.", section: "library", visibleInSidebar: true },
   { id: "providers", title: "Providers", shortLabel: "Providers", icon: "server", description: "Inspect hardware and manage local providers by capability, health, compatibility, and license.", section: "system", visibleInSidebar: true },
   { id: "settings", title: "Settings", shortLabel: "Settings", icon: "settings", description: "Shell preferences stored locally on this Windows account.", section: "system", visibleInSidebar: true },

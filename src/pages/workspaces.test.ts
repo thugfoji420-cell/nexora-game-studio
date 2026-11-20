@@ -13,12 +13,12 @@ describe("workspace navigation", () => {
     // Code Studio is no longer a sidebar destination — it is merged into
     // the Dashboard as a docked code workspace.
     const visible = workspaces.filter((w) => w.visibleInSidebar);
-    expect(visible.map(({ id }) => id)).toEqual(["studio-chat", "hunyuan-generator", "assets", "providers", "settings", "llm-settings", "diagnostics"]);
+    expect(visible.map(({ id }) => id)).toEqual(["studio-chat", "assets", "providers", "settings", "llm-settings", "diagnostics"]);
   });
 
   it("hides developer and legacy workspaces from the sidebar", () => {
     const hidden = workspaces.filter((w) => !w.visibleInSidebar);
-    expect(hidden.map(({ id }) => id)).toEqual(["code-studio", "projects", "jobs", "image-generator", "video-generator", "model3d-generator", "model3d-review"]);
+    expect(hidden.map(({ id }) => id)).toEqual(["code-studio", "hunyuan-generator", "projects", "jobs", "image-generator", "video-generator", "model3d-generator", "model3d-review"]);
   });
 
   it("registers Code Studio as merged into the Dashboard", () => {
@@ -99,7 +99,12 @@ describe("workspace navigation", () => {
     expect(workspaces.find(({ id }) => id === "video-generator")?.description).toContain("stock ComfyUI Wan 2.1 T2V 1.3B low-VRAM");
   });
 
-  it("registers the Hunyuan 3D generator workspace", () => {
-    expect(workspaces.find(({ id }) => id === "hunyuan-generator")).toMatchObject({ title: "Universal 3D Studio", shortLabel: "3D Studio", icon: "cube" });
+  it("keeps the Hunyuan 3D workspace reachable without a sidebar entry", () => {
+    expect(workspaces.find(({ id }) => id === "hunyuan-generator")).toMatchObject({
+      title: "Universal 3D Studio",
+      shortLabel: "3D Studio",
+      icon: "cube",
+      visibleInSidebar: false,
+    });
   });
 });

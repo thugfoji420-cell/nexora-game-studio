@@ -8,6 +8,7 @@ mod blender;
 mod blender_adapter;
 pub mod calibration_evidence;
 mod capability_registry;
+mod chat_attachments;
 mod chat_history;
 mod code_agent;
 mod code_agent_protocol;
@@ -7994,6 +7995,8 @@ pub fn run() {
             chat_history::chat_history_append,
             chat_history::chat_history_update,
             chat_history::chat_history_clear,
+            chat_attachments::chat_attachment_ingest,
+            chat_attachments::chat_attachment_discard,
             llm::get_llm_config,
             llm::save_llm_config,
             llm::llm_chat_command,

@@ -181,11 +181,24 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// One image attached to the current user turn (base64, no data-URI prefix).
+/// Vision-capable providers receive it alongside the text; adapters that do
+/// not support images are never sent one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatImage {
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
+    /// Images for the last user message. Empty for text-only turns.
+    #[serde(default)]
+    pub images: Vec<ChatImage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -890,9 +903,55 @@ pub fn load_config(path: &std::path::Path) -> LlmConfig {
 #[derive(Serialize)]
 struct OpenAiRequest {
     model: String,
-    messages: Vec<OpenAiMessage>,
+    messages: Vec<serde_json::Value>,
     max_tokens: Option<u32>,
     temperature: Option<f32>,
+}
+
+fn openai_role(role: &MessageRole) -> &'static str {
+    match role {
+        MessageRole::System => "system",
+        MessageRole::User => "user",
+        MessageRole::Assistant => "assistant",
+    }
+}
+
+/// OpenAI-compatible turns. Images ride on the last user message as standard
+/// `image_url` data URLs; everything else stays a plain string so local
+/// runtimes that only understand text keep working unchanged.
+fn openai_request_messages(request: &ChatRequest) -> Vec<serde_json::Value> {
+    let last_user = request
+        .messages
+        .iter()
+        .rposition(|message| matches!(message.role, MessageRole::User));
+    request
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            let content = if Some(index) == last_user && !request.images.is_empty() {
+                let mut parts = vec![serde_json::json!({
+                    "type": "text",
+                    "text": message.content,
+                })];
+                for image in &request.images {
+                    parts.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{};base64,{}", image.mime_type, image.data_base64),
+                        },
+                    }));
+                }
+                serde_json::Value::Array(parts)
+            } else {
+                serde_json::Value::String(message.content.clone())
+            };
+            serde_json::json!({
+                "role": openai_role(&message.role),
+                "content": content,
+            })
+        })
+        .collect()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -924,18 +983,7 @@ async fn call_openai(
     model: &str,
     request: &ChatRequest,
 ) -> Result<ChatResponse, ChatError> {
-    let messages: Vec<OpenAiMessage> = request
-        .messages
-        .iter()
-        .map(|m| OpenAiMessage {
-            role: match m.role {
-                MessageRole::System => "system".into(),
-                MessageRole::User => "user".into(),
-                MessageRole::Assistant => "assistant".into(),
-            },
-            content: m.content.clone(),
-        })
-        .collect();
+    let messages = openai_request_messages(request);
 
     let body = OpenAiRequest {
         model: model.to_string(),
@@ -1012,18 +1060,7 @@ async fn call_custom(
     model: &str,
     request: &ChatRequest,
 ) -> Result<ChatResponse, ChatError> {
-    let messages: Vec<OpenAiMessage> = request
-        .messages
-        .iter()
-        .map(|m| OpenAiMessage {
-            role: match m.role {
-                MessageRole::System => "system".into(),
-                MessageRole::User => "user".into(),
-                MessageRole::Assistant => "assistant".into(),
-            },
-            content: m.content.clone(),
-        })
-        .collect();
+    let messages = openai_request_messages(request);
 
     let body = OpenAiRequest {
         model: model.to_string(),
@@ -1120,18 +1157,7 @@ async fn call_local(
     model: &str,
     request: &ChatRequest,
 ) -> Result<ChatResponse, ChatError> {
-    let messages: Vec<OpenAiMessage> = request
-        .messages
-        .iter()
-        .map(|m| OpenAiMessage {
-            role: match m.role {
-                MessageRole::System => "system".into(),
-                MessageRole::User => "user".into(),
-                MessageRole::Assistant => "assistant".into(),
-            },
-            content: m.content.clone(),
-        })
-        .collect();
+    let messages = openai_request_messages(request);
 
     let body = OpenAiRequest {
         model: model.to_string(),
@@ -1227,7 +1253,7 @@ struct AnthropicRequest {
 #[derive(Serialize, Deserialize)]
 struct AnthropicMessage {
     role: String,
-    content: String,
+    content: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -1256,7 +1282,8 @@ async fn call_anthropic(
     model: &str,
     request: &ChatRequest,
 ) -> Result<ChatResponse, ChatError> {
-    let (system_prompt, messages) = anthropic_messages(&request.messages);
+    let (system_prompt, messages) =
+        anthropic_messages_with_images(&request.messages, &request.images);
 
     let body = AnthropicRequest {
         model: model.to_string(),
@@ -1351,7 +1378,17 @@ struct GeminiContent {
 
 #[derive(Serialize, Deserialize)]
 struct GeminiPart {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     text: String,
+    #[serde(rename = "inlineData", skip_serializing_if = "Option::is_none")]
+    inline_data: Option<GeminiInlineData>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiInlineData {
+    mime_type: String,
+    data: String,
 }
 
 #[derive(Serialize)]
@@ -1382,7 +1419,7 @@ async fn call_gemini(
     model: &str,
     request: &ChatRequest,
 ) -> Result<ChatResponse, ChatError> {
-    let (contents, system_instruction) = gemini_contents(&request.messages);
+    let (contents, system_instruction) = gemini_contents(&request.messages, &request.images);
 
     let body = GeminiRequest {
         contents,
@@ -1542,7 +1579,11 @@ pub async fn chat_with_fallback(
     request: ChatRequest,
 ) -> Result<ChatResponse, ChatError> {
     let active_id = config.active_provider.clone();
-    let chain = ranked_fallback_configs(config);
+    let chain = if request.images.is_empty() {
+        ranked_fallback_configs(config)
+    } else {
+        vision_first_configs(config)
+    };
 
     // Chain[0] is the active provider (ranked list always leads with it).
     // With auto-switch off, ranked_fallback_configs returns empty and this is
@@ -1830,7 +1871,8 @@ fn stream_request(route: &StreamRoute, request: &ChatRequest) -> Result<StreamRe
     let base = route.base.trim_end_matches('/');
     match route.provider {
         LlmProvider::Anthropic => {
-            let (system, messages) = anthropic_messages(&request.messages);
+            let (system, messages) =
+                anthropic_messages_with_images(&request.messages, &request.images);
             let mut body = serde_json::json!({
                 "model": route.model,
                 "messages": messages,
@@ -1853,7 +1895,8 @@ fn stream_request(route: &StreamRoute, request: &ChatRequest) -> Result<StreamRe
             ))
         }
         LlmProvider::Gemini => {
-            let (contents, system_instruction) = gemini_contents(&request.messages);
+            let (contents, system_instruction) =
+                gemini_contents(&request.messages, &request.images);
             let mut body = serde_json::json!({ "contents": contents });
             if let Some(system) = system_instruction {
                 body["system_instruction"] = serde_json::json!(system);
@@ -1894,19 +1937,43 @@ fn stream_request(route: &StreamRoute, request: &ChatRequest) -> Result<StreamRe
 
 /// Anthropic splits the system prompt out of the turn list; both the blocking
 /// and streaming calls build their bodies from this.
-fn anthropic_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<AnthropicMessage>) {
+fn anthropic_messages_with_images(
+    messages: &[ChatMessage],
+    images: &[ChatImage],
+) -> (Option<String>, Vec<AnthropicMessage>) {
     let mut system_prompt: Option<String> = None;
     let mut turns: Vec<AnthropicMessage> = Vec::new();
-    for msg in messages {
+    let last_user = messages
+        .iter()
+        .rposition(|msg| matches!(msg.role, MessageRole::User));
+    for (index, msg) in messages.iter().enumerate() {
         match msg.role {
             MessageRole::System => system_prompt = Some(msg.content.clone()),
             MessageRole::User => turns.push(AnthropicMessage {
                 role: "user".into(),
-                content: msg.content.clone(),
+                content: if Some(index) == last_user && !images.is_empty() {
+                    let mut blocks = vec![serde_json::json!({
+                        "type": "text",
+                        "text": msg.content,
+                    })];
+                    for image in images {
+                        blocks.push(serde_json::json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": image.mime_type,
+                                "data": image.data_base64,
+                            },
+                        }));
+                    }
+                    serde_json::Value::Array(blocks)
+                } else {
+                    serde_json::Value::String(msg.content.clone())
+                },
             }),
             MessageRole::Assistant => turns.push(AnthropicMessage {
                 role: "assistant".into(),
-                content: msg.content.clone(),
+                content: serde_json::Value::String(msg.content.clone()),
             }),
         }
     }
@@ -1914,15 +1981,22 @@ fn anthropic_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<Anthropi
 }
 
 /// Gemini calls the assistant role `model` and keeps the system prompt apart.
-fn gemini_contents(messages: &[ChatMessage]) -> (Vec<GeminiContent>, Option<GeminiContent>) {
+fn gemini_contents(
+    messages: &[ChatMessage],
+    images: &[ChatImage],
+) -> (Vec<GeminiContent>, Option<GeminiContent>) {
     let mut system_instruction: Option<GeminiContent> = None;
     let mut contents: Vec<GeminiContent> = Vec::new();
-    for msg in messages {
+    let last_user = messages
+        .iter()
+        .rposition(|msg| matches!(msg.role, MessageRole::User));
+    for (index, msg) in messages.iter().enumerate() {
         let role = match msg.role {
             MessageRole::System => {
                 system_instruction = Some(GeminiContent {
                     parts: vec![GeminiPart {
                         text: msg.content.clone(),
+                        inline_data: None,
                     }],
                     role: "user".into(),
                 });
@@ -1931,10 +2005,23 @@ fn gemini_contents(messages: &[ChatMessage]) -> (Vec<GeminiContent>, Option<Gemi
             MessageRole::User => "user",
             MessageRole::Assistant => "model",
         };
+        let mut parts = vec![GeminiPart {
+            text: msg.content.clone(),
+            inline_data: None,
+        }];
+        if Some(index) == last_user {
+            for image in images {
+                parts.push(GeminiPart {
+                    text: String::new(),
+                    inline_data: Some(GeminiInlineData {
+                        mime_type: image.mime_type.clone(),
+                        data: image.data_base64.clone(),
+                    }),
+                });
+            }
+        }
         contents.push(GeminiContent {
-            parts: vec![GeminiPart {
-                text: msg.content.clone(),
-            }],
+            parts,
             role: role.into(),
         });
     }
@@ -1942,18 +2029,7 @@ fn gemini_contents(messages: &[ChatMessage]) -> (Vec<GeminiContent>, Option<Gemi
 }
 
 fn openai_body(route: &StreamRoute, request: &ChatRequest) -> serde_json::Value {
-    let messages: Vec<OpenAiMessage> = request
-        .messages
-        .iter()
-        .map(|m| OpenAiMessage {
-            role: match m.role {
-                MessageRole::System => "system".into(),
-                MessageRole::User => "user".into(),
-                MessageRole::Assistant => "assistant".into(),
-            },
-            content: m.content.clone(),
-        })
-        .collect();
+    let messages = openai_request_messages(request);
     let mut body = serde_json::json!({
         "model": route.model,
         "messages": messages,
@@ -2006,6 +2082,7 @@ pub(crate) async fn llm_chat_stream_command(
     messages: Vec<ChatMessage>,
     max_tokens: Option<u32>,
     temperature: Option<f32>,
+    images: Option<Vec<ChatImage>>,
     run_id: String,
     on_event: tauri::ipc::Channel<ChatStreamEvent>,
     state: tauri::State<'_, crate::AppState>,
@@ -2028,10 +2105,15 @@ pub(crate) async fn llm_chat_stream_command(
         messages,
         max_tokens,
         temperature,
+        images: images.unwrap_or_default(),
     };
 
     let active_id = config.active_provider.clone();
-    let ranked = ranked_fallback_configs(&config);
+    let ranked = if request.images.is_empty() {
+        ranked_fallback_configs(&config)
+    } else {
+        vision_first_configs(&config)
+    };
     let single_provider: Vec<LlmProviderConfig> = if ranked.is_empty() {
         config.get_active().cloned().into_iter().collect()
     } else {
@@ -2177,6 +2259,7 @@ pub(crate) async fn llm_chat_command(
     messages: Vec<ChatMessage>,
     max_tokens: Option<u32>,
     temperature: Option<f32>,
+    images: Option<Vec<ChatImage>>,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<ChatResponse, ChatError> {
     // Load config from the default path, migrating legacy openrouter entries.
@@ -2196,6 +2279,7 @@ pub(crate) async fn llm_chat_command(
         messages,
         max_tokens,
         temperature,
+        images: images.unwrap_or_default(),
     };
     let result = chat_with_fallback(&config, request).await;
     // Observability: chat failures used to vanish without a trace, which made
@@ -2617,6 +2701,86 @@ pub fn ranked_fallback_configs(config: &LlmConfig) -> Vec<LlmProviderConfig> {
     ordered
 }
 
+/// Image turns need a provider that can actually read visual input. The active
+/// provider may be a text-only endpoint (NVIDIA NIM, a local coding model), so
+/// reorder the configured cloud vision providers ahead of it. Gemini is first
+/// because it is the app's default free vision provider; OpenAI and Anthropic
+/// follow when configured. Text-only providers remain as a last resort so an
+/// explicitly configured custom vision endpoint is still reachable.
+pub fn vision_first_configs(config: &LlmConfig) -> Vec<LlmProviderConfig> {
+    let fallback = ranked_fallback_configs(config);
+    let active = config.get_active().cloned();
+    let mut chain: Vec<LlmProviderConfig> = Vec::new();
+    for provider in [
+        LlmProvider::Gemini,
+        LlmProvider::OpenAI,
+        LlmProvider::Anthropic,
+    ] {
+        let Some(entry) = config.providers.get(&provider) else {
+            continue;
+        };
+        if entry.enabled
+            && entry
+                .api_key
+                .as_ref()
+                .is_some_and(|key| !key.trim().is_empty())
+        {
+            chain.push(entry.clone());
+        }
+    }
+    // A custom or local endpoint is only a vision candidate when its model
+    // says it is one. Otherwise a text-only coder (the common local setup)
+    // would be tried with an image and fail slowly, which is worse than a
+    // clear "no vision model available" error.
+    for entry in fallback.into_iter().chain(active) {
+        if chain
+            .iter()
+            .any(|existing| existing.provider == entry.provider)
+        {
+            continue;
+        }
+        let is_vision_model = model_supports_vision(&entry.model);
+        let is_known_vision_provider = matches!(
+            entry.provider,
+            LlmProvider::Gemini | LlmProvider::OpenAI | LlmProvider::Anthropic
+        );
+        if chain.is_empty() || is_vision_model || is_known_vision_provider {
+            chain.push(entry);
+        }
+    }
+    chain
+}
+
+/// Best-effort capability check for OpenAI-compatible custom/local servers.
+/// Their model names are the only capability signal the app has without an
+/// extra probe request; known vision families are accepted, text-only coders
+/// are not. Cloud providers are handled by `vision_first_configs` directly.
+pub fn model_supports_vision(model: &str) -> bool {
+    let name = model.to_ascii_lowercase();
+    [
+        "vision",
+        "llava",
+        "fuyu",
+        "pixtral",
+        "internvl",
+        "minicpm-v",
+        "qwen2-vl",
+        "qwen2.5-vl",
+        "qwen3-vl",
+        "gemma-3",
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-5",
+        "claude",
+        "gemini",
+        "llama-4",
+        "molmo",
+        "idefics",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
+}
+
 /// True when a chat failure is quota exhaustion (429 / RESOURCE_EXHAUSTED /
 /// quota text) rather than an auth or config problem. The quota auto-pick
 /// keys off this; friendly texts keep the status in them for the same reason.
@@ -2835,6 +2999,7 @@ pub async fn llm_test_connection(
         messages: test_messages,
         max_tokens: Some(50),
         temperature: Some(0.0),
+        images: Vec::new(),
     };
 
     chat(&config, request).await
@@ -3166,6 +3331,7 @@ mod quota_autopick_tests {
             messages: vec![],
             max_tokens: None,
             temperature: None,
+            images: Vec::new(),
         }
     }
 
@@ -4131,6 +4297,65 @@ mod local_provider_tests {
     }
 
     #[test]
+    fn image_turns_route_to_a_vision_provider_before_a_text_endpoint() {
+        let mut config = LlmConfig {
+            active_provider: LlmProvider::Custom,
+            ..Default::default()
+        };
+        config.providers.insert(
+            LlmProvider::Custom,
+            LlmProviderConfig {
+                provider: LlmProvider::Custom,
+                api_key: Some("nvidia-key".into()),
+                model: "nvidia/nemotron-3-ultra".into(),
+                enabled: true,
+                base_url: Some("https://integrate.api.nvidia.com/v1".into()),
+            },
+        );
+        config.providers.insert(
+            LlmProvider::Gemini,
+            LlmProviderConfig {
+                provider: LlmProvider::Gemini,
+                api_key: Some("gemini-key".into()),
+                model: "gemini-3.5-flash".into(),
+                enabled: true,
+                base_url: None,
+            },
+        );
+        config.auto_switch_on_quota_hit = true;
+
+        let vision = vision_first_configs(&config);
+        assert_eq!(vision[0].provider, LlmProvider::Gemini);
+        assert!(
+            !vision.iter().any(|c| c.provider == LlmProvider::Custom),
+            "a text-only custom endpoint must not receive an image"
+        );
+
+        config
+            .providers
+            .get_mut(&LlmProvider::Custom)
+            .unwrap()
+            .model = "llava:13b".into();
+        let custom_vision = vision_first_configs(&config);
+        assert!(
+            custom_vision
+                .iter()
+                .any(|c| c.provider == LlmProvider::Custom)
+        );
+
+        let text = ranked_fallback_configs(&config);
+        assert_eq!(text[0].provider, LlmProvider::Custom);
+
+        config
+            .providers
+            .get_mut(&LlmProvider::Gemini)
+            .unwrap()
+            .api_key = Some("  ".into());
+        let keyless_vision = vision_first_configs(&config);
+        assert_eq!(keyless_vision[0].provider, LlmProvider::Custom);
+    }
+
+    #[test]
     fn keyless_loopback_url_validation_rejects_remote_and_credential_urls() {
         assert!(is_loopback_endpoint("http://127.0.0.1:1234/v1"));
         assert!(is_loopback_endpoint("http://[::1]:1234/v1"));
@@ -4211,7 +4436,39 @@ mod stream_tests {
             }],
             max_tokens: Some(64),
             temperature: Some(0.2),
+            images: Vec::new(),
         }
+    }
+
+    #[test]
+    fn attached_images_reach_each_vision_provider_in_its_own_shape() {
+        let mut request = one_turn();
+        request.images = vec![ChatImage {
+            mime_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+        }];
+
+        let openai = openai_request_messages(&request);
+        assert_eq!(openai[0]["content"][0]["text"], "neon car?");
+        assert_eq!(openai[0]["content"][1]["type"], "image_url");
+        assert!(
+            openai[0]["content"][1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+
+        let (contents, _) = gemini_contents(&request.messages, &request.images);
+        assert_eq!(contents[0].parts.len(), 2);
+        assert_eq!(
+            contents[0].parts[1].inline_data.as_ref().unwrap().mime_type,
+            "image/png"
+        );
+
+        let (_, turns) = anthropic_messages_with_images(&request.messages, &request.images);
+        assert_eq!(turns[0].content[0]["text"], "neon car?");
+        assert_eq!(turns[0].content[1]["type"], "image");
+        assert_eq!(turns[0].content[1]["source"]["media_type"], "image/png");
     }
 
     /// Every provider names the same delta differently; all three shapes must

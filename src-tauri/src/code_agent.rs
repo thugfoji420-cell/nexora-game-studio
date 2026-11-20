@@ -847,6 +847,7 @@ pub async fn run_code_agent(
                     messages: transcript.clone(),
                     max_tokens: Some(turn_max_tokens),
                     temperature: Some(0.2),
+                    images: Vec::new(),
                 };
                 let attempt_start = Instant::now();
                 let response = tokio::select! {

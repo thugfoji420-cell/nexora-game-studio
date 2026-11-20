@@ -37,6 +37,7 @@ fn chat_request() -> ChatRequest {
         }],
         max_tokens: Some(64),
         temperature: Some(0.2),
+        images: Vec::new(),
     }
 }
 
