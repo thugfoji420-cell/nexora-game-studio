@@ -1180,6 +1180,78 @@ export interface ProposalEvidence {
   gateRationale: string;
 }
 
+// Phase 2A.24 — prospective validation.
+// ---------------------------------------------------------------------------
+
+/**
+ * The result of evaluating a frozen proposal on routing decisions recorded
+ * strictly after its own evidence boundary.
+ */
+export type ValidationStatus =
+  | "no_validation_evidence"
+  | "insufficient_validation_evidence"
+  | "invalid_validation_evidence"
+  | "validation_inconclusive"
+  | "validation_passed"
+  | "validation_failed"
+  | "validation_stale";
+
+/** Every post-boundary decision lands in exactly one bucket. */
+export interface ValidationScan {
+  cutoffMs: number;
+  decisionsScanned: number;
+  atOrBeforeCutoff: number;
+  generationOverlap: number;
+  invalidTimestamp: number;
+  outOfScope: number;
+  duplicateDecision: number;
+  withoutScores: number;
+  singleCandidate: number;
+  oversized: number;
+  duplicateIdentity: number;
+  withoutExecution: number;
+  unattributable: number;
+  eligible: number;
+  withSuccess: number;
+  withFailure: number;
+  digest: string;
+}
+
+/** A recorded validation, bound to one proposal fingerprint and one digest. */
+export interface ProspectiveValidation {
+  schemaVersion: number;
+  status: ValidationStatus;
+  evaluatedAtMs: number;
+  evaluatorVersion: number;
+  proposalFingerprint: string;
+  generationDigest: string;
+  validationDigest: string;
+  cutoffMs: number;
+  baselineDigest: string;
+  proposedDigest: string;
+  samples: number;
+  required: number;
+  baseline: ProposalSideMetrics;
+  proposed: ProposalSideMetrics;
+  top1Changed: number;
+  identicalOrders: number;
+  agreementWithRecordedPercent: number | null;
+  top1SucceededDelta: number;
+  top1FailedDelta: number;
+  scan: ValidationScan;
+  reasons: string[];
+  metricNotes: string[];
+  unavailableMetrics: string[];
+}
+
+/** Backend-computed approval eligibility, so the UI cannot invent a pass. */
+export interface ProposalValidationView {
+  proposalId: string;
+  validationStatus: ValidationStatus | null;
+  approvalEligible: boolean;
+  blockedReason: string | null;
+}
+
 /**
  * An evaluated suggestion. Approving one records a decision about an artifact:
  * it never changes a production weight.
@@ -1201,6 +1273,11 @@ export interface WeightProposal {
   liveInfluence: boolean;
   notice: string;
   fingerprint: string;
+  generationCutoffMs: number;
+  generationDecisions: string[];
+  scope: string[];
+  evaluatorVersion: number;
+  validation: ProspectiveValidation | null;
   approvedAtMs: number | null;
   rejectedAtMs: number | null;
   rejectionReason: string | null;
@@ -1223,5 +1300,10 @@ export interface ProposalReport {
   gate: EvidenceGate | null;
   proposals: WeightProposal[];
   storeCapacity: number;
+  validationMinimum: number;
+  validation: ValidationScan | null;
+  validationStates: ProposalValidationView[];
+  validationNotice: string;
+  approvalNotice: string;
   notice: string;
 }

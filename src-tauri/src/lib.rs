@@ -2869,14 +2869,15 @@ fn get_weight_proposals(
     let scan = evidence
         .as_ref()
         .map(|decisions| weight_proposals::scan(decisions));
-    if let Some(scan) = &scan
-        && weight_proposals::mark_stale_proposals(&mut store, &scan.digest)
+    if let Some(decisions) = &evidence
+        && weight_proposals::mark_stale_proposals(&mut store, decisions)
     {
         let _ = weight_proposals::save_store(&path, &mut store);
     }
     Ok(weight_proposals::report(
         scan.as_ref(),
         &store,
+        evidence.as_deref(),
         evidence.is_some(),
         resource_pressure::now_ms() as i64,
     ))
@@ -2894,9 +2895,9 @@ fn generate_weight_proposal(
     let scan = weight_proposals::scan(&evidence);
     let path = weight_proposal_store_path(&state);
     let mut store = weight_proposals::load_store(&path);
-    weight_proposals::mark_stale_proposals(&mut store, &scan.digest);
+    weight_proposals::mark_stale_proposals(&mut store, &evidence);
     let outcome = weight_proposals::generate(&evidence, now_ms);
-    let mut report = weight_proposals::report(Some(&scan), &store, true, now_ms);
+    let mut report = weight_proposals::report(Some(&scan), &store, Some(&evidence), true, now_ms);
     match outcome {
         weight_proposals::GenerationOutcome::Proposed(proposal) => {
             weight_proposals::upsert(&mut store, (*proposal).clone());
@@ -2942,8 +2943,8 @@ fn decide_weight_proposal(
     let scan = evidence
         .as_ref()
         .map(|decisions| weight_proposals::scan(decisions));
-    if let Some(scan) = &scan {
-        weight_proposals::mark_stale_proposals(&mut store, &scan.digest);
+    if let Some(decisions) = &evidence {
+        weight_proposals::mark_stale_proposals(&mut store, decisions);
     }
     let index = store
         .proposals
@@ -2970,7 +2971,52 @@ fn decide_weight_proposal(
     Ok(weight_proposals::report(
         scan.as_ref(),
         &store,
+        evidence.as_deref(),
         evidence.is_some(),
+        now_ms,
+    ))
+}
+
+/// Evaluate one frozen proposal against routing decisions recorded strictly
+/// after the proposal's own evidence boundary. It stores a validation result on
+/// the artifact and changes no production weight.
+#[tauri::command]
+fn validate_weight_proposal(
+    proposal_id: String,
+    fingerprint: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<weight_proposals::ProposalReport, String> {
+    let evidence = routing_evidence(&state)?;
+    let now_ms = resource_pressure::now_ms() as i64;
+    let scan = weight_proposals::scan(&evidence);
+    let path = weight_proposal_store_path(&state);
+    let mut store = weight_proposals::load_store(&path);
+    weight_proposals::mark_stale_proposals(&mut store, &evidence);
+    let index = store
+        .proposals
+        .iter()
+        .position(|proposal| proposal.proposal_id == proposal_id)
+        .ok_or_else(|| format!("no proposal with id {proposal_id}"))?;
+    if let Some(expected) = fingerprint.as_deref()
+        && expected != store.proposals[index].fingerprint
+    {
+        return Err("the proposal changed since it was opened; reopen it before validating".into());
+    }
+    {
+        let proposal = &mut store.proposals[index];
+        weight_proposals::validate(proposal, &evidence, now_ms)
+            .map_err(|error| error.to_string())?;
+    }
+    weight_proposals::save_store(&path, &mut store).map_err(|error| error.to_string())?;
+    state.logger.info(
+        "weight_proposal_validated",
+        "A learned weight proposal was evaluated against prospective routing evidence; production routing is unchanged",
+    );
+    Ok(weight_proposals::report(
+        Some(&scan),
+        &store,
+        Some(&evidence),
+        true,
         now_ms,
     ))
 }
@@ -7726,6 +7772,7 @@ pub fn run() {
             get_weight_proposals,
             generate_weight_proposal,
             decide_weight_proposal,
+            validate_weight_proposal,
             create_unity_delivery,
             update_unity_delivery_status,
             get_unity_delivery,

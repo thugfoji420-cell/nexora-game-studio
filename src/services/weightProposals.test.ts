@@ -1,15 +1,26 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  approvalBlockedReason,
+  canApproveProposal,
   canDecideProposal,
   canGenerateProposal,
+  canValidateProposal,
+  cutoffLine,
   evaluationLine,
   evidenceExclusionLine,
   evidenceScanLine,
   evidenceStatusLabel,
+  generationLine,
   proposalBlockedReason,
   proposalDecisionLine,
   proposalStatusLabel,
+  prospectiveValidationLine,
+  validationDigestLine,
+  validationExclusionLine,
+  validationScanLine,
+  validationStatusLabel,
+  validationViewFor,
   weightChangeLine,
   weightChangesLine,
   weightSummaryLine,
@@ -19,6 +30,9 @@ import type {
   EvidenceScan,
   ProposalEvaluation,
   ProposalReport,
+  ProposalSideMetrics,
+  ProspectiveValidation,
+  ValidationScan,
   WeightProposal,
 } from "../types/routing";
 
@@ -39,24 +53,77 @@ const scan = (overrides: Partial<EvidenceScan> = {}): EvidenceScan => ({
   ...overrides,
 });
 
+const side = (overrides: Partial<ProposalSideMetrics> = {}): ProposalSideMetrics => ({
+  top1Succeeded: 0,
+  top1Failed: 0,
+  top1NeverRan: 20,
+  rankDisplacement: 0,
+  pairsAgreedWithRecorded: 20,
+  pairsDisagreedWithRecorded: 0,
+  ...overrides,
+});
+
+const validationScan = (overrides: Partial<ValidationScan> = {}): ValidationScan => ({
+  cutoffMs: 1_000,
+  decisionsScanned: 20,
+  atOrBeforeCutoff: 0,
+  generationOverlap: 0,
+  invalidTimestamp: 0,
+  outOfScope: 0,
+  duplicateDecision: 0,
+  withoutScores: 0,
+  singleCandidate: 0,
+  oversized: 0,
+  duplicateIdentity: 0,
+  withoutExecution: 0,
+  unattributable: 0,
+  eligible: 20,
+  withSuccess: 18,
+  withFailure: 2,
+  digest: "vdigest",
+  ...overrides,
+});
+
+const validation = (
+  overrides: Partial<ProspectiveValidation> = {},
+): ProspectiveValidation => ({
+  schemaVersion: 1,
+  status: "validation_passed",
+  evaluatedAtMs: 1_700_000_000_000,
+  evaluatorVersion: 2,
+  proposalFingerprint: "0123456789abcdef0123456789abcdef",
+  generationDigest: "abc",
+  validationDigest: "fedcba9876543210",
+  cutoffMs: 1_000,
+  baselineDigest: "b",
+  proposedDigest: "p",
+  samples: 20,
+  required: 20,
+  baseline: side(),
+  proposed: side({ top1Succeeded: 18, top1NeverRan: 2 }),
+  top1Changed: 18,
+  identicalOrders: 2,
+  agreementWithRecordedPercent: 55,
+  top1SucceededDelta: 18,
+  top1FailedDelta: 0,
+  scan: validationScan(),
+  reasons: ["on new evidence the proposal ranked the candidate first 18 times against 0"],
+  metricNotes: [],
+  unavailableMetrics: ["Statistical significance is not computed."],
+  ...overrides,
+});
+
 const evaluation = (overrides: Partial<ProposalEvaluation> = {}): ProposalEvaluation => ({
   samples: 20,
-  baseline: {
-    top1Succeeded: 4,
-    top1Failed: 0,
-    top1NeverRan: 16,
-    rankDisplacement: 0,
-    pairsAgreedWithRecorded: 20,
-    pairsDisagreedWithRecorded: 0,
-  },
-  proposed: {
+  baseline: side({ top1Succeeded: 4, top1NeverRan: 16 }),
+  proposed: side({
     top1Succeeded: 18,
     top1Failed: 1,
     top1NeverRan: 1,
     rankDisplacement: 16,
     pairsAgreedWithRecorded: 12,
     pairsDisagreedWithRecorded: 8,
-  },
+  }),
   top1Changed: 16,
   identicalOrders: 4,
   rankDisplacement: 16,
@@ -70,7 +137,7 @@ const evaluation = (overrides: Partial<ProposalEvaluation> = {}): ProposalEvalua
 });
 
 const proposal = (overrides: Partial<WeightProposal> = {}): WeightProposal => ({
-  schemaVersion: 1,
+  schemaVersion: 2,
   proposalId: "0123456789abcdef",
   createdAtMs: 1_700_000_000_000,
   status: "pending_approval",
@@ -86,6 +153,11 @@ const proposal = (overrides: Partial<WeightProposal> = {}): WeightProposal => ({
     method: "grid",
     gateRationale: "usable sample",
   },
+  generationCutoffMs: 1_700_000_000_000,
+  generationDecisions: ["d1", "d2"],
+  scope: ["text_to_image"],
+  evaluatorVersion: 2,
+  validation: null,
   evaluation: evaluation(),
   rationale: [],
   limitations: [],
@@ -101,7 +173,7 @@ const proposal = (overrides: Partial<WeightProposal> = {}): WeightProposal => ({
 });
 
 const report = (overrides: Partial<ProposalReport> = {}): ProposalReport => ({
-  schemaVersion: 1,
+  schemaVersion: 2,
   generatedAtMs: 1_700_000_000_000,
   readOnly: true,
   liveInfluence: false,
@@ -123,6 +195,11 @@ const report = (overrides: Partial<ProposalReport> = {}): ProposalReport => ({
   },
   proposals: [],
   storeCapacity: 16,
+  validationMinimum: 20,
+  validation: null,
+  validationStates: [],
+  validationNotice: "Validation uses new evidence collected after the proposal was frozen.",
+  approvalNotice: "Approval records a review decision only.",
   notice: "Approved proposals do not modify production routing weights.",
   ...overrides,
 });
@@ -173,8 +250,9 @@ describe("learned weight proposal presentation", () => {
     expect(evidenceStatusLabel("ready")).toBe("Evidence ready");
   });
 
-  it("reports the comparison as counts, never as an improvement percentage", () => {
+  it("reports the generation comparison as counts, never as an improvement percentage", () => {
     const line = evaluationLine(evaluation());
+    expect(line).toContain("Generation fit");
     expect(line).toContain("4/20");
     expect(line).toContain("18/20");
     expect(line).toContain("16 first choices changed");
@@ -244,5 +322,112 @@ describe("learned weight proposal presentation", () => {
     expect(proposalDecisionLine(proposal())).toBeNull();
     const decided = proposal({ status: "approved", approvedAtMs: 1_700_000_000_000 });
     expect(proposalDecisionLine(decided)).toContain("Approved");
+  });
+});
+
+describe("prospective validation presentation", () => {
+  it("states what the proposal froze, including the boundary", () => {
+    const line = generationLine(proposal());
+    expect(line).toContain("20 generation decisions frozen up to");
+    expect(line).toContain("2 identities frozen");
+    expect(line).toContain("scope text_to_image");
+    expect(cutoffLine(0)).toBe("unknown boundary");
+  });
+
+  it("labels every validation status", () => {
+    expect(validationStatusLabel("no_validation_evidence")).toBe(
+      "No prospective validation evidence",
+    );
+    expect(validationStatusLabel("insufficient_validation_evidence")).toBe(
+      "Insufficient prospective evidence",
+    );
+    expect(validationStatusLabel("invalid_validation_evidence")).toBe(
+      "Prospective evidence rejected",
+    );
+    expect(validationStatusLabel("validation_inconclusive")).toBe(
+      "Validation inconclusive",
+    );
+    expect(validationStatusLabel("validation_passed")).toBe("Validation passed");
+    expect(validationStatusLabel("validation_failed")).toBe("Validation failed");
+    expect(validationStatusLabel("validation_stale")).toBe("Validation stale");
+  });
+
+  it("counts prospective evidence honestly, including its own empty state", () => {
+    expect(validationScanLine(null, 20)).toContain("not readable");
+    expect(validationScanLine(validationScan({ decisionsScanned: 0 }), 20)).toContain(
+      "No routing decision has been recorded yet",
+    );
+    expect(
+      validationScanLine(
+        validationScan({ decisionsScanned: 20, atOrBeforeCutoff: 20, eligible: 0 }),
+        20,
+      ),
+    ).toContain("after the frozen boundary yet");
+    expect(validationScanLine(validationScan(), 20)).toContain(
+      "20 decisions recorded after the frozen boundary",
+    );
+    expect(validationScanLine(validationScan({ eligible: 4 }), 20)).toContain(
+      "4 usable of 20 required",
+    );
+  });
+
+  it("names only the prospective exclusions that happened", () => {
+    expect(validationExclusionLine(validationScan())).toBeNull();
+    const line = validationExclusionLine(
+      validationScan({ generationOverlap: 20, atOrBeforeCutoff: 2, invalidTimestamp: 1 }),
+    );
+    expect(line).toContain("2 at or before the boundary");
+    expect(line).toContain("20 reused from generation evidence");
+    expect(line).toContain("1 without a usable timestamp");
+  });
+
+  it("describes validation as counts against new evidence", () => {
+    const line = prospectiveValidationLine(validation());
+    expect(line).toContain("0/20");
+    expect(line).toContain("18/20");
+    expect(line).toContain("never ran");
+    expect(line).not.toContain("improvement");
+    expect(line).not.toContain("significant");
+    expect(validationDigestLine(validation())).toContain("Validation digest fedcba987654");
+    expect(validationDigestLine(validation())).toContain("evaluator v2");
+  });
+
+  it("blocks approval until the backend reports a passed validation", () => {
+    const pending = proposal();
+    expect(canApproveProposal(report(), pending)).toBe(false);
+    expect(canApproveProposal(report({ proposals: [pending] }), pending)).toBe(false);
+
+    const passed = report({
+      validationStates: [
+        {
+          proposalId: pending.proposalId,
+          validationStatus: "validation_passed",
+          approvalEligible: true,
+          blockedReason: null,
+        },
+      ],
+    });
+    expect(canApproveProposal(passed, pending)).toBe(true);
+    expect(approvalBlockedReason(passed, pending)).toBeNull();
+
+    const failed = report({
+      validationStates: [
+        {
+          proposalId: pending.proposalId,
+          validationStatus: "validation_failed",
+          approvalEligible: false,
+          blockedReason: "prospective validation failed",
+        },
+      ],
+    });
+    expect(canApproveProposal(failed, pending)).toBe(false);
+    expect(approvalBlockedReason(failed, pending)).toBe("prospective validation failed");
+    expect(validationViewFor(failed, pending)?.validationStatus).toBe("validation_failed");
+  });
+
+  it("only allows validation for a pending proposal while a project is open", () => {
+    expect(canValidateProposal(report(), proposal())).toBe(true);
+    expect(canValidateProposal(report({ projectOpen: false }), proposal())).toBe(false);
+    expect(canValidateProposal(report(), proposal({ status: "approved" }))).toBe(false);
   });
 });

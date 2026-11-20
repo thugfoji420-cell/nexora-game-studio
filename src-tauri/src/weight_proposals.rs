@@ -49,7 +49,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-pub const WEIGHT_PROPOSAL_SCHEMA_VERSION: u32 = 1;
+/// Phase 2A.24 — proposals now freeze their generation evidence boundary. A
+/// schema 1 record is a Phase 2A.23 proposal: still readable, never approvable.
+pub const WEIGHT_PROPOSAL_SCHEMA_VERSION: u32 = 2;
 /// Stored proposals kept on disk. Older ones are dropped, newest kept.
 pub const MAX_PROPOSALS: usize = 16;
 /// The store is refused rather than truncated above this size.
@@ -64,6 +66,26 @@ pub const MAX_EVALUABLE_CANDIDATES: usize = 8;
 /// to the same evidence bar as every other Smart Brain ratio instead of a new,
 /// invented one.
 pub const REQUIRED_EVALUABLE_DECISIONS: i64 = 20;
+
+/// Phase 2A.24 — the version of the frozen proposal/validation contract. A
+/// validation produced by a different version is stale, never silently reused.
+pub const PROSPECTIVE_EVALUATOR_VERSION: u32 = 2;
+/// The fingerprint contract itself is unchanged since Phase 2A.23, so a stored
+/// proposal keeps the identity it was created with.
+const FINGERPRINT_VERSION: u32 = 1;
+/// Prospective decisions required before a validation may be evaluated. It is
+/// deliberately the same 20 the generation gate uses: an engineering threshold
+/// for "enough evidence to look at", not a statistical claim and not a second,
+/// invented bar.
+pub const REQUIRED_VALIDATION_DECISIONS: i64 = REQUIRED_EVALUABLE_DECISIONS;
+/// Frozen generation identities kept with a proposal. The evidence read is
+/// capped at 200 decisions, so this can hold every generation identity.
+pub const MAX_FROZEN_DECISIONS: usize = 200;
+/// Distinct task categories a proposal is scoped to.
+pub const MAX_SCOPE_ENTRIES: usize = 8;
+pub const VALIDATION_NOTICE: &str =
+    "Validation uses new evidence collected after the proposal was frozen.";
+pub const APPROVAL_NOTICE: &str = "Approval records a review decision only. Prospective validation uses new routing decisions recorded after the proposal was frozen, and no approval changes a production weight.";
 
 // Bounds are deliberately narrow: a proposal may nudge the balance between
 // evidence channels, never redefine it.
@@ -718,6 +740,634 @@ pub fn evaluate(
 }
 
 // ---------------------------------------------------------------------------
+// Prospective validation (Phase 2A.24)
+// ---------------------------------------------------------------------------
+
+/// The newest decision timestamp inside the generation set. Every prospective
+/// decision must be strictly newer than this, so "after the proposal was
+/// frozen" is a property of the data, not of a label.
+///
+/// It fails closed: if any decision that a proposal would be evaluated on has no
+/// usable timestamp, the boundary cannot be established and no proposal is made.
+pub fn generation_cutoff(decisions: &[EvidenceDecision]) -> Result<i64, String> {
+    if decisions.is_empty() {
+        return Err("the generation evidence is empty".into());
+    }
+    let mut cutoff = 0i64;
+    for decision in decisions {
+        if decision.decided_at_ms <= 0 {
+            return Err(format!(
+                "decision {} carries no usable timestamp",
+                decision.decision_id
+            ));
+        }
+        cutoff = cutoff.max(decision.decided_at_ms);
+    }
+    Ok(cutoff)
+}
+
+fn frozen_ids(decisions: &[EvidenceDecision]) -> Vec<String> {
+    let mut ids: Vec<String> = decisions
+        .iter()
+        .map(|decision| decision.decision_id.clone())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids.truncate(MAX_FROZEN_DECISIONS);
+    ids
+}
+
+fn scope_of(decisions: &[EvidenceDecision]) -> Vec<String> {
+    let mut scope: Vec<String> = decisions
+        .iter()
+        .map(|decision| decision.task_category.clone())
+        .collect();
+    scope.sort();
+    scope.dedup();
+    scope.truncate(MAX_SCOPE_ENTRIES);
+    scope
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidationStatus {
+    /// Nothing strictly newer than the frozen boundary exists yet.
+    NoEvidence,
+    /// Some prospective decisions exist but fewer than the threshold is usable.
+    InsufficientEvidence,
+    /// Prospective decisions exist but every one of them was rejected.
+    InvalidEvidence,
+    /// Enough evidence, but it does not distinguish the two weight sets.
+    Inconclusive,
+    /// The proposal ranked the recorded successful candidate first more often,
+    /// without recording more failures of the candidate that ran.
+    Passed,
+    /// The proposal did worse on the same prospective decisions.
+    Failed,
+    /// New prospective evidence arrived after this result was recorded.
+    Stale,
+}
+
+impl ValidationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ValidationStatus::NoEvidence => "no_validation_evidence",
+            ValidationStatus::InsufficientEvidence => "insufficient_validation_evidence",
+            ValidationStatus::InvalidEvidence => "invalid_validation_evidence",
+            ValidationStatus::Inconclusive => "validation_inconclusive",
+            ValidationStatus::Passed => "validation_passed",
+            ValidationStatus::Failed => "validation_failed",
+            ValidationStatus::Stale => "validation_stale",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ValidationStatus::NoEvidence => "No prospective validation evidence",
+            ValidationStatus::InsufficientEvidence => "Insufficient prospective evidence",
+            ValidationStatus::InvalidEvidence => "Prospective evidence rejected",
+            ValidationStatus::Inconclusive => "Validation inconclusive",
+            ValidationStatus::Passed => "Validation passed",
+            ValidationStatus::Failed => "Validation failed",
+            ValidationStatus::Stale => "Validation stale",
+        }
+    }
+}
+
+/// Every recorded decision lands in exactly one bucket, so the counts reconcile.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidationScan {
+    pub cutoff_ms: i64,
+    pub decisions_scanned: i64,
+    /// Recorded at or before the frozen boundary: never prospective.
+    pub at_or_before_cutoff: i64,
+    /// Already used to generate this proposal: never reused for validation.
+    pub generation_overlap: i64,
+    /// No usable timestamp, so the chronology cannot be trusted.
+    pub invalid_timestamp: i64,
+    /// A task category outside the proposal's frozen scope.
+    pub out_of_scope: i64,
+    /// The same decision id appears more than once.
+    pub duplicate_decision: i64,
+    pub without_scores: i64,
+    pub single_candidate: i64,
+    pub oversized: i64,
+    pub duplicate_identity: i64,
+    pub without_execution: i64,
+    pub unattributable: i64,
+    pub eligible: i64,
+    pub with_success: i64,
+    pub with_failure: i64,
+    pub digest: String,
+}
+
+impl ValidationScan {
+    pub fn reconciles(&self) -> bool {
+        self.decisions_scanned
+            == self.at_or_before_cutoff
+                + self.generation_overlap
+                + self.invalid_timestamp
+                + self.out_of_scope
+                + self.duplicate_decision
+                + self.without_scores
+                + self.single_candidate
+                + self.oversized
+                + self.duplicate_identity
+                + self.without_execution
+                + self.unattributable
+                + self.eligible
+    }
+
+    /// Decisions recorded after the boundary at all, whatever their quality.
+    pub fn after_cutoff(&self) -> i64 {
+        self.decisions_scanned
+            - self.invalid_timestamp
+            - self.generation_overlap
+            - self.at_or_before_cutoff
+    }
+
+    /// Decisions recorded after the boundary that the gate refused.
+    pub fn rejected(&self) -> i64 {
+        self.after_cutoff() - self.eligible
+    }
+}
+
+/// A stable digest of exactly the prospective evidence a result was computed
+/// from, bound to the proposal it belongs to and to the evaluator that made it.
+fn validation_digest(
+    proposal_fingerprint: &str,
+    cutoff_ms: i64,
+    decisions: &[EvidenceDecision],
+) -> String {
+    digest(&format!(
+        "prospective|{PROSPECTIVE_EVALUATOR_VERSION}|{proposal_fingerprint}|{cutoff_ms}|{}",
+        evidence_digest(decisions)
+    ))
+}
+
+/// Classify the decisions that arrived after the frozen boundary and return the
+/// ones that qualify. A decision used to generate the proposal can never be
+/// prospective evidence for it, and neither can a pre-cutoff or undated record.
+pub fn scan_prospective(
+    proposal: &WeightProposal,
+    decisions: &[EvidenceDecision],
+) -> (ValidationScan, Vec<EvidenceDecision>) {
+    let mut occurrences: std::collections::BTreeMap<&str, usize> = Default::default();
+    for decision in decisions {
+        *occurrences
+            .entry(decision.decision_id.as_str())
+            .or_insert(0) += 1;
+    }
+    let mut scan = ValidationScan {
+        cutoff_ms: proposal.generation_cutoff_ms,
+        decisions_scanned: decisions.len() as i64,
+        ..ValidationScan::default()
+    };
+    let mut eligible = Vec::new();
+    for decision in decisions {
+        if decision.decided_at_ms <= 0 {
+            scan.invalid_timestamp += 1;
+        } else if proposal
+            .generation_decisions
+            .iter()
+            .any(|id| id == &decision.decision_id)
+        {
+            scan.generation_overlap += 1;
+        } else if decision.decided_at_ms <= proposal.generation_cutoff_ms {
+            scan.at_or_before_cutoff += 1;
+        } else if occurrences
+            .get(decision.decision_id.as_str())
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            scan.duplicate_decision += 1;
+        } else if !proposal
+            .scope
+            .iter()
+            .any(|category| category == &decision.task_category)
+        {
+            scan.out_of_scope += 1;
+        } else if decision.candidates.is_empty() {
+            scan.without_scores += 1;
+        } else if decision.candidates.len() == 1 {
+            scan.single_candidate += 1;
+        } else if decision.candidates.len() > MAX_EVALUABLE_CANDIDATES {
+            scan.oversized += 1;
+        } else if duplicate_identity(&decision.candidates) {
+            scan.duplicate_identity += 1;
+        } else if decision.executed.is_none() {
+            scan.without_execution += 1;
+        } else if executed_index(decision).is_none() {
+            scan.unattributable += 1;
+        } else {
+            scan.eligible += 1;
+            match decision
+                .executed
+                .as_ref()
+                .map(|executed| executed.succeeded)
+            {
+                Some(true) => scan.with_success += 1,
+                Some(false) => scan.with_failure += 1,
+                None => {}
+            }
+            eligible.push(decision.clone());
+        }
+    }
+    scan.digest = validation_digest(
+        &proposal.fingerprint,
+        proposal.generation_cutoff_ms,
+        &eligible,
+    );
+    (scan, eligible)
+}
+
+/// The recorded prospective evaluation of a frozen proposal. Every input it
+/// depends on is bound here, so a modified proposal or a different baseline can
+/// never reuse it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProspectiveValidation {
+    pub schema_version: u32,
+    pub status: ValidationStatus,
+    pub evaluated_at_ms: i64,
+    pub evaluator_version: u32,
+    pub proposal_fingerprint: String,
+    pub generation_digest: String,
+    pub validation_digest: String,
+    pub cutoff_ms: i64,
+    pub baseline_digest: String,
+    pub proposed_digest: String,
+    pub samples: i64,
+    pub required: i64,
+    pub baseline: SideMetrics,
+    pub proposed: SideMetrics,
+    pub top1_changed: i64,
+    pub identical_orders: i64,
+    pub agreement_with_recorded_percent: Option<i64>,
+    pub top1_succeeded_delta: i64,
+    pub top1_failed_delta: i64,
+    pub scan: ValidationScan,
+    pub reasons: Vec<String>,
+    pub metric_notes: Vec<String>,
+    pub unavailable_metrics: Vec<String>,
+}
+
+impl ProspectiveValidation {
+    /// True only when this result belongs to exactly this proposal.
+    pub fn bound(&self, proposal: &WeightProposal) -> Result<(), ProposalError> {
+        if self.schema_version != 1 {
+            return Err(ProposalError::Invalid(format!(
+                "validation schema {} is not 1",
+                self.schema_version
+            )));
+        }
+        if self.evaluator_version != PROSPECTIVE_EVALUATOR_VERSION {
+            return Err(ProposalError::Conflict(
+                "the validation was produced by a different evaluator version".into(),
+            ));
+        }
+        if self.proposal_fingerprint != proposal.fingerprint {
+            return Err(ProposalError::Conflict(
+                "the validation belongs to a different proposal".into(),
+            ));
+        }
+        if self.generation_digest != proposal.evidence.digest {
+            return Err(ProposalError::Conflict(
+                "the validation is bound to different generation evidence".into(),
+            ));
+        }
+        if self.cutoff_ms != proposal.generation_cutoff_ms {
+            return Err(ProposalError::Conflict(
+                "the validation is bound to a different evidence cutoff".into(),
+            ));
+        }
+        if self.baseline_digest != proposal.baseline.digest()
+            || self.proposed_digest != proposal.proposed.digest()
+        {
+            return Err(ProposalError::Conflict(
+                "the validation is bound to different weights".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The approval view of one proposal, computed from stored state only.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalValidationView {
+    pub proposal_id: String,
+    /// `None` means validation has never been run for this proposal.
+    pub validation_status: Option<ValidationStatus>,
+    pub approval_eligible: bool,
+    pub blocked_reason: Option<String>,
+}
+
+/// Whether this proposal may be approved right now, and if not, exactly why.
+/// Approval is a review decision: nothing here applies a weight.
+pub fn approval_eligibility(proposal: &WeightProposal) -> Result<(), ProposalError> {
+    proposal.verify()?;
+    if proposal.status != ProposalStatus::PendingApproval {
+        return Err(ProposalError::Conflict(format!(
+            "a {} proposal is not awaiting approval",
+            proposal.status.as_str()
+        )));
+    }
+    let Some(validation) = proposal.validation.as_ref() else {
+        return Err(ProposalError::Conflict(
+            "prospective validation has not been run for this proposal".into(),
+        ));
+    };
+    validation.bound(proposal)?;
+    match validation.status {
+        ValidationStatus::Passed => Ok(()),
+        ValidationStatus::Failed => Err(ProposalError::Conflict(
+            "prospective validation failed: on the new evidence the proposal did not rank the recorded successful candidate first more often than the production weights".into(),
+        )),
+        ValidationStatus::Inconclusive => Err(ProposalError::Conflict(
+            "prospective validation is inconclusive: the new evidence does not distinguish the two weight sets".into(),
+        )),
+        ValidationStatus::InsufficientEvidence => Err(ProposalError::Conflict(format!(
+            "insufficient prospective validation evidence: {} of {} decisions are usable",
+            validation.samples, validation.required
+        ))),
+        ValidationStatus::InvalidEvidence => Err(ProposalError::Conflict(
+            "prospective validation evidence was rejected: no decision recorded after the boundary qualifies".into(),
+        )),
+        ValidationStatus::NoEvidence => Err(ProposalError::Conflict(
+            "no prospective validation evidence is available yet".into(),
+        )),
+        ValidationStatus::Stale => Err(ProposalError::Conflict(
+            "the validation result is stale; run it again on the current evidence".into(),
+        )),
+    }
+}
+
+pub fn validation_view(proposal: &WeightProposal) -> ProposalValidationView {
+    ProposalValidationView {
+        proposal_id: proposal.proposal_id.clone(),
+        validation_status: proposal.validation.as_ref().map(|value| value.status),
+        approval_eligible: approval_eligibility(proposal).is_ok(),
+        blocked_reason: approval_eligibility(proposal)
+            .err()
+            .map(|error| error.to_string()),
+    }
+}
+
+/// Evaluate a frozen proposal against genuinely newer evidence. The baseline and
+/// the proposed weights are scored on exactly the same decisions and candidate
+/// sets; the result is stored on the proposal and returned.
+pub fn validate(
+    proposal: &mut WeightProposal,
+    decisions: &[EvidenceDecision],
+    now_ms: i64,
+) -> Result<ProspectiveValidation, ProposalError> {
+    proposal.verify()?;
+    if proposal.status != ProposalStatus::PendingApproval {
+        return Err(ProposalError::Conflict(format!(
+            "a {} proposal cannot be validated",
+            proposal.status.as_str()
+        )));
+    }
+    let (scan, eligible) = scan_prospective(proposal, decisions);
+    let evaluation = if scan.eligible >= REQUIRED_VALIDATION_DECISIONS {
+        evaluate(&eligible, &proposal.baseline, &proposal.proposed)
+    } else {
+        evaluate(&[], &proposal.baseline, &proposal.proposed)
+    };
+
+    let mut reasons = Vec::new();
+    if scan.at_or_before_cutoff > 0 {
+        reasons.push(format!(
+            "{} decision{} were recorded at or before the frozen boundary",
+            scan.at_or_before_cutoff,
+            if scan.at_or_before_cutoff == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ));
+    }
+    if scan.generation_overlap > 0 {
+        reasons.push(format!(
+            "{} decision{} already belong to the generation evidence and were not reused",
+            scan.generation_overlap,
+            if scan.generation_overlap == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ));
+    }
+    if scan.invalid_timestamp > 0 {
+        reasons.push(format!(
+            "{} decision{} carry no usable timestamp and cannot be placed after the boundary",
+            scan.invalid_timestamp,
+            if scan.invalid_timestamp == 1 { "" } else { "s" }
+        ));
+    }
+    if scan.out_of_scope > 0 {
+        reasons.push(format!(
+            "{} decision{} are outside this proposal's frozen task scope",
+            scan.out_of_scope,
+            if scan.out_of_scope == 1 { "" } else { "s" }
+        ));
+    }
+    if scan.duplicate_decision > 0 {
+        reasons.push(format!(
+            "{} decision id{} appear more than once and were excluded",
+            scan.duplicate_decision,
+            if scan.duplicate_decision == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ));
+    }
+    if scan.without_scores > 0 {
+        reasons.push(format!(
+            "{} decision{} carry no stored score components",
+            scan.without_scores,
+            if scan.without_scores == 1 { "" } else { "s" }
+        ));
+    }
+    if scan.without_execution > 0 {
+        reasons.push(format!(
+            "{} decision{} never ran a candidate",
+            scan.without_execution,
+            if scan.without_execution == 1 { "" } else { "s" }
+        ));
+    }
+    if scan.single_candidate > 0 {
+        reasons.push(format!(
+            "{} decision{} offered a single candidate",
+            scan.single_candidate,
+            if scan.single_candidate == 1 { "" } else { "s" }
+        ));
+    }
+    if scan.unattributable > 0 {
+        reasons.push(format!(
+            "{} decision{} ran an identity that was not among the offered candidates",
+            scan.unattributable,
+            if scan.unattributable == 1 { "" } else { "s" }
+        ));
+    }
+
+    let status = if scan.after_cutoff() == 0 {
+        reasons.insert(
+            0,
+            "no routing decision has been recorded after this proposal's frozen boundary".into(),
+        );
+        ValidationStatus::NoEvidence
+    } else if scan.eligible == 0 {
+        reasons.insert(
+            0,
+            "every decision recorded after the frozen boundary was rejected".into(),
+        );
+        ValidationStatus::InvalidEvidence
+    } else if scan.eligible < REQUIRED_VALIDATION_DECISIONS {
+        reasons.insert(
+            0,
+            format!(
+                "{} of {REQUIRED_VALIDATION_DECISIONS} prospective validation decisions are usable",
+                scan.eligible
+            ),
+        );
+        ValidationStatus::InsufficientEvidence
+    } else if evaluation.top1_changed == 0 {
+        reasons.insert(
+            0,
+            "the two weight sets rank every prospective decision identically, so this evidence cannot distinguish them".into(),
+        );
+        ValidationStatus::Inconclusive
+    } else if evaluation.proposed.top1_succeeded > evaluation.baseline.top1_succeeded
+        && evaluation.proposed.top1_failed <= evaluation.baseline.top1_failed
+    {
+        reasons.insert(
+            0,
+            format!(
+                "on new evidence the proposal ranked the candidate that ran and succeeded first {} times against {} for the production weights",
+                evaluation.proposed.top1_succeeded, evaluation.baseline.top1_succeeded
+            ),
+        );
+        ValidationStatus::Passed
+    } else if evaluation.proposed.top1_succeeded < evaluation.baseline.top1_succeeded
+        || evaluation.proposed.top1_failed > evaluation.baseline.top1_failed
+    {
+        reasons.insert(
+            0,
+            format!(
+                "on new evidence the proposal ranked the candidate that ran and succeeded first {} times against {} for the production weights, with {} against {} recorded failures",
+                evaluation.proposed.top1_succeeded,
+                evaluation.baseline.top1_succeeded,
+                evaluation.proposed.top1_failed,
+                evaluation.baseline.top1_failed
+            ),
+        );
+        ValidationStatus::Failed
+    } else {
+        reasons.insert(
+            0,
+            "the prospective evidence produces no difference in the recorded outcome counts".into(),
+        );
+        ValidationStatus::Inconclusive
+    };
+
+    let validation = ProspectiveValidation {
+        schema_version: 1,
+        status,
+        evaluated_at_ms: now_ms,
+        evaluator_version: PROSPECTIVE_EVALUATOR_VERSION,
+        proposal_fingerprint: proposal.fingerprint.clone(),
+        generation_digest: proposal.evidence.digest.clone(),
+        validation_digest: scan.digest.clone(),
+        cutoff_ms: proposal.generation_cutoff_ms,
+        baseline_digest: proposal.baseline.digest(),
+        proposed_digest: proposal.proposed.digest(),
+        samples: evaluation.samples,
+        required: REQUIRED_VALIDATION_DECISIONS,
+        baseline: evaluation.baseline,
+        proposed: evaluation.proposed,
+        top1_changed: evaluation.top1_changed,
+        identical_orders: evaluation.identical_orders,
+        agreement_with_recorded_percent: evaluation.agreement_with_recorded_percent,
+        top1_succeeded_delta: evaluation.top1_succeeded_delta,
+        top1_failed_delta: evaluation.top1_failed_delta,
+        scan,
+        reasons,
+        metric_notes: vec![
+            VALIDATION_NOTICE.into(),
+            "The baseline and the proposal are scored on exactly the same prospective decisions and the same candidate sets; no candidate is re-filtered for either side.".into(),
+            "Only the candidate that actually ran has a known outcome. A candidate that never ran is counted as unknown, never as a success or a failure.".into(),
+            "Ranking agreement is not proof that a candidate was the best available option.".into(),
+        ],
+        unavailable_metrics: vec![
+            "Quality, latency and cost are not compared: no per-candidate quality, latency or cost measurement is recorded, and none is invented.".into(),
+            "Statistical significance is not computed: these are descriptive counts over a small observational sample.".into(),
+        ],
+    };
+    proposal.validation = Some(validation.clone());
+    Ok(validation)
+}
+
+/// Mark a recorded result stale when the prospective evidence it digested is no
+/// longer the prospective evidence on disk. Returns whether anything changed.
+pub fn refresh_validation(proposal: &mut WeightProposal, decisions: &[EvidenceDecision]) -> bool {
+    if proposal.status != ProposalStatus::PendingApproval {
+        return false;
+    }
+    let Some(recorded) = proposal
+        .validation
+        .as_ref()
+        .map(|validation| (validation.status, validation.validation_digest.clone()))
+    else {
+        return false;
+    };
+    if recorded.0 == ValidationStatus::Stale {
+        return false;
+    }
+    let (scan, _) = scan_prospective(proposal, decisions);
+    if scan.digest == recorded.1 {
+        return false;
+    }
+    if let Some(validation) = proposal.validation.as_mut() {
+        validation.status = ValidationStatus::Stale;
+    }
+    true
+}
+
+/// A frozen proposal goes stale when its baseline is no longer the production
+/// vector, or when the generation records it froze are still readable but no
+/// longer hash to the digest it stored. New decisions arriving after the
+/// boundary are not staleness: that is exactly the evidence validation needs.
+pub fn is_stale_against(proposal: &WeightProposal, decisions: &[EvidenceDecision]) -> bool {
+    if proposal.baseline != RankingWeights::production() {
+        return true;
+    }
+    if proposal.generation_decisions.is_empty() {
+        return false;
+    }
+    let frozen: Vec<EvidenceDecision> = decisions
+        .iter()
+        .filter(|decision| {
+            proposal
+                .generation_decisions
+                .iter()
+                .any(|id| id == &decision.decision_id)
+        })
+        .cloned()
+        .collect();
+    if frozen.len() != proposal.generation_decisions.len() {
+        // Part of the generation window has aged out of the bounded read. That is
+        // not a contradiction, and it is not treated as one.
+        return false;
+    }
+    evidence_digest(&frozen) != proposal.evidence.digest
+}
+
+// ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
 
@@ -819,6 +1469,22 @@ pub struct WeightProposal {
     pub proposed: RankingWeights,
     pub changes: Vec<WeightChange>,
     pub evidence: ProposalEvidence,
+    /// The newest decision timestamp used to generate the proposal. Prospective
+    /// validation evidence must be strictly newer than this.
+    #[serde(default)]
+    pub generation_cutoff_ms: i64,
+    /// The exact decision identities the proposal was generated from, frozen.
+    #[serde(default)]
+    pub generation_decisions: Vec<String>,
+    /// The distinct task categories the generation evidence covered.
+    #[serde(default)]
+    pub scope: Vec<String>,
+    /// The version of the proposal/validation contract this was frozen under.
+    #[serde(default)]
+    pub evaluator_version: u32,
+    /// The prospective validation result, once one has been run.
+    #[serde(default)]
+    pub validation: Option<ProspectiveValidation>,
     pub evaluation: Evaluation,
     pub rationale: Vec<String>,
     pub limitations: Vec<String>,
@@ -841,7 +1507,7 @@ fn fingerprint(
     evaluation: &Evaluation,
 ) -> String {
     digest(&format!(
-        "proposal|{WEIGHT_PROPOSAL_SCHEMA_VERSION}|{}|{}|{}|{}|{}|{}|{}",
+        "proposal|{FINGERPRINT_VERSION}|{}|{}|{}|{}|{}|{}|{}",
         baseline.digest(),
         proposed.digest(),
         evidence_digest,
@@ -853,11 +1519,55 @@ fn fingerprint(
 }
 
 impl WeightProposal {
-    /// Revalidate everything an approval depends on.
+    /// True for a proposal frozen before prospective validation existed. It stays
+    /// readable and is never approvable.
+    pub fn is_legacy(&self) -> bool {
+        self.schema_version != WEIGHT_PROPOSAL_SCHEMA_VERSION
+            || self.evaluator_version != PROSPECTIVE_EVALUATOR_VERSION
+    }
+
+    /// Revalidate everything an approval depends on: the frozen boundary, the
+    /// evidence identities and any stored validation binding.
     pub fn verify(&self) -> Result<(), ProposalError> {
+        self.verify_structure()?;
         if self.schema_version != WEIGHT_PROPOSAL_SCHEMA_VERSION {
             return Err(ProposalError::Invalid(format!(
-                "proposal schema {} is not {WEIGHT_PROPOSAL_SCHEMA_VERSION}",
+                "proposal schema {} predates prospective validation; generate a proposal from the current evidence",
+                self.schema_version
+            )));
+        }
+        if self.evaluator_version != PROSPECTIVE_EVALUATOR_VERSION {
+            return Err(ProposalError::Invalid(
+                "the proposal was frozen by a different proposal evaluator version".into(),
+            ));
+        }
+        if self.generation_cutoff_ms <= 0 {
+            return Err(ProposalError::Invalid(
+                "the proposal has no frozen evidence cutoff".into(),
+            ));
+        }
+        if self.generation_decisions.is_empty() || self.scope.is_empty() {
+            return Err(ProposalError::Invalid(
+                "the proposal does not carry its frozen generation evidence".into(),
+            ));
+        }
+        if self.generation_decisions.len() > MAX_FROZEN_DECISIONS {
+            return Err(ProposalError::Invalid(
+                "the frozen generation evidence exceeds its bound".into(),
+            ));
+        }
+        if let Some(validation) = self.validation.as_ref() {
+            validation.bound(self)?;
+        }
+        Ok(())
+    }
+
+    /// The part of verification that does not depend on the phase contract. A
+    /// legacy record passes this, so it is retained rather than silently lost.
+    fn verify_structure(&self) -> Result<(), ProposalError> {
+        if !matches!(self.schema_version, 1 | 2) {
+            return Err(ProposalError::Invalid(format!(
+                "proposal schema {} is not readable",
                 self.schema_version
             )));
         }
@@ -903,6 +1613,9 @@ impl WeightProposal {
         Ok(())
     }
 
+    /// Only the baseline is compared here. Comparing the whole live evidence
+    /// digest would mark a proposal stale the moment the prospective evidence it
+    /// needs is recorded; `is_stale_against` checks the frozen generation set.
     pub fn is_stale(&self, evidence_digest: &str) -> bool {
         self.evidence.digest != evidence_digest || self.baseline != RankingWeights::production()
     }
@@ -991,6 +1704,21 @@ pub fn generate(decisions: &[EvidenceDecision], now_ms: i64) -> GenerationOutcom
         };
     };
 
+    // The boundary must be freezable before a proposal exists: without it no
+    // later decision can be shown to be genuinely newer than the evidence.
+    let cutoff_ms = match generation_cutoff(&usable) {
+        Ok(value) => value,
+        Err(detail) => {
+            return GenerationOutcome::NotProposed {
+                status: EvidenceStatus::Ready,
+                gate,
+                reasons: vec![format!(
+                    "no proposal was produced: the prospective evidence boundary cannot be frozen ({detail})"
+                )],
+            };
+        }
+    };
+
     // A proposal must strictly beat the production weights on at least one of
     // the two honest counts. A different ranking is not an improvement.
     if evaluation.proposed.top1_succeeded <= evaluation.baseline.top1_succeeded
@@ -1023,9 +1751,14 @@ pub fn generate(decisions: &[EvidenceDecision], now_ms: i64) -> GenerationOutcom
             with_success: scan.with_success,
             with_failure: scan.with_failure,
             required: REQUIRED_EVALUABLE_DECISIONS,
-            method: "Bounded grid search over the three evidence weights, scored by recomputing the router's own linear total per candidate from the stored score components, then comparing which candidate each weight set ranks first against the candidate that actually ran.".into(),
+            method: "Bounded grid search over the three evidence weights, scored by recomputing the router's own linear total per candidate from the stored score components, then comparing which candidate each weight set ranks first against the candidate that actually ran. The generation boundary is frozen so a later validation can use only strictly newer decisions.".into(),
             gate_rationale: gate.rationale.clone(),
         },
+        generation_cutoff_ms: cutoff_ms,
+        generation_decisions: frozen_ids(&usable),
+        scope: scope_of(&usable),
+        evaluator_version: PROSPECTIVE_EVALUATOR_VERSION,
+        validation: None,
         rationale: {
             let mut lines = vec![format!(
                 "Evaluated {} decisions that carry score components and a decided outcome, out of {} recorded.",
@@ -1046,7 +1779,7 @@ pub fn generate(decisions: &[EvidenceDecision], now_ms: i64) -> GenerationOutcom
             "This is observational evidence, not a controlled experiment: only the candidate that ran has an outcome.".into(),
             "The other candidates in each decision were never executed, so their outcome is unknown and is not counted as a failure.".into(),
             "Quality, latency and cost are not part of this comparison and are not claimed to improve.".into(),
-            "The proposal was chosen from the same records it is measured on; it is not an independent validation set.".into(),
+            "The generation evaluation above is fit on the records it is measured on. It is not independent, and it is not an approval basis: approval requires prospective validation on strictly newer decisions.".into(),
             "The preference term is excluded: user-configured preferences are not learnable weights.".into(),
         ],
         applies_to_production: false,
@@ -1100,6 +1833,12 @@ pub fn transition(
             ));
         }
     }
+    if action == ProposalAction::Approve {
+        // Approval is held to the strongest bar: a valid frozen proposal and a
+        // prospective validation that passed on evidence recorded after the
+        // boundary. A generation-only evaluation is never enough.
+        approval_eligibility(proposal)?;
+    }
     match action {
         ProposalAction::Approve => {
             proposal.approved_at_ms = Some(now_ms);
@@ -1149,12 +1888,20 @@ impl ProposalStore {
     }
 
     /// Newest first, deduplicated by fingerprint, bounded, invalid entries
-    /// dropped.
+    /// dropped. A malformed validation record is isolated: the proposal and its
+    /// frozen generation evidence survive, the unusable result does not. A legacy
+    /// proposal is retained but retired, because it can never be validated.
     pub fn normalize(&mut self) {
         self.schema_version = WEIGHT_PROPOSAL_SCHEMA_VERSION;
         let mut seen = std::collections::BTreeSet::new();
-        self.proposals.retain(|proposal| {
-            proposal.verify().is_ok() && seen.insert(proposal.fingerprint.clone())
+        self.proposals.retain_mut(|proposal| {
+            if proposal.verify().is_err() && proposal.verify_structure().is_ok() {
+                proposal.validation = None;
+            }
+            if proposal.status == ProposalStatus::PendingApproval && proposal.verify().is_err() {
+                proposal.status = ProposalStatus::Stale;
+            }
+            proposal.verify_structure().is_ok() && seen.insert(proposal.fingerprint.clone())
         });
         self.proposals
             .sort_by_key(|proposal| std::cmp::Reverse(proposal.created_at_ms));
@@ -1235,12 +1982,22 @@ pub struct ProposalReport {
     pub gate: Option<EvidenceGate>,
     pub proposals: Vec<WeightProposal>,
     pub store_capacity: i64,
+    /// Prospective decisions required before a validation may be evaluated.
+    pub validation_minimum: i64,
+    /// The prospective scan for the newest proposal awaiting a decision, so the
+    /// UI can show the empty state without running a validation.
+    pub validation: Option<ValidationScan>,
+    /// Per-proposal approval eligibility, computed from stored state only.
+    pub validation_states: Vec<ProposalValidationView>,
+    pub validation_notice: String,
+    pub approval_notice: String,
     pub notice: String,
 }
 
 pub fn report(
     scan: Option<&EvidenceScan>,
     store: &ProposalStore,
+    decisions: Option<&[EvidenceDecision]>,
     project_open: bool,
     now_ms: i64,
 ) -> ProposalReport {
@@ -1276,18 +2033,36 @@ pub fn report(
         gate: gate_value,
         proposals: store.proposals.clone(),
         store_capacity: MAX_PROPOSALS as i64,
+        validation_minimum: REQUIRED_VALIDATION_DECISIONS,
+        validation: decisions.and_then(|records| {
+            store
+                .proposals
+                .iter()
+                .find(|proposal| proposal.status == ProposalStatus::PendingApproval)
+                .map(|proposal| scan_prospective(proposal, records).0)
+        }),
+        validation_states: store.proposals.iter().map(validation_view).collect(),
+        validation_notice: VALIDATION_NOTICE.to_string(),
+        approval_notice: APPROVAL_NOTICE.to_string(),
         notice: ISOLATION_NOTICE.to_string(),
     }
 }
 
-/// Move every pending proposal whose evidence no longer matches to `Stale`.
-/// Returns whether anything changed, so the caller only rewrites when it must.
-pub fn mark_stale_proposals(store: &mut ProposalStore, evidence_digest: &str) -> bool {
+/// Move every pending proposal whose frozen generation evidence no longer
+/// matches to `Stale`, and mark a recorded validation stale when new prospective
+/// evidence arrived after it was computed. Returns whether anything changed, so
+/// the caller only rewrites when it must.
+pub fn mark_stale_proposals(store: &mut ProposalStore, decisions: &[EvidenceDecision]) -> bool {
     let mut changed = false;
     for proposal in store.proposals.iter_mut() {
-        if proposal.status == ProposalStatus::PendingApproval && proposal.is_stale(evidence_digest)
+        if proposal.status == ProposalStatus::PendingApproval
+            && is_stale_against(proposal, decisions)
         {
             proposal.status = ProposalStatus::Stale;
+            changed = true;
+            continue;
+        }
+        if refresh_validation(proposal, decisions) {
             changed = true;
         }
     }
@@ -1352,7 +2127,7 @@ mod tests {
     fn flipped_decision(index: usize) -> EvidenceDecision {
         EvidenceDecision {
             decision_id: format!("00000000-0000-0000-0000-{index:012}"),
-            decided_at_ms: index as i64,
+            decided_at_ms: 1_000 + index as i64,
             task_category: "text_to_image".into(),
             candidates: vec![
                 candidate("mock.image.basic", 4, 1, 3),
@@ -1379,6 +2154,53 @@ mod tests {
                 panic!("expected a proposal, got {reasons:?}")
             }
         }
+    }
+
+    /// Independent prospective evidence: strictly newer than the generation
+    /// boundary of `ready_evidence()`, which ends at 1_019.
+    fn prospective_evidence() -> Vec<EvidenceDecision> {
+        (0..REQUIRED_VALIDATION_DECISIONS as usize)
+            .map(|index| flipped_decision(2_000 + index))
+            .collect()
+    }
+
+    fn validated_proposal() -> WeightProposal {
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        validate(&mut proposal, &prospective_evidence(), 5).unwrap();
+        proposal
+    }
+
+    /// A structurally valid proposal with a different weight vector, used to test
+    /// store capacity without inventing evidence.
+    fn variant(index: usize) -> WeightProposal {
+        let base = proposed_of(generate(&ready_evidence(), 1));
+        let combos: Vec<RankingWeights> = (3..=6u8)
+            .flat_map(|compatibility| {
+                (1..=4u8).flat_map(move |availability| {
+                    (1..=2u8).map(move |admission| RankingWeights {
+                        compatibility,
+                        availability,
+                        admission,
+                        preference: 1,
+                    })
+                })
+            })
+            .filter(|weights| {
+                weights.validate().is_ok() && *weights != RankingWeights::production()
+            })
+            .collect();
+        let mut proposal = base.clone();
+        proposal.proposed = combos[index % combos.len()];
+        proposal.changes = changes(&proposal.baseline, &proposal.proposed);
+        proposal.fingerprint = fingerprint(
+            &proposal.baseline,
+            &proposal.proposed,
+            &proposal.evidence.digest,
+            &proposal.evaluation,
+        );
+        proposal.proposal_id = proposal.fingerprint[..16].to_string();
+        proposal.created_at_ms = index as i64;
+        proposal
     }
 
     #[test]
@@ -1662,7 +2484,7 @@ mod tests {
     #[test]
     fn approving_and_rejecting_never_change_the_production_weights() {
         let before = RankingWeights::production();
-        let mut approved = proposed_of(generate(&ready_evidence(), 1));
+        let mut approved = validated_proposal();
         let digest = approved.evidence.digest.clone();
         transition(
             &mut approved,
@@ -1732,7 +2554,7 @@ mod tests {
 
     #[test]
     fn approval_requires_pending_state_and_matching_fingerprint() {
-        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        let mut proposal = validated_proposal();
         let digest = proposal.evidence.digest.clone();
         let fingerprint = proposal.fingerprint.clone();
         assert!(
@@ -1766,7 +2588,7 @@ mod tests {
 
     #[test]
     fn approval_is_refused_when_the_evidence_moved() {
-        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        let mut proposal = validated_proposal();
         assert!(
             transition(
                 &mut proposal,
@@ -1885,5 +2707,619 @@ mod tests {
         fs::write(&path, b"{not json").unwrap();
         assert_eq!(load_store(&path).proposals.len(), 0);
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2A.24 — temporal separation
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_proposal_freezes_its_generation_boundary() {
+        let proposal = proposed_of(generate(&ready_evidence(), 1));
+        assert_eq!(proposal.generation_cutoff_ms, 1_019);
+        assert_eq!(proposal.generation_decisions.len(), 20);
+        assert_eq!(proposal.scope, vec!["text_to_image".to_string()]);
+        assert_eq!(proposal.evaluator_version, PROSPECTIVE_EVALUATOR_VERSION);
+        assert!(proposal.validation.is_none());
+        assert!(proposal.verify().is_ok());
+    }
+
+    #[test]
+    fn generation_fails_closed_without_a_usable_boundary() {
+        let mut evidence = ready_evidence();
+        evidence[3].decided_at_ms = 0;
+        match generate(&evidence, 1) {
+            GenerationOutcome::NotProposed { reasons, .. } => {
+                assert!(reasons[0].contains("boundary"));
+            }
+            GenerationOutcome::Proposed(_) => panic!("an unbounded proposal must not exist"),
+        }
+    }
+
+    #[test]
+    fn decisions_at_or_before_the_boundary_are_not_prospective() {
+        let proposal = proposed_of(generate(&ready_evidence(), 1));
+        let records: Vec<_> = (0..REQUIRED_VALIDATION_DECISIONS as usize)
+            .map(|index| {
+                let mut decision = flipped_decision(5_000 + index);
+                decision.decided_at_ms = 1_000;
+                decision
+            })
+            .collect();
+        let (scan, eligible) = scan_prospective(&proposal, &records);
+        assert!(eligible.is_empty());
+        assert_eq!(scan.at_or_before_cutoff, records.len() as i64);
+        assert_eq!(scan.after_cutoff(), 0);
+        assert!(scan.reconciles());
+        let mut proposal = proposal;
+        let result = validate(&mut proposal, &records, 2).unwrap();
+        assert_eq!(result.status, ValidationStatus::NoEvidence);
+        assert_eq!(result.samples, 0);
+    }
+
+    #[test]
+    fn generation_identities_are_never_reused_for_validation() {
+        let proposal = proposed_of(generate(&ready_evidence(), 1));
+        let mut reused = ready_evidence()[0].clone();
+        reused.decided_at_ms = 9_999;
+        let (scan, eligible) = scan_prospective(&proposal, &[reused]);
+        assert_eq!(scan.generation_overlap, 1);
+        assert!(eligible.is_empty());
+        assert!(scan.reconciles());
+    }
+
+    #[test]
+    fn a_duplicate_decision_id_cannot_inflate_the_sample() {
+        let proposal = proposed_of(generate(&ready_evidence(), 1));
+        let mut records = prospective_evidence();
+        records.extend(prospective_evidence());
+        let (scan, eligible) = scan_prospective(&proposal, &records);
+        assert_eq!(scan.duplicate_decision, 40);
+        assert!(eligible.is_empty());
+        assert!(scan.reconciles());
+    }
+
+    #[test]
+    fn an_undated_decision_never_qualifies_as_prospective() {
+        let proposal = proposed_of(generate(&ready_evidence(), 1));
+        let mut records = prospective_evidence();
+        records[0].decided_at_ms = 0;
+        let (scan, eligible) = scan_prospective(&proposal, &records);
+        assert_eq!(scan.invalid_timestamp, 1);
+        assert_eq!(eligible.len(), records.len() - 1);
+        assert!(scan.reconciles());
+    }
+
+    #[test]
+    fn a_decision_at_the_exact_boundary_is_not_prospective() {
+        let proposal = proposed_of(generate(&ready_evidence(), 1));
+        let mut records = prospective_evidence();
+        records[0].decided_at_ms = proposal.generation_cutoff_ms;
+        let (scan, eligible) = scan_prospective(&proposal, &records);
+        assert_eq!(scan.at_or_before_cutoff, 1);
+        assert_eq!(eligible.len(), records.len() - 1);
+    }
+
+    #[test]
+    fn prospective_evidence_outside_the_frozen_task_scope_is_excluded() {
+        let proposal = proposed_of(generate(&ready_evidence(), 1));
+        let mut records = prospective_evidence();
+        records[0].task_category = "video_generation".into();
+        let (scan, eligible) = scan_prospective(&proposal, &records);
+        assert_eq!(scan.out_of_scope, 1);
+        assert_eq!(eligible.len(), records.len() - 1);
+        assert!(scan.reconciles());
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2A.24 — evidence integrity
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn no_prospective_evidence_is_an_honest_empty_state() {
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        let result = validate(&mut proposal, &[], 2).unwrap();
+        assert_eq!(result.status, ValidationStatus::NoEvidence);
+        assert_eq!(result.samples, 0);
+        assert_eq!(result.required, REQUIRED_VALIDATION_DECISIONS);
+        assert!(result.reasons[0].contains("after this proposal's frozen boundary"));
+        assert!(approval_eligibility(&proposal).is_err());
+    }
+
+    #[test]
+    fn insufficient_prospective_evidence_blocks_validation() {
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        let records = prospective_evidence()[..5].to_vec();
+        let result = validate(&mut proposal, &records, 2).unwrap();
+        assert_eq!(result.status, ValidationStatus::InsufficientEvidence);
+        assert_eq!(result.samples, 0);
+        assert!(result.reasons[0].contains("5 of 20"));
+        assert!(approval_eligibility(&proposal).is_err());
+    }
+
+    #[test]
+    fn post_boundary_decisions_without_an_outcome_are_rejected() {
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        let records: Vec<_> = prospective_evidence()
+            .into_iter()
+            .map(|mut decision| {
+                decision.executed = None;
+                decision
+            })
+            .collect();
+        let result = validate(&mut proposal, &records, 2).unwrap();
+        assert_eq!(result.status, ValidationStatus::InvalidEvidence);
+        assert_eq!(result.scan.without_execution, 20);
+        assert_eq!(result.scan.eligible, 0);
+    }
+
+    #[test]
+    fn an_unattributable_execution_is_rejected_in_validation() {
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        let mut records = prospective_evidence();
+        records[0].executed = Some(Executed {
+            provider_id: "cloud.elsewhere".into(),
+            model_id: None,
+            succeeded: true,
+        });
+        let (scan, _) = scan_prospective(&proposal, &records);
+        assert_eq!(scan.unattributable, 1);
+        let result = validate(&mut proposal, &records, 2).unwrap();
+        assert_eq!(result.scan.eligible, 19);
+        assert_eq!(result.status, ValidationStatus::InsufficientEvidence);
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2A.24 — evaluator
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn validation_passes_only_on_independent_evidence_that_favours_the_proposal() {
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        let result = validate(&mut proposal, &prospective_evidence(), 5).unwrap();
+        assert_eq!(result.status, ValidationStatus::Passed);
+        assert_eq!(result.samples, 20);
+        assert_eq!(result.baseline.top1_succeeded, 0);
+        assert_eq!(result.proposed.top1_succeeded, 20);
+        assert!(result.proposed.top1_succeeded > result.baseline.top1_succeeded);
+        assert_eq!(result.proposed.top1_failed, 0);
+        assert_eq!(
+            proposal.validation.as_ref().unwrap().status,
+            ValidationStatus::Passed
+        );
+        assert!(approval_eligibility(&proposal).is_ok());
+    }
+
+    #[test]
+    fn validation_is_deterministic_and_reproducible_from_its_inputs() {
+        let mut first = proposed_of(generate(&ready_evidence(), 1));
+        let mut second = first.clone();
+        let one = validate(&mut first, &prospective_evidence(), 5).unwrap();
+        let two = validate(&mut second, &prospective_evidence(), 5).unwrap();
+        assert_eq!(one.validation_digest, two.validation_digest);
+        assert_eq!(one.baseline, two.baseline);
+        assert_eq!(one.proposed, two.proposed);
+        assert_eq!(one.status, two.status);
+        assert_eq!(one.scan.digest, two.scan.digest);
+        assert_eq!(first.validation, second.validation);
+    }
+
+    #[test]
+    fn validation_fails_when_new_evidence_favours_the_production_weights() {
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        let records: Vec<_> = (0..REQUIRED_VALIDATION_DECISIONS as usize)
+            .map(|index| {
+                let mut decision = flipped_decision(6_000 + index);
+                decision.candidates =
+                    vec![candidate("p.basic", 4, 1, 3), candidate("p.gpu", 3, 3, 2)];
+                decision.executed = Some(Executed {
+                    provider_id: "p.basic".into(),
+                    model_id: None,
+                    succeeded: true,
+                });
+                decision
+            })
+            .collect();
+        let result = validate(&mut proposal, &records, 5).unwrap();
+        assert_eq!(result.baseline.top1_succeeded, 20);
+        assert_ne!(result.status, ValidationStatus::Passed);
+        assert!(matches!(
+            result.status,
+            ValidationStatus::Failed | ValidationStatus::Inconclusive
+        ));
+        assert!(approval_eligibility(&proposal).is_err());
+    }
+
+    #[test]
+    fn identical_rankings_are_inconclusive_rather_than_a_pass() {
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        let records: Vec<_> = (0..REQUIRED_VALIDATION_DECISIONS as usize)
+            .map(|index| {
+                let mut decision = flipped_decision(7_000 + index);
+                decision.candidates =
+                    vec![candidate("p.alpha", 3, 2, 2), candidate("p.beta", 3, 2, 2)];
+                decision.executed = Some(Executed {
+                    provider_id: "p.alpha".into(),
+                    model_id: None,
+                    succeeded: true,
+                });
+                decision
+            })
+            .collect();
+        let result = validate(&mut proposal, &records, 5).unwrap();
+        assert_eq!(result.top1_changed, 0);
+        assert_eq!(result.status, ValidationStatus::Inconclusive);
+        assert!(result.reasons[0].contains("cannot distinguish"));
+    }
+
+    #[test]
+    fn a_candidate_that_never_ran_is_never_a_success() {
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        let mut records = prospective_evidence();
+        records[0].executed = Some(Executed {
+            provider_id: "mock.image.basic".into(),
+            model_id: None,
+            succeeded: true,
+        });
+        let result = validate(&mut proposal, &records, 5).unwrap();
+        assert_eq!(
+            result.baseline.top1_succeeded
+                + result.baseline.top1_failed
+                + result.baseline.top1_never_ran,
+            result.samples
+        );
+        assert_eq!(
+            result.proposed.top1_succeeded
+                + result.proposed.top1_failed
+                + result.proposed.top1_never_ran,
+            result.samples
+        );
+        assert!(result.proposed.top1_never_ran >= 0);
+    }
+
+    #[test]
+    fn a_validation_never_claims_statistical_significance() {
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        let result = validate(&mut proposal, &prospective_evidence(), 5).unwrap();
+        assert!(
+            result
+                .unavailable_metrics
+                .iter()
+                .any(|line| line.contains("Statistical significance"))
+        );
+        assert!(
+            result
+                .metric_notes
+                .iter()
+                .any(|line| line == VALIDATION_NOTICE)
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2A.24 — lifecycle and approval policy
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn approval_is_blocked_without_prospective_validation() {
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        let error = transition(&mut proposal, ProposalAction::Approve, 2, None, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("prospective validation has not been run"));
+        assert_eq!(proposal.status, ProposalStatus::PendingApproval);
+        assert!(proposal.approved_at_ms.is_none());
+    }
+
+    #[test]
+    fn approval_is_blocked_when_validation_evidence_is_insufficient() {
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        validate(&mut proposal, &prospective_evidence()[..4], 5).unwrap();
+        assert!(approval_eligibility(&proposal).is_err());
+        assert!(transition(&mut proposal, ProposalAction::Approve, 6, None, None, None).is_err());
+        assert_eq!(proposal.status, ProposalStatus::PendingApproval);
+    }
+
+    #[test]
+    fn approval_is_blocked_after_a_failed_validation() {
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        let records: Vec<_> = (0..REQUIRED_VALIDATION_DECISIONS as usize)
+            .map(|index| {
+                let mut decision = flipped_decision(8_000 + index);
+                decision.candidates =
+                    vec![candidate("p.basic", 4, 1, 3), candidate("p.gpu", 3, 3, 2)];
+                decision.executed = Some(Executed {
+                    provider_id: "p.basic".into(),
+                    model_id: None,
+                    succeeded: true,
+                });
+                decision
+            })
+            .collect();
+        let result = validate(&mut proposal, &records, 5).unwrap();
+        if result.status == ValidationStatus::Passed {
+            panic!("this fixture must not pass");
+        }
+        let error = approval_eligibility(&proposal).unwrap_err().to_string();
+        assert!(
+            error.contains("validation") || error.contains("prospective"),
+            "unexpected reason: {error}"
+        );
+        assert!(transition(&mut proposal, ProposalAction::Approve, 6, None, None, None).is_err());
+    }
+
+    #[test]
+    fn approval_is_allowed_only_after_a_passed_validation_and_only_once() {
+        let mut proposal = validated_proposal();
+        assert_eq!(
+            proposal.validation.as_ref().unwrap().status,
+            ValidationStatus::Passed
+        );
+        transition(&mut proposal, ProposalAction::Approve, 7, None, None, None).unwrap();
+        assert_eq!(proposal.status, ProposalStatus::Approved);
+        assert_eq!(proposal.approved_at_ms, Some(7));
+        // A second approval is an invalid transition, never an activation.
+        assert!(transition(&mut proposal, ProposalAction::Approve, 8, None, None, None).is_err());
+        assert!(!proposal.applies_to_production);
+        assert!(!proposal.production_weights_changed);
+    }
+
+    #[test]
+    fn rejection_needs_no_validation_and_is_terminal() {
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        transition(
+            &mut proposal,
+            ProposalAction::Reject,
+            3,
+            Some("no"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(proposal.status, ProposalStatus::Rejected);
+        assert!(approval_eligibility(&proposal).is_err());
+        assert!(transition(&mut proposal, ProposalAction::Approve, 4, None, None, None).is_err());
+    }
+
+    #[test]
+    fn a_validation_bound_to_another_proposal_is_refused() {
+        let mut proposal = validated_proposal();
+        proposal.validation.as_mut().unwrap().proposal_fingerprint = "other".into();
+        assert!(proposal.verify().is_err());
+        assert!(approval_eligibility(&proposal).is_err());
+    }
+
+    #[test]
+    fn a_tampered_proposed_weight_invalidates_the_validation() {
+        let mut proposal = validated_proposal();
+        proposal.proposed.availability = 1;
+        assert!(proposal.verify().is_err());
+        assert!(transition(&mut proposal, ProposalAction::Approve, 9, None, None, None).is_err());
+        assert_eq!(proposal.status, ProposalStatus::PendingApproval);
+    }
+
+    #[test]
+    fn a_different_evaluator_version_invalidates_the_result() {
+        let mut proposal = validated_proposal();
+        proposal.validation.as_mut().unwrap().evaluator_version = 99;
+        assert!(proposal.verify().is_err());
+        let error = approval_eligibility(&proposal).unwrap_err().to_string();
+        assert!(error.contains("evaluator version"));
+    }
+
+    #[test]
+    fn new_prospective_evidence_makes_a_recorded_validation_stale() {
+        let mut proposal = validated_proposal();
+        assert!(!refresh_validation(&mut proposal, &prospective_evidence()));
+        let mut more = prospective_evidence();
+        more.push(flipped_decision(9_500));
+        assert!(refresh_validation(&mut proposal, &more));
+        assert_eq!(
+            proposal.validation.as_ref().unwrap().status,
+            ValidationStatus::Stale
+        );
+        assert!(approval_eligibility(&proposal).is_err());
+        assert!(transition(&mut proposal, ProposalAction::Approve, 9, None, None, None).is_err());
+    }
+
+    #[test]
+    fn a_legacy_proposal_is_retired_and_cannot_be_approved() {
+        let mut store = ProposalStore::empty();
+        let mut legacy = proposed_of(generate(&ready_evidence(), 1));
+        legacy.schema_version = 1;
+        legacy.evaluator_version = 0;
+        legacy.generation_cutoff_ms = 0;
+        legacy.generation_decisions.clear();
+        legacy.scope.clear();
+        store.proposals.push(legacy);
+        store.normalize();
+        assert_eq!(store.proposals.len(), 1);
+        let proposal = &mut store.proposals[0];
+        assert!(proposal.verify_structure().is_ok());
+        assert!(proposal.verify().is_err());
+        assert_eq!(proposal.status, ProposalStatus::Stale);
+        assert!(transition(proposal, ProposalAction::Approve, 1, None, None, None).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2A.24 — persistence
+    // -----------------------------------------------------------------------
+
+    fn temporary_store(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir()
+            .join(format!("nexora-proposals-{}-{}", name, std::process::id()))
+            .join("weight_proposals.json")
+    }
+
+    #[test]
+    fn a_validation_round_trips_through_the_store() {
+        let path = temporary_store("validation");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let proposal = validated_proposal();
+        let mut store = ProposalStore::empty();
+        upsert(&mut store, proposal.clone());
+        save_store(&path, &mut store).unwrap();
+        let loaded = load_store(&path);
+        assert_eq!(loaded.proposals.len(), 1);
+        let restored = &loaded.proposals[0];
+        assert_eq!(restored.fingerprint, proposal.fingerprint);
+        assert_eq!(
+            restored.validation.as_ref().unwrap().status,
+            ValidationStatus::Passed
+        );
+        assert_eq!(
+            restored.validation.as_ref().unwrap().validation_digest,
+            proposal.validation.as_ref().unwrap().validation_digest
+        );
+        assert_eq!(restored.generation_cutoff_ms, proposal.generation_cutoff_ms);
+        assert!(approval_eligibility(restored).is_ok());
+        // Reloading must not disturb the stored record.
+        assert_eq!(loaded.proposals.len(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_malformed_validation_record_is_isolated_and_the_proposal_survives() {
+        let mut store = ProposalStore::empty();
+        let mut proposal = validated_proposal();
+        proposal.validation.as_mut().unwrap().proposal_fingerprint = "tampered".into();
+        store.proposals.push(proposal.clone());
+        store.normalize();
+        assert_eq!(store.proposals.len(), 1);
+        assert!(store.proposals[0].validation.is_none());
+        assert_eq!(store.proposals[0].status, ProposalStatus::PendingApproval);
+        assert!(store.proposals[0].verify().is_ok());
+    }
+
+    #[test]
+    fn new_prospective_decisions_do_not_retire_a_pending_proposal() {
+        let mut store = ProposalStore::empty();
+        upsert(&mut store, proposed_of(generate(&ready_evidence(), 1)));
+        let mut decisions = ready_evidence();
+        decisions.extend(prospective_evidence());
+        assert!(!mark_stale_proposals(&mut store, &decisions));
+        assert_eq!(store.proposals[0].status, ProposalStatus::PendingApproval);
+    }
+
+    #[test]
+    fn a_changed_generation_record_retires_a_pending_proposal() {
+        let mut store = ProposalStore::empty();
+        upsert(&mut store, proposed_of(generate(&ready_evidence(), 1)));
+        let mut decisions = ready_evidence();
+        decisions[0].candidates[0].availability = 4;
+        assert!(mark_stale_proposals(&mut store, &decisions));
+        assert_eq!(store.proposals[0].status, ProposalStatus::Stale);
+    }
+
+    #[test]
+    fn a_tampered_validation_digest_is_marked_stale_on_the_next_read() {
+        let mut proposal = validated_proposal();
+        proposal.validation.as_mut().unwrap().validation_digest = "tampered".into();
+        // The digest cannot be recomputed without the evidence, so a mismatch is
+        // caught when the evidence is read again rather than silently trusted.
+        assert!(refresh_validation(&mut proposal, &prospective_evidence()));
+        assert_eq!(
+            proposal.validation.as_ref().unwrap().status,
+            ValidationStatus::Stale
+        );
+        assert!(approval_eligibility(&proposal).is_err());
+    }
+
+    #[test]
+    fn store_capacity_keeps_the_newest_proposals() {
+        let mut store = ProposalStore::empty();
+        for index in 0..MAX_PROPOSALS + 6 {
+            store.proposals.push(variant(index));
+        }
+        store.normalize();
+        assert_eq!(store.proposals.len(), MAX_PROPOSALS);
+        assert_eq!(store.proposals[0].created_at_ms, (MAX_PROPOSALS + 5) as i64);
+    }
+
+    #[test]
+    fn a_duplicate_validation_record_is_deduplicated_by_fingerprint() {
+        let mut store = ProposalStore::empty();
+        let proposal = validated_proposal();
+        upsert(&mut store, proposal.clone());
+        upsert(&mut store, proposal.clone());
+        assert_eq!(store.proposals.len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2A.24 — production safety and the complete lifecycle
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn no_validation_action_changes_a_production_weight() {
+        let before = RankingWeights::production();
+        let mut proposal = proposed_of(generate(&ready_evidence(), 1));
+        validate(&mut proposal, &prospective_evidence(), 5).unwrap();
+        refresh_validation(&mut proposal, &prospective_evidence());
+        let mut approved = proposal.clone();
+        transition(&mut approved, ProposalAction::Approve, 6, None, None, None).unwrap();
+        let mut rejected = proposal.clone();
+        transition(&mut rejected, ProposalAction::Reject, 7, None, None, None).unwrap();
+        assert_eq!(RankingWeights::production(), before);
+        assert!(!approved.production_weights_changed);
+        assert!(!approved.live_influence);
+        assert!(!approved.applies_to_production);
+        assert_eq!(
+            approved.proposed.compatibility,
+            proposal.proposed.compatibility
+        );
+    }
+
+    #[test]
+    fn the_complete_lifecycle_from_evidence_to_reload() {
+        let path = temporary_store("lifecycle");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let generation = ready_evidence();
+        let scan = scan(&generation);
+        assert!(gate(&scan).passed);
+        let mut proposal = proposed_of(generate(&generation, 1));
+        assert_eq!(proposal.status, ProposalStatus::PendingApproval);
+        assert!(approval_eligibility(&proposal).is_err());
+
+        let prospective = prospective_evidence();
+        let result = validate(&mut proposal, &prospective, 2).unwrap();
+        assert_eq!(result.status, ValidationStatus::Passed);
+        assert_eq!(result.samples, REQUIRED_VALIDATION_DECISIONS);
+
+        let mut store = ProposalStore::empty();
+        upsert(&mut store, proposal.clone());
+        transition(
+            &mut store.proposals[0],
+            ProposalAction::Approve,
+            3,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        save_store(&path, &mut store).unwrap();
+
+        let reloaded = load_store(&path);
+        assert_eq!(reloaded.proposals.len(), 1);
+        let restored = &reloaded.proposals[0];
+        assert_eq!(restored.status, ProposalStatus::Approved);
+        assert_eq!(
+            restored.validation.as_ref().unwrap().status,
+            ValidationStatus::Passed
+        );
+        assert_eq!(restored.evidence.digest, proposal.evidence.digest);
+        assert!(restored.verify().is_ok());
+        assert_eq!(RankingWeights::production().compatibility, 3);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn generation_identities_do_not_leak_into_the_prospective_digest() {
+        let proposal = proposed_of(generate(&ready_evidence(), 1));
+        let (scan_without, _) = scan_prospective(&proposal, &prospective_evidence());
+        let mut mixed = ready_evidence();
+        mixed.extend(prospective_evidence());
+        let (scan_with, eligible) = scan_prospective(&proposal, &mixed);
+        assert_eq!(scan_with.generation_overlap, 20);
+        assert_eq!(eligible.len(), 20);
+        assert_eq!(scan_with.digest, scan_without.digest);
     }
 }
