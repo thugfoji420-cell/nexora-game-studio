@@ -142,6 +142,12 @@ pub struct LlmConfig {
     /// missing on older config files means a pinned model (`false`).
     #[serde(default)]
     pub smart_auto: bool,
+    /// Paid consent for *automatic* routing. A model the user pinned in the
+    /// selector is always allowed (they confirmed its price); every other paid
+    /// route stays out of Smart Auto and of fallback unless this is on. Default
+    /// off: NEXORA must never spend credit because a free tier ran out.
+    #[serde(default)]
+    pub paid_fallback_approved: bool,
 }
 
 impl Default for LlmConfig {
@@ -151,6 +157,7 @@ impl Default for LlmConfig {
             providers: HashMap::new(),
             auto_switch_on_quota_hit: true,
             smart_auto: false,
+            paid_fallback_approved: false,
         }
     }
 }
@@ -951,6 +958,10 @@ fn canonical_config_value(raw: serde_json::Value) -> Result<LlmConfig, String> {
             "autoSwitchOnQuotaHit",
         ),
         (&["smartAuto", "smart_auto"][..], "smartAuto"),
+        (
+            &["paidFallbackApproved", "paid_fallback_approved"][..],
+            "paidFallbackApproved",
+        ),
     ] {
         if let Some(value) = names
             .iter()
@@ -1701,16 +1712,27 @@ where
     let vision_turn = !request.images.is_empty();
     let plan = plan_with(config, &request, health, now, !config.smart_auto);
     if plan.routes.is_empty() {
-        if let Some(reason) = plan.vision_blocked.as_deref() {
-            return Err(vision_unavailable_error(reason));
-        }
-        return Err(crate::chat_router::no_route_error(&plan));
+        let error = match plan.vision_blocked.as_deref() {
+            Some(reason) => vision_unavailable_error(reason),
+            None => crate::chat_router::no_route_error(&plan),
+        };
+        crate::chat_router::trace_turn(
+            &plan,
+            config,
+            "no_route",
+            None,
+            Some(error.message.clone()),
+        );
+        return Err(error);
     }
 
     let active_id = config.active_provider.clone();
     let mut failures: Vec<(String, FailureClass, String)> = Vec::new();
     for route in &plan.routes {
         let trial = LlmConfig {
+            // The gate already ran on the real plan; carry the decision so a
+            // single-route trial config never re-litigates it.
+            paid_fallback_approved: config.paid_fallback_approved,
             active_provider: route.config.provider.clone(),
             providers: {
                 let mut map = HashMap::new();
@@ -1740,6 +1762,17 @@ where
                     response.is_fallback = true;
                     response.fallback_from = Some(active_id.to_string());
                 }
+                crate::chat_router::trace_turn(
+                    &plan,
+                    config,
+                    "answered",
+                    Some(format!(
+                        "{} · {}",
+                        route.capability.provider.display_name(),
+                        response.model
+                    )),
+                    None,
+                );
                 return Ok(response);
             }
             Err(error) => {
@@ -1758,7 +1791,9 @@ where
         }
     }
 
-    Err(all_failed_error(&failures, vision_turn))
+    let error = all_failed_error(&failures, vision_turn);
+    crate::chat_router::trace_turn(&plan, config, "failed", None, Some(error.message.clone()));
+    Err(error)
 }
 
 /// Recovery-path tests. `chat_chain_with` is the production loop; only the
@@ -1800,6 +1835,7 @@ mod chat_chain_tests {
 
     fn config(active: LlmProvider, entries: Vec<LlmProviderConfig>) -> LlmConfig {
         LlmConfig {
+            paid_fallback_approved: false,
             smart_auto: false,
             active_provider: active,
             providers: entries
@@ -1961,13 +1997,16 @@ mod chat_chain_tests {
 
     #[tokio::test]
     async fn an_image_survives_the_switch_to_another_vision_provider() {
-        let config = config(
+        // The paid fallback leg is only eligible because the user approved
+        // paid use in automatic routing; without that it is skipped.
+        let mut config = config(
             LlmProvider::Gemini,
             vec![
                 entry(LlmProvider::Gemini, "gemini-3.5-flash", Some("g"), None),
                 entry(LlmProvider::OpenAI, "gpt-5", Some("o"), None),
             ],
         );
+        config.paid_fallback_approved = true;
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let script: Script = Arc::new(Mutex::new(vec![
             Ok(ok("OpenAI", "gpt-5", "A red square.")),
@@ -2020,13 +2059,14 @@ mod chat_chain_tests {
 
     #[tokio::test]
     async fn a_multimodal_rejection_moves_to_the_next_vision_route() {
-        let config = config(
+        let mut config = config(
             LlmProvider::Gemini,
             vec![
                 entry(LlmProvider::Gemini, "gemini-3.5-flash", Some("g"), None),
                 entry(LlmProvider::OpenAI, "gpt-5", Some("o"), None),
             ],
         );
+        config.paid_fallback_approved = true;
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let script: Script = Arc::new(Mutex::new(vec![
             Ok(ok("OpenAI", "gpt-5", "A cat on a mat.")),
@@ -2047,6 +2087,41 @@ mod chat_chain_tests {
         .expect("the compatible route answers");
         assert_eq!(result.content, "A cat on a mat.");
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    /// Without approval, a paid model is not even attempted: the failure is
+    /// reported, not paid for.
+    #[tokio::test]
+    async fn an_unapproved_paid_route_is_never_called_automatically() {
+        let config = config(
+            LlmProvider::Gemini,
+            vec![
+                entry(LlmProvider::Gemini, "gemini-3.5-flash", Some("g"), None),
+                entry(LlmProvider::OpenAI, "gpt-5", Some("o"), None),
+            ],
+        );
+        assert!(!config.paid_fallback_approved);
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(Mutex::new(vec![Err(fail(
+            "Gemini",
+            "API key accepted, but the free quota for gemini-3.5-flash is exhausted (429).",
+            "rate_limit",
+        ))]));
+        let error = chat_chain_with(
+            &config,
+            text_request("Say hi"),
+            &ChatHealth::default(),
+            1_000,
+            executor(script, seen.clone()),
+        )
+        .await
+        .expect_err("no approved route remains");
+        assert_eq!(error.error_type, "all_routes_failed");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "the paid provider must not be called without approval"
+        );
     }
 
     #[tokio::test]
@@ -2904,6 +2979,13 @@ pub(crate) async fn llm_chat_stream_command(
         if let Ok(mut runs) = active_streams().lock() {
             runs.remove(&run_id);
         }
+        crate::chat_router::trace_turn(
+            &plan,
+            &config,
+            "no_route",
+            None,
+            Some(error.message.clone()),
+        );
         state.logger.error(
             "llm_stream_failed",
             &format!("{} ({})", error.message, error.provider),
@@ -2944,6 +3026,9 @@ pub(crate) async fn llm_chat_stream_command(
             note = route.note,
         );
         let trial = LlmConfig {
+            // The gate already ran on the real plan; carry the decision so a
+            // single-route trial config never re-litigates it.
+            paid_fallback_approved: config.paid_fallback_approved,
             active_provider: route.config.provider.clone(),
             providers: {
                 let mut map = std::collections::HashMap::new();
@@ -2987,13 +3072,24 @@ pub(crate) async fn llm_chat_stream_command(
                 // "X se jawab nahi mila" there would be a lie.
                 let switched = !route.is_active && !config.smart_auto;
                 let _ = on_event.send(ChatStreamEvent::Done {
-                    content: response.content,
-                    provider: response.provider,
-                    model: response.model,
+                    content: response.content.clone(),
+                    provider: response.provider.clone(),
+                    model: response.model.clone(),
                     is_fallback: switched,
                     fallback_from: switched.then(|| active_id.to_string()),
                     smart_auto: config.smart_auto,
                 });
+                crate::chat_router::trace_turn(
+                    &plan,
+                    &config,
+                    "answered",
+                    Some(format!(
+                        "{} · {}",
+                        route.capability.provider.display_name(),
+                        response.model
+                    )),
+                    None,
+                );
                 if let Ok(mut runs) = active_streams().lock() {
                     runs.remove(&run_id);
                 }
@@ -3096,6 +3192,7 @@ pub(crate) async fn llm_chat_stream_command(
     // One honest explanation of what actually blocked the turn — never the raw
     // body of whichever provider happened to fail last.
     let error = crate::chat_router::all_failed_error(&failures, !request.images.is_empty());
+    crate::chat_router::trace_turn(&plan, &config, "failed", None, Some(error.message.clone()));
     state.logger.error(
         "llm_stream_failed",
         &format!("{} ({})", error.message, error.provider),
@@ -3106,6 +3203,14 @@ pub(crate) async fn llm_chat_stream_command(
         error_type: error.error_type.clone(),
     });
     Err(error)
+}
+
+/// Why the last turns went where they did: the task the planner understood, the
+/// routes it could use with their scores, what it excluded and why, and who
+/// answered. Grounded in the recorded plan — nothing is rebuilt afterwards.
+#[tauri::command]
+pub(crate) fn get_chat_routing_trace() -> Vec<crate::chat_router::ChatDecisionTrace> {
+    crate::chat_router::recent_decisions()
 }
 
 #[tauri::command]
@@ -3793,6 +3898,7 @@ pub async fn llm_test_connection(
     let resolved_model = model.unwrap_or_else(|| provider.default_model().to_string());
     let resolved_base = base_url.filter(|url| !url.trim().is_empty());
     let config = LlmConfig {
+        paid_fallback_approved: false,
         smart_auto: false,
         active_provider: provider.clone(),
         providers: {
@@ -4156,6 +4262,7 @@ mod quota_autopick_tests {
     fn config_for(entry: LlmProviderConfig) -> LlmConfig {
         let provider = entry.provider.clone();
         LlmConfig {
+            paid_fallback_approved: false,
             smart_auto: false,
             active_provider: provider.clone(),
             providers: [(provider, entry)].into_iter().collect(),
@@ -5063,6 +5170,7 @@ mod local_provider_tests {
     #[test]
     fn local_provider_enters_fallback_chain_without_key_or_url() {
         let config = LlmConfig {
+            paid_fallback_approved: false,
             smart_auto: false,
             active_provider: LlmProvider::Gemini,
             providers: [
@@ -5235,6 +5343,7 @@ mod local_provider_tests {
     #[test]
     fn disabled_local_skips_fallback_chain() {
         let config = LlmConfig {
+            paid_fallback_approved: false,
             smart_auto: false,
             active_provider: LlmProvider::Gemini,
             providers: [
@@ -5289,6 +5398,7 @@ mod stream_tests {
             },
         );
         LlmConfig {
+            paid_fallback_approved: false,
             smart_auto: false,
             active_provider: LlmProvider::Custom,
             providers,

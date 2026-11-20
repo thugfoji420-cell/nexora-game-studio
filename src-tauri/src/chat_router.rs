@@ -97,6 +97,8 @@ pub struct ModelCapability {
     pub local: bool,
     /// Relative capability tier from the shared model table (higher = smarter).
     pub tier: u8,
+    /// Relative speed class (lower = faster), straight from the model table.
+    pub speed: u8,
     /// Usually available on a free / no-credit tier.
     pub free_tier: bool,
 }
@@ -158,6 +160,7 @@ pub fn capability_for(
         vision,
         local: matches!(provider, LlmProvider::Local) || loopback,
         tier: info.capability_tier,
+        speed: info.speed_class,
         free_tier: info.free_tier_available,
     }
 }
@@ -740,13 +743,186 @@ pub fn record_call(
 // Planning
 // ---------------------------------------------------------------------------
 
+/// What kind of work the turn actually is. Deliberately small and explainable:
+/// the category only ever changes *requirements and emphasis*, never a
+/// fabricated claim about which model is better at something.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskIntent {
+    #[default]
+    Conversation,
+    Coding,
+    Debugging,
+    CodeReview,
+    Architecture,
+    Reasoning,
+    Math,
+    Translation,
+    Summarization,
+    Research,
+    Design,
+    Image,
+    Video,
+    ThreeD,
+}
+
+impl TaskIntent {
+    pub fn id(self) -> &'static str {
+        match self {
+            TaskIntent::Conversation => "conversation",
+            TaskIntent::Coding => "coding",
+            TaskIntent::Debugging => "debugging",
+            TaskIntent::CodeReview => "code_review",
+            TaskIntent::Architecture => "architecture",
+            TaskIntent::Reasoning => "reasoning",
+            TaskIntent::Math => "math",
+            TaskIntent::Translation => "translation",
+            TaskIntent::Summarization => "summarization",
+            TaskIntent::Research => "research",
+            TaskIntent::Design => "design",
+            TaskIntent::Image => "image",
+            TaskIntent::Video => "video",
+            TaskIntent::ThreeD => "3d",
+        }
+    }
+
+    /// Deep work: the strongest reasoning model is worth the extra latency.
+    pub fn deep(self) -> bool {
+        matches!(
+            self,
+            TaskIntent::Coding
+                | TaskIntent::Debugging
+                | TaskIntent::CodeReview
+                | TaskIntent::Architecture
+                | TaskIntent::Reasoning
+                | TaskIntent::Math
+                | TaskIntent::Research
+                | TaskIntent::Design
+        )
+    }
+
+    /// Quick rewriting work: the fastest free model is the better answer.
+    pub fn quick(self) -> bool {
+        matches!(self, TaskIntent::Translation | TaskIntent::Summarization)
+    }
+
+    pub fn needs_code(self) -> bool {
+        matches!(
+            self,
+            TaskIntent::Coding | TaskIntent::Debugging | TaskIntent::CodeReview
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RequestNeeds {
     pub vision: bool,
     pub coding: bool,
+    pub intent: TaskIntent,
 }
 
-/// What modalities the request actually requires.
+/// A code fence or a project file name is a stronger signal than a stray word,
+/// so the needle sets stay short and ordered rather than exhaustive.
+fn intent_for_text(lower: &str, has_images: bool) -> TaskIntent {
+    if has_images {
+        return TaskIntent::Image;
+    }
+    let any = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+    if any(&[
+        "code review",
+        "review this code",
+        "review my code",
+        "critique this",
+    ]) {
+        TaskIntent::CodeReview
+    } else if any(&[
+        "stack trace",
+        "traceback",
+        "debug",
+        "not working",
+        "why does this fail",
+        "fix this",
+        "bug in",
+        "typeerror",
+        "exception",
+    ]) {
+        TaskIntent::Debugging
+    } else if any(&[
+        "architecture",
+        "system design",
+        "project structure",
+        "folder structure",
+    ]) {
+        TaskIntent::Architecture
+    } else if any(&[
+        "```",
+        "function",
+        "class ",
+        "compile",
+        "refactor",
+        "shader",
+        "unity",
+        "typescript",
+        "python",
+        "rust ",
+        "unit test",
+        "code",
+    ]) {
+        TaskIntent::Coding
+    } else if any(&[
+        "translate",
+        "translation",
+        "in urdu",
+        "in hindi",
+        "in spanish",
+        "in french",
+    ]) {
+        TaskIntent::Translation
+    } else if any(&["summarize", "summary", "tl;dr", "shorten this"]) {
+        TaskIntent::Summarization
+    } else if any(&[
+        "solve",
+        "equation",
+        "derivative",
+        "integral",
+        "probability",
+        "calculate",
+        "math",
+    ]) {
+        TaskIntent::Math
+    } else if any(&[
+        "why ",
+        "explain",
+        "compare",
+        "reason",
+        "prove",
+        "analyz",
+        "analys",
+        "trade-off",
+        "tradeoff",
+    ]) {
+        TaskIntent::Reasoning
+    } else if any(&["research", "latest", "sources", "look up", "find out"]) {
+        TaskIntent::Research
+    } else if any(&[
+        "game design",
+        "level design",
+        "mechanic",
+        "balance",
+        "pacing",
+    ]) {
+        TaskIntent::Design
+    } else if any(&["video", "animation", "animate"]) {
+        TaskIntent::Video
+    } else if any(&["3d", "glb", "fbx", "blender", "mesh"]) {
+        TaskIntent::ThreeD
+    } else {
+        TaskIntent::Conversation
+    }
+}
+
+/// What this turn actually needs: modalities, code, and the task category that
+/// decides whether depth or speed is the better trade.
 pub fn needs_for(request: &ChatRequest) -> RequestNeeds {
     let lower = request
         .messages
@@ -755,13 +931,14 @@ pub fn needs_for(request: &ChatRequest) -> RequestNeeds {
         .find(|message| matches!(message.role, crate::llm::MessageRole::User))
         .map(|message| message.content.to_ascii_lowercase())
         .unwrap_or_default();
+    let intent = intent_for_text(&lower, !request.images.is_empty());
     RequestNeeds {
         vision: !request.images.is_empty(),
-        coding: [
-            "code", "compile", "bug", "refactor", "function", "class ", "script", "shader", "error",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle)),
+        coding: intent.needs_code()
+            || ["code", "compile", "bug", "refactor", "shader", "error"]
+                .iter()
+                .any(|needle| lower.contains(needle)),
+        intent,
     }
 }
 
@@ -776,6 +953,9 @@ pub enum SkipReason {
     ProviderUnavailable,
     /// No usable key / Base URL for this endpoint.
     NotConfigured,
+    /// A paid model kept out of automatic routing: only a pinned selection or
+    /// an explicit approval may spend credit.
+    PaidConsent,
 }
 
 #[derive(Clone, Debug)]
@@ -795,6 +975,9 @@ pub struct PlannedRoute {
     pub is_active: bool,
     /// Why this route, in a form safe to show in diagnostics.
     pub note: String,
+    /// Ranking basis (see [`score`]); recorded so a decision can be explained
+    /// instead of guessed at afterwards.
+    pub score: i32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -803,6 +986,8 @@ pub struct RoutePlan {
     pub skipped: Vec<SkippedRoute>,
     /// Set when the turn needed vision and no configured route can read images.
     pub vision_blocked: Option<String>,
+    /// What the turn was understood to need — the same value the ranking used.
+    pub needs: RequestNeeds,
 }
 
 fn human_remaining(ms: u64) -> String {
@@ -1017,12 +1202,34 @@ pub fn plan_with(
                         .get(&config.active_provider)
                         .map(|active| active.model.clone())
                         .unwrap_or_default();
+            // A *pinned* model is one the user selected while pinning was in
+            // effect. Under Smart Auto nothing is pinned, even though the config
+            // still names a last-used provider.
+            let pinned = is_active && prefer_active;
+            // Paid consent. A pinned model is an explicit choice — the model
+            // selector makes the user confirm its price — so it may answer.
+            // Anything else paid is opt-in: Smart Auto and fallback must never
+            // spend credit because a free tier ran out.
+            if !capability.free_tier && !pinned && !config.paid_fallback_approved {
+                skipped.push(SkippedRoute {
+                    provider: entry.provider.clone(),
+                    model: model.clone(),
+                    reason: SkipReason::PaidConsent,
+                    detail: "paid model — automatic routing needs paid approval in AI Settings"
+                        .into(),
+                });
+                continue;
+            }
             let note = if capability.model == entry.model {
-                if is_active {
-                    format!(
-                        "configured active provider ({})",
-                        entry.provider.display_name()
-                    )
+                if pinned {
+                    if capability.free_tier {
+                        format!("pinned model ({})", entry.provider.display_name())
+                    } else {
+                        format!(
+                            "pinned paid model ({}) — chosen by the user, price confirmed",
+                            entry.provider.display_name()
+                        )
+                    }
                 } else {
                     format!("configured provider ({})", entry.provider.display_name())
                 }
@@ -1038,6 +1245,7 @@ pub fn plan_with(
                 key,
                 is_active,
                 note,
+                score: 0,
             });
         }
     }
@@ -1049,7 +1257,13 @@ pub fn plan_with(
         .map(|(index, route)| (score(&route, needs, health, now), index, route))
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let mut routes: Vec<PlannedRoute> = scored.into_iter().map(|(_, _, route)| route).collect();
+    let mut routes: Vec<PlannedRoute> = scored
+        .into_iter()
+        .map(|(value, _, mut route)| {
+            route.score = value;
+            route
+        })
+        .collect();
     let pinned_index = if prefer_active {
         routes.iter().position(|route| route.is_active)
     } else {
@@ -1093,6 +1307,7 @@ pub fn plan_with(
         routes,
         skipped,
         vision_blocked,
+        needs,
     }
 }
 
@@ -1110,9 +1325,15 @@ fn score(route: &PlannedRoute, needs: RequestNeeds, health: &ChatHealth, now: u6
         score += 6;
     }
     score += i32::from(route.capability.tier);
-    if needs.coding {
-        // Coding turns want the stronger model, not merely a free one.
+    // Task-aware emphasis. Only real metadata is used: the model's documented
+    // capability tier and its relative speed class. A deep task values the
+    // stronger model; a rewrite task values the faster one. Neither can jump
+    // the health, capability or paid gates above, which are hard filters.
+    if needs.intent.deep() {
         score += i32::from(route.capability.tier) / 2;
+    } else if needs.intent.quick() {
+        let speed = route.capability.speed.min(4);
+        score += (5 - i32::from(speed)) * 2;
     }
     if let Some(entry) = health.entry(&route.key) {
         if entry.last_success_ms > 0 {
@@ -1164,26 +1385,48 @@ pub fn no_route_error(plan: &RoutePlan) -> ChatError {
         .iter()
         .filter(|entry| matches!(entry.reason, SkipReason::NotConfigured))
         .count();
-    if !cooling.is_empty() && missing_key == 0 {
-        let list = cooling
-            .iter()
-            .take(2)
-            .map(|entry| {
-                format!(
-                    "{} {} ({})",
-                    entry.provider.display_name(),
-                    entry.model,
-                    entry.detail
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
+    let paid: Vec<&SkippedRoute> = plan
+        .skipped
+        .iter()
+        .filter(|entry| matches!(entry.reason, SkipReason::PaidConsent))
+        .collect();
+    if missing_key == 0 && (!cooling.is_empty() || !paid.is_empty()) {
+        let label =
+            |entry: &SkippedRoute| format!("{} · {}", entry.provider.display_name(), entry.model);
+        let mut parts: Vec<String> = Vec::new();
+        if !cooling.is_empty() {
+            parts.push(format!(
+                "cooling down after a recent failure: {}",
+                cooling
+                    .iter()
+                    .take(2)
+                    .map(|entry| format!("{} ({})", label(entry), entry.detail))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        if !paid.is_empty() {
+            parts.push(format!(
+                "only paid models remain ({}), and they are not approved for automatic use — pick one yourself from the model selector or enable “Allow paid models in automatic routing” in AI Settings",
+                paid
+                    .iter()
+                    .take(2)
+                    .map(|entry| label(entry))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
         return ChatError {
             message: format!(
-                "Every suitable AI model is cooling down after a recent failure: {list}. Send the message again once that window ends, or add another provider in AI Settings."
+                "No model can answer this request right now — {}.",
+                parts.join("; ")
             ),
             provider: "none".into(),
-            error_type: "cooldown".into(),
+            error_type: if cooling.is_empty() {
+                "paid_not_approved".into()
+            } else {
+                "cooldown".into()
+            },
         };
     }
     ChatError {
@@ -1191,6 +1434,136 @@ pub fn no_route_error(plan: &RoutePlan) -> ChatError {
         provider: "none".into(),
         error_type: "configuration".into(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Decision trace
+// ---------------------------------------------------------------------------
+
+/// Turns kept. A ring, not a history: the question it answers is "why did that
+/// last turn go there", and it must never grow without bound.
+pub const TRACE_LIMIT: usize = 12;
+
+fn trace_path() -> std::path::PathBuf {
+    crate::config_dir().join("chat_route_trace.json")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceCandidate {
+    /// "Provider · model" — never an endpoint URL or a key.
+    pub route: String,
+    pub eligible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One grounded decision record: the task it understood, the routes it could
+/// use with their scores, the ones it excluded with reasons, and what happened.
+/// Written from the plan that actually ran — never reconstructed afterwards.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatDecisionTrace {
+    pub at_ms: u64,
+    pub smart_auto: bool,
+    pub intent: String,
+    pub vision: bool,
+    pub paid_approved: bool,
+    pub candidates: Vec<TraceCandidate>,
+    pub chosen: Option<String>,
+    pub outcome: String,
+    pub detail: Option<String>,
+}
+
+fn route_label(provider: &LlmProvider, model: &str) -> String {
+    format!("{} · {}", provider.display_name(), model)
+}
+
+/// Build the trace for one turn from its real plan.
+pub fn decision_trace(
+    plan: &RoutePlan,
+    config: &LlmConfig,
+    outcome: &str,
+    chosen: Option<String>,
+    detail: Option<String>,
+) -> ChatDecisionTrace {
+    let mut candidates: Vec<TraceCandidate> = plan
+        .routes
+        .iter()
+        .map(|route| TraceCandidate {
+            route: route_label(&route.capability.provider, &route.capability.model),
+            eligible: true,
+            score: Some(route.score),
+            reason: Some(route.note.clone()),
+        })
+        .collect();
+    for entry in plan.skipped.iter().take(8) {
+        candidates.push(TraceCandidate {
+            route: route_label(&entry.provider, &entry.model),
+            eligible: false,
+            score: None,
+            reason: Some(format!("{:?}: {}", entry.reason, entry.detail)),
+        });
+    }
+    ChatDecisionTrace {
+        at_ms: now_ms(),
+        smart_auto: config.smart_auto,
+        intent: plan.needs.intent.id().to_string(),
+        vision: plan.needs.vision,
+        paid_approved: config.paid_fallback_approved,
+        candidates: candidates.into_iter().take(10).collect(),
+        chosen,
+        outcome: outcome.to_string(),
+        detail,
+    }
+}
+
+/// Newest first. A missing or unreadable file is simply no decisions yet.
+pub fn recent_decisions() -> Vec<ChatDecisionTrace> {
+    recent_decisions_at(&trace_path())
+}
+
+pub fn recent_decisions_at(path: &std::path::Path) -> Vec<ChatDecisionTrace> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<ChatDecisionTrace>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Persist one decision, newest first, capped at [`TRACE_LIMIT`]. One small
+/// write per turn — no streaming of decision data, no unbounded history.
+pub fn record_decision(trace: ChatDecisionTrace) {
+    // A test turn is not a user decision: it must never land in the real store
+    // (which would also show up in that user's Diagnostics panel).
+    if cfg!(test) {
+        return;
+    }
+    record_decision_at(&trace_path(), trace)
+}
+
+pub fn record_decision_at(path: &std::path::Path, trace: ChatDecisionTrace) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut all = recent_decisions_at(path);
+    all.insert(0, trace);
+    all.truncate(TRACE_LIMIT);
+    if let Ok(json) = serde_json::to_string_pretty(&all) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// Record the outcome of a turn against the plan that produced it.
+pub fn trace_turn(
+    plan: &RoutePlan,
+    config: &LlmConfig,
+    outcome: &str,
+    chosen: Option<String>,
+    detail: Option<String>,
+) {
+    record_decision(decision_trace(plan, config, outcome, chosen, detail));
 }
 
 /// One clear explanation after every route failed. Keeps the first (active)
@@ -1255,6 +1628,7 @@ mod tests {
 
     fn config(active: LlmProvider, entries: Vec<LlmProviderConfig>) -> LlmConfig {
         LlmConfig {
+            paid_fallback_approved: false,
             smart_auto: false,
             active_provider: active,
             providers: entries
@@ -1327,6 +1701,7 @@ mod tests {
                 detail: "quota_exhausted — retrying in 42s".into(),
             }],
             vision_blocked: None,
+            needs: RequestNeeds::default(),
         };
         let error = no_route_error(&plan);
         assert_eq!(error.error_type, "cooldown");
@@ -1340,8 +1715,8 @@ mod tests {
 
     /// Smart Auto has no pinned model, so the planner's ranking decides.
     /// Pinned, the configured provider stays in front; unpinned, a healthy free
-    /// provider wins over a pricier one — and the paid route stays available
-    /// behind it as a fallback.
+    /// provider wins — and the paid one is excluded, because nobody approved
+    /// spending on it.
     #[test]
     fn smart_auto_lets_the_planner_rank_instead_of_pinning_the_active_provider() {
         let cfg = config(
@@ -1358,10 +1733,14 @@ mod tests {
         );
         let request = text_request("Say hello in one short sentence.");
 
+        // Pinned: the user chose this paid model, so it leads.
         let pinned = plan_with(&cfg, &request, &ChatHealth::default(), 1_000, true);
         assert!(pinned.routes[0].is_active);
         assert_eq!(pinned.routes[0].capability.provider, LlmProvider::OpenAI);
+        assert!(pinned.routes[0].note.contains("pinned paid model"));
 
+        // Unpinned: the free provider answers and the paid route is skipped for
+        // want of approval — never spent silently.
         let smart = plan_with(&cfg, &request, &ChatHealth::default(), 1_000, false);
         assert_eq!(smart.routes[0].capability.provider, LlmProvider::Gemini);
         assert!(!smart.routes[0].is_active);
@@ -1369,9 +1748,201 @@ mod tests {
             smart
                 .routes
                 .iter()
-                .any(|route| route.capability.provider == LlmProvider::OpenAI),
-            "the paid route must stay available behind the free one"
+                .all(|route| route.capability.provider != LlmProvider::OpenAI),
+            "an unapproved paid route must not be planned"
         );
+        assert!(
+            smart
+                .skipped
+                .iter()
+                .any(|skip| skip.reason == SkipReason::PaidConsent)
+        );
+    }
+
+    /// Approving paid automatic routing is what lets the paid route in.
+    #[test]
+    fn paid_models_enter_automatic_routing_only_with_approval() {
+        let mut cfg = config(
+            LlmProvider::OpenAI,
+            vec![
+                entry(LlmProvider::OpenAI, "gpt-6-astra", Some("sk-key"), None),
+                entry(
+                    LlmProvider::Gemini,
+                    "gemini-3.5-flash",
+                    Some("google-key"),
+                    None,
+                ),
+            ],
+        );
+        cfg.paid_fallback_approved = true;
+        let plan = plan_with(
+            &cfg,
+            &text_request("Say hello in one short sentence."),
+            &ChatHealth::default(),
+            1_000,
+            false,
+        );
+        assert!(
+            plan.routes
+                .iter()
+                .any(|route| route.capability.provider == LlmProvider::OpenAI),
+            "approved paid routes are eligible again"
+        );
+        assert!(
+            !plan
+                .skipped
+                .iter()
+                .any(|skip| skip.reason == SkipReason::PaidConsent)
+        );
+    }
+
+    /// With only paid models left and no approval, the message must say so and
+    /// name the real fix instead of pretending nothing is configured.
+    #[test]
+    fn an_unapproved_paid_only_plan_explains_the_consent_gate() {
+        let cfg = config(
+            LlmProvider::OpenAI,
+            vec![entry(
+                LlmProvider::OpenAI,
+                "gpt-6-astra",
+                Some("sk-key"),
+                None,
+            )],
+        );
+        let plan = plan_with(
+            &cfg,
+            &text_request("Say hi"),
+            &ChatHealth::default(),
+            1_000,
+            false,
+        );
+        assert!(plan.routes.is_empty());
+        let error = no_route_error(&plan);
+        assert_eq!(error.error_type, "paid_not_approved");
+        assert!(
+            error
+                .message
+                .contains("Allow paid models in automatic routing"),
+            "{}",
+            error.message
+        );
+    }
+
+    /// The classifier names the work, and only real metadata decides what that
+    /// means: depth for deep tasks, speed for rewrite tasks.
+    #[test]
+    fn task_intent_is_named_from_the_request_and_drives_emphasis() {
+        use TaskIntent::*;
+        let cases: [(&str, TaskIntent); 9] = [
+            ("Fix this TypeError in my Unity script", Debugging),
+            ("Please review my code for race conditions", CodeReview),
+            ("```rust\nfn main() {}\n```", Coding),
+            ("Summarize this article in 3 bullets", Summarization),
+            ("Translate this paragraph into Urdu", Translation),
+            ("Why does a token bucket allow bursts?", Reasoning),
+            ("Solve this integral for x", Math),
+            ("Design the game balance for a boss fight", Design),
+            ("Hello, how are you?", Conversation),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(
+                needs_for(&text_request(text)).intent,
+                expected,
+                "text: {text}"
+            );
+        }
+        assert_eq!(needs_for(&image_request()).intent, Image);
+        assert!(needs_for(&image_request()).vision);
+        assert!(Debugging.deep() && !Debugging.quick());
+        assert!(Summarization.quick() && !Summarization.deep());
+    }
+
+    /// Two healthy free providers: one strong-but-slower, one weak-but-fast.
+    /// A deep task picks the strong model; a rewrite task picks the fast one.
+    #[test]
+    fn deep_and_quick_tasks_rank_the_same_candidates_differently() {
+        let cfg = config(
+            LlmProvider::Gemini,
+            vec![
+                entry(
+                    LlmProvider::Gemini,
+                    "gemini-3.1-pro-preview",
+                    Some("k"),
+                    None,
+                ),
+                entry(
+                    LlmProvider::Custom,
+                    "openai/gpt-oss-20b",
+                    Some("k"),
+                    Some("https://integrate.api.nvidia.com/v1"),
+                ),
+            ],
+        );
+        let deep = plan_with(
+            &cfg,
+            &text_request("Why does this scheduler starve low-priority tasks?"),
+            &ChatHealth::default(),
+            1_000,
+            false,
+        );
+        let quick = plan_with(
+            &cfg,
+            &text_request("Translate this sentence into French"),
+            &ChatHealth::default(),
+            1_000,
+            false,
+        );
+        assert_eq!(deep.needs.intent, TaskIntent::Reasoning);
+        assert_eq!(quick.needs.intent, TaskIntent::Translation);
+        assert_eq!(
+            deep.routes[0].capability.model, "gemini-3.1-pro-preview",
+            "deep work prefers the stronger tier"
+        );
+        assert_eq!(
+            quick.routes[0].capability.model, "openai/gpt-oss-20b",
+            "rewrite work prefers the faster model"
+        );
+    }
+
+    /// The trace is built from the plan that ran and capped, never unbounded.
+    #[test]
+    fn the_decision_trace_records_the_real_plan_and_stays_capped() {
+        let cfg = production_config();
+        let plan = plan(
+            &cfg,
+            &text_request("Explain what a game engine is."),
+            &ChatHealth::default(),
+            1_000,
+        );
+        let trace = decision_trace(
+            &plan,
+            &cfg,
+            "answered",
+            Some("Custom (OpenAI-compatible) · nvidia/nemotron-3-ultra-550b-a55b".into()),
+            None,
+        );
+        assert_eq!(trace.intent, plan.needs.intent.id());
+        assert!(trace.chosen.is_some());
+        assert!(
+            trace
+                .candidates
+                .iter()
+                .any(|candidate| candidate.eligible && candidate.score.is_some())
+        );
+        assert!(trace.candidates.len() <= 10);
+
+        let dir = std::env::temp_dir().join(format!("nexora-trace-{}", std::process::id()));
+        let path = dir.join("trace.json");
+        let _ = std::fs::remove_file(&path);
+        for index in 0..(TRACE_LIMIT + 3) {
+            let mut item = trace.clone();
+            item.detail = Some(format!("turn {index}"));
+            record_decision_at(&path, item);
+        }
+        let all = recent_decisions_at(&path);
+        assert_eq!(all.len(), TRACE_LIMIT, "the ring must stay bounded");
+        assert_eq!(all[0].detail.as_deref(), Some("turn 14"), "newest first");
+        let _ = std::fs::remove_file(&path);
     }
 
     fn gemini_key(model: &str) -> String {
@@ -1395,9 +1966,7 @@ mod tests {
         assert_eq!(plan.routes[0].capability.provider, LlmProvider::Custom);
         assert!(!plan.routes[0].capability.vision.accepts_images());
         assert!(
-            plan.routes[0]
-                .note
-                .starts_with("configured active provider"),
+            plan.routes[0].note.starts_with("pinned model"),
             "{}",
             plan.routes[0].note
         );

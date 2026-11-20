@@ -998,6 +998,29 @@ export default function LlmSettingsPage() {
         </div>
       </div>
 
+      {/* Paid consent for automatic routing */}
+      <div className="llm-settings-active" style={{ marginTop: 15 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <input
+            id="llm-paid-fallback"
+            type="checkbox"
+            checked={config.paidFallbackApproved ?? false}
+            onChange={(e) =>
+              setConfig((prev) => ({ ...prev, paidFallbackApproved: e.target.checked }))
+            }
+          />
+          <label htmlFor="llm-paid-fallback" style={{ cursor: "pointer" }}>
+            <strong>Allow paid models in automatic routing</strong>
+            <span className="muted" style={{ display: "block", fontSize: 13 }}>
+              Off by default: automatic routing only uses free models, and a paid model is
+              used only when you pin it yourself in the model selector. Turn this on to let
+              Smart Auto fall back to a paid model when no free model can answer — that call
+              is billed to your provider account.
+            </span>
+          </label>
+        </div>
+      </div>
+
       {/* Save Button */}
       <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 12, marginTop: 15 }}>
         {saveStatus && (

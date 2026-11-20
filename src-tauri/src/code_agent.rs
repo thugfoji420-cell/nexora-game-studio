@@ -483,6 +483,7 @@ pub fn local_first_llm_config(runtime: DetectedRuntime) -> LlmConfig {
         },
     );
     LlmConfig {
+        paid_fallback_approved: false,
         smart_auto: false,
         active_provider: crate::llm::LlmProvider::Custom,
         providers,
@@ -825,6 +826,7 @@ pub async fn run_code_agent(
             });
 
             let trial_config = LlmConfig {
+                paid_fallback_approved: false,
                 smart_auto: false,
                 active_provider: provider_cfg.provider.clone(),
                 providers: {

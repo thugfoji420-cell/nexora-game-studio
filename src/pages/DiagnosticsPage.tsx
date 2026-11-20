@@ -23,6 +23,8 @@ import {
   type DiagnosticsFilter,
 } from "../services/diagnostics";
 import { runAutopilot } from "../services/autopilot";
+import { getChatRoutingTrace } from "../services/llm";
+import type { ChatDecisionTrace } from "../types/llm";
 import {
   describeRepairStats,
   getCodeAgentRepairStats,
@@ -483,15 +485,19 @@ export function DiagnosticsPage({
   const [exportMessage, setExportMessage] = useState("");
   const [repairStats, setRepairStats] = useState<CodeAgentRepairStats | null>(null);
   const [repairMessage, setRepairMessage] = useState("");
+  const [trace, setTrace] = useState<ChatDecisionTrace[]>([]);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     // The log and the repair counts are independent: a closed project must not
     // blank the log list, and a missing log must not hide the stats.
-    const [logResult, statsResult] = await Promise.allSettled([
+    const [logResult, statsResult, traceResult] = await Promise.allSettled([
       getDiagnosticsLog("all"),
       getCodeAgentRepairStats(),
+      getChatRoutingTrace(),
     ]);
+    // A missing trace file just means no turn has been routed yet.
+    setTrace(traceResult.status === "fulfilled" ? traceResult.value : []);
     if (logResult.status === "fulfilled") {
       setEntries(logResult.value);
       setError("");
@@ -556,6 +562,7 @@ export function DiagnosticsPage({
       <AutopilotCard settings={settings} onSettingsChange={onSettingsChange} onRan={() => void refresh()} />
       <RepairStatsCard stats={repairStats} message={repairMessage} />
       <EngineTimelineCard />
+      <SmartBrainCard trace={trace} />
       <section className="diagnostic-card">
         <div className="health-line">
           <span className="status-dot" />
@@ -643,5 +650,71 @@ export function DiagnosticsPage({
         </p>
       </section>
     </>
+  );
+}
+
+/**
+ * Compact, grounded view of the last chat decisions: the task the planner
+ * understood, the routes it could use with their scores, and what it excluded
+ * and why. Only the last few turns — a support aid, not another dashboard.
+ */
+export function SmartBrainCard({ trace }: { trace: ChatDecisionTrace[] }) {
+  return (
+    <section className="diagnostic-card">
+      <div className="health-line">
+        <span className="status-dot" />
+        <div>
+          <strong>Smart Brain decisions</strong>
+          <p>
+            The last few chat turns: the task as understood, eligible routes with their scores,
+            and what was excluded and why.
+          </p>
+        </div>
+      </div>
+      {trace.length === 0 ? (
+        <p className="muted">No chat turn has been routed yet.</p>
+      ) : (
+        <div>
+          {trace.slice(0, 5).map((entry, index) => {
+            const eligible = entry.candidates.filter((candidate) => candidate.eligible);
+            const excluded = entry.candidates.filter((candidate) => !candidate.eligible);
+            return (
+              <article key={`${entry.atMs}-${index}`} className="diag-entry diag-entry--info">
+                <header className="diag-entry-head">
+                  <span className="diag-badge">{entry.outcome}</span>
+                  <code className="diag-entry-event">{entry.intent}</code>
+                  <time className="diag-entry-time" dateTime={new Date(entry.atMs).toISOString()}>
+                    {formatTimestamp(entry.atMs)}
+                  </time>
+                </header>
+                <p className="diag-entry-message">
+                  {entry.chosen ? `answered by ${entry.chosen}` : (entry.detail ?? "no route")}
+                  {entry.smartAuto ? " · Smart Auto" : " · pinned model"}
+                  {entry.vision ? " · image" : ""}
+                  {entry.paidApproved ? " · paid allowed" : ""}
+                </p>
+                {eligible.length > 0 && (
+                  <p className="muted" style={{ fontSize: 12 }}>
+                    eligible:{" "}
+                    {eligible
+                      .map((candidate) => `${candidate.route} (score ${candidate.score ?? "—"})`)
+                      .join(" · ")}
+                  </p>
+                )}
+                {excluded.length > 0 && (
+                  <p className="muted" style={{ fontSize: 12 }}>
+                    excluded:{" "}
+                    {excluded
+                      .slice(0, 4)
+                      .map((candidate) => `${candidate.route} — ${candidate.reason ?? "not eligible"}`)
+                      .join(" · ")}
+                  </p>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
   );
 }

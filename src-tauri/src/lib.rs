@@ -8005,6 +8005,7 @@ pub fn run() {
             llm::cancel_llm_run,
             llm::llm_list_providers,
             llm::llm_refresh_model_lists,
+            llm::get_chat_routing_trace,
             llm::llm_test_connection,
             llm::open_external_url,
             llama_local::local_ai_status,

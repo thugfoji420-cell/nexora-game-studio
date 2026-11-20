@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { LocalAiStatus } from "../types/llm";
 import type {
+  ChatDecisionTrace,
   LlmConfig,
   LlmProviderInfo,
   ChatMessage,
@@ -10,6 +11,14 @@ import type {
 /** Get the current LLM configuration */
 export const getLlmConfig = (): Promise<LlmConfig> =>
   invoke<LlmConfig>("get_llm_config");
+
+/**
+ * How the last chat turns were routed: task, eligible routes with scores, the
+ * ones excluded and why, and who answered. Recorded by the backend from the
+ * real plan — nothing here is reconstructed by the UI.
+ */
+export const getChatRoutingTrace = (): Promise<ChatDecisionTrace[]> =>
+  invoke<ChatDecisionTrace[]>("get_chat_routing_trace");
 
 /** Where to get an API key per provider (opened in the system browser). */
 export const API_KEY_URLS = {
@@ -145,6 +154,8 @@ export function createDefaultLlmConfig(): LlmConfig {
     autoSwitchOnQuotaHit: true,
     // A first install pins Gemini; Smart Auto is an explicit user choice.
     smartAuto: false,
+    // Paid models never enter automatic routing until the user approves it.
+    paidFallbackApproved: false,
     providers: {
       openai: {
         provider: "openai",

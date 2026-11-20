@@ -856,6 +856,7 @@ pub async fn llm_plan(
     let active_pid = config.active_provider.clone();
     for provider_cfg in chain {
         let trial_config = llm::LlmConfig {
+            paid_fallback_approved: false,
             smart_auto: false,
             active_provider: provider_cfg.provider.clone(),
             providers: {
@@ -1332,6 +1333,7 @@ mod tests {
             },
         );
         llm::LlmConfig {
+            paid_fallback_approved: false,
             smart_auto: false,
             active_provider: llm::LlmProvider::Custom,
             providers,

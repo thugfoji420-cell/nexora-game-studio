@@ -43,6 +43,34 @@ export interface LlmConfig {
    * files, which means a pinned model.
    */
   smartAuto?: boolean;
+  /**
+   * Paid consent for automatic routing. Off by default: only a pinned model the
+   * user picked (and confirmed the price of) may spend credit. Turning this on
+   * lets Smart Auto and fallback consider paid models when free ones cannot
+   * answer.
+   */
+  paidFallbackApproved?: boolean;
+}
+
+/** One route the planner considered, with the reason it was or was not usable. */
+export interface TraceCandidate {
+  route: string;
+  eligible: boolean;
+  score?: number;
+  reason?: string;
+}
+
+/** How one chat turn was decided, recorded from the plan that actually ran. */
+export interface ChatDecisionTrace {
+  atMs: number;
+  smartAuto: boolean;
+  intent: string;
+  vision: boolean;
+  paidApproved: boolean;
+  candidates: TraceCandidate[];
+  chosen?: string | null;
+  outcome: string;
+  detail?: string | null;
 }
 
 /** Live status of the offline local AI runtime (from llama_local.rs). */
