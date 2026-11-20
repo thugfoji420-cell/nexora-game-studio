@@ -136,6 +136,12 @@ pub struct LlmConfig {
     /// files where the field is missing (`serde(default = ...)`).
     #[serde(default = "default_auto_switch_on_quota_hit")]
     pub auto_switch_on_quota_hit: bool,
+    /// Smart Auto: the user did not pin a model, so NEXORA Smart Brain picks the
+    /// route for every turn (capability, cost class, recorded health) instead of
+    /// the configured provider staying in front. Serialized as `smartAuto`;
+    /// missing on older config files means a pinned model (`false`).
+    #[serde(default)]
+    pub smart_auto: bool,
 }
 
 impl Default for LlmConfig {
@@ -144,6 +150,7 @@ impl Default for LlmConfig {
             active_provider: LlmProvider::default(),
             providers: HashMap::new(),
             auto_switch_on_quota_hit: true,
+            smart_auto: false,
         }
     }
 }
@@ -933,6 +940,26 @@ fn canonical_config_value(raw: serde_json::Value) -> Result<LlmConfig, String> {
         );
     }
 
+    // Routing switches are part of the config too. Canonicalizing used to keep
+    // only the provider slate, so every save silently reset these to their
+    // defaults — Smart Auto never survived a restart (caught live, not in unit
+    // tests: the file was written with `smartAuto: false` right after the picker
+    // set it to true).
+    for (names, key) in [
+        (
+            &["autoSwitchOnQuotaHit", "auto_switch_on_quota_hit"][..],
+            "autoSwitchOnQuotaHit",
+        ),
+        (&["smartAuto", "smart_auto"][..], "smartAuto"),
+    ] {
+        if let Some(value) = names
+            .iter()
+            .find_map(|name| obj.get(*name).and_then(|v| v.as_bool()))
+        {
+            clean.insert(key.to_string(), serde_json::Value::Bool(value));
+        }
+    }
+
     serde_json::from_value(serde_json::Value::Object(clean)).map_err(|e| e.to_string())
 }
 
@@ -1667,20 +1694,17 @@ where
     Fut: std::future::Future<Output = Result<ChatResponse, ChatError>>,
 {
     use crate::chat_router::{
-        FailureClass, all_failed_error, classify, plan, vision_unavailable_error,
+        FailureClass, all_failed_error, classify, plan_with, vision_unavailable_error,
     };
+    // `no_route_error` is called through the module path below.
 
     let vision_turn = !request.images.is_empty();
-    let plan = plan(config, &request, health, now);
+    let plan = plan_with(config, &request, health, now, !config.smart_auto);
     if plan.routes.is_empty() {
         if let Some(reason) = plan.vision_blocked.as_deref() {
             return Err(vision_unavailable_error(reason));
         }
-        return Err(ChatError {
-            message: "No usable AI model is configured. Open AI Settings and add a provider key or start the offline engine.".into(),
-            provider: "none".into(),
-            error_type: "configuration".into(),
-        });
+        return Err(crate::chat_router::no_route_error(&plan));
     }
 
     let active_id = config.active_provider.clone();
@@ -1694,6 +1718,7 @@ where
                 map
             },
             auto_switch_on_quota_hit: config.auto_switch_on_quota_hit,
+            smart_auto: config.smart_auto,
         };
         match run(trial, request.clone()).await {
             // An empty reply is not an answer: treat it as a failed route so a
@@ -1775,6 +1800,7 @@ mod chat_chain_tests {
 
     fn config(active: LlmProvider, entries: Vec<LlmProviderConfig>) -> LlmConfig {
         LlmConfig {
+            smart_auto: false,
             active_provider: active,
             providers: entries
                 .into_iter()
@@ -2235,6 +2261,9 @@ pub enum ChatStreamEvent {
         is_fallback: bool,
         #[serde(rename = "fallbackFrom")]
         fallback_from: Option<String>,
+        /// Smart Auto answered: name the model the planner chose.
+        #[serde(rename = "smartAuto")]
+        smart_auto: bool,
     },
     /// A route failed and the next compatible one is being tried. The UI may
     /// show this, but it is never the final answer.
@@ -2253,6 +2282,39 @@ pub enum ChatStreamEvent {
 }
 
 #[cfg(test)]
+mod config_canonicalization_tests {
+    use super::*;
+
+    /// Smart Auto and the quota switch are user settings, not disposable
+    /// fields: canonicalizing (every save goes through it) must carry them.
+    #[test]
+    fn canonical_config_keeps_the_router_switches() {
+        let raw = serde_json::json!({
+            "activeProvider": "gemini",
+            "smartAuto": true,
+            "autoSwitchOnQuotaHit": false,
+            "providers": {
+                "gemini": { "provider": "gemini", "apiKey": "k", "model": "gemini-3.5-flash", "enabled": true }
+            }
+        });
+        let config = canonical_config_value(raw).unwrap();
+        assert!(config.smart_auto, "Smart Auto must survive a save");
+        assert!(
+            !config.auto_switch_on_quota_hit,
+            "an explicit quota switch must not flip back on"
+        );
+
+        // Legacy snake_case payloads are accepted too (older builds wrote them).
+        let legacy = serde_json::json!({
+            "active_provider": "gemini",
+            "smart_auto": true,
+            "providers": {}
+        });
+        assert!(canonical_config_value(legacy).unwrap().smart_auto);
+    }
+}
+
+#[cfg(test)]
 mod chat_stream_event_tests {
     use super::*;
 
@@ -2261,6 +2323,7 @@ mod chat_stream_event_tests {
     #[test]
     fn stream_event_fields_keep_the_camel_case_names_the_composer_reads() {
         let done = ChatStreamEvent::Done {
+            smart_auto: false,
             content: "answer".into(),
             provider: "Custom (OpenAI-compatible)".into(),
             model: "nvidia/nemotron".into(),
@@ -2802,16 +2865,22 @@ pub(crate) async fn llm_chat_stream_command(
     // Same planner as the blocking path: capability-gated, health-aware and
     // bounded. This is where the Dashboard's replies actually go.
     let health = crate::chat_router::snapshot();
-    let plan = crate::chat_router::plan(&config, &request, &health, crate::chat_router::now_ms());
+    let plan = crate::chat_router::plan_with(
+        &config,
+        &request,
+        &health,
+        crate::chat_router::now_ms(),
+        // Smart Auto: nothing is pinned, so the planner's own ranking decides
+        // which provider answers. A pinned model keeps its front position.
+        !config.smart_auto,
+    );
 
     if plan.routes.is_empty() {
         let error = match plan.vision_blocked.as_deref() {
             Some(reason) => crate::chat_router::vision_unavailable_error(reason),
-            None => ChatError {
-                message: "No usable AI model is configured. Open AI Settings and add a provider key or start the offline engine.".into(),
-                provider: "none".into(),
-                error_type: "configuration".into(),
-            },
+            // Cooling routes are a different problem from a missing key, and
+            // the composer repeats this text verbatim.
+            None => crate::chat_router::no_route_error(&plan),
         };
         // Why nothing was usable is diagnostics, not chat: every excluded
         // route and its reason lands in the log for the Diagnostics view.
@@ -2882,6 +2951,7 @@ pub(crate) async fn llm_chat_stream_command(
                 map
             },
             auto_switch_on_quota_hit: config.auto_switch_on_quota_hit,
+            smart_auto: config.smart_auto,
         };
         let mut emitted = false;
         let mut send = |text: &str| {
@@ -2912,13 +2982,17 @@ pub(crate) async fn llm_chat_stream_command(
                 previous = Some(route.config.provider.to_string());
             }
             Ok(response) => {
-                let switched = !route.is_active;
+                // Under Smart Auto nothing was pinned, so answering on a
+                // different provider is the plan, not a recovery: claiming
+                // "X se jawab nahi mila" there would be a lie.
+                let switched = !route.is_active && !config.smart_auto;
                 let _ = on_event.send(ChatStreamEvent::Done {
                     content: response.content,
                     provider: response.provider,
                     model: response.model,
                     is_fallback: switched,
                     fallback_from: switched.then(|| active_id.to_string()),
+                    smart_auto: config.smart_auto,
                 });
                 if let Ok(mut runs) = active_streams().lock() {
                     runs.remove(&run_id);
@@ -2957,13 +3031,14 @@ pub(crate) async fn llm_chat_stream_command(
                             let _ = on_event.send(ChatStreamEvent::Delta {
                                 text: response.content.clone(),
                             });
-                            let switched = !route.is_active;
+                            let switched = !route.is_active && !config.smart_auto;
                             let _ = on_event.send(ChatStreamEvent::Done {
                                 content: response.content,
                                 provider: response.provider,
                                 model: response.model,
                                 is_fallback: switched,
                                 fallback_from: switched.then(|| active_id.to_string()),
+                                smart_auto: config.smart_auto,
                             });
                             if let Ok(mut runs) = active_streams().lock() {
                                 runs.remove(&run_id);
@@ -3718,6 +3793,7 @@ pub async fn llm_test_connection(
     let resolved_model = model.unwrap_or_else(|| provider.default_model().to_string());
     let resolved_base = base_url.filter(|url| !url.trim().is_empty());
     let config = LlmConfig {
+        smart_auto: false,
         active_provider: provider.clone(),
         providers: {
             let mut m = HashMap::new();
@@ -4080,6 +4156,7 @@ mod quota_autopick_tests {
     fn config_for(entry: LlmProviderConfig) -> LlmConfig {
         let provider = entry.provider.clone();
         LlmConfig {
+            smart_auto: false,
             active_provider: provider.clone(),
             providers: [(provider, entry)].into_iter().collect(),
             auto_switch_on_quota_hit: true,
@@ -4986,6 +5063,7 @@ mod local_provider_tests {
     #[test]
     fn local_provider_enters_fallback_chain_without_key_or_url() {
         let config = LlmConfig {
+            smart_auto: false,
             active_provider: LlmProvider::Gemini,
             providers: [
                 (
@@ -5157,6 +5235,7 @@ mod local_provider_tests {
     #[test]
     fn disabled_local_skips_fallback_chain() {
         let config = LlmConfig {
+            smart_auto: false,
             active_provider: LlmProvider::Gemini,
             providers: [
                 (
@@ -5210,6 +5289,7 @@ mod stream_tests {
             },
         );
         LlmConfig {
+            smart_auto: false,
             active_provider: LlmProvider::Custom,
             providers,
             auto_switch_on_quota_hit: false,

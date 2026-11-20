@@ -856,6 +856,7 @@ pub async fn llm_plan(
     let active_pid = config.active_provider.clone();
     for provider_cfg in chain {
         let trial_config = llm::LlmConfig {
+            smart_auto: false,
             active_provider: provider_cfg.provider.clone(),
             providers: {
                 let mut m = std::collections::HashMap::new();
@@ -1331,6 +1332,7 @@ mod tests {
             },
         );
         llm::LlmConfig {
+            smart_auto: false,
             active_provider: llm::LlmProvider::Custom,
             providers,
             auto_switch_on_quota_hit: false,

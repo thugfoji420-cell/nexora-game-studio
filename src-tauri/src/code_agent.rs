@@ -483,6 +483,7 @@ pub fn local_first_llm_config(runtime: DetectedRuntime) -> LlmConfig {
         },
     );
     LlmConfig {
+        smart_auto: false,
         active_provider: crate::llm::LlmProvider::Custom,
         providers,
         auto_switch_on_quota_hit: true,
@@ -824,6 +825,7 @@ pub async fn run_code_agent(
             });
 
             let trial_config = LlmConfig {
+                smart_auto: false,
                 active_provider: provider_cfg.provider.clone(),
                 providers: {
                     let mut m = std::collections::HashMap::new();

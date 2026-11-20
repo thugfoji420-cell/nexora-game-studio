@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
-import {
-  getLlmConfig,
+import { buildModelCatalog, formatPrice, groupCatalogByProvider } from "../services/modelCatalog";
+import { getLlmConfig,
   saveLlmConfig,
   testLlmConnection,
   listLlmProviders,
@@ -619,6 +619,14 @@ export default function LlmSettingsPage() {
     }
   };
 
+  // The same global catalog the Dashboard composer picker renders — one
+  // classification of what is free, one price table, no second list to drift.
+  const catalog = useMemo(
+    () => buildModelCatalog({ providers, config, installedLocalModels: localInfo?.installedModels ?? [] }),
+    [providers, config, localInfo],
+  );
+  const catalogGroups = useMemo(() => groupCatalogByProvider(catalog), [catalog]);
+
   if (loading) {
     return (
       <section className="llm-settings-page">
@@ -677,6 +685,56 @@ export default function LlmSettingsPage() {
               {config.providers[config.activeProvider]?.model || "no model set"}
             </span>
           </div>
+        </div>
+      </div>
+
+      {/* Global free/paid catalog: every connected provider in one place, the
+          same object the Dashboard's composer selector lists. */}
+      <div className="llm-catalog" aria-label="Free and paid models across providers">
+        <div className="llm-catalog__head">
+          <div className="llm-settings-active__label">FREE MODELS — ALL CONNECTED PROVIDERS</div>
+          <div className="llm-catalog__sub">
+            {catalog.free.length} free · {catalog.paid.length} paid — the exact catalog the Dashboard
+            model selector shows
+          </div>
+        </div>
+        <div className="llm-catalog__groups">
+          {catalogGroups.length === 0 ? (
+            <div className="llm-catalog__empty">No provider models loaded yet — add a key or refresh models.</div>
+          ) : (
+            catalogGroups.map((group) => (
+              <div key={group.providerId} className="llm-catalog__group">
+                <div className="llm-catalog__group-name">
+                  {group.providerName}
+                  <span className="llm-catalog__group-counts">
+                    {group.free.length} free · {group.paid.length} paid
+                  </span>
+                </div>
+                {group.free.length === 0 ? (
+                  <div className="llm-catalog__empty">no free models</div>
+                ) : (
+                  <ul className="llm-catalog__list">
+                    {group.free.slice(0, 6).map((entry) => (
+                      <li key={entry.id}>
+                        <span className="llm-catalog__model">{entry.model}</span>
+                        <span className={`llm-catalog__tag llm-catalog__tag--${entry.freeKind}`}>
+                          {entry.freeKind === "permanent" ? "free · always" : "free tier"}
+                        </span>
+                      </li>
+                    ))}
+                    {group.free.length > 6 && (
+                      <li className="llm-catalog__more">+{group.free.length - 6} more free models</li>
+                    )}
+                  </ul>
+                )}
+                {group.paid.length > 0 && (
+                  <div className="llm-catalog__paid">
+                    {group.paid.length} paid — cheapest {formatPrice(group.paid[0])}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
         </div>
       </div>
 

@@ -882,7 +882,23 @@ fn curated_alternates(
 /// image turns, free tier before paid, capability tier, and a penalty for
 /// routes that failed recently. Cooling routes are skipped until their window
 /// ends. Duplicate provider+model+endpoint pairs never appear twice.
+/// Test-side shorthand for the pinned-model behaviour: production always calls
+/// [`plan_with`] because Smart Auto decides whether anything is pinned.
+#[cfg(test)]
 pub fn plan(config: &LlmConfig, request: &ChatRequest, health: &ChatHealth, now: u64) -> RoutePlan {
+    plan_with(config, request, health, now, true)
+}
+
+/// [`plan`] with the pinned-model preference made explicit. `prefer_active` is
+/// false under Smart Auto: nothing is pinned, so the planner's evidence ranking
+/// alone decides who answers.
+pub fn plan_with(
+    config: &LlmConfig,
+    request: &ChatRequest,
+    health: &ChatHealth,
+    now: u64,
+    prefer_active: bool,
+) -> RoutePlan {
     let needs = needs_for(request);
     let mut candidates: Vec<PlannedRoute> = Vec::new();
     let mut skipped: Vec<SkippedRoute> = Vec::new();
@@ -1034,7 +1050,12 @@ pub fn plan(config: &LlmConfig, request: &ChatRequest, health: &ChatHealth, now:
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut routes: Vec<PlannedRoute> = scored.into_iter().map(|(_, _, route)| route).collect();
-    if let Some(at) = routes.iter().position(|route| route.is_active) {
+    let pinned_index = if prefer_active {
+        routes.iter().position(|route| route.is_active)
+    } else {
+        None
+    };
+    if let Some(at) = pinned_index {
         let active = routes.remove(at);
         routes.insert(0, active);
     }
@@ -1129,6 +1150,49 @@ pub fn vision_unavailable_error(reason: &str) -> ChatError {
     }
 }
 
+/// The honest message when planning produced no route at all. "Nothing is
+/// configured" and "everything is cooling down after a failure" are different
+/// problems with different fixes, so they never share one sentence.
+pub fn no_route_error(plan: &RoutePlan) -> ChatError {
+    let cooling: Vec<&SkippedRoute> = plan
+        .skipped
+        .iter()
+        .filter(|entry| matches!(entry.reason, SkipReason::Cooldown))
+        .collect();
+    let missing_key = plan
+        .skipped
+        .iter()
+        .filter(|entry| matches!(entry.reason, SkipReason::NotConfigured))
+        .count();
+    if !cooling.is_empty() && missing_key == 0 {
+        let list = cooling
+            .iter()
+            .take(2)
+            .map(|entry| {
+                format!(
+                    "{} {} ({})",
+                    entry.provider.display_name(),
+                    entry.model,
+                    entry.detail
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return ChatError {
+            message: format!(
+                "Every suitable AI model is cooling down after a recent failure: {list}. Send the message again once that window ends, or add another provider in AI Settings."
+            ),
+            provider: "none".into(),
+            error_type: "cooldown".into(),
+        };
+    }
+    ChatError {
+        message: "No usable AI model is configured. Open AI Settings and add a provider key or start the offline engine.".into(),
+        provider: "none".into(),
+        error_type: "configuration".into(),
+    }
+}
+
 /// One clear explanation after every route failed. Keeps the first (active)
 /// failure as the headline — that is the one the user can act on — and names
 /// the alternatives briefly instead of dumping raw provider bodies.
@@ -1191,6 +1255,7 @@ mod tests {
 
     fn config(active: LlmProvider, entries: Vec<LlmProviderConfig>) -> LlmConfig {
         LlmConfig {
+            smart_auto: false,
             active_provider: active,
             providers: entries
                 .into_iter()
@@ -1247,6 +1312,66 @@ mod tests {
                 ),
             ],
         )
+    }
+
+    /// "Everything is cooling down" must not masquerade as "nothing is
+    /// configured": the first is retryable in seconds, the second needs a key.
+    #[test]
+    fn an_all_cooling_plan_reports_cooldowns_not_a_missing_configuration() {
+        let plan = RoutePlan {
+            routes: Vec::new(),
+            skipped: vec![SkippedRoute {
+                provider: LlmProvider::Gemini,
+                model: "gemini-3.5-flash".into(),
+                reason: SkipReason::Cooldown,
+                detail: "quota_exhausted — retrying in 42s".into(),
+            }],
+            vision_blocked: None,
+        };
+        let error = no_route_error(&plan);
+        assert_eq!(error.error_type, "cooldown");
+        assert!(error.message.contains("cooling down"), "{}", error.message);
+        assert!(error.message.contains("42s"), "{}", error.message);
+
+        // A genuinely unconfigured install keeps the setup message.
+        let empty = no_route_error(&RoutePlan::default());
+        assert_eq!(empty.error_type, "configuration");
+    }
+
+    /// Smart Auto has no pinned model, so the planner's ranking decides.
+    /// Pinned, the configured provider stays in front; unpinned, a healthy free
+    /// provider wins over a pricier one — and the paid route stays available
+    /// behind it as a fallback.
+    #[test]
+    fn smart_auto_lets_the_planner_rank_instead_of_pinning_the_active_provider() {
+        let cfg = config(
+            LlmProvider::OpenAI,
+            vec![
+                entry(LlmProvider::OpenAI, "gpt-6-astra", Some("sk-key"), None),
+                entry(
+                    LlmProvider::Gemini,
+                    "gemini-3.5-flash",
+                    Some("google-key"),
+                    None,
+                ),
+            ],
+        );
+        let request = text_request("Say hello in one short sentence.");
+
+        let pinned = plan_with(&cfg, &request, &ChatHealth::default(), 1_000, true);
+        assert!(pinned.routes[0].is_active);
+        assert_eq!(pinned.routes[0].capability.provider, LlmProvider::OpenAI);
+
+        let smart = plan_with(&cfg, &request, &ChatHealth::default(), 1_000, false);
+        assert_eq!(smart.routes[0].capability.provider, LlmProvider::Gemini);
+        assert!(!smart.routes[0].is_active);
+        assert!(
+            smart
+                .routes
+                .iter()
+                .any(|route| route.capability.provider == LlmProvider::OpenAI),
+            "the paid route must stay available behind the free one"
+        );
     }
 
     fn gemini_key(model: &str) -> String {

@@ -143,6 +143,8 @@ export function createDefaultLlmConfig(): LlmConfig {
     // Auto-switch ON by default: quota hits silently land on the next best
     // free provider instead of failing the chat.
     autoSwitchOnQuotaHit: true,
+    // A first install pins Gemini; Smart Auto is an explicit user choice.
+    smartAuto: false,
     providers: {
       openai: {
         provider: "openai",

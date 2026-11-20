@@ -37,6 +37,12 @@ export interface LlmConfig {
   providers: Record<LlmProviderId, LlmProviderConfig>;
   /** Auto-switch to the next best provider when the active model's quota trips. */
   autoSwitchOnQuotaHit?: boolean;
+  /**
+   * Smart Auto: no model is pinned, so NEXORA Smart Brain plans the route for
+   * every turn (capability, cost class, recorded health). Absent on older config
+   * files, which means a pinned model.
+   */
+  smartAuto?: boolean;
 }
 
 /** Live status of the offline local AI runtime (from llama_local.rs). */
@@ -75,6 +81,8 @@ export interface ChatResponse {
   isFallback?: boolean;
   /** The originally requested provider when a fallback answered. */
   fallbackFrom?: string | null;
+  /** Smart Auto answered: the planner chose `provider`/`model` for this turn. */
+  smartAuto?: boolean;
 }
 
 export interface ChatError {

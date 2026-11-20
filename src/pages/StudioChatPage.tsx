@@ -60,13 +60,14 @@ import type { MdSpan } from "../services/markdown";
 import { getLlmConfig,
   saveLlmConfig,
   listLlmProviders,
+  refreshLlmModelLists,
   openExternalUrl,
   API_KEY_URLS,
   providerDisplayName,
-  providerIcon,
-  PROVIDER_MODELS,
   localAiStatus,
 } from "../services/llm";
+import ModelPicker from "../components/ModelPicker";
+import { buildModelCatalog } from "../services/modelCatalog";
 import {
   loadChatHistory,
   appendChatHistory,
@@ -90,7 +91,15 @@ import {
   selfFixOutcome,
 } from "../services/autopilot";
 import { localAiStart } from "../services/llm";
-import type { ChatImage, ChatMessage, LlmConfig, LlmProviderConfig, LlmProviderId, ChatResponse } from "../types/llm";
+import type {
+  ChatImage,
+  ChatMessage,
+  LlmConfig,
+  LlmProviderConfig,
+  LlmProviderId,
+  LlmProviderInfo,
+  ChatResponse,
+} from "../types/llm";
 import {
   attachmentImages,
   attachmentMeta,
@@ -1123,6 +1132,7 @@ export type ChatStreamEvent =
       model: string;
       isFallback: boolean;
       fallbackFrom: string | null;
+      smartAuto: boolean;
     }
   | { type: "recovering"; from: string; to: string; model: string; reason: string }
   | { type: "error"; message: string; provider: string; errorType: string };
@@ -1203,6 +1213,7 @@ export async function invokeChatStream(
         finishReason: "cancelled",
         isFallback: false,
         fallbackFrom: null,
+        smartAuto: false,
       };
     }
     if (accumulated) throw err;
@@ -1223,6 +1234,7 @@ export async function invokeChatStream(
       finishReason: null,
       isFallback: false,
       fallbackFrom: null,
+      smartAuto: false,
     };
   }
   const finished: Extract<ChatStreamEvent, { type: "done" }> = done;
@@ -1234,6 +1246,7 @@ export async function invokeChatStream(
     finishReason: null,
     isFallback: finished.isFallback,
     fallbackFrom: finished.fallbackFrom,
+    smartAuto: finished.smartAuto === true,
   };
 }
 
@@ -2148,23 +2161,23 @@ export function StudioChatPage({
     onClearAvailabilityChange?.(!(busy || !historyReady || browserPreview));
   }, [busy, historyReady, browserPreview, onClearAvailabilityChange]);
 
-  // Backend is the single source of truth for model lists (llm_list_providers).
-  // Fetched on mount so the model dropdown always shows the current slate.
-  const [backendProviders, setBackendProviders] = useState<Record<string, string[]>>({});
+  // Backend is the single source of truth for model lists (llm_list_providers):
+  // the full provider slate with per-model pricing/free-tier metadata, not just
+  // names — the composer picker classifies from this and nothing else.
+  const [providerInfos, setProviderInfos] = useState<LlmProviderInfo[]>([]);
   useEffect(() => {
     let cancelled = false;
     listLlmProviders()
       .then((providers) => {
-        if (cancelled) return;
-        const byId: Record<string, string[]> = {};
-        for (const prov of providers) byId[prov.id] = prov.models;
-        setBackendProviders(byId);
+        if (!cancelled) setProviderInfos(providers);
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
   }, []);
+
+
 
   // The user's own local engine (Ollama / bundled llama) — the models
   // actually installed on this PC. Probed live so the dropdown shows the
@@ -2185,6 +2198,22 @@ export function StudioChatPage({
     void refreshInstalledLocalModels();
   }, [refreshInstalledLocalModels]);
 
+  /** Re-read every live catalog (saved custom endpoint, Gemini, local engine) so
+   *  the composer's FREE/PAID lists gain or lose models without a restart. */
+  const [refreshingCatalog, setRefreshingCatalog] = useState(false);
+  const refreshCatalog = useCallback(async () => {
+    setRefreshingCatalog(true);
+    try {
+      const report = await refreshLlmModelLists();
+      setProviderInfos(report.providers);
+      await refreshInstalledLocalModels();
+    } catch (error) {
+      setUiError(`Model catalog could not be refreshed: ${describeError(error)}`);
+    } finally {
+      setRefreshingCatalog(false);
+    }
+  }, [refreshInstalledLocalModels]);
+
   const configuredModels: [LlmProviderId, LlmProviderConfig][] = llmConfig
     ? (Object.entries(llmConfig.providers) as [LlmProviderId, LlmProviderConfig][]).filter(
         ([, cfg]) =>
@@ -2197,34 +2226,16 @@ export function StudioChatPage({
       )
     : [];
 
-  /** All providers in the dropdown: configured ones selectable (active first),
-   *  unconfigured ones visible but locked so users see what's available. */
-  const modelGroups: { pid: LlmProviderId; configured: boolean; models: string[] }[] = [];
-  if (llmConfig) {
-    const active = llmConfig.activeProvider;
-    const isConfigured = (pid: LlmProviderId) =>
-      configuredModels.some(([configuredPid]) => configuredPid === pid);
-    const order: LlmProviderId[] = ["local", "gemini", "openai", "anthropic", "custom"];
-    order.sort((a, b) => {
-      const score = (pid: LlmProviderId) =>
-        (pid === active ? 2 : 0) + (isConfigured(pid) ? 1 : 0);
-      return score(b) - score(a);
-    });
-    for (const pid of order) {
-      const cfg = llmConfig.providers?.[pid];
-      // Backend list is authoritative; PROVIDER_MODELS is a last-resort
-      // fallback only if the backend fetch hasn't completed yet.
-      const models = [...(backendProviders[pid] ?? PROVIDER_MODELS[pid] ?? [])];
-      // Local: the models installed on this PC lead the group (dedup) — the
-      // user's own Ollama models first, curated defaults after.
-      if (pid === "local") {
-        models.unshift(...installedLocalModels.filter((m) => !models.includes(m)));
-      }
-      // Keep a saved custom model selectable even if it is not in the shared list.
-      if (cfg?.model && !models.includes(cfg.model)) models.push(cfg.model);
-      if (models.length > 0) modelGroups.push({ pid, configured: isConfigured(pid), models });
-    }
-  }
+  /** The composer's global catalog: every model of every provider, free first,
+   *  from the same module AI Settings renders. */
+  const modelCatalog = useMemo(
+    () => buildModelCatalog({ providers: providerInfos, config: llmConfig, installedLocalModels }),
+    [providerInfos, llmConfig, installedLocalModels],
+  );
+  const smartAuto = Boolean(llmConfig?.smartAuto);
+  const activeModelId = llmConfig
+    ? `${llmConfig.activeProvider}|${llmConfig.providers[llmConfig.activeProvider]?.model ?? ""}`
+    : null;
 
   const handleModelSelect = async (value: string) => {
     if (!llmConfig) return;
@@ -2258,6 +2269,8 @@ export function StudioChatPage({
     const next: LlmConfig = {
       ...llmConfig,
       activeProvider: pid,
+      // Picking a model pins it: Smart Auto stops planning this turn's route.
+      smartAuto: false,
       providers: providerCfg
         ? { ...llmConfig.providers, [pid]: { ...providerCfg, model } }
         : llmConfig.providers,
@@ -2273,6 +2286,28 @@ export function StudioChatPage({
       "for next time. It works for this session only — use Retry to store it.";
     setMessages((prev) => [...prev, { id, role: "agent", text, time, modelSaveRetry: true }]);
     void appendChatHistory({ mode: "agent", role: "agent", text, id, time }).catch(() => undefined);
+  };
+
+  /** Smart Auto: nothing is pinned — NEXORA Smart Brain plans every route
+   *  (capability first, then free/healthy evidence) instead of the composer
+   *  holding the active provider in front. */
+  const handleSmartAutoSelect = async () => {
+    if (!llmConfig || llmConfig.smartAuto) return;
+    const next: LlmConfig = { ...llmConfig, smartAuto: true };
+    setLlmConfig(next);
+    const id = newId();
+    const time = Date.now();
+    const text =
+      "✦ Smart Auto on — NEXORA Smart Brain now chooses the model for every turn: images only go to a model that can read them, free and healthy routes come first, and a model that fails is replaced automatically. Pick a specific model at any time to pin it again.";
+    setMessages((prev) => [...prev, { id, role: "agent", text, time }]);
+    void appendChatHistory({ mode: "agent", role: "agent", text, id, time }).catch(() => undefined);
+    if (!(await saveConfigWithRetry(() => saveLlmConfig(next)))) {
+      const warnId = newId();
+      const warnTime = Date.now();
+      const warning =
+        "Smart Auto is on for this session, but it couldn't be saved for next time — it resets on restart.";
+      setMessages((prev) => [...prev, { id: warnId, role: "agent", text: warning, time: warnTime }]);
+    }
   };
 
   /** Retry the failed model-switch save from its error bubble. */
@@ -3359,7 +3394,9 @@ ${graphicsReport}`,
         const answerText =
           response.isFallback && response.fallbackFrom
             ? `${response.content}\n⚡ ${providerDisplayName(response.provider)} — ${response.model} ne jawab diya (${providerDisplayName(response.fallbackFrom)} se jawab nahi mila).`
-            : response.content;
+            : response.smartAuto
+              ? `${response.content}\n✦ Smart Auto — ${providerDisplayName(response.provider)} · ${response.model} answered (NEXORA Smart Brain chose it for this turn).`
+              : response.content;
         if (readId) completeWorkStep(msgId, readId, usedFiles.length ? `${usedFiles.length} files` : "general question");
         if (thinkId) completeWorkStep(msgId, thinkId, "answered");
         updateMsg(msgId, {
@@ -4494,42 +4531,17 @@ ${graphicsReport}`,
         {configuredModels.length > 0 ? (
           <div className="studio-chat__modelbar">
             <span className="studio-chat__modelbar-label">Model:</span>
-            <select
-              className="studio-chat__modelselect"
-              aria-label="Active AI model"
+            <ModelPicker
+              catalog={modelCatalog}
+              smartAuto={smartAuto}
+              activeModelId={activeModelId}
               disabled={busy}
-              value={`${llmConfig?.activeProvider ?? ""}|${llmConfig?.providers[llmConfig?.activeProvider ?? ""]?.model ?? ""}`}
-              onChange={(e) => void handleModelSelect(e.target.value)}
-              onFocus={() => void refreshInstalledLocalModels()}
-            >
-              {modelGroups.map((group) => (
-                <optgroup
-                  key={group.pid}
-                  label={`${providerIcon(group.pid)} ${providerDisplayName(group.pid)}${group.configured || group.pid === "local" ? "" : " — add API key"}`}
-                >
-                  {group.models.map((model) => {
-                    // Local: flag a model the PC doesn't actually have — the
-                    // backend substitutes an installed one at call time, but
-                    // the dropdown should tell the truth. The bundled managed
-                    // model (nexora-*) is not an Ollama tag, so never flag it.
-                    const missingLocal =
-                      group.pid === "local" &&
-                      installedLocalModels.length > 0 &&
-                      !installedLocalModels.includes(model) &&
-                      !model.startsWith("nexora-");
-                    return (
-                      <option key={`${group.pid}|${model}`} value={`${group.pid}|${model}`} disabled={!group.configured}>
-                        {group.configured
-                          ? missingLocal
-                            ? `⚠️ ${model} — not installed`
-                            : model
-                          : `🔒 ${model}`}
-                      </option>
-                    );
-                  })}
-                </optgroup>
-              ))}
-            </select>
+              refreshing={refreshingCatalog}
+              onSelectSmartAuto={() => void handleSmartAutoSelect()}
+              onSelectModel={(entry) => void handleModelSelect(entry.id)}
+              onRefresh={() => void refreshCatalog()}
+              onOpenSettings={() => { window.location.hash = "llm-settings"; }}
+            />
             <button className="btn btn--sm" onClick={() => { window.location.hash = "llm-settings"; }}>
               ⚙️ AI Settings
             </button>
