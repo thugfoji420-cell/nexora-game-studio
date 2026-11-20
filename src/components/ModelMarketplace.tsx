@@ -6,7 +6,7 @@ import {
   marketplaceHeadline,
   filterPlatforms,
   groupPlatforms,
-  integrationTone,
+  availabilityTone,
   ecosystemTotalsLine,
   MARKETPLACE_FILTERS,
   type EcosystemSnapshot,
@@ -183,9 +183,10 @@ export default function ModelMarketplace({ version = 0 }: { version?: number }) 
                     <span className="llm-market__model">{platform.name}</span>
                     <span className="llm-market__provider">{platform.subcategory}</span>
                     <span
-                      className={`llm-market__status llm-market__status--${integrationTone(platform.integration)}`}
+                      className={`llm-market__status llm-market__status--${availabilityTone(platform.availability)}`}
+                      title={platform.integrationLabel}
                     >
-                      {platform.integrationLabel}
+                      {platform.availabilityLabel}
                     </span>
                     {platform.docsUrl && (
                       <button
@@ -207,10 +208,11 @@ export default function ModelMarketplace({ version = 0 }: { version?: number }) 
       )}
 
       <p className="llm-market__note">
-        Only rows marked <strong>routable from the composer</strong> are chat models the Dashboard
-        selector can send. Image, video, audio, 3D, search, document and embedding models are
-        cataloged with their real provider and API — NEXORA does not call them yet, so they are
-        never shown as ready. Costs marked “price unknown” are never assumed free.
+        <strong>Live callable</strong> means NEXORA has a request path it can execute today; that is
+        the only status counted as integrated. <strong>Catalog only</strong> platforms have a real
+        API but no adapter yet — the API being documented is not execution. Only rows marked
+        <strong> routable from the composer</strong> are chat models the Dashboard selector can send.
+        Costs marked “price unknown” are never assumed free.
       </p>
     </div>
   );

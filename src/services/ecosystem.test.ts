@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  availabilityTone,
   ecosystemTotalsLine,
   filterMarketplaceModels,
   filterPlatforms,
   groupMarketplaceModels,
   groupPlatforms,
-  integrationTone,
   marketplaceHeadline,
   matchesMarketplaceFilter,
   MODALITY_ORDER,
@@ -124,7 +124,8 @@ describe("marketplace grouping and headline", () => {
   it("counts free, paid, unknown and routable honestly", () => {
     const counts = {
       platforms: 119,
-      integratedPlatforms: 30,
+      liveCallablePlatforms: 30,
+      catalogOnlyPlatforms: 44,
     } as EcosystemCounts;
     const line = marketplaceHeadline(MODELS, counts);
     expect(line).toContain("5 models");
@@ -132,7 +133,7 @@ describe("marketplace grouping and headline", () => {
     expect(line).toContain("2 paid");
     expect(line).toContain("1 price unknown");
     expect(line).toContain("2 routable from the composer");
-    expect(line).toContain("119 platforms (30 integrated)");
+    expect(line).toContain("119 platforms (30 live-callable, 44 catalog-only)");
   });
 });
 
@@ -147,6 +148,8 @@ const platform = (over: Partial<EcosystemPlatform>): EcosystemPlatform => ({
   docsUrl: null,
   integration: "fully_integrated",
   integrationLabel: "Integrated",
+  availability: "live_callable",
+  availabilityLabel: "Live callable",
   apiAvailable: true,
   apiProtocol: "OpenAI-compatible",
   endpoint: null,
@@ -173,6 +176,8 @@ describe("platform registry views", () => {
       categoryLabel: "Coding agent",
       integration: "ui_cli_platform",
       integrationLabel: "App / CLI (not an API)",
+      availability: "platform_only",
+      availabilityLabel: "App / CLI only",
       apiAvailable: false,
     }),
     platform({
@@ -182,6 +187,8 @@ describe("platform registry views", () => {
       categoryLabel: "Video generation",
       integration: "specialized_service",
       integrationLabel: "Specialized media API",
+      availability: "catalog_only",
+      availabilityLabel: "Catalog only",
     }),
   ];
 
@@ -204,12 +211,14 @@ describe("platform registry views", () => {
     expect(groups[1].label).toBe("Coding agent");
   });
 
-  it("never tones an unwired platform as live", () => {
-    expect(integrationTone("fully_integrated")).toBe("live");
-    expect(integrationTone("specialized_service")).toBe("ready");
-    expect(integrationTone("ui_cli_platform")).toBe("app");
-    expect(integrationTone("unsupported")).toBe("blocked");
-    expect(integrationTone("blocked")).toBe("blocked");
+  it("only a live-callable platform is toned live", () => {
+    expect(availabilityTone("live_callable")).toBe("live");
+    // A documented API with no adapter is not live — it is catalog-only.
+    expect(availabilityTone("catalog_only")).toBe("ready");
+    expect(availabilityTone("needs_setup")).toBe("ready");
+    expect(availabilityTone("platform_only")).toBe("app");
+    expect(availabilityTone("unavailable")).toBe("blocked");
+    expect(availabilityTone("blocked")).toBe("blocked");
   });
 
   it("summarizes the ecosystem totals", () => {
@@ -220,7 +229,12 @@ describe("platform registry views", () => {
       codingAgents: 20,
       localRuntimes: 12,
       specializedPlatforms: 51,
-      integratedPlatforms: 30,
+      liveCallablePlatforms: 30,
+      catalogOnlyPlatforms: 44,
+      platformOnlyPlatforms: 20,
+      needsSetupPlatforms: 20,
+      blockedPlatforms: 4,
+      unavailablePlatforms: 1,
       models: 300,
       chatModels: 200,
       mediaModels: 100,
@@ -232,5 +246,7 @@ describe("platform registry views", () => {
     expect(line).toContain("119 platforms");
     expect(line).toContain("24 chat providers");
     expect(line).toContain("20 coding agents");
+    expect(line).toContain("30 live-callable");
+    expect(line).toContain("44 catalog-only");
   });
 });

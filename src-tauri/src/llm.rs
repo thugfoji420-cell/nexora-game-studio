@@ -3945,11 +3945,21 @@ pub fn gateway_endpoints(config: &LlmConfig) -> Vec<crate::autopilot::GatewayEnd
 /// discovered live for that provider (local engine installs, new cloud
 /// models) — for Custom, only from its own configured endpoint.
 fn provider_infos(custom_base: Option<&str>) -> Vec<LlmProviderInfo> {
+    provider_infos_with(custom_base, &crate::autopilot::load_catalog_cached())
+}
+
+/// The slate built from an already-loaded catalog. Every provider's models come
+/// from this one snapshot, so listing 24 providers costs one catalog read (or a
+/// cache hit) instead of 24.
+pub(crate) fn provider_infos_with(
+    custom_base: Option<&str>,
+    catalog: &crate::autopilot::ModelCatalog,
+) -> Vec<LlmProviderInfo> {
     LlmProvider::all()
         .iter()
         .map(|p| {
             let key = catalog_key_for(p, custom_base);
-            let models = crate::autopilot::merged_models(&key, &provider_models(p));
+            let models = crate::autopilot::merged_models_with(catalog, &key, &provider_models(p));
             let mut info = LlmProviderInfo::from_provider(p, models);
             if matches!(p, LlmProvider::Custom) {
                 // Report the endpoint this list was built for, not the
@@ -5341,6 +5351,39 @@ mod provider_slate_tests {
             );
         }
         assert_eq!(seen.len(), LlmProvider::all().len());
+    }
+
+    /// The slate is built from one catalog snapshot: 24 providers must not each
+    /// re-read `model-catalog.json`. Measured with the test-only read counter.
+    #[test]
+    fn slate_build_reads_the_catalog_once() {
+        let before = crate::autopilot::catalog_reads();
+        let catalog = crate::autopilot::load_catalog_cached();
+        let after_load = crate::autopilot::catalog_reads();
+        let _slate = provider_infos_with(None, &catalog);
+        let after_slate = crate::autopilot::catalog_reads();
+        assert!(
+            after_load - before <= 1,
+            "loading the catalog must be at most one read"
+        );
+        assert_eq!(
+            after_slate, after_load,
+            "building the whole slate must not re-read the catalog"
+        );
+    }
+
+    #[test]
+    fn slate_includes_models_discovered_for_the_given_catalog() {
+        let mut catalog = crate::autopilot::ModelCatalog::default();
+        catalog
+            .providers
+            .insert("groq".into(), vec!["a-live-groq-model".into()]);
+        let slate = provider_infos_with(None, &catalog);
+        let groq = slate
+            .iter()
+            .find(|entry| entry.id == "groq")
+            .expect("groq is in the slate");
+        assert!(groq.models.iter().any(|model| model == "a-live-groq-model"));
     }
 
     /// Every hosted gateway rides the one OpenAI-compatible adapter and is

@@ -378,7 +378,13 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
     setPreviews([]);
     setCompatibility(null);
     try {
-      const created = await createImageGenerationJob({ request: submittedRequest, providerId });
+      // An empty selection means Smart Auto: the backend routes to the first
+      // ready image engine (local first; cloud only with consent), so no chat
+      // model can ever take an image job.
+      const created = await createImageGenerationJob({
+        request: submittedRequest,
+        providerId: providerId || undefined,
+      });
       if (version === requestVersion.current) {
         setJob(created.job);
         setCompatibility(created.compatibility);
@@ -711,7 +717,11 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
                 onChange={(e) => setProviderId(e.currentTarget.value)}
                 disabled={usableProviders.length === 0}
               >
-                <option value="">No usable provider</option>
+                <option value="">
+                  {usableProviders.length === 0
+                    ? "No usable provider"
+                    : "Smart Auto — first ready image engine (local first)"}
+                </option>
                 {usableProviders.map((p) => (
                   <option key={p.manifest.providerId} value={p.manifest.providerId}>
                     {p.manifest.classification === "local"

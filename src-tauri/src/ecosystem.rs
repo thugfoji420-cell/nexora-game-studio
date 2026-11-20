@@ -111,6 +111,59 @@ impl IntegrationStatus {
     }
 }
 
+/// The one status the UI shows. It consolidates the integration class into the
+/// only question a user asks — *can NEXORA actually execute something here?*
+///
+/// This exists because counting "integrated" by integration class overstated
+/// reach: a documented media API (catalog-only) is not an integration. One
+/// vocabulary, derived, so the badge and the count can never disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Availability {
+    /// A real request path exists in NEXORA today and can be executed.
+    LiveCallable,
+    /// A real API, cataloged only — no adapter is written yet.
+    CatalogOnly,
+    /// An application/CLI, not a callable API.
+    PlatformOnly,
+    /// Reachable API but nothing is wired on our side (setup needed).
+    NeedsSetup,
+    /// Access or policy blocker.
+    Blocked,
+    /// No public API / retired.
+    Unavailable,
+}
+
+impl Availability {
+    pub fn label(self) -> &'static str {
+        match self {
+            Availability::LiveCallable => "Live callable",
+            Availability::CatalogOnly => "Catalog only",
+            Availability::PlatformOnly => "App / CLI only",
+            Availability::NeedsSetup => "Needs setup",
+            Availability::Blocked => "Blocked",
+            Availability::Unavailable => "No public API",
+        }
+    }
+
+    /// Map the integration class onto the one user-facing status.
+    pub fn of(integration: IntegrationStatus) -> Self {
+        match integration {
+            IntegrationStatus::FullyIntegrated
+            | IntegrationStatus::ConnectionVerified
+            | IntegrationStatus::LiveRequestVerified
+            | IntegrationStatus::PartiallyIntegrated => Availability::LiveCallable,
+            IntegrationStatus::CatalogIntegrated | IntegrationStatus::SpecializedService => {
+                Availability::CatalogOnly
+            }
+            IntegrationStatus::UiCliPlatform => Availability::PlatformOnly,
+            IntegrationStatus::AvailableForIntegration => Availability::NeedsSetup,
+            IntegrationStatus::Blocked => Availability::Blocked,
+            IntegrationStatus::Unsupported => Availability::Unavailable,
+        }
+    }
+}
+
 /// Phase-5 verification taxonomy. Deliberately separate from the integration
 /// class: a platform can be integrated while its live route is still unverified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +268,9 @@ pub struct PlatformEntry {
     pub docs_url: Option<String>,
     pub integration: IntegrationStatus,
     pub integration_label: String,
+    /// Derived, single user-facing status (see [`Availability`]).
+    pub availability: Availability,
+    pub availability_label: String,
     pub api_available: bool,
     pub api_protocol: Option<String>,
     pub endpoint: Option<String>,
@@ -252,6 +308,8 @@ impl PlatformEntry {
             docs_url: None,
             integration,
             integration_label: integration.label().to_string(),
+            availability: Availability::of(integration),
+            availability_label: Availability::of(integration).label().to_string(),
             api_available: false,
             api_protocol: None,
             endpoint: None,
@@ -375,7 +433,16 @@ pub struct EcosystemCounts {
     pub coding_agents: usize,
     pub local_runtimes: usize,
     pub specialized_platforms: usize,
-    pub integrated_platforms: usize,
+    /// Platforms with a request path NEXORA can really execute today.
+    pub live_callable_platforms: usize,
+    /// Real API, cataloged only — no adapter written yet.
+    pub catalog_only_platforms: usize,
+    /// Applications/CLIs that are not a callable API.
+    pub platform_only_platforms: usize,
+    /// Reachable API, nothing wired on our side.
+    pub needs_setup_platforms: usize,
+    pub blocked_platforms: usize,
+    pub unavailable_platforms: usize,
     pub models: usize,
     pub chat_models: usize,
     pub media_models: usize,
@@ -550,7 +617,11 @@ fn chat_platform(provider: &LlmProvider) -> PlatformEntry {
         entry = entry.cost(CostClass::Free);
     }
 
-    entry.note(&format!(
+    if matches!(provider, LlmProvider::Gemini) {
+        entry = entry.caps(&["chat", "streaming", "vision", "image-generation"]);
+    }
+
+    let mut note = format!(
         "{} model{} in the curated slate{}.",
         llm::provider_models(provider).len(),
         if llm::provider_models(provider).len() == 1 {
@@ -563,7 +634,13 @@ fn chat_platform(provider: &LlmProvider) -> PlatformEntry {
         } else {
             format!(", {} free-classified", free_models.len())
         }
-    ))
+    );
+    if matches!(provider, LlmProvider::Gemini) {
+        note.push_str(
+            " Also drives cloud.gemini image generation (Nano Banana) with the same key — a separate capability path; these chat models never generate images.",
+        );
+    }
+    entry.note(&note)
 }
 
 // ---------------------------------------------------------------------------
@@ -1419,30 +1496,33 @@ fn static_platforms() -> Vec<PlatformEntry> {
             "ComfyUI",
             EcosystemCategory::ImageGeneration,
             "local workflow engine",
-            "Node-graph engine for local image/video/3D workflows, with an HTTP + WebSocket API.",
+            "Node-graph engine for local image/video/3D workflows, with an HTTP + WebSocket API. NEXORA submits its own Wan text-to-video graph.",
             "https://www.comfy.org",
-            IntegrationStatus::AvailableForIntegration,
+            IntegrationStatus::PartiallyIntegrated,
         )
         .docs("https://docs.comfy.org/development/comfyui-server/comms_overview")
         .api("Local REST + WebSocket (prompt graph)", "http://127.0.0.1:8188", "none by default")
         .local()
-        .caps(&["local", "workflow", "image", "video", "3d"])
+        .caps(&["local", "workflow", "video"])
         .cost(CostClass::Free)
-        .note("Workflow graphs are JSON; integrating means building and posting graphs, not calling a model id."),
+        .note("Only the shipped Wan video graph runs; no image graph is implemented, so text-to-image here stays catalog-only."),
         PlatformEntry::new(
             "automatic1111",
             "AUTOMATIC1111",
             EcosystemCategory::ImageGeneration,
             "local web UI",
-            "Stable Diffusion web UI with an optional REST API (--api).",
+            "NEXORA's local image engine: it submits /sdapi/v1/txt2img and polls real progress. txt2img only — img2img, inpaint and upscale are not implemented.",
             "https://github.com/AUTOMATIC1111/stable-diffusion-webui",
-            IntegrationStatus::AvailableForIntegration,
+            IntegrationStatus::FullyIntegrated,
         )
         .docs("https://github.com/AUTOMATIC1111/stable-diffusion-webui/wiki/API")
-        .api("Local REST", "http://127.0.0.1:7860", "none, or --api-auth")
+        .api("Local REST (/sdapi/v1)", "http://127.0.0.1:7860", "none, or --api-auth")
+        .catalog("/sdapi/v1/sd-models — the checkpoints actually installed")
         .local()
-        .caps(&["local", "text-to-image", "inpaint", "upscale"])
-        .cost(CostClass::Free),
+        .caps(&["local", "text-to-image", "txt2img", "checkpoints"])
+        .cost(CostClass::Free)
+        .verify(Verification::ConnectionVerified)
+        .note("Execution is real (txt2img). Inpainting/upscaling stay catalog-only because no code path submits them."),
         PlatformEntry::new(
             "invokeai",
             "InvokeAI",
@@ -1795,15 +1875,15 @@ fn static_platforms() -> Vec<PlatformEntry> {
             "Hunyuan3D",
             EcosystemCategory::ThreeD,
             "open-weight 3D",
-            "Tencent's open 3D generation models (shape + texture), plus a hosted Tencent Cloud API.",
+            "Tencent's open 3D generation models (shape + texture). NEXORA drives a local Hunyuan text-to-3D path and hands the mesh to Blender.",
             "https://github.com/Tencent-Hunyuan/Hunyuan3D-2",
-            IntegrationStatus::AvailableForIntegration,
+            IntegrationStatus::FullyIntegrated,
         )
         .docs("https://github.com/Tencent-Hunyuan/Hunyuan3D-2")
         .local()
-        .caps(&["open-weights", "image-to-3d", "texture", "local"])
+        .caps(&["open-weights", "text-to-3d", "texture", "local"])
         .cost(CostClass::Free)
-        .note("NEXORA's existing 3D pipeline is Blender-based; this would be an additional generator, not a replacement."),
+        .note("NEXORA's own text-to-3d path (image-to-3d is not part of it); the existing Blender cleanup/approval pipeline stays in charge."),
         PlatformEntry::new(
             "trellis",
             "TRELLIS",
@@ -2021,11 +2101,16 @@ fn chat_tasks(provider: &LlmProvider, model: &str) -> Vec<String> {
 /// The chat slate as marketplace rows — curated ids merged with whatever the
 /// live catalog discovered for that provider (so OpenRouter's full public slate
 /// appears once its catalog has been refreshed).
-fn chat_models() -> Vec<ModelEntry> {
+fn chat_models(catalog: &crate::autopilot::ModelCatalog) -> Vec<ModelEntry> {
     let mut rows = Vec::new();
     for provider in LlmProvider::all() {
         let key = llm::catalog_key(provider, None);
-        for model in crate::autopilot::merged_models(&key, &llm::provider_models(provider)) {
+        let curated = llm::provider_models(provider);
+        let models = crate::autopilot::merged_models_with(catalog, &key, &curated);
+        // Decided once per provider: the old code re-merged the catalog just to
+        // ask this question, doubling its own reads.
+        let has_discovered = models.len() > curated.len();
+        for model in models {
             let info = llm::model_info_for(provider, &model);
             let (cost, evidence) = if info.free_tier_available {
                 (
@@ -2051,10 +2136,7 @@ fn chat_models() -> Vec<ModelEntry> {
                     .map(|cost| format!("≈${cost:.2} / 1M output tokens (curated estimate)")),
                 verification: Verification::DeclaredCapability,
                 verification_label: Verification::DeclaredCapability.label().to_string(),
-                source: if crate::autopilot::merged_models(&key, &llm::provider_models(provider))
-                    .len()
-                    > llm::provider_models(provider).len()
-                {
+                source: if has_discovered {
                     "live catalog + curated slate".to_string()
                 } else {
                     "curated slate (official docs)".to_string()
@@ -2337,8 +2419,8 @@ fn media_models(
         "a1111-sd-model",
         "A1111 loaded checkpoint",
         Image,
-        &["local", "text-to-image", "inpaint", "upscale"],
-        "Whatever checkpoint is loaded in the UI.",
+        &["local", "text-to-image", "txt2img"],
+        "Callable: NEXORA posts /sdapi/v1/txt2img to whatever checkpoint A1111 has loaded; the installed list comes from /sdapi/v1/sd-models. Inpaint/upscale are not wired.",
     ));
 
     // ---- Video ----
@@ -2758,7 +2840,9 @@ pub fn snapshot() -> EcosystemSnapshot {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 
-    let mut models = chat_models();
+    // One catalog snapshot for the whole registry (the cache serves it).
+    let catalog = crate::autopilot::load_catalog_cached();
+    let mut models = chat_models(&catalog);
     let names: BTreeMap<String, (String, Option<String>, Option<String>)> = platforms
         .iter()
         .map(|platform| {
@@ -2787,14 +2871,13 @@ pub fn snapshot() -> EcosystemSnapshot {
             EcosystemCategory::LocalRuntime => counts.local_runtimes += 1,
             _ => counts.specialized_platforms += 1,
         }
-        if !matches!(
-            platform.integration,
-            IntegrationStatus::UiCliPlatform
-                | IntegrationStatus::Unsupported
-                | IntegrationStatus::Blocked
-                | IntegrationStatus::AvailableForIntegration
-        ) {
-            counts.integrated_platforms += 1;
+        match platform.availability {
+            Availability::LiveCallable => counts.live_callable_platforms += 1,
+            Availability::CatalogOnly => counts.catalog_only_platforms += 1,
+            Availability::PlatformOnly => counts.platform_only_platforms += 1,
+            Availability::NeedsSetup => counts.needs_setup_platforms += 1,
+            Availability::Blocked => counts.blocked_platforms += 1,
+            Availability::Unavailable => counts.unavailable_platforms += 1,
         }
     }
     for model in &models {
@@ -2980,6 +3063,53 @@ mod tests {
         assert!(data.counts.media_models >= 60, "media catalog is broad");
         assert!(data.counts.coding_agents >= 15);
         assert!(data.counts.gateways >= 8);
+        // Every platform lands in exactly one availability bucket.
+        assert_eq!(
+            data.counts.live_callable_platforms
+                + data.counts.catalog_only_platforms
+                + data.counts.platform_only_platforms
+                + data.counts.needs_setup_platforms
+                + data.counts.blocked_platforms
+                + data.counts.unavailable_platforms,
+            data.platforms.len()
+        );
+        // "Live callable" must be a small, honest number: adapters that exist,
+        // not every documented API in the catalog.
+        assert!(
+            data.counts.live_callable_platforms < data.platforms.len() / 2,
+            "live-callable count must not include catalog-only platforms"
+        );
+        assert!(
+            data.counts.live_callable_platforms >= LlmProvider::all().len(),
+            "every chat provider is callable"
+        );
+    }
+
+    #[test]
+    fn catalog_only_platforms_are_never_counted_as_callable() {
+        let data = snapshot_data();
+        for platform in &data.platforms {
+            let callable = platform.availability == Availability::LiveCallable;
+            assert_eq!(callable, platform.availability_label == "Live callable");
+            if platform.integration == IntegrationStatus::SpecializedService {
+                assert!(!callable, "{} is catalog-only, not callable", platform.id);
+                assert_eq!(platform.availability, Availability::CatalogOnly);
+            }
+            if platform.integration == IntegrationStatus::UiCliPlatform {
+                assert_eq!(platform.availability, Availability::PlatformOnly);
+            }
+        }
+        // The local engines NEXORA really drives are callable, and the app-only
+        // clients are not.
+        let by_id = |id: &str| data.platforms.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(
+            by_id("automatic1111").availability,
+            Availability::LiveCallable
+        );
+        assert_eq!(by_id("ollama").availability, Availability::LiveCallable);
+        assert_eq!(by_id("runway").availability, Availability::CatalogOnly);
+        assert_eq!(by_id("kilo").availability, Availability::PlatformOnly);
+        assert_eq!(by_id("midjourney").availability, Availability::Unavailable);
     }
 
     #[test]

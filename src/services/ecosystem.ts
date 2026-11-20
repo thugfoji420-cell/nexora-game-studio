@@ -37,6 +37,19 @@ export type EcosystemModality =
 
 export type CostClass = "free" | "free_tier" | "paid" | "unknown";
 
+/**
+ * The one status the UI shows, derived by the backend from the integration
+ * class. A documented API is `catalog_only`, never `live_callable` — that
+ * distinction is what keeps the "integrated" count honest.
+ */
+export type Availability =
+  | "live_callable"
+  | "catalog_only"
+  | "platform_only"
+  | "needs_setup"
+  | "blocked"
+  | "unavailable";
+
 export type IntegrationStatus =
   | "fully_integrated"
   | "catalog_integrated"
@@ -94,6 +107,8 @@ export interface EcosystemPlatform {
   docsUrl: string | null;
   integration: IntegrationStatus;
   integrationLabel: string;
+  availability: Availability;
+  availabilityLabel: string;
   apiAvailable: boolean;
   apiProtocol: string | null;
   endpoint: string | null;
@@ -116,7 +131,12 @@ export interface EcosystemCounts {
   codingAgents: number;
   localRuntimes: number;
   specializedPlatforms: number;
-  integratedPlatforms: number;
+  liveCallablePlatforms: number;
+  catalogOnlyPlatforms: number;
+  platformOnlyPlatforms: number;
+  needsSetupPlatforms: number;
+  blockedPlatforms: number;
+  unavailablePlatforms: number;
   models: number;
   chatModels: number;
   mediaModels: number;
@@ -310,7 +330,7 @@ export function marketplaceHeadline(
     `${routable} routable from the composer`,
   ].filter(Boolean);
   const platformNote = counts
-    ? ` · ${counts.platforms} platforms (${counts.integratedPlatforms} integrated)`
+    ? ` · ${counts.platforms} platforms (${counts.liveCallablePlatforms} live-callable, ${counts.catalogOnlyPlatforms} catalog-only)`
     : "";
   return `${parts.join(" · ")}${platformNote}`;
 }
@@ -355,19 +375,15 @@ export function groupPlatforms(platforms: EcosystemPlatform[]): PlatformGroup[] 
   })).filter((group) => group.platforms.length > 0);
 }
 
-/** Badge tone for an integration class; "honest" = it is not wired. */
-export function integrationTone(integration: IntegrationStatus): "live" | "ready" | "app" | "blocked" {
-  switch (integration) {
-    case "fully_integrated":
-    case "connection_verified":
-    case "live_request_verified":
-    case "partially_integrated":
+/** Badge tone for the derived availability: only `live` can execute today. */
+export function availabilityTone(availability: Availability): "live" | "ready" | "app" | "blocked" {
+  switch (availability) {
+    case "live_callable":
       return "live";
-    case "catalog_integrated":
-    case "available_for_integration":
-    case "specialized_service":
+    case "catalog_only":
+    case "needs_setup":
       return "ready";
-    case "ui_cli_platform":
+    case "platform_only":
       return "app";
     default:
       return "blocked";
@@ -383,6 +399,8 @@ export function ecosystemTotalsLine(counts: EcosystemCounts): string {
     `${counts.codingAgents} coding agents`,
     `${counts.localRuntimes} local runtimes`,
     `${counts.specializedPlatforms} media & search services`,
+    `${counts.liveCallablePlatforms} live-callable`,
+    `${counts.catalogOnlyPlatforms} catalog-only`,
     `${counts.chatModels} chat models`,
     `${counts.mediaModels} image/video/audio/3D/search models`,
   ].join(" · ");

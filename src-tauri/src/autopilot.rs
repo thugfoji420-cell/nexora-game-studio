@@ -171,7 +171,21 @@ pub fn catalog_path() -> PathBuf {
     crate::config_dir().join("model-catalog.json")
 }
 
+/// Test-only read counter: proves a slate build reads the catalog once instead
+/// of once per provider. Not compiled into release builds.
+#[cfg(test)]
+pub(crate) static CATALOG_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Reads performed so far (tests only).
+#[cfg(test)]
+pub(crate) fn catalog_reads() -> usize {
+    CATALOG_READS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub fn load_catalog(path: &Path) -> ModelCatalog {
+    #[cfg(test)]
+    CATALOG_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut catalog: ModelCatalog = std::fs::read_to_string(path)
         .ok()
         .and_then(|data| serde_json::from_str(&data).ok())
@@ -197,7 +211,72 @@ pub fn save_catalog(path: &Path, catalog: &ModelCatalog) -> std::io::Result<()> 
     }
     let temporary = path.with_extension("json.tmp");
     std::fs::write(&temporary, serde_json::to_vec_pretty(catalog)?)?;
-    std::fs::rename(temporary, path)
+    std::fs::rename(temporary, path)?;
+    // A refresh inside the same filesystem tick can leave the mtime stamp
+    // unchanged, so invalidate explicitly rather than relying on the stamp.
+    invalidate_catalog_cache();
+    Ok(())
+}
+
+/// One parsed catalog per process, re-read only when the file changes.
+///
+/// Before this cache every provider in the slate re-read and re-parsed
+/// `model-catalog.json` (`merged_models` per provider), so opening the Providers
+/// page did ~24 reads and the ecosystem registry did ~48. The cache keeps one
+/// clone-able snapshot, keyed on the file's (modified, len) stamp so an external
+/// writer invalidates it, with an explicit invalidation from `save_catalog`.
+struct CatalogCache {
+    stamp: Option<(u128, u64)>,
+    catalog: ModelCatalog,
+}
+
+static CATALOG_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CatalogCache>>> =
+    std::sync::OnceLock::new();
+
+fn cache_slot() -> &'static std::sync::Mutex<Option<CatalogCache>> {
+    CATALOG_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Drop the cached snapshot so the next read hits the file.
+pub fn invalidate_catalog_cache() {
+    let mut guard = cache_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
+}
+
+fn file_stamp(path: &Path) -> Option<(u128, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((modified, metadata.len()))
+}
+
+/// The shared, cached catalog. Callers that need several providers' models
+/// should call this once and use [`merged_models_with`].
+pub fn load_catalog_cached() -> ModelCatalog {
+    let path = catalog_path();
+    let stamp = file_stamp(&path);
+    let mut guard = cache_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = guard.as_ref() {
+        // `None == None` means "absent both times": still a valid cache hit, and
+        // creating the file changes the stamp back to `Some`, invalidating it.
+        if entry.stamp == stamp {
+            return entry.catalog.clone();
+        }
+    }
+    let catalog = load_catalog(&path);
+    *guard = Some(CatalogCache {
+        stamp,
+        catalog: catalog.clone(),
+    });
+    catalog
 }
 
 /// Merge a discovered list over the curated one: curated order first (the
@@ -213,10 +292,14 @@ pub fn merge_models(curated: &[String], discovered: &[String]) -> Vec<String> {
     merged
 }
 
-/// Curated list enriched with anything the catalog discovered for this
-/// provider key. Missing catalog = curated list unchanged.
-pub fn merged_models(provider_key: &str, curated: &[String]) -> Vec<String> {
-    merge_discovered(&load_catalog(&catalog_path()), provider_key, curated)
+/// Curated list enriched from an already-loaded catalog — the form every
+/// multi-provider caller uses, so one file read serves the whole slate.
+pub fn merged_models_with(
+    catalog: &ModelCatalog,
+    provider_key: &str,
+    curated: &[String],
+) -> Vec<String> {
+    merge_discovered(catalog, provider_key, curated)
 }
 
 /// The pure merge behind [`merged_models`] — separated so tests can exercise
@@ -871,6 +954,29 @@ mod tests {
         // An embedding id cannot answer a prompt, so it never enters the chat slate.
         assert!(!models.iter().any(|id| id.contains("embedding")));
         assert!(parse_openrouter_models("not json").is_empty());
+    }
+
+    #[test]
+    fn merged_models_with_uses_the_callers_catalog_snapshot() {
+        let mut catalog = ModelCatalog::default();
+        catalog
+            .providers
+            .insert("gemini".into(), vec!["live-discovered-model".into()]);
+        let merged = merged_models_with(&catalog, "gemini", &["gemini-3.5-flash".to_string()]);
+        assert_eq!(merged[0], "gemini-3.5-flash");
+        assert!(merged.contains(&"live-discovered-model".to_string()));
+    }
+
+    #[test]
+    fn invalidating_the_cache_forces_a_fresh_read() {
+        let _ = load_catalog_cached();
+        invalidate_catalog_cache();
+        let before = catalog_reads();
+        let _ = load_catalog_cached();
+        assert!(
+            catalog_reads() > before,
+            "an invalidated cache must hit the file again"
+        );
     }
 
     #[test]
