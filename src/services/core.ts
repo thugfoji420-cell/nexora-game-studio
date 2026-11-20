@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { RoutingPreferences } from "../types/routing";
 import type { AppInfo, AppSettings, CreateProjectResult, EngineProjectScope, ProjectDiagnosis, ProjectInfo, ProjectRecoveryAction, ProjectRecoveryOption, RecentProjectInfo } from "../types/core";
 
 export const getAppInfo = () => invoke<AppInfo>("get_app_info");
@@ -7,6 +8,10 @@ export const loadSettings = () => invoke<AppSettings>("load_settings");
 
 export const saveSettings = (settings: AppSettings) =>
   invoke<AppSettings>("save_settings", { settings });
+
+/** Phase 2A.22 — persist the user's explicit routing preferences. */
+export const saveRoutingPreferences = (preferences: RoutingPreferences) =>
+  invoke<RoutingPreferences>("save_routing_preferences", { preferences });
 
 export const getLogLocation = () => invoke<string>("get_log_location");
 

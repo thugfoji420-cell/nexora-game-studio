@@ -1,5 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  RoutingPreferenceEntry,
+  RoutingPreferenceKind,
+  RoutingPreferences,
+} from "../types/routing";
+import type {
   CalibrationCoverage,
   CalibrationSemantics,
   CalibrationStatus,
@@ -986,3 +991,61 @@ export const shadowDecisionLine = (decision: ShadowDecision): string =>
   `${decision.taskCategory.replace(/_/g, " ")} · executed ${
     decision.executedOutcome
   } · recorded order ${decision.candidates.map(shadowCandidateLabel).join(" > ")}`;
+
+// ---------------------------------------------------------------------------
+// Phase 2A.22 — explicit routing preferences
+// ---------------------------------------------------------------------------
+
+export const routingPreferenceKindLabel = (kind: RoutingPreferenceKind): string => {
+  switch (kind) {
+    case "prefer_provider":
+      return "PREFER PROVIDER";
+    case "avoid_provider":
+      return "AVOID PROVIDER";
+    case "prefer_model":
+      return "PREFER MODEL";
+    case "avoid_model":
+      return "AVOID MODEL";
+    default:
+      return "UNKNOWN PREFERENCE";
+  }
+};
+
+/** A saved preference applies to every task or to exactly one. */
+export const routingPreferenceScopeLabel = (
+  task: RoutingTaskCategory | null | undefined,
+): string => (task ? `${taskCategoryLabel(task)} only` : "every task");
+
+/** One saved entry, in the order the panel lists it. */
+export const routingPreferenceLine = (entry: RoutingPreferenceEntry): string =>
+  `${routingPreferenceKindLabel(entry.kind)} · ${entry.target} · ${routingPreferenceScopeLabel(entry.task)}`;
+
+/**
+ * The two kinds behave differently, so the UI must never describe them the
+ * same way.
+ */
+export const routingPreferenceEffectLine = (kind: RoutingPreferenceKind): string =>
+  kind.startsWith("avoid")
+    ? "Hard exclusion: the router removes this candidate and reports it as not usable; it is never run as a fallback."
+    : "Soft preference: one ranking point among otherwise eligible candidates — it cannot outrank better evidence.";
+
+/** Real counts, or an honest empty state. */
+export const routingPreferencesSummaryLine = (
+  preferences: RoutingPreferences,
+): string => {
+  const total = preferences.entries.length;
+  if (total === 0) {
+    return "No explicit routing preferences are configured. Routing behaves exactly as it does without them.";
+  }
+  const count = (kind: RoutingPreferenceKind): number =>
+    preferences.entries.filter((entry) => entry.kind === kind).length;
+  const plural = (value: number, phrase: string): string =>
+    `${value} ${phrase}${value === 1 ? "" : "s"}`;
+  return [
+    plural(total, "saved preference"),
+    plural(count("prefer_provider"), "preferred provider"),
+    plural(count("avoid_provider"), "excluded provider"),
+    plural(count("prefer_model"), "preferred model"),
+    plural(count("avoid_model"), "excluded model"),
+  ].join(" · ");
+};

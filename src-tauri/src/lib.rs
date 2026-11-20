@@ -56,6 +56,7 @@ mod resource_pressure;
 pub mod respan;
 mod routing;
 mod routing_feedback;
+pub mod routing_preferences;
 pub mod runtime_manager;
 mod settings;
 pub mod shadow_ranking;
@@ -642,6 +643,10 @@ struct PublicAppSettings {
     /// resident before the watchdog releases it. 0 disables idle stopping.
     #[serde(default = "settings::default_engine_idle_timeout_minutes")]
     engine_idle_timeout_minutes: u64,
+    /// Smart Brain Phase 2A.22: the user's own explicit routing preferences.
+    /// Empty by default, which leaves routing exactly as it was.
+    #[serde(default)]
+    routing_preferences: routing_preferences::RoutingPreferences,
 }
 
 impl From<settings::AppSettings> for PublicAppSettings {
@@ -662,6 +667,7 @@ impl From<settings::AppSettings> for PublicAppSettings {
             capability_status_v2: value.capability_status_v2,
             cloud_execution_consent: value.cloud_execution_consent,
             engine_idle_timeout_minutes: value.engine_idle_timeout_minutes,
+            routing_preferences: value.routing_preferences,
         }
     }
 }
@@ -1040,6 +1046,7 @@ fn save_settings(
         capability_status_v2: settings.capability_status_v2,
         cloud_execution_consent: settings.cloud_execution_consent,
         engine_idle_timeout_minutes: settings.engine_idle_timeout_minutes,
+        routing_preferences: settings.routing_preferences,
     };
     settings::save(&state.settings_path, &merged)
         .map_err(|error| command_error(&state, "settings_save_failed", error))?;
@@ -2755,6 +2762,9 @@ async fn recommend_task_route(
         }
     }
 
+    // Phase 2A.22: the user's own explicit preferences come from the settings
+    // file — never from history, never from a guess, never from the request.
+    facts.preferences = state.settings.lock().unwrap().routing_preferences.clone();
     let mut recommendation = routing::recommend(&classification, &requirements, &facts);
     // Persist the decision as bounded evidence. Recording never changes the
     // recommendation and never creates, starts or links anything by itself; a
@@ -2788,6 +2798,33 @@ fn routing_project(state: &State<'_, AppState>) -> Result<Arc<ProjectState>, Str
         .as_ref()
         .cloned()
         .ok_or_else(|| "open a project to record routing decisions".to_string())
+}
+
+/// Phase 2A.22: persist the user's explicit routing preferences.
+///
+/// Validation happens before anything is written, so a contradictory,
+/// duplicated or oversized configuration never reaches the settings file. An
+/// empty entry list is the documented default and is also how the UI resets.
+#[tauri::command]
+fn save_routing_preferences(
+    preferences: routing_preferences::RoutingPreferences,
+    state: State<'_, AppState>,
+) -> Result<routing_preferences::RoutingPreferences, String> {
+    let normalized = preferences
+        .normalize()
+        .map_err(|message| format!("The routing preferences were not saved: {message}"))?;
+    let mut current = state.settings.lock().unwrap();
+    let mut next = current.clone();
+    next.routing_preferences = normalized.clone();
+    settings::save(&state.settings_path, &next)
+        .map_err(|error| command_error(&state, "settings_save_failed", error))?;
+    *current = next;
+    drop(current);
+    state.logger.info(
+        "routing_preferences_saved",
+        "Explicit routing preferences were updated",
+    );
+    Ok(normalized)
 }
 
 /// Record which candidate the user chose. This is a statement of intent, not
@@ -7532,6 +7569,7 @@ pub fn run() {
             reject_model3d_asset,
             reprocess_model3d_asset,
             recommend_task_route,
+            save_routing_preferences,
             select_routing_candidate,
             link_routing_decision_job,
             record_routing_feedback,

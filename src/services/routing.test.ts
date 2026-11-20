@@ -70,6 +70,11 @@ import {
   routingOutcomeLabel,
   routingOutcomeTone,
   taskCategoryLabel,
+  routingPreferenceEffectLine,
+  routingPreferenceKindLabel,
+  routingPreferenceLine,
+  routingPreferenceScopeLabel,
+  routingPreferencesSummaryLine,
 } from "./routing";
 import type {
   AttemptCounts,
@@ -100,6 +105,7 @@ import type {
   StratumCalibration,
   RouteCandidate,
   RouteRecommendation,
+  RoutingPreferenceEntry,
   RoutingDecision,
   ShadowCandidate,
   ShadowCoverage,
@@ -1574,5 +1580,72 @@ describe("shadow ranking presentation", () => {
       "HISTORICAL OUTCOME · UNAVAILABLE · no comparison possible · 0 decisions declined",
     );
     expect(empty.decisions).toHaveLength(0);
+  });
+});
+
+describe("explicit routing preferences presentation", () => {
+  const entry = (
+    kind: RoutingPreferenceEntry["kind"],
+    target: string,
+    task: RoutingPreferenceEntry["task"] = null,
+  ): RoutingPreferenceEntry => ({ kind, target, task });
+
+  it("labels every preference kind", () => {
+    expect(routingPreferenceKindLabel("prefer_provider")).toBe("PREFER PROVIDER");
+    expect(routingPreferenceKindLabel("avoid_provider")).toBe("AVOID PROVIDER");
+    expect(routingPreferenceKindLabel("prefer_model")).toBe("PREFER MODEL");
+    expect(routingPreferenceKindLabel("avoid_model")).toBe("AVOID MODEL");
+    expect(routingPreferenceKindLabel("unexpected" as never)).toBe(
+      "UNKNOWN PREFERENCE",
+    );
+  });
+
+  it("names the scope of a saved preference", () => {
+    expect(routingPreferenceScopeLabel(null)).toBe("every task");
+    expect(routingPreferenceScopeLabel("text_to_image")).toBe(
+      "Text to image only",
+    );
+    expect(routingPreferenceLine(entry("avoid_model", "flux"))).toBe(
+      "AVOID MODEL · flux · every task",
+    );
+    expect(
+      routingPreferenceLine(entry("prefer_provider", "local.a1111", "text_to_3d")),
+    ).toBe("PREFER PROVIDER · local.a1111 · Text to 3D only");
+  });
+
+  it("never describes a soft preference as an exclusion", () => {
+    const soft = routingPreferenceEffectLine("prefer_provider");
+    expect(soft).toContain("Soft preference");
+    expect(soft).not.toContain("Hard exclusion");
+    expect(soft).toContain("cannot outrank better evidence");
+    const hard = routingPreferenceEffectLine("avoid_model");
+    expect(hard).toContain("Hard exclusion");
+    expect(hard).toContain("never run as a fallback");
+  });
+
+  it("states the empty default instead of inventing preferences", () => {
+    expect(routingPreferencesSummaryLine({ entries: [] })).toBe(
+      "No explicit routing preferences are configured. Routing behaves exactly as it does without them.",
+    );
+  });
+
+  it("counts each kind of saved preference", () => {
+    const line = routingPreferencesSummaryLine({
+      entries: [
+        entry("prefer_provider", "local.a1111"),
+        entry("prefer_provider", "cloud.gemini"),
+        entry("avoid_provider", "cloud.other"),
+        entry("prefer_model", "sdxl"),
+        entry("avoid_model", "flux"),
+      ],
+    });
+    expect(line).toBe(
+      "5 saved preferences · 2 preferred providers · 1 excluded provider · 1 preferred model · 1 excluded model",
+    );
+    expect(
+      routingPreferencesSummaryLine({ entries: [entry("avoid_model", "flux")] }),
+    ).toBe(
+      "1 saved preference · 0 preferred providers · 0 excluded providers · 0 preferred models · 1 excluded model",
+    );
   });
 });

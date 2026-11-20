@@ -50,6 +50,7 @@ use crate::capability_registry::{CapabilityStatus, EligibilityState};
 use crate::model_registry::CompatibilityEvidence;
 use crate::providers::{AvailabilityStage, Capability};
 use crate::resource_pressure::AdmissionState;
+use crate::routing_preferences::{RoutingPreferences, exclusion_detail, preference_detail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -77,6 +78,21 @@ pub enum TaskCategory {
 }
 
 impl TaskCategory {
+    /// Every category the router knows, in a stable order. The explicit
+    /// preference UI reads this so it can never offer an invented task.
+    pub const ALL: [TaskCategory; 10] = [
+        TaskCategory::Chat,
+        TaskCategory::Coding,
+        TaskCategory::TextToImage,
+        TaskCategory::ImageToImage,
+        TaskCategory::TextToVideo,
+        TaskCategory::ImageToVideo,
+        TaskCategory::TextTo3d,
+        TaskCategory::ImageTo3d,
+        TaskCategory::MeshProcessing,
+        TaskCategory::PromptGeneration,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             TaskCategory::Chat => "chat / reasoning",
@@ -433,6 +449,10 @@ pub struct RoutingFacts {
     pub snapshot_stale: bool,
     pub models_discovered: bool,
     pub decided_at_ms: u64,
+    /// Phase 2A.22: the user's own explicit preferences. Empty by default, and
+    /// empty means "apply nothing", which keeps the ranking identical to the
+    /// behaviour that existed before this phase.
+    pub preferences: RoutingPreferences,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -698,6 +718,8 @@ pub fn recommend(
     let mut eligible: Vec<Draft> = Vec::new();
     let mut blocked: Vec<Candidate> = Vec::new();
     let mut provider_saw_models = false;
+    let preferences = &facts.preferences;
+    let mut preferences_applied = false;
 
     for provider in &facts.providers {
         let mut blockers: Vec<Blocker> = Vec::new();
@@ -740,6 +762,23 @@ pub fn recommend(
             });
         }
 
+        // Phase 2A.22: a hard user exclusion is added after every system
+        // blocker above, so it can only remove this provider from ranking. It
+        // never re-enables a disabled or blocked provider and never invents
+        // availability.
+        let provider_verdict = preferences.provider_verdict(&provider.provider_id, category);
+        if provider_verdict.excluded {
+            blockers.push(Blocker {
+                kind: "user_exclusion".into(),
+                detail: exclusion_detail(
+                    "provider",
+                    &provider.provider_id,
+                    provider_verdict.excluded_scope,
+                    category,
+                ),
+            });
+        }
+
         let provider_models: Vec<&ModelOption> = facts
             .models
             .iter()
@@ -774,6 +813,20 @@ pub fn recommend(
         }
 
         let mut push_candidate = |model: Option<&ModelOption>, blockers: Vec<Blocker>| {
+            let mut blockers = blockers;
+            let model_verdict = model
+                .and_then(|model| model.model_id.as_deref())
+                .map(|model_id| preferences.model_verdict(model_id, category));
+            if let (Some(verdict), Some(model_id)) = (
+                model_verdict.as_ref(),
+                model.and_then(|model| model.model_id.as_deref()),
+            ) && verdict.excluded
+            {
+                blockers.push(Blocker {
+                    kind: "user_exclusion".into(),
+                    detail: exclusion_detail("model", model_id, verdict.excluded_scope, category),
+                });
+            }
             let mut missing: Vec<String> = Vec::new();
             let mut advantages: Vec<String> = Vec::new();
             let mut limitations: Vec<String> = Vec::new();
@@ -849,6 +902,35 @@ pub fn recommend(
                 preference += 1;
                 advantages.push("matches the preferred model".into());
             }
+            // Phase 2A.22: saved user preferences are soft. They share the same
+            // capped term as the per-request ones, so they can break a tie but
+            // can never outweigh compatibility (3), availability (2) or
+            // admission (2) evidence.
+            if provider_verdict.preferred && !provider_verdict.excluded {
+                preference += 1;
+                preferences_applied = true;
+                advantages.push(preference_detail(
+                    "provider",
+                    provider_verdict.preferred_scope,
+                    category,
+                ));
+            }
+            if let Some(verdict) = &model_verdict
+                && verdict.preferred
+                && !verdict.excluded
+            {
+                preference += 1;
+                preferences_applied = true;
+                advantages.push(preference_detail(
+                    "model",
+                    verdict.preferred_scope,
+                    category,
+                ));
+            }
+            if provider_verdict.excluded || model_verdict.as_ref().is_some_and(|v| v.excluded) {
+                preferences_applied = true;
+            }
+            let preference = preference.min(2);
             let availability_value = availability_score(availability);
             let admission_value = admission_state.map(admission_score).unwrap_or(0);
             let is_blocked = !blockers.is_empty();
@@ -960,9 +1042,21 @@ pub fn recommend(
                     .iter()
                     .any(|blocker| blocker.kind == "resource")
             });
+        // A system constraint outranks a user exclusion in the explanation, so
+        // "excluded" is only claimed when nothing else stands in the way.
+        let all_user_excluded = !all_resource
+            && !blocked.is_empty()
+            && blocked.iter().all(|candidate| {
+                candidate
+                    .blockers
+                    .iter()
+                    .any(|blocker| blocker.kind == "user_exclusion")
+            });
         let mut recommendation = base(
             vec![if all_resource {
                 "every candidate was refused by the resource gate".into()
+            } else if all_user_excluded {
+                "every candidate was removed by your saved routing preferences; nothing was run against them".into()
             } else {
                 "no candidate holds enough evidence to be recommended".into()
             }],
@@ -1007,16 +1101,21 @@ pub fn recommend(
         return recommendation;
     };
 
-    let second_total = eligible
-        .get(1)
-        .and_then(|draft| draft.candidate.score.as_ref())
-        .map(|score| score.total);
-    let best_total = eligible[best_index]
-        .candidate
-        .score
-        .as_ref()
-        .map(|score| score.total)
-        .unwrap_or(0);
+    // Phase 2A.22: the tie margin — and therefore the outcome and confidence
+    // below — is computed from evidence alone. A user preference decides *which*
+    // candidate is offered first, but it must never make a decision look better
+    // evidenced than it is: an exact tie stays `NeedsUserChoice` even when a
+    // preference breaks it.
+    let evidence_total = |draft: &Draft| {
+        draft
+            .candidate
+            .score
+            .as_ref()
+            .map(|score| score.total.saturating_sub(u16::from(score.preference)))
+            .unwrap_or(0)
+    };
+    let second_total = eligible.get(1).map(evidence_total);
+    let best_total = evidence_total(&eligible[best_index]);
     let margin = second_total.map(|second| best_total.saturating_sub(second));
 
     let outcome = match margin {
@@ -1104,6 +1203,11 @@ pub fn recommend(
         trade_offs
             .push("speed preference: no measured latency is recorded for these candidates".into());
     }
+    if preferences_applied {
+        trade_offs.push(
+            "your explicit routing preferences were applied after capability, availability and admission checks: they can reorder eligible candidates or remove excluded ones, but they cannot make an unavailable or incompatible candidate eligible".into(),
+        );
+    }
 
     let mut recommendation = base(reasons, outcome, confidence);
     recommendation.recommended = Some(best);
@@ -1175,6 +1279,7 @@ fn take_candidates(eligible: &mut [Draft], skip: Option<usize>) -> Vec<Candidate
 mod tests {
     use super::*;
     use crate::capability_registry::CapabilityStatus;
+    use crate::routing_preferences::{PreferenceEntry, PreferenceKind};
 
     fn provider(id: &str, remote: bool) -> ProviderFacts {
         ProviderFacts {
@@ -1241,7 +1346,547 @@ mod tests {
             snapshot_stale: false,
             models_discovered,
             decided_at_ms: 1_700_000_000_000,
+            preferences: RoutingPreferences::default(),
         }
+    }
+
+    /// Same facts, with the user's explicit preferences attached.
+    fn with_preferences(mut facts: RoutingFacts, entries: Vec<PreferenceEntry>) -> RoutingFacts {
+        facts.preferences = RoutingPreferences { entries };
+        facts
+    }
+
+    fn preference_entry(
+        kind: PreferenceKind,
+        target: &str,
+        task: Option<TaskCategory>,
+    ) -> PreferenceEntry {
+        PreferenceEntry {
+            kind,
+            target: target.into(),
+            task,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2A.22 — explicit user preferences through the real ranker
+    // -----------------------------------------------------------------------
+
+    fn two_clouds() -> RoutingFacts {
+        facts(
+            vec![
+                provider("cloud.gemini", true),
+                provider("cloud.other", true),
+            ],
+            vec![
+                model(
+                    "cloud.gemini",
+                    Some("imagen"),
+                    CompatibilityEvidence::Verified,
+                ),
+                model(
+                    "cloud.other",
+                    Some("flux-cloud"),
+                    CompatibilityEvidence::Verified,
+                ),
+            ],
+            &[
+                ("cloud.gemini", AdmissionState::Safe),
+                ("cloud.other", AdmissionState::Safe),
+            ],
+        )
+    }
+
+    #[test]
+    fn no_saved_preferences_leave_the_ranking_identical() {
+        let plain = facts(
+            vec![
+                provider("local.a1111", false),
+                provider("cloud.gemini", true),
+            ],
+            vec![
+                model("local.a1111", Some("sdxl"), CompatibilityEvidence::Verified),
+                model(
+                    "cloud.gemini",
+                    Some("imagen"),
+                    CompatibilityEvidence::Verified,
+                ),
+            ],
+            &[
+                ("local.a1111", AdmissionState::Safe),
+                ("cloud.gemini", AdmissionState::Safe),
+            ],
+        );
+        let category = classification(TaskCategory::TextToImage);
+        let baseline = recommend(&category, &TaskRequirements::default(), &plain);
+        let with_empty = recommend(
+            &category,
+            &TaskRequirements::default(),
+            &with_preferences(plain, Vec::new()),
+        );
+        assert_eq!(
+            baseline, with_empty,
+            "an empty preference list must not change a single field"
+        );
+        assert!(
+            !baseline
+                .trade_offs
+                .iter()
+                .any(|line| line.contains("routing preferences"))
+        );
+    }
+
+    #[test]
+    fn a_preferred_provider_breaks_a_tie_between_equal_candidates() {
+        let category = classification(TaskCategory::TextToImage);
+        let baseline = recommend(&category, &TaskRequirements::default(), &two_clouds());
+        assert_eq!(baseline.recommended.unwrap().provider_id, "cloud.gemini");
+
+        let preferred = recommend(
+            &category,
+            &TaskRequirements::default(),
+            &with_preferences(
+                two_clouds(),
+                vec![preference_entry(
+                    PreferenceKind::PreferProvider,
+                    "cloud.other",
+                    None,
+                )],
+            ),
+        );
+        let best = preferred.recommended.expect("a candidate is still chosen");
+        assert_eq!(best.provider_id, "cloud.other", "the tie follows the user");
+        assert!(
+            best.advantages
+                .iter()
+                .any(|line| line.contains("matches a provider you prefer")),
+            "the preference is explained: {:?}",
+            best.advantages
+        );
+        assert!(
+            preferred
+                .trade_offs
+                .iter()
+                .any(|line| line.contains("cannot make an unavailable")),
+            "the effect is bounded in the trade-offs"
+        );
+    }
+
+    #[test]
+    fn a_preferred_provider_cannot_outrank_better_compatibility_evidence() {
+        let mut weak = provider("local.weak", false);
+        weak.availability = Some(AvailabilityStage::Tested);
+        let mut strong = provider("local.strong", false);
+        strong.availability = Some(AvailabilityStage::Tested);
+        let facts = with_preferences(
+            facts(
+                vec![weak, strong],
+                vec![
+                    model(
+                        "local.weak",
+                        Some("estimated"),
+                        CompatibilityEvidence::Estimated,
+                    ),
+                    model(
+                        "local.strong",
+                        Some("verified"),
+                        CompatibilityEvidence::Verified,
+                    ),
+                ],
+                &[
+                    ("local.weak", AdmissionState::Safe),
+                    ("local.strong", AdmissionState::Safe),
+                ],
+            ),
+            vec![preference_entry(
+                PreferenceKind::PreferProvider,
+                "local.weak",
+                None,
+            )],
+        );
+        let decision = recommend(
+            &classification(TaskCategory::TextToImage),
+            &TaskRequirements::default(),
+            &facts,
+        );
+        let best = decision.recommended.unwrap();
+        assert_eq!(
+            best.provider_id, "local.strong",
+            "a preference may not outweigh a better compatibility tier"
+        );
+        assert_eq!(best.score.as_ref().unwrap().preference, 0);
+    }
+
+    #[test]
+    fn a_preferred_model_that_is_not_discovered_never_becomes_a_candidate() {
+        let category = classification(TaskCategory::TextToImage);
+        let baseline = recommend(&category, &TaskRequirements::default(), &two_clouds());
+        let decision = recommend(
+            &category,
+            &TaskRequirements::default(),
+            &with_preferences(
+                two_clouds(),
+                vec![preference_entry(
+                    PreferenceKind::PreferModel,
+                    "model-that-does-not-exist",
+                    None,
+                )],
+            ),
+        );
+        let best = decision.recommended.unwrap();
+        assert_ne!(best.model_id.as_deref(), Some("model-that-does-not-exist"));
+        assert_eq!(
+            best.provider_id,
+            baseline.recommended.unwrap().provider_id,
+            "an unavailable preferred model changes nothing"
+        );
+        assert!(
+            decision
+                .alternatives
+                .iter()
+                .chain(std::iter::once(&best))
+                .all(|candidate| candidate.model_id.as_deref() != Some("model-that-does-not-exist"))
+        );
+    }
+
+    #[test]
+    fn an_excluded_provider_is_removed_and_reported_as_an_exclusion() {
+        let decision = recommend(
+            &classification(TaskCategory::TextToImage),
+            &TaskRequirements::default(),
+            &with_preferences(
+                two_clouds(),
+                vec![preference_entry(
+                    PreferenceKind::AvoidProvider,
+                    "cloud.gemini",
+                    None,
+                )],
+            ),
+        );
+        let best = decision
+            .recommended
+            .expect("the remaining provider is used");
+        assert_eq!(best.provider_id, "cloud.other");
+        assert!(
+            decision
+                .alternatives
+                .iter()
+                .all(|candidate| candidate.provider_id != "cloud.gemini"),
+            "an excluded provider is not offered as an alternative"
+        );
+        let excluded = decision
+            .blocked
+            .iter()
+            .find(|candidate| candidate.provider_id == "cloud.gemini")
+            .expect("the excluded provider is still reported");
+        assert!(
+            excluded
+                .blockers
+                .iter()
+                .any(|blocker| blocker.kind == "user_exclusion"
+                    && blocker.detail.contains("cloud.gemini")),
+            "the exclusion names itself: {:?}",
+            excluded.blockers
+        );
+    }
+
+    #[test]
+    fn an_excluded_model_removes_only_that_model() {
+        let facts = with_preferences(
+            facts(
+                vec![provider("local.a1111", false)],
+                vec![
+                    model("local.a1111", Some("sdxl"), CompatibilityEvidence::Verified),
+                    model("local.a1111", Some("flux"), CompatibilityEvidence::Verified),
+                ],
+                &[("local.a1111", AdmissionState::Safe)],
+            ),
+            vec![preference_entry(PreferenceKind::AvoidModel, "flux", None)],
+        );
+        let decision = recommend(
+            &classification(TaskCategory::TextToImage),
+            &TaskRequirements::default(),
+            &facts,
+        );
+        let best = decision
+            .recommended
+            .expect("the other model is still usable");
+        assert_eq!(best.model_id.as_deref(), Some("sdxl"));
+        assert!(
+            decision
+                .blocked
+                .iter()
+                .any(|candidate| candidate.model_id.as_deref() == Some("flux")),
+            "the excluded model is reported, not silently dropped"
+        );
+    }
+
+    #[test]
+    fn an_exclusion_never_overrides_a_system_blocker() {
+        let mut disabled = provider("cloud.gemini", true);
+        disabled.enabled = false;
+        let decision = recommend(
+            &classification(TaskCategory::TextToImage),
+            &TaskRequirements::default(),
+            &with_preferences(
+                facts(
+                    vec![disabled],
+                    vec![model(
+                        "cloud.gemini",
+                        Some("imagen"),
+                        CompatibilityEvidence::Verified,
+                    )],
+                    &[("cloud.gemini", AdmissionState::Safe)],
+                ),
+                vec![preference_entry(
+                    PreferenceKind::PreferProvider,
+                    "cloud.gemini",
+                    None,
+                )],
+            ),
+        );
+        assert!(
+            decision.recommended.is_none(),
+            "a preference cannot re-enable it"
+        );
+        let blocked = &decision.blocked[0];
+        assert!(
+            blocked
+                .blockers
+                .iter()
+                .any(|blocker| blocker.kind == "disabled"),
+            "the system reason is kept: {:?}",
+            blocked.blockers
+        );
+        assert!(
+            decision
+                .reasons
+                .iter()
+                .all(|reason| !reason.contains("saved routing preferences")),
+            "the decision does not blame the user's preferences: {:?}",
+            decision.reasons
+        );
+    }
+
+    #[test]
+    fn a_preference_never_bypasses_the_resource_gate() {
+        let decision = recommend(
+            &classification(TaskCategory::TextToImage),
+            &TaskRequirements::default(),
+            &with_preferences(
+                facts(
+                    vec![provider("local.a1111", false)],
+                    vec![model(
+                        "local.a1111",
+                        Some("sdxl"),
+                        CompatibilityEvidence::Verified,
+                    )],
+                    &[("local.a1111", AdmissionState::Blocked)],
+                ),
+                vec![preference_entry(
+                    PreferenceKind::PreferProvider,
+                    "local.a1111",
+                    None,
+                )],
+            ),
+        );
+        assert!(decision.recommended.is_none());
+        assert_eq!(decision.outcome, RoutingOutcome::ResourceBlocked);
+        assert!(
+            decision.blocked[0]
+                .blockers
+                .iter()
+                .any(|blocker| blocker.kind == "resource")
+        );
+    }
+
+    #[test]
+    fn exhausting_every_candidate_with_exclusions_is_reported_honestly() {
+        let decision = recommend(
+            &classification(TaskCategory::TextToImage),
+            &TaskRequirements::default(),
+            &with_preferences(
+                facts(
+                    vec![provider("local.a1111", false)],
+                    vec![model(
+                        "local.a1111",
+                        Some("sdxl"),
+                        CompatibilityEvidence::Verified,
+                    )],
+                    &[("local.a1111", AdmissionState::Safe)],
+                ),
+                vec![preference_entry(
+                    PreferenceKind::AvoidProvider,
+                    "local.a1111",
+                    None,
+                )],
+            ),
+        );
+        assert!(
+            decision.recommended.is_none(),
+            "nothing is run against the user"
+        );
+        assert!(decision.alternatives.is_empty());
+        assert_eq!(decision.outcome, RoutingOutcome::NoCompatibleProvider);
+        assert!(
+            decision
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("saved routing preferences")),
+            "the real reason is stated: {:?}",
+            decision.reasons
+        );
+        assert!(decision.blocked.iter().all(|candidate| {
+            candidate
+                .blockers
+                .iter()
+                .any(|blocker| blocker.kind == "user_exclusion")
+        }));
+    }
+
+    #[test]
+    fn a_task_scoped_exclusion_only_applies_to_its_own_task() {
+        let scoped = vec![preference_entry(
+            PreferenceKind::AvoidProvider,
+            "local.a1111",
+            Some(TaskCategory::TextTo3d),
+        )];
+        let image = recommend(
+            &classification(TaskCategory::TextToImage),
+            &TaskRequirements::default(),
+            &with_preferences(
+                facts(
+                    vec![provider("local.a1111", false)],
+                    vec![model(
+                        "local.a1111",
+                        Some("sdxl"),
+                        CompatibilityEvidence::Verified,
+                    )],
+                    &[("local.a1111", AdmissionState::Safe)],
+                ),
+                scoped.clone(),
+            ),
+        );
+        assert_eq!(
+            image
+                .recommended
+                .expect("other tasks are untouched")
+                .provider_id,
+            "local.a1111"
+        );
+
+        let three_d = recommend(
+            &classification(TaskCategory::TextTo3d),
+            &TaskRequirements::default(),
+            &with_preferences(
+                facts(
+                    vec![provider("local.a1111", false)],
+                    vec![model(
+                        "local.a1111",
+                        Some("hunyuan"),
+                        CompatibilityEvidence::Verified,
+                    )],
+                    &[("local.a1111", AdmissionState::Safe)],
+                ),
+                scoped,
+            ),
+        );
+        assert!(three_d.recommended.is_none());
+        assert!(
+            three_d.blocked[0]
+                .blockers
+                .iter()
+                .any(|blocker| blocker.kind == "user_exclusion"
+                    && blocker.detail.contains("text to 3D")),
+            "the scope is named: {:?}",
+            three_d.blocked[0].blockers
+        );
+    }
+
+    #[test]
+    fn a_soft_preference_changes_no_evidence_only_the_preference_term() {
+        let category = classification(TaskCategory::TextToImage);
+        let baseline = recommend(&category, &TaskRequirements::default(), &two_clouds());
+        let preferred = recommend(
+            &category,
+            &TaskRequirements::default(),
+            &with_preferences(
+                two_clouds(),
+                vec![preference_entry(
+                    PreferenceKind::PreferProvider,
+                    "cloud.other",
+                    None,
+                )],
+            ),
+        );
+        let baseline_best = baseline.recommended.unwrap();
+        let preferred_best = preferred.recommended.unwrap();
+        assert_eq!(preferred_best.confidence, baseline_best.confidence);
+        assert_eq!(preferred_best.availability, baseline_best.availability);
+        assert_eq!(preferred_best.admission, baseline_best.admission);
+        let before = baseline_best.score.unwrap();
+        let after = preferred_best.score.unwrap();
+        assert_eq!(after.compatibility, before.compatibility);
+        assert_eq!(after.availability, before.availability);
+        assert_eq!(after.admission, before.admission);
+        // The other provider gained exactly the preference point and nothing else.
+        assert!(after.preference <= 2, "the preference term stays capped");
+        assert_eq!(
+            preferred.confidence, baseline.confidence,
+            "a preference must not change the decision's confidence"
+        );
+        assert_eq!(
+            preferred.outcome, baseline.outcome,
+            "nor how ambiguous the evidence is"
+        );
+    }
+
+    #[test]
+    fn the_preference_term_is_capped_when_several_preferences_match() {
+        let requirements = TaskRequirements {
+            preferred_provider: Some("local.a1111".into()),
+            ..TaskRequirements::default()
+        };
+        let decision = recommend(
+            &classification(TaskCategory::TextToImage),
+            &requirements,
+            &with_preferences(
+                facts(
+                    vec![provider("local.a1111", false)],
+                    vec![model(
+                        "local.a1111",
+                        Some("sdxl"),
+                        CompatibilityEvidence::Verified,
+                    )],
+                    &[("local.a1111", AdmissionState::Safe)],
+                ),
+                vec![
+                    preference_entry(PreferenceKind::PreferProvider, "local.a1111", None),
+                    preference_entry(PreferenceKind::PreferModel, "sdxl", None),
+                ],
+            ),
+        );
+        let best = decision.recommended.unwrap();
+        assert_eq!(
+            best.score.unwrap().preference,
+            2,
+            "three matches still contribute at most two points"
+        );
+    }
+
+    #[test]
+    fn preferences_are_deterministic_across_repeated_runs() {
+        let facts = with_preferences(
+            two_clouds(),
+            vec![
+                preference_entry(PreferenceKind::PreferProvider, "cloud.other", None),
+                preference_entry(PreferenceKind::AvoidModel, "imagen", None),
+            ],
+        );
+        let category = classification(TaskCategory::TextToImage);
+        let first = recommend(&category, &TaskRequirements::default(), &facts);
+        let second = recommend(&category, &TaskRequirements::default(), &facts);
+        assert_eq!(first, second);
     }
 
     fn classification(category: TaskCategory) -> Classification {

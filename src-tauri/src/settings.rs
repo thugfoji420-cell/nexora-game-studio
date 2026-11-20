@@ -366,6 +366,10 @@ pub struct AppSettings {
     /// by this policy.
     #[serde(default = "default_engine_idle_timeout_minutes")]
     pub engine_idle_timeout_minutes: u64,
+    /// Smart Brain Phase 2A.22: the user's own explicit routing preferences.
+    /// Empty by default, which leaves routing behaviour unchanged.
+    #[serde(default)]
+    pub routing_preferences: crate::routing_preferences::RoutingPreferences,
 }
 
 pub fn default_engine_idle_timeout_minutes() -> u64 {
@@ -397,6 +401,7 @@ impl Default for AppSettings {
             capability_status_v2: false,
             cloud_execution_consent: false,
             engine_idle_timeout_minutes: default_engine_idle_timeout_minutes(),
+            routing_preferences: crate::routing_preferences::RoutingPreferences::default(),
         }
     }
 }
@@ -567,12 +572,82 @@ fn validate(settings: &AppSettings) -> io::Result<()> {
             }
         }
     }
+    // Phase 2A.22: routing preferences must be self-consistent, bounded and
+    // scoped only to tasks the router can actually decide.
+    settings
+        .routing_preferences
+        .clone()
+        .normalize()
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_preferences_default_to_empty_and_change_nothing() {
+        let settings = AppSettings::default();
+        assert!(settings.routing_preferences.is_empty());
+        assert!(validate(&settings).is_ok());
+    }
+
+    #[test]
+    fn a_legacy_settings_file_without_routing_preferences_still_loads() {
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        value.as_object_mut().unwrap().remove("routingPreferences");
+        let restored: AppSettings = serde_json::from_value(value).unwrap();
+        assert!(
+            restored.routing_preferences.is_empty(),
+            "an older file must load as 'no preferences configured'"
+        );
+        assert!(validate(&restored).is_ok());
+    }
+
+    #[test]
+    fn contradictory_routing_preferences_are_rejected_before_they_are_written() {
+        let mut settings = AppSettings::default();
+        settings.routing_preferences.entries = vec![
+            crate::routing_preferences::PreferenceEntry {
+                kind: crate::routing_preferences::PreferenceKind::PreferProvider,
+                target: "cloud.gemini".into(),
+                task: None,
+            },
+            crate::routing_preferences::PreferenceEntry {
+                kind: crate::routing_preferences::PreferenceKind::AvoidProvider,
+                target: "cloud.gemini".into(),
+                task: None,
+            },
+        ];
+        let error = validate(&settings).unwrap_err();
+        assert!(
+            error.to_string().contains("both preferred and excluded"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn routing_preferences_round_trip_through_the_settings_json() {
+        let mut settings = AppSettings::default();
+        settings.routing_preferences.entries = vec![
+            crate::routing_preferences::PreferenceEntry {
+                kind: crate::routing_preferences::PreferenceKind::PreferProvider,
+                target: "local.a1111".into(),
+                task: Some(crate::routing::TaskCategory::TextToImage),
+            },
+            crate::routing_preferences::PreferenceEntry {
+                kind: crate::routing_preferences::PreferenceKind::AvoidModel,
+                target: "slow-model".into(),
+                task: None,
+            },
+        ];
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("routingPreferences"));
+        let restored: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.routing_preferences, settings.routing_preferences);
+        assert!(validate(&restored).is_ok());
+    }
 
     #[test]
     fn defaults_are_local_first_and_telemetry_off() {

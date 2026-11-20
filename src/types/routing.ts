@@ -1059,3 +1059,33 @@ export interface ShadowRankingReport {
   decisions: ShadowDecision[];
   notes: string[];
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2A.22 — explicit user routing preferences
+// ---------------------------------------------------------------------------
+
+/**
+ * The four things a user can state. `prefer_*` is a soft preference (it can
+ * only break a tie between already-eligible candidates); `avoid_*` is a hard
+ * exclusion the router honours.
+ */
+export type RoutingPreferenceKind =
+  | "prefer_provider"
+  | "avoid_provider"
+  | "prefer_model"
+  | "avoid_model";
+
+/** One user statement. `task: null` means "for every task". */
+export interface RoutingPreferenceEntry {
+  kind: RoutingPreferenceKind;
+  target: string;
+  task: RoutingTaskCategory | null;
+}
+
+/**
+ * The whole saved configuration (Rust `RoutingPreferences`). An empty entry
+ * list is the default and means the feature changes nothing.
+ */
+export interface RoutingPreferences {
+  entries: RoutingPreferenceEntry[];
+}

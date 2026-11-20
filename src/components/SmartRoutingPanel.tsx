@@ -69,6 +69,7 @@ import {
   stageEvidenceLine,
   taskCategoryLabel,
 } from "../services/routing";
+import { RoutingPreferencesSection } from "./RoutingPreferencesSection";
 import type {
   RouteRecommendation,
   RoutingDecision,
@@ -439,6 +440,7 @@ export function SmartRoutingPanel() {
       </p>
       {error && <p className="smart-routing__error">{error}</p>}
       {recommendationBody}
+      <RoutingPreferencesSection />
       {report && (
         <div className="smart-routing__list">
           <div className="panel-label">WHAT THE RECORDED EVIDENCE SHOWS</div>

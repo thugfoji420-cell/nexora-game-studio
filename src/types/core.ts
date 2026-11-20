@@ -1,3 +1,5 @@
+import type { RoutingPreferences } from "./routing";
+
 export type ThemePreference = "dark" | "system";
 
 
@@ -86,6 +88,8 @@ export interface AppSettings {
   cloudExecutionConsent?: boolean;
   /** Minutes an idle demand-started engine may stay resident; 0 disables. */
   engineIdleTimeoutMinutes?: number;
+  /** Phase 2A.22: the user's own explicit routing preferences (never learned). */
+  routingPreferences?: RoutingPreferences;
 }
 
 export type { AssetInfo, DuplicateAssetResult, AssetStatus, IntegrityResult, Model3dMetadata, PreviewInfo } from "./assets";
