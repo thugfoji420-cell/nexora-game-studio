@@ -6,6 +6,7 @@ mod autopilot;
 mod batch_queue;
 mod blender;
 mod blender_adapter;
+pub mod calibration_evidence;
 mod capability_registry;
 mod chat_history;
 mod code_agent;

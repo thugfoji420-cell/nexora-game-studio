@@ -869,7 +869,7 @@ pub enum EvidenceLevel {
     Usable,
 }
 
-fn ratio(numerator: i64, denominator: i64) -> Ratio {
+pub(crate) fn ratio(numerator: i64, denominator: i64) -> Ratio {
     let level = if denominator < MIN_SAMPLE {
         EvidenceLevel::Insufficient
     } else if denominator < USABLE_SAMPLE {
@@ -1246,6 +1246,10 @@ pub struct QualityReport {
     /// Phase 2A.18 — cost evidence. Descriptive only: no routing, pricing or
     /// execution path reads it, and nothing here can change what a job costs.
     pub cost: crate::cost_evidence::CostReport,
+    /// Phase 2A.19 — confidence calibration evidence. Descriptive only: it
+    /// measures whether the stored ordinal labels predicted outcomes and can
+    /// never change a confidence, a route or a job.
+    pub calibration: crate::calibration_evidence::CalibrationReport,
     pub by_task: Vec<TaskQuality>,
     pub by_provider: Vec<ProviderQuality>,
     pub notes: Vec<String>,
@@ -1739,6 +1743,7 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
         .map_err(|error| FeedbackError::Database(error.to_string()))?;
     let cost = crate::cost_evidence::report(project)
         .map_err(|error| FeedbackError::Database(error.to_string()))?;
+    let calibration = crate::calibration_evidence::report(&records, &job_rows, now_ms);
 
     Ok(QualityReport {
         generated_at_ms: now_ms,
@@ -1758,6 +1763,7 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
         latency,
         retries,
         cost,
+        calibration,
         by_task: by_task.into_values().collect(),
         by_provider,
         notes,
@@ -2607,6 +2613,33 @@ mod tests {
         link_job(project, decision, &job.job_id, 2_000).unwrap();
         set_job(project, &job.job_id, "completed", 1, true, true);
         job
+    }
+
+    #[test]
+    fn the_quality_report_carries_read_only_calibration_evidence() {
+        let (_dir, project) = project();
+        let _job = settled_job(&project, DECISION);
+        let report = super::report(&project, 3_000).unwrap();
+        let calibration = &report.calibration;
+        assert_eq!(
+            calibration.semantics.scale,
+            crate::calibration_evidence::ConfidenceScale::Ordinal
+        );
+        assert!(!calibration.semantics.probabilistic);
+        assert_eq!(calibration.coverage.decisions, 1);
+        assert!(calibration.coverage.reconciles());
+        assert_eq!(
+            calibration
+                .levels
+                .iter()
+                .map(|level| level.decisions)
+                .sum::<i64>(),
+            calibration.coverage.recognized_confidence
+        );
+        // The decision was recorded before any outcome existed, so the report
+        // is descriptive evidence only and cannot have altered it.
+        let stored = read(&project, DECISION).unwrap().unwrap();
+        assert_eq!(stored.selection, Selection::Recommended);
     }
 
     #[test]

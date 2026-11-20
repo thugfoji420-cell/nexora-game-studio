@@ -7,6 +7,12 @@ import {
   candidateScoreLine,
   candidateStatusLabel,
   candidateTitle,
+  calibrationCoverageLine,
+  calibrationExclusions,
+  calibrationLevelLine,
+  calibrationOrderingLine,
+  calibrationSemanticsLine,
+  calibrationStratumLine,
   completedJobCostLine,
   costCoverageLine,
   costDistributionLine,
@@ -687,6 +693,49 @@ export function SmartRoutingPanel() {
               </p>
             ))}
           {report.cost.notes.map((note) => (
+            <p className="smart-routing__line smart-routing__line--unknown" key={note}>
+              {note}
+            </p>
+          ))}
+        </div>
+      )}
+      {report && (
+        <div className="smart-routing__list">
+          <div className="panel-label">CONFIDENCE CALIBRATION</div>
+          <p className="smart-routing__line">
+            {calibrationSemanticsLine(report.calibration.semantics)}
+          </p>
+          <p className="smart-routing__line smart-routing__line--unknown">
+            {report.calibration.semantics.numericBins.reason}
+          </p>
+          <p className="smart-routing__line">
+            {calibrationCoverageLine(report.calibration.coverage)}
+          </p>
+          {calibrationExclusions(report.calibration.coverage) && (
+            <p className="smart-routing__line smart-routing__line--unknown">
+              Not in the success rate: {calibrationExclusions(report.calibration.coverage)}
+            </p>
+          )}
+          {report.calibration.levels.map((level) => (
+            <p className="smart-routing__line" key={`calibration-${level.level}`}>
+              {calibrationLevelLine(level)}
+            </p>
+          ))}
+          <p className="smart-routing__line">{calibrationOrderingLine(report.calibration.ordering)}</p>
+          {report.calibration.byTask.map((stratum) => (
+            <p className="smart-routing__line" key={`calibration-task-${stratum.label}`}>
+              {calibrationStratumLine(
+                taskCategoryLabel(stratum.label as RoutingTaskCategory),
+                stratum,
+              )}
+            </p>
+          ))}
+          {report.calibration.byProvider.map((stratum) => (
+            <p className="smart-routing__line" key={`calibration-provider-${stratum.label}`}>
+              {calibrationStratumLine(stratum.label, stratum)}
+            </p>
+          ))}
+          {report.calibration.notes.map((note) => (
             <p className="smart-routing__line smart-routing__line--unknown" key={note}>
               {note}
             </p>

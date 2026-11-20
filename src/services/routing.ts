@@ -1,6 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  CalibrationCoverage,
+  CalibrationSemantics,
+  CalibrationStatus,
   CoverageStatus,
+  LevelCalibration,
+  OrderingAssessment,
+  OrderingVerdict,
+  OrdinalLevel,
+  StratumCalibration,
   AttemptCounts,
   CompletedJobCost,
   CostCoverage,
@@ -600,4 +608,108 @@ export const costIntegrityLine = (integrity: CostIntegrity): string => {
   return parts.length > 0
     ? `Financial integrity: ${parts.join(" · ")}`
     : "Financial integrity: every cost record reconciles";
+};
+
+/**
+ * Phase 2A.19 — confidence calibration presentation.
+ *
+ * The rule the copy enforces: an ordinal confidence label is never dressed up
+ * as a probability. No percentage points are shown, because no numeric score
+ * exists to subtract from; ECE and the Brier score are stated as unavailable
+ * rather than rendered as a number.
+ */
+const ordinalLevelLabels: Record<OrdinalLevel, string> = {
+  high: "HIGH",
+  medium: "MEDIUM",
+  low: "LOW",
+  unknown: "UNKNOWN",
+};
+
+export const calibrationLevelLabel = (level: OrdinalLevel | string): string =>
+  ordinalLevelLabels[level as OrdinalLevel] ?? "UNKNOWN";
+
+const calibrationStatusLabels: Record<CalibrationStatus, string> = {
+  unavailable: "UNAVAILABLE",
+  insufficient_data: "INSUFFICIENT DATA",
+  tentative: "TENTATIVE",
+  measured: "MEASURED",
+};
+
+export const calibrationStatusLabel = (status: CalibrationStatus | string): string =>
+  calibrationStatusLabels[status as CalibrationStatus] ?? "UNAVAILABLE";
+
+const orderingVerdictLabels: Record<OrderingVerdict, string> = {
+  unavailable: "UNAVAILABLE",
+  insufficient_data: "INSUFFICIENT DATA",
+  consistent: "CONSISTENT",
+  partially_consistent: "PARTIALLY CONSISTENT",
+  not_discriminating: "NOT DISCRIMINATING",
+  contradicted: "CONTRADICTED",
+};
+
+export const calibrationOrderingLabel = (verdict: OrderingVerdict | string): string =>
+  orderingVerdictLabels[verdict as OrderingVerdict] ?? "UNAVAILABLE";
+
+/** States the scale and the metrics that do not apply to it. */
+export const calibrationSemanticsLine = (semantics: CalibrationSemantics): string => {
+  if (semantics.scale !== "ordinal") {
+    return "Confidence calibration unavailable — no confidence value is stored.";
+  }
+  const labels = semantics.declaredLabels.join(" / ");
+  return `Confidence is an ordinal label (${labels}), not a probability · percentage bins, ECE and Brier score unavailable`;
+};
+
+const count = (value: number): string => `${value} observation${value === 1 ? "" : "s"}`;
+
+/** One level: its sample, its observed success rate, and how much that is worth. */
+export const calibrationLevelLine = (level: LevelCalibration): string => {
+  const head = `${calibrationLevelLabel(level.level)} · ${level.decisions} decision${
+    level.decisions === 1 ? "" : "s"
+  }`;
+  const rate =
+    level.success.percent === null
+      ? "no decided outcome"
+      : `${level.success.percent}% success (${level.succeeded}/${level.eligible})`;
+  const cancelled = level.cancelled > 0 ? ` · ${level.cancelled} cancelled, excluded` : "";
+  return `${head} · ${rate} · ${count(level.eligible)} decided${cancelled} · ${calibrationStatusLabel(
+    level.status,
+  )}`;
+};
+
+/** The ordering verdict, with the backend's reason attached. */
+export const calibrationOrderingLine = (ordering: OrderingAssessment): string =>
+  `Ordering: ${calibrationOrderingLabel(ordering.verdict)} · ${ordering.reason}`;
+
+/** "8 decisions · 2 eligible (1 succeeded, 1 failed) · 8 with a declared label". */
+export const calibrationCoverageLine = (coverage: CalibrationCoverage): string =>
+  `${coverage.decisions} decision${coverage.decisions === 1 ? "" : "s"} · ${
+    coverage.eligible
+  } eligible (${coverage.succeeded} succeeded, ${coverage.failed} failed) · ${
+    coverage.recognizedConfidence
+  } with a declared label`;
+
+/** Everything kept out of the success rate, or "" when nothing was excluded. */
+export const calibrationExclusions = (coverage: CalibrationCoverage): string => {
+  const parts = [
+    coverage.invalidConfidence > 0
+      ? `${coverage.invalidConfidence} with invalid confidence text`
+      : "",
+    coverage.unlinked > 0 ? `${coverage.unlinked} with no linked job` : "",
+    coverage.deletedJob > 0 ? `${coverage.deletedJob} whose job no longer exists` : "",
+    coverage.nonTerminal > 0 ? `${coverage.nonTerminal} not finished yet` : "",
+    coverage.unknownOutcome > 0 ? `${coverage.unknownOutcome} with an unknown outcome` : "",
+    coverage.cancelled > 0 ? `${coverage.cancelled} cancelled` : "",
+  ].filter(Boolean);
+  return parts.join(" · ");
+};
+
+/** One task or provider slice. An undersampled slice says so. */
+export const calibrationStratumLine = (label: string, stratum: StratumCalibration): string => {
+  const rate =
+    stratum.success.percent === null
+      ? "no decided outcome"
+      : `${stratum.success.percent}% success (${stratum.success.numerator}/${stratum.success.denominator})`;
+  return `${label} · ${stratum.decisions} decision${
+    stratum.decisions === 1 ? "" : "s"
+  } · ${rate} · ${count(stratum.eligible)} decided`;
 };

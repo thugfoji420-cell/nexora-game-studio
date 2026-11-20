@@ -336,6 +336,8 @@ export interface RoutingQualityReport {
   retries: RetryReport;
   /** Phase 2A.18 — cost evidence: actual cost unavailable without a source. */
   cost: CostReport;
+  /** Phase 2A.19 — confidence calibration: ordinal reliability, not probability. */
+  calibration: CalibrationReport;
   byTask: TaskQuality[];
   byProvider: ProviderQuality[];
   notes: string[];
@@ -667,5 +669,120 @@ export interface CostReport {
   byOutcome: OutcomeCost[];
   integrity: CostIntegrity;
   futureRequirements: string[];
+  notes: string[];
+}
+
+/**
+ * Phase 2A.19 — confidence calibration evidence.
+ *
+ * The Brain's confidence is an ordinal label (`high`/`medium`/`low`/`unknown`),
+ * not a probability. The report measures each label's observed reliability and
+ * whether the labels separate outcomes; `numericBins`, `expectedCalibrationError`
+ * and `brierScore` are reported unavailable rather than computed over an
+ * invented numeric mapping.
+ */
+export type ConfidenceScale = "ordinal" | "missing";
+
+export interface MetricAvailability {
+  available: boolean;
+  reason: string;
+}
+
+export interface CalibrationSemantics {
+  scale: ConfidenceScale;
+  probabilistic: boolean;
+  declaredLabels: string[];
+  storedAs: string;
+  derivedFrom: string;
+  comparableAcrossTasks: boolean;
+  comparableAcrossProviders: boolean;
+  numericBins: MetricAvailability;
+  expectedCalibrationError: MetricAvailability;
+  brierScore: MetricAvailability;
+  reason: string;
+}
+
+export type OrdinalLevel = "high" | "medium" | "low" | "unknown";
+
+export type CalibrationStatus =
+  | "unavailable"
+  | "insufficient_data"
+  | "tentative"
+  | "measured";
+
+export interface LevelCalibration {
+  level: OrdinalLevel;
+  declaredRank: number;
+  ranked: boolean;
+  decisions: number;
+  eligible: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  nonTerminal: number;
+  deletedJob: number;
+  unlinked: number;
+  unknownOutcome: number;
+  success: Ratio;
+  status: CalibrationStatus;
+  observedRank: number | null;
+  rankGap: number | null;
+}
+
+export type PairVerdict = "supports" | "contradicts" | "no_separation" | "inconclusive";
+
+export interface PairComparison {
+  higher: OrdinalLevel;
+  lower: OrdinalLevel;
+  higherSuccess: Ratio;
+  lowerSuccess: Ratio;
+  verdict: PairVerdict;
+}
+
+export type OrderingVerdict =
+  | "unavailable"
+  | "insufficient_data"
+  | "consistent"
+  | "partially_consistent"
+  | "not_discriminating"
+  | "contradicted";
+
+export interface OrderingAssessment {
+  verdict: OrderingVerdict;
+  pairs: PairComparison[];
+  reason: string;
+}
+
+export interface CalibrationCoverage {
+  decisions: number;
+  recognizedConfidence: number;
+  invalidConfidence: number;
+  unlinked: number;
+  deletedJob: number;
+  nonTerminal: number;
+  unknownOutcome: number;
+  cancelled: number;
+  eligible: number;
+  succeeded: number;
+  failed: number;
+}
+
+export interface StratumCalibration {
+  label: string;
+  decisions: number;
+  eligible: number;
+  success: Ratio;
+  levels: LevelCalibration[];
+}
+
+export interface CalibrationReport {
+  schemaVersion: number;
+  generatedAtMs: number;
+  semantics: CalibrationSemantics;
+  coverage: CalibrationCoverage;
+  levels: LevelCalibration[];
+  ordering: OrderingAssessment;
+  byTask: StratumCalibration[];
+  byProvider: StratumCalibration[];
   notes: string[];
 }

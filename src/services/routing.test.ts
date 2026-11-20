@@ -6,6 +6,14 @@ import {
   candidateScoreLine,
   candidateStatusLabel,
   candidateTitle,
+  calibrationCoverageLine,
+  calibrationExclusions,
+  calibrationLevelLine,
+  calibrationOrderingLabel,
+  calibrationOrderingLine,
+  calibrationSemanticsLine,
+  calibrationStratumLine,
+  calibrationStatusLabel,
   coverageExclusions,
   COST_EVIDENCE_UNAVAILABLE,
   completedJobCostLine,
@@ -44,6 +52,8 @@ import {
 } from "./routing";
 import type {
   AttemptCounts,
+  CalibrationCoverage,
+  CalibrationSemantics,
   CompletedJobCost,
   CostCoverage,
   CostIntegrity,
@@ -55,9 +65,12 @@ import type {
   FailureCounts,
   FirstAttemptCounts,
   LatencyMetric,
+  LevelCalibration,
+  OrderingAssessment,
   Ratio,
   RetryIntegrity,
   RetryWait,
+  StratumCalibration,
   RouteCandidate,
   RouteRecommendation,
   RoutingDecision,
@@ -934,5 +947,174 @@ describe("cost evidence presentation", () => {
       expect(line).not.toContain("$0.00");
       expect(line).not.toContain("0.00");
     }
+  });
+});
+
+const calibrationSemantics = (
+  overrides: Partial<CalibrationSemantics> = {},
+): CalibrationSemantics => ({
+  scale: "ordinal",
+  probabilistic: false,
+  declaredLabels: ["high", "medium", "low", "unknown"],
+  storedAs: "routing_decisions.confidence (TEXT NOT NULL)",
+  derivedFrom: "routing::confidence_of",
+  comparableAcrossTasks: false,
+  comparableAcrossProviders: false,
+  numericBins: { available: false, reason: "No numeric confidence score exists." },
+  expectedCalibrationError: { available: false, reason: "ECE needs a probability." },
+  brierScore: { available: false, reason: "The Brier score needs a probability." },
+  reason: "Ordinal heuristic label.",
+  ...overrides,
+});
+
+const levelCalibration = (overrides: Partial<LevelCalibration> = {}): LevelCalibration => ({
+  level: "high",
+  declaredRank: 3,
+  ranked: true,
+  decisions: 24,
+  eligible: 24,
+  succeeded: 18,
+  failed: 6,
+  cancelled: 0,
+  nonTerminal: 0,
+  deletedJob: 0,
+  unlinked: 0,
+  unknownOutcome: 0,
+  success: ratio(18, 24),
+  status: "tentative",
+  observedRank: 1,
+  rankGap: -2,
+  ...overrides,
+});
+
+const calibrationCoverage = (
+  overrides: Partial<CalibrationCoverage> = {},
+): CalibrationCoverage => ({
+  decisions: 8,
+  recognizedConfidence: 7,
+  invalidConfidence: 1,
+  unlinked: 1,
+  deletedJob: 1,
+  nonTerminal: 1,
+  unknownOutcome: 1,
+  cancelled: 1,
+  eligible: 2,
+  succeeded: 1,
+  failed: 1,
+  ...overrides,
+});
+
+const orderingAssessment = (
+  overrides: Partial<OrderingAssessment> = {},
+): OrderingAssessment => ({
+  verdict: "contradicted",
+  pairs: [],
+  reason: "1 of 1 comparable pair(s) show the lower-ranked level succeeding more often.",
+  ...overrides,
+});
+
+const calibrationStratum = (
+  overrides: Partial<StratumCalibration> = {},
+): StratumCalibration => ({
+  label: "text_to_image",
+  decisions: 10,
+  eligible: 8,
+  success: ratio(6, 8),
+  levels: [levelCalibration()],
+  ...overrides,
+});
+
+describe("confidence calibration presentation", () => {
+  it("states that confidence is ordinal, never a probability", () => {
+    const line = calibrationSemanticsLine(calibrationSemantics());
+    expect(line).toContain("ordinal label");
+    expect(line).toContain("not a probability");
+    expect(line).toContain("ECE");
+    expect(line).toContain("Brier");
+    expect(line).not.toContain("%");
+  });
+
+  it("has no calibration to present without a stored confidence", () => {
+    const line = calibrationSemanticsLine(calibrationSemantics({ scale: "missing" }));
+    expect(line).toContain("unavailable");
+  });
+
+  it("shows each level with its own sample and success rate", () => {
+    const line = calibrationLevelLine(levelCalibration());
+    expect(line).toBe(
+      "HIGH · 24 decisions · 75% success (18/24) · 24 observations decided · TENTATIVE",
+    );
+    expect(line).not.toContain("pp");
+    expect(line).not.toContain("% of");
+  });
+
+  it("never renders an empty denominator as zero percent", () => {
+    const line = calibrationLevelLine(
+      levelCalibration({ eligible: 0, succeeded: 0, failed: 0, success: ratio(0, 0), status: "unavailable" }),
+    );
+    expect(line).toContain("no decided outcome");
+    expect(line).not.toContain("0%");
+    expect(line).toContain("UNAVAILABLE");
+  });
+
+  it("says a cancellation was excluded rather than counted as a failure", () => {
+    const line = calibrationLevelLine(
+      levelCalibration({ cancelled: 2, eligible: 5, succeeded: 4, failed: 1, success: ratio(4, 5) }),
+    );
+    expect(line).toContain("2 cancelled, excluded");
+    expect(line).toContain("4/5");
+  });
+
+  it("labels evidence sufficiency instead of implying a verdict", () => {
+    expect(calibrationStatusLabel("insufficient_data")).toBe("INSUFFICIENT DATA");
+    expect(calibrationStatusLabel("tentative")).toBe("TENTATIVE");
+    expect(calibrationStatusLabel("measured")).toBe("MEASURED");
+    expect(calibrationStatusLabel("unavailable")).toBe("UNAVAILABLE");
+  });
+
+  it("presents the ordering verdict with its reason", () => {
+    expect(calibrationOrderingLabel("contradicted")).toBe("CONTRADICTED");
+    expect(calibrationOrderingLabel("not_discriminating")).toBe("NOT DISCRIMINATING");
+    expect(calibrationOrderingLabel("consistent")).toBe("CONSISTENT");
+    const line = calibrationOrderingLine(orderingAssessment());
+    expect(line).toContain("CONTRADICTED");
+    expect(line).toContain("lower-ranked");
+  });
+
+  it("reports coverage and every exclusion without hiding one", () => {
+    expect(calibrationCoverageLine(calibrationCoverage())).toBe(
+      "8 decisions · 2 eligible (1 succeeded, 1 failed) · 7 with a declared label",
+    );
+    const exclusions = calibrationExclusions(calibrationCoverage());
+    expect(exclusions).toContain("1 with invalid confidence text");
+    expect(exclusions).toContain("1 with no linked job");
+    expect(exclusions).toContain("1 whose job no longer exists");
+    expect(exclusions).toContain("1 not finished yet");
+    expect(exclusions).toContain("1 with an unknown outcome");
+    expect(exclusions).toContain("1 cancelled");
+  });
+
+  it("reports nothing excluded as an empty string", () => {
+    expect(
+      calibrationExclusions(
+        calibrationCoverage({
+          invalidConfidence: 0,
+          unlinked: 0,
+          deletedJob: 0,
+          nonTerminal: 0,
+          unknownOutcome: 0,
+          cancelled: 0,
+        }),
+      ),
+    ).toBe("");
+  });
+
+  it("describes a task or provider slice with its own denominator", () => {
+    expect(calibrationStratumLine("Text to image", calibrationStratum())).toBe(
+      "Text to image · 10 decisions · 75% success (6/8) · 8 observations decided",
+    );
+    expect(
+      calibrationStratumLine("Local A1111", calibrationStratum({ eligible: 0, success: ratio(0, 0) })),
+    ).toContain("no decided outcome");
   });
 });
