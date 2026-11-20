@@ -26,8 +26,10 @@ import type {
   CurrencyTotal,
   FailureCounts,
   FirstAttemptCounts,
+  EvidenceHealth,
   EvidenceLevel,
   LatencyMetric,
+  LinkableJob,
   LatencyReport,
   OutputEvaluation,
   OutcomeCost,
@@ -222,6 +224,52 @@ export const listRoutingDecisions = (limit = 20, offset = 0): Promise<RoutingDec
 
 export const getRoutingQualityReport = (): Promise<RoutingQualityReport> =>
   invoke<RoutingQualityReport>("get_routing_quality_report");
+
+/**
+ * Phase 2A.25 — the real, already-created jobs that may be attributed to this
+ * decision. Read only: it creates nothing and links nothing by itself.
+ */
+export const listLinkableJobs = (decisionId: string): Promise<LinkableJob[]> =>
+  invoke<LinkableJob[]>("list_linkable_routing_jobs", { decisionId });
+
+/** How much of the recorded evidence can actually support learning. */
+export const healthSummaryLine = (health: EvidenceHealth): string => {
+  if (health.decisions === 0)
+    return "No routing decision has been recorded yet, so there is nothing to attribute.";
+  return (
+    `${health.decisions} recorded decision${health.decisions === 1 ? "" : "s"} · ` +
+    `${health.complete} complete · ${health.incomplete} incomplete`
+  );
+};
+
+const HEALTH_EXCLUSIONS: Array<[keyof EvidenceHealth, string]> = [
+  ["missingScores", "missing candidate scores"],
+  ["noChoice", "no choice recorded"],
+  ["unattributable", "choice not among the candidates"],
+  ["notLinked", "no linked job"],
+  ["jobDeleted", "job deleted"],
+  ["unfinished", "job still running"],
+  ["outcomeUnknown", "outcome not recognised"],
+  ["unverifiableIdentity", "provider identity unverified"],
+];
+
+/** Only the exclusion reasons that actually happened, with their counts. */
+export const healthExclusionLine = (health: EvidenceHealth): string | null => {
+  const parts = HEALTH_EXCLUSIONS.filter(([key]) => Number(health[key]) > 0).map(
+    ([key, label]) => `${health[key]} ${label}`,
+  );
+  return parts.length === 0 ? null : parts.join(" · ");
+};
+
+/** Verified execution and a decided outcome, counted apart from completeness. */
+export const healthAttributionLine = (health: EvidenceHealth): string =>
+  `${health.outcomeAttributable} with a verified execution and a decided outcome · ` +
+  `${health.learningEligible} eligible for learning`;
+
+export const healthLatestLine = (health: EvidenceHealth): string =>
+  health.latestDecidedAtMs === null
+    ? "No decision timestamp to show."
+    : `Most recent decision: ${new Date(health.latestDecidedAtMs).toLocaleString()}`;
 
 const selectionLabels: Record<RoutingSelection, string> = {
   none: "NO CHOICE RECORDED",

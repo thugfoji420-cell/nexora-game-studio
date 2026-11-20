@@ -30,9 +30,14 @@ import {
   failureLine,
   firstAttemptLine,
   getRoutingQualityReport,
+  healthAttributionLine,
+  healthExclusionLine,
+  healthLatestLine,
+  healthSummaryLine,
   jobOutcomeLabel,
   latencyLine,
   linkRoutingDecisionJob,
+  listLinkableJobs,
   listRoutingDecisions,
   outputEvaluationLabel,
   outputFeedbackAvailability,
@@ -72,6 +77,7 @@ import {
 import { RoutingPreferencesSection } from "./RoutingPreferencesSection";
 import { WeightProposalsSection } from "./WeightProposalsSection";
 import type {
+  LinkableJob,
   RouteRecommendation,
   RoutingDecision,
   RoutingIdentity,
@@ -96,6 +102,7 @@ export function SmartRoutingPanel() {
   const [report, setReport] = useState<RoutingQualityReport | null>(null);
   const [jobId, setJobId] = useState("");
   const [recorded, setRecorded] = useState<RoutingDecision | null>(null);
+  const [linkableJobs, setLinkableJobs] = useState<LinkableJob[]>([]);
 
   const refreshHistory = async () => {
     try {
@@ -115,6 +122,29 @@ export function SmartRoutingPanel() {
   useEffect(() => {
     void refreshHistory();
   }, []);
+
+  // Only real, existing jobs are offered for attribution, and only while the
+  // decision still has no linked job. A failed lookup shows nothing rather than
+  // inventing a candidate.
+  useEffect(() => {
+    const decisionId = recorded?.decisionId;
+    const chosen = recorded?.selection === "recommended" || recorded?.selection === "alternative";
+    if (!decisionId || recorded?.jobId || !chosen) {
+      setLinkableJobs([]);
+      return;
+    }
+    let cancelled = false;
+    void listLinkableJobs(decisionId)
+      .then((jobs) => {
+        if (!cancelled) setLinkableJobs(jobs);
+      })
+      .catch(() => {
+        if (!cancelled) setLinkableJobs([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [recorded?.decisionId, recorded?.selection, recorded?.jobId]);
 
   const requestRecommendation = async () => {
     setPending(true);
@@ -147,11 +177,14 @@ export function SmartRoutingPanel() {
     }
   };
 
-  const linkJob = async () => {
-    if (!recommendation?.decisionId || !jobId.trim()) return;
+  const linkJob = async (knownJobId?: string) => {
+    const decisionId = recorded?.decisionId ?? recommendation?.decisionId;
+    const target = (knownJobId ?? jobId).trim();
+    if (!decisionId || !target) return;
     setError(null);
     try {
-      setRecorded(await linkRoutingDecisionJob(recommendation.decisionId, jobId.trim()));
+      setRecorded(await linkRoutingDecisionJob(decisionId, target));
+      setJobId("");
       await refreshHistory();
     } catch (reason) {
       setError(presentRoutingError(reason));
@@ -303,17 +336,44 @@ export function SmartRoutingPanel() {
               <p className="smart-routing__line">{outputEvaluationLabel(recorded.outputEvaluation)}</p>
             </>
           ) : (
-            <div className="smart-routing__actions">
-              <input
-                aria-label="Existing job id"
-                placeholder="job id you created"
-                value={jobId}
-                onChange={(event) => setJobId(event.target.value)}
-              />
-              <button className="btn btn--secondary" type="button" disabled={!jobId.trim()} onClick={() => void linkJob()}>
-                Link job
-              </button>
-            </div>
+            <>
+              {linkableJobs.length > 0 ? (
+                <>
+                  <p className="smart-routing__line">
+                    Existing jobs from the chosen provider that are not yet attributed:
+                  </p>
+                  <div className="smart-routing__actions">
+                    {linkableJobs.slice(0, 5).map((job) => (
+                      <button
+                        className="btn btn--secondary"
+                        type="button"
+                        key={job.jobId}
+                        onClick={() => void linkJob(job.jobId)}
+                      >
+                        {job.jobType} · {job.status}
+                        {job.attemptCount > 1 ? ` · ${job.attemptCount} attempts` : ""}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <p className="smart-routing__line smart-routing__line--unknown">
+                  No unlinked job from this provider exists for this task yet. Create the job,
+                  then reopen this decision to attribute its outcome.
+                </p>
+              )}
+              <div className="smart-routing__actions">
+                <input
+                  aria-label="Existing job id"
+                  placeholder="job id you created"
+                  value={jobId}
+                  onChange={(event) => setJobId(event.target.value)}
+                />
+                <button className="btn btn--secondary" type="button" disabled={!jobId.trim()} onClick={() => void linkJob()}>
+                  Link job
+                </button>
+              </div>
+            </>
           )}
         </div>
       )}
@@ -443,6 +503,31 @@ export function SmartRoutingPanel() {
       {recommendationBody}
       <RoutingPreferencesSection />
       <WeightProposalsSection />
+      <div className="smart-routing__list">
+        <div className="panel-label">EVIDENCE HEALTH</div>
+        {report ? (
+          <>
+            <p className="smart-routing__line">{healthSummaryLine(report.health)}</p>
+            {healthExclusionLine(report.health) && (
+              <p className="smart-routing__line smart-routing__line--unknown">
+                Not complete: {healthExclusionLine(report.health)}.
+              </p>
+            )}
+            <p className="smart-routing__line">{healthAttributionLine(report.health)}</p>
+            <p className="smart-routing__line">{healthLatestLine(report.health)}</p>
+            <p className="smart-routing__line smart-routing__line--unknown">
+              A decision is complete only with at least two stored score components, a choice from
+              that candidate list, a linked job whose provider verifies the choice, and a decided
+              outcome. Nothing is reconstructed, and an unexecuted candidate is never a failure.
+            </p>
+          </>
+        ) : (
+          <p className="smart-routing__line smart-routing__line--unknown">
+            No evidence health is readable: routing decisions live inside a project, and no project
+            is open.
+          </p>
+        )}
+      </div>
       {report && (
         <div className="smart-routing__list">
           <div className="panel-label">WHAT THE RECORDED EVIDENCE SHOWS</div>

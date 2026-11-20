@@ -58,8 +58,10 @@ pub const MAX_PROPOSALS: usize = 16;
 pub const MAX_STORE_BYTES: u64 = 1_048_576;
 /// A rejection reason is the only free text a user contributes.
 pub const MAX_REASON_CHARS: usize = 280;
-/// A candidate list longer than this is excluded rather than truncated.
-pub const MAX_EVALUABLE_CANDIDATES: usize = 8;
+/// A candidate list longer than this is excluded rather than truncated. The
+/// bound is shared with the evidence-health classifier, so the two can never
+/// disagree about which snapshots are rankable.
+pub const MAX_EVALUABLE_CANDIDATES: usize = crate::routing_feedback::MAX_EVIDENCE_CANDIDATES;
 
 /// Evaluable decisions required before a proposal may be produced. It is the
 /// existing `routing_feedback::USABLE_SAMPLE` value, so a weight proposal is held

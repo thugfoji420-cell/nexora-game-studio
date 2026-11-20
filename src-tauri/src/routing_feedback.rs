@@ -412,7 +412,8 @@ pub fn record(
             decision_id, schema_version, decided_at_ms, task_category, outcome,
             confidence, recommended_provider_id, recommended_model_id, selection,
             updated_at_ms, record_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'none', ?3, ?9)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'none', ?3, ?9)
+         ON CONFLICT(decision_id) DO NOTHING",
         rusqlite::params![
             decision_id,
             ROUTING_FEEDBACK_SCHEMA_VERSION,
@@ -430,8 +431,24 @@ pub fn record(
         ],
     )?;
     drop(db);
-    read(project, decision_id)?
-        .ok_or_else(|| FeedbackError::Database("the decision record vanished after insert".into()))
+    let stored = read(project, decision_id)?.ok_or_else(|| {
+        FeedbackError::Database("the decision record vanished after insert".into())
+    })?;
+    // A repeated write is idempotent only when it describes the same decision.
+    // Retrying the same record returns the stored row (with any selection the
+    // user made since); a different record under the same id is a conflict and
+    // is refused rather than overwriting history.
+    let stored_summary = serde_json::to_string(&stored.summary)
+        .map_err(|error| FeedbackError::Database(error.to_string()))?;
+    if stored_summary != record_json
+        || stored.task_category != category
+        || stored.outcome != outcome
+    {
+        return Err(FeedbackError::Conflict(format!(
+            "decision {decision_id} already records different evidence"
+        )));
+    }
+    Ok(stored)
 }
 
 const DECISION_COLUMNS: &str = "decision_id, schema_version, decided_at_ms, task_category, outcome, confidence, recommended_provider_id, recommended_model_id, selected_provider_id, selected_model_id, selection, job_id, output_evaluation, rating, feedback_note, updated_at_ms, record_json";
@@ -723,6 +740,101 @@ pub fn link_job(
         return Err(FeedbackError::NotFound("routing decision".into()));
     }
     read(project, decision_id)?.ok_or_else(|| FeedbackError::NotFound("routing decision".into()))
+}
+
+/// A real job that could legitimately be linked to this decision: it is not
+/// already linked to any decision, it names the chosen provider, it is a routed
+/// task type for the decision's category, and it does not contradict a recorded
+/// model. Existing jobs only — nothing is created or probed to build this list.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkableJob {
+    pub job_id: String,
+    pub job_type: String,
+    pub status: String,
+    pub created_at_ms: i64,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub attempt_count: u32,
+    /// The job has already reached a terminal status.
+    pub terminal: bool,
+}
+
+pub const MAX_LINKABLE_JOBS: usize = 12;
+/// Rows read before the task and model filters are applied. Bounded, so a large
+/// job history never has to be loaded to answer this.
+const LINKABLE_JOB_SCAN: i64 = 80;
+
+/// The jobs that may honestly be attributed to this decision, newest first.
+/// Empty when the decision has no choice, is dismissed, or is already linked.
+pub fn linkable_jobs(
+    project: &ProjectState,
+    decision_id: &str,
+) -> Result<Vec<LinkableJob>, FeedbackError> {
+    let current = read(project, decision_id)?
+        .ok_or_else(|| FeedbackError::NotFound("routing decision".into()))?;
+    if current.job_id.is_some()
+        || !matches!(
+            current.selection,
+            Selection::Recommended | Selection::Alternative
+        )
+    {
+        return Ok(Vec::new());
+    }
+    let Some(selected) = current.selected.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let db = project.db.lock().unwrap();
+    let mut statement = db.prepare(
+        "SELECT j.job_id, j.job_type, j.status, j.created_at_ms, j.attempt_count,
+                json_extract(j.payload_json, '$.providerId'),
+                json_extract(a.record_json, '$.modelId')
+         FROM jobs j
+         LEFT JOIN job_resource_admissions a ON a.job_id = j.job_id
+         WHERE NOT EXISTS (
+             SELECT 1 FROM routing_decisions d WHERE d.job_id = j.job_id
+         )
+           AND json_extract(j.payload_json, '$.providerId') = ?1
+         ORDER BY j.created_at_ms DESC, j.job_id DESC
+         LIMIT ?2",
+    )?;
+    let rows = statement.query_map(
+        rusqlite::params![selected.provider_id, LINKABLE_JOB_SCAN],
+        |row| {
+            Ok(LinkableJob {
+                job_id: row.get(0)?,
+                job_type: row.get(1)?,
+                status: row.get(2)?,
+                created_at_ms: row.get(3)?,
+                attempt_count: row.get(4)?,
+                provider_id: row.get(5)?,
+                model_id: row.get(6)?,
+                terminal: false,
+            })
+        },
+    )?;
+    let mut candidates = Vec::new();
+    for row in rows {
+        let mut job = row?;
+        if !job_type_supports_category(&job.job_type, &current.task_category) {
+            continue;
+        }
+        if let (Some(selected_model), Some(job_model)) =
+            (selected.model_id.as_deref(), job.model_id.as_deref())
+            && selected_model != job_model
+        {
+            continue;
+        }
+        job.terminal = matches!(
+            JobOutcome::from_status(&job.status),
+            JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Cancelled
+        );
+        candidates.push(job);
+        if candidates.len() >= MAX_LINKABLE_JOBS {
+            break;
+        }
+    }
+    Ok(candidates)
 }
 
 /// Whether a decision has an output that can actually be judged. Output
@@ -1266,6 +1378,208 @@ pub struct ProviderQuality {
     pub retry: Ratio,
 }
 
+/// The largest candidate snapshot a learning consumer may rank. Shared with the
+/// learned-weight proposal gate so both use exactly one bound.
+pub const MAX_EVIDENCE_CANDIDATES: usize = 8;
+
+/// One honest, reconciled view of whether the recorded decisions can support
+/// learning at all. Every decision lands in exactly one completeness bucket, and
+/// the two attribution counts are separate totals rather than a second partition.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceHealth {
+    pub decisions: i64,
+    /// Carries a rankable candidate snapshot, a choice from it, a verified
+    /// linked job and a decided succeeded/failed outcome.
+    pub complete: i64,
+    /// `decisions - complete`. Reported so the UI never has to derive it.
+    pub incomplete: i64,
+    /// Fewer than two stored score components: the ranking cannot be recomputed.
+    pub missing_scores: i64,
+    /// No candidate was chosen (or the recommendation was dismissed).
+    pub no_choice: i64,
+    /// A choice was recorded, but it is not one of this decision's candidates.
+    pub unattributable: i64,
+    /// Chosen, but no job was ever attributed.
+    pub not_linked: i64,
+    /// Linked, but the job row no longer exists.
+    pub job_deleted: i64,
+    /// The linked job is queued or running: no outcome exists yet.
+    pub unfinished: i64,
+    /// The linked job's stored status is not recognised.
+    pub outcome_unknown: i64,
+    /// The linked job does not verify the chosen provider.
+    pub unverifiable_identity: i64,
+    /// Decisions with a verified execution and a decided outcome, whatever their
+    /// candidate snapshot allows.
+    pub outcome_attributable: i64,
+    /// Decisions a learned-weight or calibration consumer can actually use.
+    pub learning_eligible: i64,
+    pub latest_decided_at_ms: Option<i64>,
+    pub notes: Vec<String>,
+}
+
+impl EvidenceHealth {
+    /// Every decision is in exactly one completeness bucket.
+    pub fn reconciles(&self) -> bool {
+        self.decisions
+            == self.complete
+                + self.missing_scores
+                + self.no_choice
+                + self.unattributable
+                + self.not_linked
+                + self.job_deleted
+                + self.unfinished
+                + self.outcome_unknown
+                + self.unverifiable_identity
+    }
+}
+
+/// The shared bar for one decision to be usable as a learning observation: a
+/// rankable candidate snapshot, a choice from it, a verified linked job, and a
+/// decided succeeded/failed outcome. Only the candidate that ran is attributed.
+pub fn learning_ready(
+    decision: &DecisionRecord,
+    jobs: &std::collections::HashMap<String, JobInfo>,
+    job_providers: &std::collections::HashMap<String, String>,
+) -> bool {
+    let scored = &decision.summary.scored;
+    if scored.len() < 2 || scored.len() > MAX_EVIDENCE_CANDIDATES {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if scored
+        .iter()
+        .any(|candidate| !seen.insert((candidate.provider_id.clone(), candidate.model_id.clone())))
+    {
+        return false;
+    }
+    if !matches!(
+        decision.selection,
+        Selection::Recommended | Selection::Alternative
+    ) {
+        return false;
+    }
+    let Some(selected) = decision.selected.as_ref() else {
+        return false;
+    };
+    if !decision.summary.candidates.contains(selected) {
+        return false;
+    }
+    if !scored.iter().any(|candidate| {
+        candidate.provider_id == selected.provider_id && candidate.model_id == selected.model_id
+    }) {
+        return false;
+    }
+    let Some(job_id) = decision.job_id.as_deref() else {
+        return false;
+    };
+    let Some(job) = jobs.get(job_id) else {
+        return false;
+    };
+    if !matches!(
+        JobOutcome::from_status(&job.status),
+        JobOutcome::Succeeded | JobOutcome::Failed
+    ) {
+        return false;
+    }
+    job_providers
+        .get(job_id)
+        .is_some_and(|provider| provider == &selected.provider_id)
+}
+
+/// Classify the recorded decisions. Pure and deterministic: the same records and
+/// jobs always produce the same counts, and a legacy record is never upgraded.
+pub fn evidence_health(
+    decisions: &[DecisionRecord],
+    jobs: &std::collections::HashMap<String, JobInfo>,
+    job_providers: &std::collections::HashMap<String, String>,
+) -> EvidenceHealth {
+    let mut health = EvidenceHealth {
+        decisions: decisions.len() as i64,
+        latest_decided_at_ms: decisions.iter().map(|record| record.decided_at_ms).max(),
+        ..EvidenceHealth::default()
+    };
+    for decision in decisions {
+        let selected = decision
+            .selected
+            .as_ref()
+            .filter(|identity| decision.summary.candidates.contains(identity));
+        let chosen = matches!(
+            decision.selection,
+            Selection::Recommended | Selection::Alternative
+        );
+        let job = decision.job_id.as_deref().and_then(|id| jobs.get(id));
+        let provider_verified = job.is_some_and(|job| {
+            job_providers
+                .get(&job.job_id)
+                .is_some_and(|provider| selected.is_some_and(|s| &s.provider_id == provider))
+        });
+        let terminal = job
+            .map(|job| JobOutcome::from_status(&job.status))
+            .is_some_and(|outcome| {
+                matches!(
+                    outcome,
+                    JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Cancelled
+                )
+            });
+        if chosen && provider_verified && terminal {
+            health.outcome_attributable += 1;
+        }
+        if learning_ready(decision, jobs, job_providers) {
+            health.learning_eligible += 1;
+        }
+
+        if decision.summary.scored.len() < 2 {
+            health.missing_scores += 1;
+            continue;
+        }
+        if !chosen || decision.selection == Selection::Dismissed {
+            health.no_choice += 1;
+            continue;
+        }
+        if selected.is_none() {
+            health.unattributable += 1;
+            continue;
+        }
+        let Some(job_id) = decision.job_id.as_deref() else {
+            health.not_linked += 1;
+            continue;
+        };
+        let Some(job) = jobs.get(job_id) else {
+            health.job_deleted += 1;
+            continue;
+        };
+        match JobOutcome::from_status(&job.status) {
+            JobOutcome::Queued | JobOutcome::Running => {
+                health.unfinished += 1;
+                continue;
+            }
+            JobOutcome::Unknown => {
+                health.outcome_unknown += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if !provider_verified {
+            health.unverifiable_identity += 1;
+            continue;
+        }
+        health.complete += 1;
+    }
+    health.incomplete = health.decisions - health.complete;
+    debug_assert!(
+        health.reconciles(),
+        "evidence health buckets must reconcile with the decision count"
+    );
+    health.notes = vec![
+        "A decision is complete only when it carries at least two stored score components, a choice from that candidate list, a linked job whose provider verifies the choice, and a decided succeeded/failed outcome.".into(),
+        "A selected or ranked candidate is never counted as having executed. An unexecuted candidate is never counted as a failure.".into(),
+        "Incomplete records are counted by reason and excluded from the metrics that need the missing fact; none is reconstructed or upgraded.".into(),
+    ];
+    health
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QualityReport {
@@ -1285,6 +1599,9 @@ pub struct QualityReport {
     /// Phase 2A.15 — how much of the evidence behind these numbers is actually
     /// verified. Descriptive only: nothing reads it back into ranking.
     pub coverage: EvidenceCoverage,
+    /// Phase 2A.25 — one reconciled answer to "can this evidence support
+    /// learning?", with every exclusion counted. Descriptive only.
+    pub health: EvidenceHealth,
     /// Phase 2A.16 — measured latency from stored job timestamps. Descriptive
     /// only: no ranking or admission path reads it.
     pub latency: crate::latency_evidence::LatencyReport,
@@ -1819,6 +2136,7 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
         unknown_model_identities: unknown_models,
         average_duration_ms,
         duration_samples: durations.len() as i64,
+        health: evidence_health(&records, &job_rows, &job_providers),
         coverage: coverage(&records, &job_rows, &job_providers, jobs_without_decision),
         latency,
         retries,
@@ -3701,6 +4019,245 @@ mod tests {
         assert_eq!(first.coverage.provider.verified, 1);
         assert_eq!(first.coverage.provider.eligible(), 1);
         assert_eq!(first.coverage.correlation.linked_verified, 1);
+    }
+    // -----------------------------------------------------------------------
+    // Phase 2A.25 — real-world evidence pipeline readiness
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_repeated_record_write_is_idempotent_and_never_rewrites_history() {
+        let (_dir, project) = project();
+        let first = record(&project, DECISION, TaskCategory::TextToImage);
+        let second = record(&project, DECISION, TaskCategory::TextToImage);
+        assert_eq!(first.decision_id, second.decision_id);
+        assert_eq!(first.summary, second.summary);
+        assert_eq!(first.decided_at_ms, second.decided_at_ms);
+        let rows: i64 = project
+            .with_db(|db| {
+                db.query_row("SELECT COUNT(*) FROM routing_decisions", [], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(rows, 1, "a retried write cannot duplicate the decision");
+
+        // A retry must not erase what the user has already recorded.
+        select_recommended(&project, DECISION);
+        let retried = record(&project, DECISION, TaskCategory::TextToImage);
+        assert_eq!(retried.selection, Selection::Recommended);
+        assert_eq!(
+            retried.selected.as_ref().unwrap().provider_id,
+            "local.a1111"
+        );
+    }
+
+    #[test]
+    fn a_different_record_under_the_same_id_is_refused() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        let mut other = recommendation(TaskCategory::TextToImage);
+        other.reasons = vec!["a different decision".into()];
+        let error = super::record(&project, DECISION, &other, 1_700_000_000_000).unwrap_err();
+        assert!(error.to_string().contains("different evidence"));
+        let stored = read(&project, DECISION).unwrap().unwrap();
+        assert_eq!(
+            stored.summary.reasons,
+            vec!["sdxl.safetensors matches text to image".to_string()]
+        );
+    }
+
+    #[test]
+    fn linkable_jobs_offers_only_real_matching_unlinked_jobs() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        assert!(
+            linkable_jobs(&project, DECISION).unwrap().is_empty(),
+            "no choice has been recorded yet"
+        );
+        select_recommended(&project, DECISION);
+        let job = image_job(&project);
+        let candidates = linkable_jobs(&project, DECISION).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].job_id, job.job_id);
+        assert!(!candidates[0].terminal);
+        assert_eq!(candidates[0].provider_id.as_deref(), Some("local.a1111"));
+        link_job(&project, DECISION, &job.job_id, 2_000).unwrap();
+        assert!(
+            linkable_jobs(&project, DECISION).unwrap().is_empty(),
+            "an attributed job is never offered again"
+        );
+    }
+
+    #[test]
+    fn linkable_jobs_never_cross_task_or_provider() {
+        let (_dir, project) = project();
+        // A text-to-3D decision cannot be attributed to an image job.
+        record(&project, DECISION, TaskCategory::TextTo3d);
+        super::select(
+            &project,
+            DECISION,
+            Selection::Recommended,
+            Some("local.a1111"),
+            Some("sdxl.safetensors"),
+            1_000,
+        )
+        .unwrap();
+        let _job = image_job(&project);
+        assert!(linkable_jobs(&project, DECISION).unwrap().is_empty());
+
+        record(&project, DECISION_B, TaskCategory::TextToImage);
+        super::select(
+            &project,
+            DECISION_B,
+            Selection::Dismissed,
+            None,
+            None,
+            1_000,
+        )
+        .unwrap();
+        assert!(linkable_jobs(&project, DECISION_B).unwrap().is_empty());
+    }
+
+    #[test]
+    fn evidence_health_counts_each_exclusion_once() {
+        let (_dir, project) = project();
+        // No choice recorded.
+        record(&project, DECISION, TaskCategory::TextToImage);
+        // Chosen, but no job attributed.
+        record(&project, DECISION_B, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION_B);
+        // Complete, unfinished and failed executions.
+        linked_job_in(
+            &project,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e62",
+            "completed",
+            true,
+            true,
+        );
+        linked_job_in(
+            &project,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e63",
+            "running",
+            true,
+            false,
+        );
+        linked_job_in(
+            &project,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e64",
+            "failed",
+            true,
+            true,
+        );
+
+        let health = super::report(&project, 4_000).unwrap().health;
+        assert_eq!(health.decisions, 5);
+        assert_eq!(health.no_choice, 1);
+        assert_eq!(health.not_linked, 1);
+        assert_eq!(health.unfinished, 1);
+        assert_eq!(health.complete, 2);
+        assert_eq!(health.incomplete, 3);
+        assert_eq!(health.outcome_attributable, 2);
+        assert_eq!(health.learning_eligible, 2);
+        assert!(health.reconciles());
+        assert_eq!(health.latest_decided_at_ms, Some(1_700_000_000_000));
+    }
+
+    #[test]
+    fn a_selected_but_unexecuted_choice_is_never_a_failure() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION);
+        let report = super::report(&project, 4_000).unwrap();
+        assert_eq!(report.health.not_linked, 1);
+        assert_eq!(report.health.learning_eligible, 0);
+        assert_eq!(report.outcomes.failed, 0);
+        assert_eq!(report.outcomes.succeeded, 0);
+    }
+
+    #[test]
+    fn a_deleted_job_is_counted_apart_and_never_attributed() {
+        let (_dir, project) = project();
+        let job = linked_job_in(&project, DECISION, "completed", true, true);
+        project
+            .with_db(|db| db.execute("DELETE FROM jobs WHERE job_id=?1", [&job.job_id]))
+            .unwrap();
+        let health = super::report(&project, 4_000).unwrap().health;
+        assert_eq!(health.job_deleted, 1);
+        assert_eq!(health.complete, 0);
+        assert_eq!(health.outcome_attributable, 0);
+        assert!(health.reconciles());
+    }
+
+    #[test]
+    fn an_unverified_provider_identity_is_not_complete() {
+        let (_dir, project) = project();
+        let job = linked_job_in(&project, DECISION, "completed", true, true);
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET payload_json = json_set(payload_json, '$.providerId', 'cloud.gemini') WHERE job_id=?1",
+                    [&job.job_id],
+                )
+            })
+            .unwrap();
+        let health = super::report(&project, 4_000).unwrap().health;
+        assert_eq!(health.unverifiable_identity, 1);
+        assert_eq!(health.complete, 0);
+        assert_eq!(health.learning_eligible, 0);
+        assert!(health.reconciles());
+    }
+
+    #[test]
+    fn a_record_without_score_components_is_never_complete() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        let mut summary = read(&project, DECISION).unwrap().unwrap().summary;
+        summary.scored.clear();
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE routing_decisions SET record_json=?2 WHERE decision_id=?1",
+                    rusqlite::params![DECISION, serde_json::to_string(&summary).unwrap()],
+                )
+            })
+            .unwrap();
+        let health = super::report(&project, 4_000).unwrap().health;
+        assert_eq!(health.missing_scores, 1);
+        assert_eq!(health.complete, 0);
+        assert_eq!(health.learning_eligible, 0);
+        assert!(health.reconciles());
+    }
+
+    #[test]
+    fn evidence_health_of_an_empty_project_says_nothing_was_recorded() {
+        let (_dir, project) = project();
+        let health = super::report(&project, 1_000).unwrap().health;
+        assert_eq!(health.decisions, 0);
+        assert_eq!(health.complete, 0);
+        assert_eq!(health.latest_decided_at_ms, None);
+        assert!(health.reconciles());
+    }
+
+    #[test]
+    fn evidence_health_is_deterministic_for_the_same_evidence() {
+        let (_dir, project) = project();
+        linked_job_in(&project, DECISION, "completed", true, true);
+        let first = super::report(&project, 4_000).unwrap().health;
+        let second = super::report(&project, 9_000).unwrap().health;
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn the_health_view_carries_no_prompt_or_secret() {
+        let (_dir, project) = project();
+        let _job = linked_job_in(&project, DECISION, "completed", true, true);
+        let health = super::report(&project, 4_000).unwrap().health;
+        let json = serde_json::to_string(&health).unwrap();
+        assert!(!json.contains("lighthouse"));
+        assert!(!json.contains("prompt"));
+        assert!(!json.contains("api_key"));
+        assert!(!json.contains("payload"));
+        assert!(!json.contains("authorization"));
     }
 }
 

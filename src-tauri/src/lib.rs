@@ -3061,6 +3061,17 @@ fn link_routing_decision_job(
     .map_err(|error| error.to_string())
 }
 
+/// The existing real jobs that may honestly be linked to this decision. Read
+/// only: it creates nothing, starts nothing and links nothing itself.
+#[tauri::command]
+fn list_linkable_routing_jobs(
+    decision_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<routing_feedback::LinkableJob>, String> {
+    let project = routing_project(&state)?;
+    routing_feedback::linkable_jobs(&project, &decision_id).map_err(|error| error.to_string())
+}
+
 /// Optional output feedback. It never touches the job's own state.
 #[tauri::command]
 fn record_routing_feedback(
@@ -7766,6 +7777,7 @@ pub fn run() {
             save_routing_preferences,
             select_routing_candidate,
             link_routing_decision_job,
+            list_linkable_routing_jobs,
             record_routing_feedback,
             get_routing_quality_report,
             list_routing_decisions,

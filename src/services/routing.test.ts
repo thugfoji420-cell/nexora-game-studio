@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { EvidenceHealth } from "../types/routing";
 import {
   attemptsLine,
   candidateBlockerLines,
@@ -33,6 +34,10 @@ import {
   failureLine,
   firstAttemptLine,
   formatDuration,
+  healthAttributionLine,
+  healthExclusionLine,
+  healthLatestLine,
+  healthSummaryLine,
   jobOutcomeLabel,
   latencyExclusions,
   latencyLine,
@@ -1647,5 +1652,69 @@ describe("explicit routing preferences presentation", () => {
     ).toBe(
       "1 saved preference · 0 preferred providers · 0 excluded providers · 0 preferred models · 1 excluded model",
     );
+  });
+});
+
+describe("Phase 2A.25 evidence health presentation", () => {
+  const health = (overrides: Partial<EvidenceHealth> = {}): EvidenceHealth => ({
+    decisions: 0,
+    complete: 0,
+    incomplete: 0,
+    missingScores: 0,
+    noChoice: 0,
+    unattributable: 0,
+    notLinked: 0,
+    jobDeleted: 0,
+    unfinished: 0,
+    outcomeUnknown: 0,
+    unverifiableIdentity: 0,
+    outcomeAttributable: 0,
+    learningEligible: 0,
+    latestDecidedAtMs: null,
+    notes: [],
+    ...overrides,
+  });
+
+  it("says nothing was recorded instead of showing a zero", () => {
+    expect(healthSummaryLine(health())).toContain(
+      "No routing decision has been recorded",
+    );
+  });
+
+  it("reports complete and incomplete counts from the reported fields", () => {
+    expect(healthSummaryLine(health({ decisions: 5, complete: 2, incomplete: 3 }))).toBe(
+      "5 recorded decisions · 2 complete · 3 incomplete",
+    );
+    expect(healthSummaryLine(health({ decisions: 1, complete: 1 }))).toBe(
+      "1 recorded decision · 1 complete · 0 incomplete",
+    );
+  });
+
+  it("names only the exclusions that actually happened", () => {
+    expect(healthExclusionLine(health({ decisions: 1, complete: 1 }))).toBeNull();
+    const line = healthExclusionLine(
+      health({
+        decisions: 3,
+        incomplete: 3,
+        notLinked: 2,
+        missingScores: 1,
+      }),
+    );
+    expect(line).toContain("2 no linked job");
+    expect(line).toContain("1 missing candidate scores");
+    expect(line).not.toContain("job deleted");
+  });
+
+  it("keeps verified execution separate from learning eligibility", () => {
+    expect(
+      healthAttributionLine(health({ outcomeAttributable: 2, learningEligible: 1 })),
+    ).toBe("2 with a verified execution and a decided outcome · 1 eligible for learning");
+  });
+
+  it("shows a latest decision time only when one exists", () => {
+    expect(healthLatestLine(health())).toContain("No decision timestamp");
+    expect(
+      healthLatestLine(health({ latestDecidedAtMs: 1_700_000_000_000 })),
+    ).toContain("Most recent decision");
   });
 });

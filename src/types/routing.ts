@@ -315,6 +315,38 @@ export interface EvidenceCoverage {
   notes: string[];
 }
 
+// Phase 2A.25 — one reconciled view of whether the recorded decisions can
+// support learning at all. Every decision lands in exactly one bucket.
+export interface EvidenceHealth {
+  decisions: number;
+  complete: number;
+  incomplete: number;
+  missingScores: number;
+  noChoice: number;
+  unattributable: number;
+  notLinked: number;
+  jobDeleted: number;
+  unfinished: number;
+  outcomeUnknown: number;
+  unverifiableIdentity: number;
+  outcomeAttributable: number;
+  learningEligible: number;
+  latestDecidedAtMs: number | null;
+  notes: string[];
+}
+
+/** A real, unlinked job that may honestly be attributed to one decision. */
+export interface LinkableJob {
+  jobId: string;
+  jobType: string;
+  status: string;
+  createdAtMs: number;
+  providerId: string | null;
+  modelId: string | null;
+  attemptCount: number;
+  terminal: boolean;
+}
+
 export interface RoutingQualityReport {
   generatedAtMs: number;
   decisions: number;
@@ -330,6 +362,8 @@ export interface RoutingQualityReport {
   averageDurationMs: number | null;
   durationSamples: number;
   coverage: EvidenceCoverage;
+  /** Phase 2A.25 — complete/incomplete evidence counts and exclusion reasons. */
+  health: EvidenceHealth;
   /** Phase 2A.16 — measured latency, from stored job timestamps only. */
   latency: LatencyReport;
   /** Phase 2A.17 — reconciled retry and attempt evidence. */
