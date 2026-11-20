@@ -2453,6 +2453,9 @@ fn model_facts_without_scan(state: &State<'_, AppState>) -> model_registry::Mode
                 llm::LlmProvider::Gemini => llm::GEMINI_CHAT_PROVIDER_ID.to_string(),
                 llm::LlmProvider::Custom => "cloud.custom.chat".to_string(),
                 llm::LlmProvider::Local => "local.llm".to_string(),
+                // One registry id per hosted gateway, derived from the same
+                // stable provider id used by config and catalog.
+                other => format!("cloud.{}.chat", other.id()),
             };
             let local_runtime = matches!(provider, llm::LlmProvider::Local)
                 || custom_base
@@ -5985,7 +5988,8 @@ async fn autopilot_run(state: State<'_, AppState>) -> Result<autopilot::Autopilo
     if settings.autopilot.auto_model_refresh {
         let gemini_key = active_gemini_key(&state);
         let custom = llm::custom_endpoint(&state.llm_config.lock().unwrap());
-        let chip = autopilot::refresh_model_catalog(custom, gemini_key)
+        let gateways = llm::gateway_endpoints(&state.llm_config.lock().unwrap());
+        let chip = autopilot::refresh_model_catalog(custom, gemini_key, gateways)
             .await
             .into_outcome();
         log_autopilot_outcome(&state, &chip);

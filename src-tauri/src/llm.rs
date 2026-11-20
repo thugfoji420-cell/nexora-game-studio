@@ -1,10 +1,15 @@
 //! Unified LLM client supporting multiple AI providers.
 //!
 //! Provides a single `chat` interface that dispatches to the configured
-//! provider (OpenAI, Anthropic, Google Gemini, or any OpenAI-compatible
-//! endpoint — Nvidia NIM, LM Studio, Ollama, vLLM, custom servers) and
-//! returns a unified response. This is the app's own AI brain: no external
-//! aggregator service is required.
+//! provider: three native protocols (OpenAI, Anthropic, Google Gemini), any
+//! OpenAI-compatible endpoint (NVIDIA NIM, LM Studio, Ollama, vLLM, a
+//! self-hosted server), and the hosted gateways and inference platforms that
+//! speak that same dialect (Groq, Cerebras, OpenRouter, Mistral, DeepSeek,
+//! xAI, Together, Fireworks, DeepInfra, SiliconFlow, Novita, Hyperbolic,
+//! Moonshot, Zhipu, MiniMax, Qwen/DashScope, Hugging Face, Perplexity,
+//! SambaNova). One adapter serves every OpenAI-compatible gateway; each only
+//! supplies its endpoint and catalog. This is the app's own AI brain: no
+//! external aggregator service is required.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -32,9 +37,79 @@ pub enum LlmProvider {
     /// LM Studio on this machine. No API key, no internet — the app can
     /// chat and self-code with zero cloud dependencies.
     Local,
+    // --- OpenAI-compatible hosted gateways / inference platforms ---
+    Groq,
+    Cerebras,
+    OpenRouter,
+    Mistral,
+    DeepSeek,
+    Xai,
+    Together,
+    Fireworks,
+    DeepInfra,
+    SiliconFlow,
+    Novita,
+    Hyperbolic,
+    Moonshot,
+    Zhipu,
+    Minimax,
+    Qwen,
+    HuggingFace,
+    Perplexity,
+    SambaNova,
 }
 
 impl LlmProvider {
+    /// Stable lowercase id — the config key, the catalog key and the frontend
+    /// id are all this one string, so they can never drift apart.
+    pub fn id(&self) -> &'static str {
+        match self {
+            LlmProvider::OpenAI => "openai",
+            LlmProvider::Anthropic => "anthropic",
+            LlmProvider::Gemini => "gemini",
+            LlmProvider::Custom => "custom",
+            LlmProvider::Local => "local",
+            LlmProvider::Groq => "groq",
+            LlmProvider::Cerebras => "cerebras",
+            LlmProvider::OpenRouter => "openrouter",
+            LlmProvider::Mistral => "mistral",
+            LlmProvider::DeepSeek => "deepseek",
+            LlmProvider::Xai => "xai",
+            LlmProvider::Together => "together",
+            LlmProvider::Fireworks => "fireworks",
+            LlmProvider::DeepInfra => "deepinfra",
+            LlmProvider::SiliconFlow => "siliconflow",
+            LlmProvider::Novita => "novita",
+            LlmProvider::Hyperbolic => "hyperbolic",
+            LlmProvider::Moonshot => "moonshot",
+            LlmProvider::Zhipu => "zhipu",
+            LlmProvider::Minimax => "minimax",
+            LlmProvider::Qwen => "qwen",
+            LlmProvider::HuggingFace => "huggingface",
+            LlmProvider::Perplexity => "perplexity",
+            LlmProvider::SambaNova => "sambanova",
+        }
+    }
+
+    /// Does this endpoint speak the OpenAI chat-completions dialect? Every
+    /// gateway below does, which is why one adapter serves them all.
+    pub fn is_openai_compatible(&self) -> bool {
+        matches!(self, LlmProvider::Custom | LlmProvider::Local) || self.is_hosted_gateway()
+    }
+
+    /// A hosted (non-native, non-local) OpenAI-compatible platform: it has a
+    /// fixed public base URL and needs an API key.
+    pub fn is_hosted_gateway(&self) -> bool {
+        !matches!(
+            self,
+            LlmProvider::OpenAI
+                | LlmProvider::Anthropic
+                | LlmProvider::Gemini
+                | LlmProvider::Custom
+                | LlmProvider::Local
+        )
+    }
+
     pub fn display_name(&self) -> &'static str {
         match self {
             LlmProvider::OpenAI => "OpenAI",
@@ -42,12 +117,31 @@ impl LlmProvider {
             LlmProvider::Gemini => "Google Gemini",
             LlmProvider::Custom => "Custom (OpenAI-compatible)",
             LlmProvider::Local => "Offline local model",
+            LlmProvider::Groq => "Groq",
+            LlmProvider::Cerebras => "Cerebras",
+            LlmProvider::OpenRouter => "OpenRouter",
+            LlmProvider::Mistral => "Mistral AI",
+            LlmProvider::DeepSeek => "DeepSeek",
+            LlmProvider::Xai => "xAI (Grok)",
+            LlmProvider::Together => "Together AI",
+            LlmProvider::Fireworks => "Fireworks AI",
+            LlmProvider::DeepInfra => "DeepInfra",
+            LlmProvider::SiliconFlow => "SiliconFlow",
+            LlmProvider::Novita => "Novita AI",
+            LlmProvider::Hyperbolic => "Hyperbolic",
+            LlmProvider::Moonshot => "Moonshot (Kimi)",
+            LlmProvider::Zhipu => "Zhipu (GLM)",
+            LlmProvider::Minimax => "MiniMax",
+            LlmProvider::Qwen => "Alibaba Qwen (DashScope)",
+            LlmProvider::HuggingFace => "Hugging Face",
+            LlmProvider::Perplexity => "Perplexity",
+            LlmProvider::SambaNova => "SambaNova",
         }
     }
 
     pub fn default_model(&self) -> &'static str {
         match self {
-            LlmProvider::OpenAI => "gpt-5.6-terra",
+            LlmProvider::OpenAI => "gpt-5.6-sol",
             LlmProvider::Anthropic => "claude-opus-5-5",
             LlmProvider::Gemini => "gemini-3.5-flash",
             // gpt-oss-20b responds reliably on the free tier (verified 2026-10-08);
@@ -56,6 +150,27 @@ impl LlmProvider {
             // 7B coding model — best quality/size balance for an offline
             // 'self coding' brain (Apache-2.0). Smaller sizes remain listed.
             LlmProvider::Local => "qwen2.5-coder:7b",
+            // Fast free-tier model on Groq; every other gateway seeds its own
+            // strongest documented chat model (see `provider_models`).
+            LlmProvider::Groq => "openai/gpt-oss-120b",
+            LlmProvider::Cerebras => "llama3.3-70b",
+            LlmProvider::OpenRouter => "nvidia/nemotron-3-super-120b-a12b:free",
+            LlmProvider::Mistral => "mistral-large-latest",
+            LlmProvider::DeepSeek => "deepseek-chat",
+            LlmProvider::Xai => "grok-4",
+            LlmProvider::Together => "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+            LlmProvider::Fireworks => "accounts/fireworks/models/llama-v3p3-70b-instruct",
+            LlmProvider::DeepInfra => "meta-llama/Llama-3.3-70B-Instruct",
+            LlmProvider::SiliconFlow => "Qwen/Qwen3-8B",
+            LlmProvider::Novita => "deepseek/deepseek-v3",
+            LlmProvider::Hyperbolic => "deepseek-ai/DeepSeek-V3",
+            LlmProvider::Moonshot => "kimi-k2-0905-preview",
+            LlmProvider::Zhipu => "glm-4.6",
+            LlmProvider::Minimax => "MiniMax-M2",
+            LlmProvider::Qwen => "qwen3-max",
+            LlmProvider::HuggingFace => "deepseek-ai/DeepSeek-V3-0324",
+            LlmProvider::Perplexity => "sonar",
+            LlmProvider::SambaNova => "Meta-Llama-3.3-70B-Instruct",
         }
     }
 
@@ -68,6 +183,27 @@ impl LlmProvider {
             // Ollama's OpenAI-compatible endpoint. llama.cpp/LM Studio on
             // another port can be entered in AI Settings.
             LlmProvider::Local => "http://localhost:11434/v1",
+            LlmProvider::Groq => "https://api.groq.com/openai/v1",
+            LlmProvider::Cerebras => "https://api.cerebras.ai/v1",
+            LlmProvider::OpenRouter => "https://openrouter.ai/api/v1",
+            LlmProvider::Mistral => "https://api.mistral.ai/v1",
+            LlmProvider::DeepSeek => "https://api.deepseek.com/v1",
+            LlmProvider::Xai => "https://api.x.ai/v1",
+            LlmProvider::Together => "https://api.together.xyz/v1",
+            LlmProvider::Fireworks => "https://api.fireworks.ai/inference/v1",
+            LlmProvider::DeepInfra => "https://api.deepinfra.com/v1/openai",
+            LlmProvider::SiliconFlow => "https://api.siliconflow.cn/v1",
+            LlmProvider::Novita => "https://api.novita.ai/v3/openai",
+            LlmProvider::Hyperbolic => "https://api.hyperbolic.xyz/v1",
+            LlmProvider::Moonshot => "https://api.moonshot.ai/v1",
+            LlmProvider::Zhipu => "https://open.bigmodel.cn/api/paas/v4",
+            LlmProvider::Minimax => "https://api.minimax.io/v1",
+            // International DashScope endpoint (the mainland one is
+            // dashscope.aliyuncs.com — set it in AI Settings if you need it).
+            LlmProvider::Qwen => "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            LlmProvider::HuggingFace => "https://router.huggingface.co/v1",
+            LlmProvider::Perplexity => "https://api.perplexity.ai",
+            LlmProvider::SambaNova => "https://api.sambanova.ai/v1",
         }
     }
 
@@ -78,6 +214,25 @@ impl LlmProvider {
             LlmProvider::Gemini,
             LlmProvider::Custom,
             LlmProvider::Local,
+            LlmProvider::Groq,
+            LlmProvider::Cerebras,
+            LlmProvider::OpenRouter,
+            LlmProvider::Mistral,
+            LlmProvider::DeepSeek,
+            LlmProvider::Xai,
+            LlmProvider::Together,
+            LlmProvider::Fireworks,
+            LlmProvider::DeepInfra,
+            LlmProvider::SiliconFlow,
+            LlmProvider::Novita,
+            LlmProvider::Hyperbolic,
+            LlmProvider::Moonshot,
+            LlmProvider::Zhipu,
+            LlmProvider::Minimax,
+            LlmProvider::Qwen,
+            LlmProvider::HuggingFace,
+            LlmProvider::Perplexity,
+            LlmProvider::SambaNova,
         ]
     }
 }
@@ -505,21 +660,6 @@ async fn chat_inner_raw(
         LlmProvider::OpenAI => call_openai(api_key, &model, &request).await,
         LlmProvider::Anthropic => call_anthropic(api_key, &model, &request).await,
         LlmProvider::Gemini => call_gemini(api_key, &model, &request).await,
-        LlmProvider::Custom => {
-            let base = config.get_active_base_url();
-            if is_loopback_endpoint(&base) {
-                // Loopback (Ollama / LM Studio / llama.cpp): a missing model
-                // is recoverable — retry with an installed one.
-                call_with_installed_model_fallback(&base, &model, |chosen| {
-                    let base = base.clone();
-                    let request = request.clone();
-                    async move { call_custom(base, api_key, &chosen, &request).await }
-                })
-                .await
-            } else {
-                call_custom(base, api_key, &model, &request).await
-            }
-        }
         // Local runtime never needs a key: the empty string is by design.
         LlmProvider::Local => {
             // The saved base URL can go stale (provider defaults to Ollama's
@@ -541,6 +681,24 @@ async fn chat_inner_raw(
             })
             .await
         }
+        // Custom and every hosted OpenAI-compatible gateway share one adapter:
+        // same request shape, same `/chat/completions`, same streaming SSE.
+        provider if provider.is_openai_compatible() => {
+            let base = config.get_active_base_url();
+            if is_loopback_endpoint(&base) {
+                // Loopback (Ollama / LM Studio / llama.cpp): a missing model
+                // is recoverable — retry with an installed one.
+                call_with_installed_model_fallback(&base, &model, |chosen| {
+                    let base = base.clone();
+                    let request = request.clone();
+                    async move { call_custom(base, api_key, &chosen, &request).await }
+                })
+                .await
+            } else {
+                call_custom(base, api_key, &model, &request).await
+            }
+        }
+        _ => unreachable!("every provider is handled above"),
     }
 }
 
@@ -857,11 +1015,6 @@ fn canonical_config_value(raw: serde_json::Value) -> Result<LlmConfig, String> {
         .or_else(|| obj.get("active_provider"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    // Legacy "openrouter" active tags become "custom".
-    let active = match active.as_deref() {
-        Some("openrouter") => Some("custom".to_string()),
-        other => other.map(str::to_string),
-    };
     if let Some(active) = active {
         clean.insert(
             "activeProvider".to_string(),
@@ -872,10 +1025,10 @@ fn canonical_config_value(raw: serde_json::Value) -> Result<LlmConfig, String> {
     if let Some(providers) = obj.get("providers").and_then(|p| p.as_object()) {
         let mut clean_providers = serde_json::Map::new();
         for (key, entry) in providers {
-            let pid = match key.as_str() {
-                "openrouter" => "custom".to_string(),
-                other => other.to_string(),
-            };
+            // `openrouter` is a first-class provider now (it used to be an
+            // alias of Custom). Its stored key, model and Base URL carry over
+            // unchanged, so nothing a user configured is lost.
+            let pid = key.to_string();
             let provider_enum: LlmProvider =
                 serde_json::from_value(serde_json::Value::String(pid.clone()))
                     .unwrap_or(LlmProvider::Custom);
@@ -905,12 +1058,9 @@ fn canonical_config_value(raw: serde_json::Value) -> Result<LlmConfig, String> {
                 .get("provider")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            // "openrouter" is a legacy alias of "custom", never a mismatch.
-            let legacy_openrouter = key == "openrouter" || provider_tag == "openrouter";
             // A tag that contradicts the map key means the entry was written
             // by the field-dropping bug — distrust its model as well.
-            let tag_mismatch =
-                !provider_tag.is_empty() && provider_tag != pid && !legacy_openrouter;
+            let tag_mismatch = !provider_tag.is_empty() && provider_tag != pid;
 
             let model = match model {
                 Some(model) if !tag_mismatch => model,
@@ -928,9 +1078,7 @@ fn canonical_config_value(raw: serde_json::Value) -> Result<LlmConfig, String> {
             clean_entry.insert("model".to_string(), serde_json::Value::String(model));
             clean_entry.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
             let base_url = base_url.or_else(|| {
-                if legacy_openrouter {
-                    Some("https://openrouter.ai/api/v1".to_string())
-                } else if matches!(provider_enum, LlmProvider::Custom | LlmProvider::Local) {
+                if matches!(provider_enum, LlmProvider::Custom | LlmProvider::Local) {
                     Some(provider_enum.default_base_url().to_string())
                 } else {
                     None
@@ -2749,7 +2897,9 @@ fn stream_request(route: &StreamRoute, request: &ChatRequest) -> Result<StreamRe
             vec![("Authorization".into(), format!("Bearer {}", route.key))],
             openai_body(route, request),
         )),
-        LlmProvider::Custom | LlmProvider::Local => {
+        // Custom, the offline runtime and every hosted OpenAI-compatible
+        // gateway stream through the same SSE shape.
+        _ if route.provider.is_openai_compatible() => {
             let mut headers = Vec::new();
             if !route.key.is_empty() {
                 headers.push(("Authorization".into(), format!("Bearer {}", route.key)));
@@ -2760,6 +2910,11 @@ fn stream_request(route: &StreamRoute, request: &ChatRequest) -> Result<StreamRe
                 openai_body(route, request),
             ))
         }
+        _ => Err(ChatError {
+            message: format!("{} cannot stream chat.", route.provider.display_name()),
+            provider: route.provider.display_name().into(),
+            error_type: "unsupported_capability".into(),
+        }),
     }
 }
 
@@ -3282,10 +3437,29 @@ impl LlmProviderInfo {
             LlmProvider::Gemini => "✨",
             LlmProvider::Custom => "🛠️",
             LlmProvider::Local => "🏠",
+            LlmProvider::Groq => "⚡",
+            LlmProvider::Cerebras => "🧩",
+            LlmProvider::OpenRouter => "🔀",
+            LlmProvider::Mistral => "🌬️",
+            LlmProvider::DeepSeek => "🐋",
+            LlmProvider::Xai => "✖️",
+            LlmProvider::Together => "🤝",
+            LlmProvider::Fireworks => "🎆",
+            LlmProvider::DeepInfra => "🏗️",
+            LlmProvider::SiliconFlow => "🌊",
+            LlmProvider::Novita => "🆕",
+            LlmProvider::Hyperbolic => "📐",
+            LlmProvider::Moonshot => "🌙",
+            LlmProvider::Zhipu => "🀄",
+            LlmProvider::Minimax => "🔺",
+            LlmProvider::Qwen => "🐉",
+            LlmProvider::HuggingFace => "🤗",
+            LlmProvider::Perplexity => "🔎",
+            LlmProvider::SambaNova => "🥑",
         };
         let metadata = models.iter().map(|m| model_info_for(provider, m)).collect();
         Self {
-            id: format!("{:?}", provider).to_lowercase(),
+            id: provider.id().to_string(),
             name: provider.display_name().to_string(),
             default_model: provider.default_model().to_string(),
             api_base_url: provider.default_base_url().to_string(),
@@ -3366,6 +3540,139 @@ pub fn model_info_for(provider: &LlmProvider, model: &str) -> ModelInfo {
             "phi3.5:3.8b" => (None, 1, 5, true),
             "deepseek-coder-v2:16b-lite-instruct-q4_K_M" => (None, 3, 6, true),
             _ => (None, 2, 5, true),
+        },
+        // Hosted gateways. `free` is only ever true where the provider
+        // documents no-card free access (Groq/Cerebras free tier, OpenRouter
+        // `:free` ids, SambaNova free tier, single free models on Together /
+        // SiliconFlow / Zhipu / Mistral). Everything else is paid, and a paid
+        // route needs the user's approval before automatic routing may use it.
+        LlmProvider::Groq => match model {
+            "openai/gpt-oss-120b" => (None, 1, 8, true),
+            "llama-3.3-70b-versatile" => (None, 1, 7, true),
+            "llama-3.1-8b-instant" => (None, 1, 5, true),
+            "qwen/qwen3-32b" => (None, 1, 6, true),
+            _ => (None, 1, 6, true),
+        },
+        LlmProvider::Cerebras => match model {
+            "llama3.3-70b" => (None, 1, 7, true),
+            "qwen-3-32b" => (None, 1, 6, true),
+            "gpt-oss-120b" => (None, 1, 8, true),
+            "llama3.1-8b" => (None, 1, 5, true),
+            _ => (None, 1, 6, true),
+        },
+        LlmProvider::OpenRouter => {
+            if model.ends_with(":free") {
+                (None, 1, 7, true)
+            } else {
+                match model {
+                    "anthropic/claude-sonnet-4.5" => (Some(9.0), 2, 9, false),
+                    "openai/gpt-5" => (Some(2.0), 2, 8, false),
+                    "deepseek/deepseek-chat-v3.2" => (Some(0.3), 2, 8, false),
+                    _ => (None, 2, 7, false),
+                }
+            }
+        }
+        LlmProvider::Mistral => match model {
+            "mistral-large-latest" => (Some(2.0), 2, 8, false),
+            "mistral-medium-latest" => (Some(0.4), 1, 7, false),
+            "mistral-small-latest" => (None, 1, 6, true),
+            "codestral-latest" => (Some(0.3), 1, 6, false),
+            "pixtral-large-latest" => (Some(2.0), 2, 8, false),
+            "ministral-8b-latest" => (Some(0.1), 1, 5, false),
+            _ => (None, 2, 7, false),
+        },
+        LlmProvider::DeepSeek => match model {
+            "deepseek-chat" => (Some(0.28), 2, 8, false),
+            "deepseek-reasoner" => (Some(0.42), 3, 9, false),
+            _ => (None, 2, 8, false),
+        },
+        LlmProvider::Xai => match model {
+            "grok-4" => (Some(15.0), 3, 10, false),
+            "grok-3" => (Some(3.0), 2, 8, false),
+            "grok-3-mini" => (Some(0.3), 1, 6, false),
+            _ => (None, 2, 7, false),
+        },
+        LlmProvider::Together => match model {
+            "meta-llama/Llama-3.3-70B-Instruct-Turbo" => (Some(0.88), 2, 7, false),
+            "Qwen/Qwen2.5-Coder-32B-Instruct" => (Some(0.8), 2, 6, false),
+            "deepseek-ai/DeepSeek-R1" => (Some(3.0), 3, 9, false),
+            "meta-llama/Llama-Vision-Free" => (None, 1, 6, true),
+            _ => (None, 2, 7, false),
+        },
+        LlmProvider::Fireworks => match model {
+            "accounts/fireworks/models/llama-v3p3-70b-instruct" => (Some(0.9), 2, 7, false),
+            "accounts/fireworks/models/deepseek-v3" => (Some(0.9), 2, 8, false),
+            "accounts/fireworks/models/qwen3-235b-a22b" => (Some(0.9), 2, 8, false),
+            _ => (None, 2, 7, false),
+        },
+        LlmProvider::DeepInfra => match model {
+            "meta-llama/Llama-3.3-70B-Instruct" => (Some(0.23), 2, 7, false),
+            "deepseek-ai/DeepSeek-V3" => (Some(0.27), 2, 8, false),
+            "Qwen/Qwen3-235B-A22B" => (Some(0.3), 2, 8, false),
+            _ => (None, 2, 7, false),
+        },
+        LlmProvider::SiliconFlow => match model {
+            "Qwen/Qwen3-8B" => (None, 1, 6, true),
+            "deepseek-ai/DeepSeek-V3" => (Some(0.35), 2, 8, false),
+            "THUDM/GLM-4.1V-9B-Thinking" => (Some(0.2), 2, 7, false),
+            _ => (None, 2, 7, false),
+        },
+        LlmProvider::Novita => match model {
+            "deepseek/deepseek-v3" => (Some(0.27), 2, 8, false),
+            "meta-llama/llama-3.3-70b-instruct" => (Some(0.4), 2, 7, false),
+            "qwen/qwen3-235b-a22b-fp8" => (Some(0.3), 2, 8, false),
+            _ => (None, 2, 7, false),
+        },
+        LlmProvider::Hyperbolic => match model {
+            "deepseek-ai/DeepSeek-V3" => (Some(0.25), 2, 8, false),
+            "Qwen/Qwen3-235B-A22B" => (Some(0.4), 2, 8, false),
+            "meta-llama/Llama-3.3-70B-Instruct" => (Some(0.4), 2, 7, false),
+            _ => (None, 2, 7, false),
+        },
+        LlmProvider::Moonshot => match model {
+            "kimi-k2-0905-preview" => (Some(0.6), 2, 9, false),
+            "kimi-k2-turbo-preview" => (Some(2.4), 3, 9, false),
+            "moonshot-v1-128k" => (Some(3.0), 2, 7, false),
+            "moonshot-v1-32k-vision-preview" => (Some(1.0), 2, 7, false),
+            _ => (None, 2, 7, false),
+        },
+        LlmProvider::Zhipu => match model {
+            "glm-4.6" => (Some(0.6), 2, 9, false),
+            "glm-4.5-air" => (Some(0.2), 1, 7, false),
+            "glm-4.5-flash" => (None, 1, 6, true),
+            "glm-4.5v" => (Some(0.6), 2, 8, false),
+            _ => (None, 2, 7, false),
+        },
+        LlmProvider::Minimax => match model {
+            "MiniMax-M2" => (Some(0.3), 2, 8, false),
+            "MiniMax-Text-01" => (Some(0.4), 2, 7, false),
+            _ => (None, 2, 7, false),
+        },
+        LlmProvider::Qwen => match model {
+            "qwen3-max" => (Some(1.2), 2, 9, false),
+            "qwen-plus" => (Some(0.4), 1, 7, false),
+            "qwen-flash" => (Some(0.05), 1, 6, false),
+            "qwen3-coder-plus" => (Some(1.0), 2, 8, false),
+            "qwen-vl-max" => (Some(1.6), 2, 8, false),
+            _ => (None, 2, 7, false),
+        },
+        LlmProvider::HuggingFace => match model {
+            "deepseek-ai/DeepSeek-V3-0324" => (Some(0.9), 2, 8, false),
+            "meta-llama/Llama-3.3-70B-Instruct" => (Some(0.9), 2, 7, false),
+            "Qwen/Qwen3-235B-A22B" => (Some(0.9), 2, 8, false),
+            _ => (None, 2, 7, false),
+        },
+        LlmProvider::Perplexity => match model {
+            "sonar" => (Some(1.0), 1, 7, false),
+            "sonar-pro" => (Some(3.0), 2, 8, false),
+            "sonar-reasoning" => (Some(5.0), 2, 8, false),
+            _ => (None, 2, 7, false),
+        },
+        LlmProvider::SambaNova => match model {
+            "Meta-Llama-3.3-70B-Instruct" => (None, 1, 7, true),
+            "Qwen3-32B" => (None, 1, 6, true),
+            "DeepSeek-R1" => (Some(0.6), 3, 9, false),
+            _ => (None, 2, 7, false),
         },
     };
     ModelInfo {
@@ -3451,6 +3758,104 @@ pub fn provider_models(provider: &LlmProvider) -> Vec<String> {
             "phi3.5:3.8b".into(),
             "deepseek-coder-v2:16b-lite-instruct-q4_K_M".into(),
         ],
+        // Hosted gateways. Seeded with each platform's documented chat models
+        // (refreshed live from `{base}/models` when a key is on file). A seed a
+        // vendor retires is replaced by that refresh; curated order keeps the
+        // strongest pick first.
+        LlmProvider::Groq => vec![
+            "openai/gpt-oss-120b".into(),
+            "llama-3.3-70b-versatile".into(),
+            "qwen/qwen3-32b".into(),
+            "llama-3.1-8b-instant".into(),
+        ],
+        LlmProvider::Cerebras => vec![
+            "gpt-oss-120b".into(),
+            "llama3.3-70b".into(),
+            "qwen-3-32b".into(),
+            "llama3.1-8b".into(),
+        ],
+        LlmProvider::OpenRouter => vec![
+            "nvidia/nemotron-3-super-120b-a12b:free".into(),
+            "google/gemma-4-27b-it:free".into(),
+            "deepseek/deepseek-chat-v3.2:free".into(),
+            "anthropic/claude-sonnet-4.5".into(),
+            "openai/gpt-5".into(),
+            "deepseek/deepseek-chat-v3.2".into(),
+        ],
+        LlmProvider::Mistral => vec![
+            "mistral-large-latest".into(),
+            "mistral-medium-latest".into(),
+            "mistral-small-latest".into(),
+            "codestral-latest".into(),
+            "pixtral-large-latest".into(),
+            "ministral-8b-latest".into(),
+        ],
+        LlmProvider::DeepSeek => vec!["deepseek-chat".into(), "deepseek-reasoner".into()],
+        LlmProvider::Xai => vec!["grok-4".into(), "grok-3".into(), "grok-3-mini".into()],
+        LlmProvider::Together => vec![
+            "meta-llama/Llama-3.3-70B-Instruct-Turbo".into(),
+            "Qwen/Qwen2.5-Coder-32B-Instruct".into(),
+            "deepseek-ai/DeepSeek-R1".into(),
+            "meta-llama/Llama-Vision-Free".into(),
+        ],
+        LlmProvider::Fireworks => vec![
+            "accounts/fireworks/models/llama-v3p3-70b-instruct".into(),
+            "accounts/fireworks/models/deepseek-v3".into(),
+            "accounts/fireworks/models/qwen3-235b-a22b".into(),
+        ],
+        LlmProvider::DeepInfra => vec![
+            "meta-llama/Llama-3.3-70B-Instruct".into(),
+            "deepseek-ai/DeepSeek-V3".into(),
+            "Qwen/Qwen3-235B-A22B".into(),
+        ],
+        LlmProvider::SiliconFlow => vec![
+            "Qwen/Qwen3-8B".into(),
+            "deepseek-ai/DeepSeek-V3".into(),
+            "THUDM/GLM-4.1V-9B-Thinking".into(),
+        ],
+        LlmProvider::Novita => vec![
+            "deepseek/deepseek-v3".into(),
+            "meta-llama/llama-3.3-70b-instruct".into(),
+            "qwen/qwen3-235b-a22b-fp8".into(),
+        ],
+        LlmProvider::Hyperbolic => vec![
+            "deepseek-ai/DeepSeek-V3".into(),
+            "Qwen/Qwen3-235B-A22B".into(),
+            "meta-llama/Llama-3.3-70B-Instruct".into(),
+        ],
+        LlmProvider::Moonshot => vec![
+            "kimi-k2-0905-preview".into(),
+            "kimi-k2-turbo-preview".into(),
+            "moonshot-v1-128k".into(),
+            "moonshot-v1-32k-vision-preview".into(),
+        ],
+        LlmProvider::Zhipu => vec![
+            "glm-4.6".into(),
+            "glm-4.5-air".into(),
+            "glm-4.5-flash".into(),
+            "glm-4.5v".into(),
+        ],
+        LlmProvider::Minimax => vec!["MiniMax-M2".into(), "MiniMax-Text-01".into()],
+        LlmProvider::Qwen => vec![
+            "qwen3-max".into(),
+            "qwen-plus".into(),
+            "qwen-flash".into(),
+            "qwen3-coder-plus".into(),
+            "qwen-vl-max".into(),
+        ],
+        LlmProvider::HuggingFace => vec![
+            "deepseek-ai/DeepSeek-V3-0324".into(),
+            "meta-llama/Llama-3.3-70B-Instruct".into(),
+            "Qwen/Qwen3-235B-A22B".into(),
+        ],
+        LlmProvider::Perplexity => {
+            vec!["sonar".into(), "sonar-pro".into(), "sonar-reasoning".into()]
+        }
+        LlmProvider::SambaNova => vec![
+            "Meta-Llama-3.3-70B-Instruct".into(),
+            "Qwen3-32B".into(),
+            "DeepSeek-R1".into(),
+        ],
     }
 }
 
@@ -3465,11 +3870,10 @@ pub fn catalog_key(provider: &LlmProvider, custom_base: Option<&str>) -> String 
 
 fn catalog_key_for(provider: &LlmProvider, custom_base: Option<&str>) -> String {
     match provider {
-        LlmProvider::OpenAI => "openai".into(),
-        LlmProvider::Anthropic => "anthropic".into(),
-        LlmProvider::Gemini => "gemini".into(),
         LlmProvider::Custom => crate::autopilot::custom_catalog_key(custom_base),
-        LlmProvider::Local => "local".into(),
+        // Every other provider has a fixed endpoint, so its id is its catalog
+        // key — the same string the config and the frontend use.
+        provider => provider.id().into(),
     }
 }
 
@@ -3494,6 +3898,37 @@ pub fn custom_endpoint(config: &LlmConfig) -> Option<crate::autopilot::CustomEnd
             .unwrap_or_else(|| LlmProvider::Custom.default_base_url().to_string()),
         api_key: entry.api_key.clone(),
     })
+}
+
+/// Hosted OpenAI-compatible gateways the user has actually enabled *and*
+/// keyed — the only ones whose `/models` may be probed. A provider without a
+/// key is not listed here: no credential, no request.
+pub fn gateway_endpoints(config: &LlmConfig) -> Vec<crate::autopilot::GatewayEndpoint> {
+    let mut endpoints: Vec<crate::autopilot::GatewayEndpoint> = config
+        .providers
+        .iter()
+        .filter(|(provider, entry)| provider.is_hosted_gateway() && entry.enabled)
+        .filter_map(|(provider, entry)| {
+            let key = entry
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|key| !key.is_empty())?;
+            Some(crate::autopilot::GatewayEndpoint {
+                provider_id: provider.id().to_string(),
+                base_url: entry
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                    .unwrap_or_else(|| provider.default_base_url())
+                    .to_string(),
+                api_key: Some(key.to_string()),
+            })
+        })
+        .collect();
+    endpoints.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
+    endpoints
 }
 
 /// The provider slate: curated defaults first, then anything the catalog
@@ -3852,7 +4287,8 @@ pub(crate) async fn llm_refresh_model_lists(
 ) -> Result<ModelRefreshReport, String> {
     let gemini_key = crate::active_gemini_key(&state);
     let custom = custom_endpoint(&state.llm_config.lock().unwrap());
-    let outcome = crate::autopilot::refresh_model_catalog(custom, gemini_key).await;
+    let gateways = gateway_endpoints(&state.llm_config.lock().unwrap());
+    let outcome = crate::autopilot::refresh_model_catalog(custom, gemini_key, gateways).await;
     let chip = outcome.clone().into_outcome();
     state.logger.info(
         "autopilot",
@@ -4863,11 +5299,155 @@ mod openai_anthropic_chat_model_tests {
 }
 
 #[cfg(test)]
+mod provider_slate_tests {
+    use super::*;
+
+    /// The expanded slate is one enum with one id per provider: config keys,
+    /// catalog keys and frontend ids are the same string, so a provider can
+    /// never be addressed by three different names.
+    #[test]
+    fn every_provider_has_a_unique_id_an_endpoint_and_a_catalog_it_serves() {
+        let mut seen = std::collections::HashSet::new();
+        for provider in LlmProvider::all() {
+            assert!(
+                seen.insert(provider.id()),
+                "duplicate provider id {}",
+                provider.id()
+            );
+            assert!(
+                provider.default_base_url().starts_with("http"),
+                "{} has no usable endpoint",
+                provider.id()
+            );
+            let models = provider_models(provider);
+            assert!(!models.is_empty(), "{} ships no models", provider.id());
+            assert!(
+                models.iter().any(|model| model == provider.default_model()),
+                "{} default model is not in its catalog",
+                provider.id()
+            );
+        }
+        assert_eq!(seen.len(), LlmProvider::all().len());
+    }
+
+    /// Every hosted gateway rides the one OpenAI-compatible adapter and is
+    /// keyed to its own catalog; the native three and the local runtime do not.
+    #[test]
+    fn hosted_gateways_share_the_openai_compatible_adapter() {
+        for provider in LlmProvider::all() {
+            if provider.is_hosted_gateway() {
+                assert!(provider.is_openai_compatible(), "{}", provider.id());
+                assert_eq!(catalog_key(provider, None), provider.id());
+                assert!(!crate::llm::is_loopback_endpoint(
+                    provider.default_base_url()
+                ));
+            }
+        }
+        for native in [
+            LlmProvider::OpenAI,
+            LlmProvider::Anthropic,
+            LlmProvider::Gemini,
+            LlmProvider::Custom,
+            LlmProvider::Local,
+        ] {
+            assert!(!native.is_hosted_gateway(), "{}", native.id());
+        }
+        assert!(LlmProvider::Custom.is_openai_compatible());
+        assert!(LlmProvider::Local.is_openai_compatible());
+        assert!(!LlmProvider::Anthropic.is_openai_compatible());
+    }
+
+    /// A free flag is a promise that a call costs nothing. Only providers whose
+    /// documented free access needs no card get it; trial credits never do.
+    #[test]
+    fn free_flags_are_only_set_where_access_needs_no_payment() {
+        let free = [
+            (LlmProvider::Groq, "openai/gpt-oss-120b"),
+            (LlmProvider::Cerebras, "gpt-oss-120b"),
+            (LlmProvider::SambaNova, "Qwen3-32B"),
+            (LlmProvider::Together, "meta-llama/Llama-Vision-Free"),
+            (LlmProvider::SiliconFlow, "Qwen/Qwen3-8B"),
+            (LlmProvider::Zhipu, "glm-4.5-flash"),
+            (LlmProvider::Mistral, "mistral-small-latest"),
+            (LlmProvider::OpenRouter, "deepseek/deepseek-chat-v3.2:free"),
+        ];
+        for (provider, model) in free {
+            let info = model_info_for(&provider, model);
+            assert!(
+                info.free_tier_available,
+                "{} · {model} should be free",
+                provider.id()
+            );
+            assert!(
+                info.cost_per_1m_tokens.is_none(),
+                "{} · {model}",
+                provider.id()
+            );
+        }
+        let paid = [
+            (LlmProvider::DeepSeek, "deepseek-chat"),
+            (LlmProvider::Xai, "grok-4"),
+            (LlmProvider::Perplexity, "sonar"),
+            (LlmProvider::Qwen, "qwen3-max"),
+            (LlmProvider::HuggingFace, "deepseek-ai/DeepSeek-V3-0324"),
+            (
+                LlmProvider::Fireworks,
+                "accounts/fireworks/models/deepseek-v3",
+            ),
+            (LlmProvider::Novita, "deepseek/deepseek-v3"),
+            (LlmProvider::Hyperbolic, "deepseek-ai/DeepSeek-V3"),
+            (LlmProvider::Moonshot, "kimi-k2-0905-preview"),
+            (LlmProvider::Minimax, "MiniMax-M2"),
+            (LlmProvider::DeepInfra, "deepseek-ai/DeepSeek-V3"),
+            (LlmProvider::OpenRouter, "anthropic/claude-sonnet-4.5"),
+        ];
+        for (provider, model) in paid {
+            let info = model_info_for(&provider, model);
+            assert!(
+                !info.free_tier_available,
+                "{} · {model} must not look free",
+                provider.id()
+            );
+        }
+    }
+
+    /// Only an enabled provider with a key on file may be probed for its live
+    /// catalog: no credential, no request.
+    #[test]
+    fn only_enabled_keyed_gateways_are_probed() {
+        let mut config = LlmConfig::default();
+        for (provider, key, enabled) in [
+            (LlmProvider::Groq, Some("g-key"), true),
+            (LlmProvider::DeepSeek, Some("d-key"), false),
+            (LlmProvider::Cerebras, None, true),
+            (LlmProvider::OpenAI, Some("o-key"), true),
+        ] {
+            config.providers.insert(
+                provider.clone(),
+                LlmProviderConfig {
+                    provider,
+                    api_key: key.map(str::to_string),
+                    model: String::new(),
+                    enabled,
+                    base_url: None,
+                },
+            );
+        }
+        let endpoints = gateway_endpoints(&config);
+        assert_eq!(endpoints.len(), 1, "only Groq is enabled with a key");
+        assert_eq!(endpoints[0].provider_id, "groq");
+        assert_eq!(endpoints[0].base_url, LlmProvider::Groq.default_base_url());
+    }
+}
+
+#[cfg(test)]
 mod migration_tests {
     use super::*;
 
     #[test]
-    fn legacy_openrouter_config_migrates_to_custom() {
+    fn legacy_openrouter_config_becomes_its_own_provider() {
+        // OpenRouter used to be folded into Custom. It is a real provider now,
+        // and an old config's key/model must survive the upgrade intact.
         // Keys match what save_llm_config actually writes (snake_case).
         let legacy = r#"{
             "active_provider": "openrouter",
@@ -4889,16 +5469,19 @@ mod migration_tests {
         let _ = std::fs::remove_file(&path);
 
         // The whole config must NOT have reset to defaults.
-        assert_eq!(config.active_provider, LlmProvider::Custom);
+        assert_eq!(config.active_provider, LlmProvider::OpenRouter);
         let cfg = config
             .providers
-            .get(&LlmProvider::Custom)
-            .expect("custom entry must exist after migration");
+            .get(&LlmProvider::OpenRouter)
+            .expect("openrouter entry must survive after migration");
         assert_eq!(cfg.model, "openai/gpt-4o");
         assert!(cfg.enabled);
+        // No Base URL was stored: the provider default (OpenRouter's own
+        // endpoint) applies, so the call can only go to OpenRouter.
+        assert_eq!(cfg.base_url, None);
         assert_eq!(
-            cfg.base_url.as_deref(),
-            Some("https://openrouter.ai/api/v1")
+            LlmProvider::OpenRouter.default_base_url(),
+            "https://openrouter.ai/api/v1"
         );
         assert_eq!(cfg.api_key.as_deref(), Some("sk-or-test"));
     }

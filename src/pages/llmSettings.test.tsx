@@ -65,13 +65,13 @@ describe("AI Settings test-connection ping", () => {
 
   it("pings configured providers only — key required, or custom endpoint without one", () => {
     const cfg = config((c) => {
-      c.providers.gemini.enabled = true;
-      c.providers.gemini.apiKey = "g-key";
-      c.providers.openai.enabled = true; // enabled but no key -> not pingable
-      c.providers.custom.enabled = true;
-      c.providers.custom.baseUrl = "http://localhost:11434/v1"; // local, no key needed
-      c.providers.anthropic.enabled = false;
-      c.providers.anthropic.apiKey = "sk-nope";
+      c.providers.gemini!.enabled = true;
+      c.providers.gemini!.apiKey = "g-key";
+      c.providers.openai!.enabled = true; // enabled but no key -> not pingable
+      c.providers.custom!.enabled = true;
+      c.providers.custom!.baseUrl = "http://localhost:11434/v1"; // local, no key needed
+      c.providers.anthropic!.enabled = false;
+      c.providers.anthropic!.apiKey = "sk-nope";
     });
     expect(configuredPingTargets(cfg)).toEqual(["gemini", "custom"]);
     expect(canPingProvider("custom", cfg.providers.custom)).toBe(true);

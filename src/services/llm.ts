@@ -29,6 +29,23 @@ export const API_KEY_URLS = {
   local: "https://ollama.com/download",
   openrouter: "https://openrouter.ai/keys",
   groq: "https://console.groq.com/keys",
+  cerebras: "https://cloud.cerebras.ai/platform/api-keys",
+  mistral: "https://console.mistral.ai/api-keys",
+  deepseek: "https://platform.deepseek.com/api_keys",
+  xai: "https://console.x.ai",
+  together: "https://api.together.ai/settings/api-keys",
+  fireworks: "https://fireworks.ai/account/api-keys",
+  deepinfra: "https://deepinfra.com/dash/api_keys",
+  siliconflow: "https://cloud.siliconflow.cn/account/ak",
+  novita: "https://novita.ai/settings/key-management",
+  hyperbolic: "https://app.hyperbolic.xyz/settings",
+  moonshot: "https://platform.moonshot.ai/console/api-keys",
+  zhipu: "https://open.bigmodel.cn/usercenter/apikeys",
+  minimax: "https://platform.minimax.io/user-center/basic-information/interface-key",
+  qwen: "https://bailian.console.alibabacloud.com/?apiKey=1",
+  huggingface: "https://huggingface.co/settings/tokens",
+  perplexity: "https://www.perplexity.ai/settings/api",
+  sambanova: "https://cloud.sambanova.ai/apis",
 } as const;
 
 /** Probe the offline local AI runtime (Ollama / llama-server / LM Studio). */
@@ -123,6 +140,25 @@ export const PROVIDER_MODELS: Record<string, string[]> = {
   gemini: [],
   custom: [],
   local: [],
+  groq: [],
+  cerebras: [],
+  openrouter: [],
+  mistral: [],
+  deepseek: [],
+  xai: [],
+  together: [],
+  fireworks: [],
+  deepinfra: [],
+  siliconflow: [],
+  novita: [],
+  hyperbolic: [],
+  moonshot: [],
+  zhipu: [],
+  minimax: [],
+  qwen: [],
+  huggingface: [],
+  perplexity: [],
+  sambanova: [],
 };
 
 /** Per-source result of one live catalog refresh (mirrors Rust
@@ -160,7 +196,7 @@ export function createDefaultLlmConfig(): LlmConfig {
       openai: {
         provider: "openai",
         apiKey: "",
-        model: "gpt-5.6-terra",
+        model: "gpt-5.6-sol",
         enabled: false,
       },
       anthropic: {
@@ -206,6 +242,11 @@ export const CUSTOM_PRESETS: { label: string; baseUrl: string; model: string; no
   { label: "🆓 LM Studio (local)", baseUrl: "http://localhost:1234/v1", model: "local-model", note: "Local server start karo, model khud load hota hai" },
   { label: "🆓 Ollama (local)", baseUrl: "http://localhost:11434/v1", model: "qwen2.5-coder:7b", note: "ollama serve chalu ho to kaam karta hai, key ki zaroorat nahi" },
   { label: "vLLM / custom server", baseUrl: "http://localhost:8000/v1", model: "my-model", note: "Apna khud ka hosted model" },
+  { label: "🆓 llama.cpp (llama-server)", baseUrl: "http://localhost:8080/v1", model: "local-model", note: "llama-server -m <model.gguf> — OpenAI-compatible endpoint, no key" },
+  { label: "🆓 LocalAI", baseUrl: "http://localhost:8080/v1", model: "local-model", note: "LocalAI serves an OpenAI-compatible API with no key" },
+  { label: "🆓 Jan / Open WebUI", baseUrl: "http://localhost:1337/v1", model: "local-model", note: "Jan's local API server (Open WebUI: use its /api endpoint)" },
+  { label: "🆓 KoboldCpp / GPT4All / text-gen-webui", baseUrl: "http://localhost:5001/v1", model: "local-model", note: "Each exposes an OpenAI-compatible server; set the port it prints on start" },
+  { label: "LiteLLM gateway", baseUrl: "http://localhost:4000/v1", model: "gpt-4o-mini", note: "Self-hosted LiteLLM proxy — one endpoint for every provider behind it" },
 ];
 
 /** Get the provider display name */
@@ -216,6 +257,25 @@ export function providerDisplayName(id: string): string {
     case "gemini": return "Google Gemini";
     case "custom": return "Custom (OpenAI-compatible)";
     case "local": return "Offline local";
+    case "groq": return "Groq";
+    case "cerebras": return "Cerebras";
+    case "openrouter": return "OpenRouter";
+    case "mistral": return "Mistral AI";
+    case "deepseek": return "DeepSeek";
+    case "xai": return "xAI (Grok)";
+    case "together": return "Together AI";
+    case "fireworks": return "Fireworks AI";
+    case "deepinfra": return "DeepInfra";
+    case "siliconflow": return "SiliconFlow";
+    case "novita": return "Novita AI";
+    case "hyperbolic": return "Hyperbolic";
+    case "moonshot": return "Moonshot (Kimi)";
+    case "zhipu": return "Zhipu (GLM)";
+    case "minimax": return "MiniMax";
+    case "qwen": return "Alibaba Qwen (DashScope)";
+    case "huggingface": return "Hugging Face";
+    case "perplexity": return "Perplexity";
+    case "sambanova": return "SambaNova";
     default: return id;
   }
 }
@@ -228,6 +288,25 @@ export function providerIcon(id: string): string {
     case "gemini": return "✨";
     case "custom": return "🛠️";
     case "local": return "🏠";
+    case "groq": return "⚡";
+    case "cerebras": return "🧩";
+    case "openrouter": return "🔀";
+    case "mistral": return "🌬️";
+    case "deepseek": return "🐋";
+    case "xai": return "✖️";
+    case "together": return "🤝";
+    case "fireworks": return "🎆";
+    case "deepinfra": return "🏗️";
+    case "siliconflow": return "🌊";
+    case "novita": return "🆕";
+    case "hyperbolic": return "📐";
+    case "moonshot": return "🌙";
+    case "zhipu": return "🀄";
+    case "minimax": return "🔺";
+    case "qwen": return "🐉";
+    case "huggingface": return "🤗";
+    case "perplexity": return "🔎";
+    case "sambanova": return "🥑";
     default: return "🔮";
   }
 }

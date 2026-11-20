@@ -136,9 +136,11 @@ pub fn capability_for(
                     VisionSupport::Unsupported
                 }
             }
-            // A NIM / OpenRouter / LM Studio / Ollama / llama.cpp model: the
-            // name is the only signal, and a text-only one is a hard no.
-            LlmProvider::Custom | LlmProvider::Local => {
+            // A NIM / OpenRouter / Groq / LM Studio / Ollama / llama.cpp model:
+            // the name is the only signal, and a text-only one is a hard no.
+            // Every OpenAI-compatible gateway lands here, so a new provider
+            // can never silently claim vision it does not have.
+            _ => {
                 if model_supports_vision(model) {
                     if loopback {
                         VisionSupport::Inferred
@@ -529,13 +531,7 @@ pub struct ChatHealth {
 
 /// Stable tag for storage — the same lowercase names serde uses on the wire.
 pub fn provider_tag(provider: &LlmProvider) -> &'static str {
-    match provider {
-        LlmProvider::OpenAI => "openai",
-        LlmProvider::Anthropic => "anthropic",
-        LlmProvider::Gemini => "gemini",
-        LlmProvider::Custom => "custom",
-        LlmProvider::Local => "local",
-    }
+    provider.id()
 }
 
 pub fn route_key(provider: &LlmProvider, model: &str, base_url: &str) -> String {
@@ -1826,6 +1822,45 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    /// Smart Auto with a free gateway and a stronger paid one connected: the
+    /// free provider answers, the paid route is skipped for want of approval,
+    /// and no paid model can appear in the plan even for deep work.
+    #[test]
+    fn smart_auto_stays_on_a_free_gateway_and_never_reaches_a_paid_one() {
+        let cfg = config(
+            LlmProvider::Groq,
+            vec![
+                entry(LlmProvider::Groq, "openai/gpt-oss-120b", Some("g"), None),
+                entry(LlmProvider::DeepSeek, "deepseek-reasoner", Some("d"), None),
+            ],
+        );
+        for prompt in [
+            "Say hello in one short sentence.",
+            "Debug this stack trace and explain the fix.",
+        ] {
+            let plan = plan_with(
+                &cfg,
+                &text_request(prompt),
+                &ChatHealth::default(),
+                1_000,
+                false,
+            );
+            assert!(!plan.routes.is_empty(), "the free gateway must be planned");
+            assert!(
+                plan.routes
+                    .iter()
+                    .all(|route| route.capability.provider == LlmProvider::Groq),
+                "no paid gateway may enter automatic routing without approval"
+            );
+            assert!(plan.routes[0].capability.free_tier);
+            assert!(
+                plan.skipped
+                    .iter()
+                    .any(|skip| skip.reason == SkipReason::PaidConsent)
+            );
+        }
     }
 
     /// The classifier names the work, and only real metadata decides what that

@@ -280,3 +280,77 @@ describe("global model catalog", () => {
     ).toBe("Anthropic (Claude)");
   });
 });
+
+describe("expanded provider ecosystem", () => {
+  const gatewayConfig = (enabled: LlmProviderId[], keys: Partial<Record<LlmProviderId, string>> = {}) =>
+    ({
+      activeProvider: "groq",
+      smartAuto: true,
+      autoSwitchOnQuotaHit: true,
+      paidFallbackApproved: false,
+      providers: Object.fromEntries(
+        enabled.map((id) => [
+          id,
+          {
+            provider: id,
+            apiKey: keys[id] ?? "key",
+            model: "seed",
+            enabled: true,
+          },
+        ]),
+      ),
+    }) as LlmConfig;
+
+  it("keeps a free gateway model in FREE MODELS and a paid one in PAID MODELS", () => {
+    const catalog = buildModelCatalog({
+      providers: [
+        provider("groq", ["openai/gpt-oss-120b"], [{ name: "openai/gpt-oss-120b", free: true }]),
+        provider("deepseek", ["deepseek-chat"], [{ name: "deepseek-chat", cost: 0.28 }]),
+      ],
+      config: gatewayConfig(["groq", "deepseek"]),
+    });
+    expect(catalog.free.map((entry) => entry.model)).toEqual(["openai/gpt-oss-120b"]);
+    expect(catalog.paid.map((entry) => entry.model)).toEqual(["deepseek-chat"]);
+    // Free section stays first in the combined order the composer renders.
+    expect(catalog.entries[0].tier).toBe("free");
+    expect(find(catalog.free, "openai/gpt-oss-120b")?.providerName).toBe("Groq");
+  });
+
+  it("treats a paid gateway model as paid even when its key is present", () => {
+    const catalog = buildModelCatalog({
+      providers: [provider("xai", ["grok-4"], [{ name: "grok-4", cost: 15 }])],
+      config: gatewayConfig(["xai"]),
+    });
+    expect(catalog.free).toHaveLength(0);
+    expect(catalog.paid).toHaveLength(1);
+    expect(catalog.paid[0].availability).toBe("ready");
+  });
+
+  it("marks an unkeyed gateway as needs-key, never ready", () => {
+    const catalog = buildModelCatalog({
+      providers: [provider("moonshot", ["kimi-k2-0905-preview"], [{ name: "kimi-k2-0905-preview" }])],
+      config: {
+        activeProvider: "gemini",
+        providers: {
+          moonshot: { provider: "moonshot", apiKey: "", model: "kimi-k2-0905-preview", enabled: false },
+        },
+      } as LlmConfig,
+    });
+    expect(catalog.paid[0].availability).toBe("needs-key");
+  });
+
+  it("still renders Smart Auto, FREE MODELS, PAID MODELS in that order", () => {
+    const catalog = buildModelCatalog({
+      providers: [
+        provider("groq", ["openai/gpt-oss-120b"], [{ name: "openai/gpt-oss-120b", free: true }]),
+        provider("deepseek", ["deepseek-chat"], [{ name: "deepseek-chat", cost: 0.28 }]),
+      ],
+      config: gatewayConfig(["groq", "deepseek"]),
+    });
+    const sections = buildPickerSections(catalog, { query: "" }, 50);
+    expect(sections.auto).toBe(true);
+    expect(sections.sections.map((section) => section.kind)).toEqual(["free", "paid"]);
+    expect(sections.free.entries[0].providerName).toBe("Groq");
+    expect(sections.paid.entries[0].providerId).toBe("deepseek");
+  });
+});

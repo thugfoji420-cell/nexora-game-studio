@@ -571,6 +571,9 @@ export default function LlmSettingsPage() {
     const prov = config.providers[pid];
     if (!canPingProvider(pid, prov)) return;
 
+    // `canPingProvider` only passes for a configured entry.
+    if (!prov) return;
+
     setPings((prev) => ({
       ...prev,
       [pid]: { state: "testing", ok: false, message: "Pinging…", ms: null, model: prov.model },
@@ -949,26 +952,26 @@ export default function LlmSettingsPage() {
                 {prov.id === "custom" && "Plug in any OpenAI-compatible endpoint: Nvidia NIM, Gemini OpenAI-mode, LM Studio, Ollama, vLLM or your own server. Click a preset and the Base URL + model are set automatically."}
               </div>
 
-              {(prov.id === "gemini" || prov.id === "custom") && (
+              {/* One key link per provider, straight to that vendor's console —
+                  the same small button the original provider cards used. */}
+              {API_KEY_URLS[prov.id as keyof typeof API_KEY_URLS] && (
                 <div style={{ marginTop: 8, display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  {prov.id === "gemini" && (
-                    <button
-                      type="button"
-                      className="btn btn--sm"
-                      onClick={() => { void openExternalUrl(API_KEY_URLS.gemini).catch(() => undefined); }}
-                    >
-                      🔑 Get free Gemini key ↗
-                    </button>
-                  )}
-                  {prov.id === "custom" && (
-                    <button
-                      type="button"
-                      className="btn btn--sm"
-                      onClick={() => { void openExternalUrl(API_KEY_URLS.custom).catch(() => undefined); }}
-                    >
-                      🔑 Get Nvidia NIM key ↗
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    onClick={() => {
+                      const url = API_KEY_URLS[prov.id as keyof typeof API_KEY_URLS];
+                      if (url) void openExternalUrl(url).catch(() => undefined);
+                    }}
+                  >
+                    {prov.id === "gemini"
+                      ? "🔑 Get free Gemini key ↗"
+                      : prov.id === "custom"
+                        ? "🔑 Get Nvidia NIM key ↗"
+                        : prov.id === "local"
+                          ? "📥 Install a local runtime ↗"
+                          : `🔑 Get ${prov.name} key ↗`}
+                  </button>
                 </div>
               )}
             </div>

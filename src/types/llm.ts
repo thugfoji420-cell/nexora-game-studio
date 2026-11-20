@@ -1,4 +1,33 @@
-export type LlmProviderId = "openai" | "anthropic" | "gemini" | "custom" | "local";
+/**
+ * Every provider NEXORA can call. The first five are the original slate; the
+ * rest are hosted OpenAI-compatible gateways that share one adapter, so their
+ * ids are the only thing that differs between them.
+ */
+export type LlmProviderId =
+  | "openai"
+  | "anthropic"
+  | "gemini"
+  | "custom"
+  | "local"
+  | "groq"
+  | "cerebras"
+  | "openrouter"
+  | "mistral"
+  | "deepseek"
+  | "xai"
+  | "together"
+  | "fireworks"
+  | "deepinfra"
+  | "siliconflow"
+  | "novita"
+  | "hyperbolic"
+  | "moonshot"
+  | "zhipu"
+  | "minimax"
+  | "qwen"
+  | "huggingface"
+  | "perplexity"
+  | "sambanova";
 
 /** Per-model metadata for auto-selection (mirrors Rust `ModelInfo`). */
 export interface ModelInfo {
@@ -34,7 +63,8 @@ export interface LlmProviderConfig {
 
 export interface LlmConfig {
   activeProvider: LlmProviderId;
-  providers: Record<LlmProviderId, LlmProviderConfig>;
+  /** Only providers the user has configured — a fresh install ships 5. */
+  providers: Partial<Record<LlmProviderId, LlmProviderConfig>>;
   /** Auto-switch to the next best provider when the active model's quota trips. */
   autoSwitchOnQuotaHit?: boolean;
   /**

@@ -426,6 +426,7 @@ impl ModelRefreshOutcome {
 pub async fn refresh_model_catalog(
     custom: Option<CustomEndpoint>,
     gemini_key: Option<String>,
+    gateways: Vec<GatewayEndpoint>,
 ) -> ModelRefreshOutcome {
     let mut outcome = ModelRefreshOutcome::default();
 
@@ -497,7 +498,59 @@ pub async fn refresh_model_catalog(
         }
     }
 
+    // Hosted OpenAI-compatible gateways (Groq, Cerebras, OpenRouter, Mistral,
+    // DeepSeek, xAI, Together, Fireworks, DeepInfra, SiliconFlow, Novita,
+    // Hyperbolic, Moonshot, Zhipu, MiniMax, Qwen, Hugging Face, Perplexity,
+    // SambaNova). Only a provider the user enabled *with a key* is probed: a
+    // catalog is never invented from nothing, and no unauthenticated request
+    // is made on the user's behalf.
+    for gateway in gateways {
+        let base = gateway.base_url.trim().trim_end_matches('/').to_string();
+        let key = gateway
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty());
+        let Some(key) = key else { continue };
+        if base.is_empty() {
+            continue;
+        }
+        match fetch_text(&format!("{base}/models"), Some(key)).await {
+            Ok(body) => {
+                let models: Vec<String> = crate::llm::parse_openai_model_list(&body)
+                    .into_iter()
+                    .filter(|id| crate::llm::is_chat_model(id))
+                    .collect();
+                if models.is_empty() {
+                    continue;
+                }
+                outcome
+                    .discovered
+                    .insert(gateway.provider_id.clone(), models.len());
+                record_merge(
+                    &mut outcome,
+                    &gateway.provider_id,
+                    &gateway.provider_id,
+                    models,
+                );
+            }
+            Err(error) => outcome
+                .errors
+                .push(format!("{}: {error}", gateway.provider_id)),
+        }
+    }
+
     outcome
+}
+
+/// One hosted OpenAI-compatible provider to probe for its live model list.
+/// `provider_id` is also its catalog key.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GatewayEndpoint {
+    pub provider_id: String,
+    pub base_url: String,
+    pub api_key: Option<String>,
 }
 
 /// True for the OpenRouter endpoint (its own host or a mirror subdomain).

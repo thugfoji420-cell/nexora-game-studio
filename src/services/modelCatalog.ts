@@ -106,8 +106,38 @@ const ENDPOINT_BRANDS: EndpointBrand[] = [
   {
     pattern: /api\.together\.xyz/i,
     name: "Together AI",
-    freeTier: false,
-    evidence: null,
+    freeTier: true,
+    evidence: "Together publishes free models alongside its paid ones",
+  },
+  {
+    pattern: /api\.cerebras\.ai/i,
+    name: "Cerebras",
+    freeTier: true,
+    evidence: "Cerebras free tier (rate-limited, no card required)",
+  },
+  {
+    pattern: /api\.sambanova\.ai/i,
+    name: "SambaNova",
+    freeTier: true,
+    evidence: "SambaNova free tier (rate-limited, no card required)",
+  },
+  {
+    pattern: /api\.siliconflow\.cn/i,
+    name: "SiliconFlow",
+    freeTier: true,
+    evidence: "SiliconFlow lists free models alongside its paid ones",
+  },
+  {
+    pattern: /open\.bigmodel\.cn/i,
+    name: "Zhipu (GLM)",
+    freeTier: true,
+    evidence: "Zhipu's flash model is free to call",
+  },
+  {
+    pattern: /api\.mistral\.ai/i,
+    name: "Mistral AI",
+    freeTier: true,
+    evidence: "Mistral's free experiment tier (rate-limited)",
   },
 ];
 
