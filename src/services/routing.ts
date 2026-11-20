@@ -28,8 +28,13 @@ import type {
   FirstAttemptCounts,
   EvidenceHealth,
   EvidenceLevel,
+  GuideStatus,
+  GuideStep,
   LatencyMetric,
+  LearningFeature,
+  LearningReadiness,
   LinkableJob,
+  ReadinessState,
   LatencyReport,
   OutputEvaluation,
   OutcomeCost,
@@ -270,6 +275,100 @@ export const healthLatestLine = (health: EvidenceHealth): string =>
   health.latestDecidedAtMs === null
     ? "No decision timestamp to show."
     : `Most recent decision: ${new Date(health.latestDecidedAtMs).toLocaleString()}`;
+
+/**
+ * Phase 2A.26 — one next action for each exclusion that actually happened. The
+ * text never suggests repairing a record by guessing.
+ */
+const HEALTH_NEXT_STEPS: Array<[keyof EvidenceHealth, string, string]> = [
+  [
+    "missingScores",
+    "missing candidate scores",
+    "historical decisions without at least two stored score components cannot be used for score-based learning; record a new decision.",
+  ],
+  [
+    "noChoice",
+    "no choice recorded",
+    "choose one of the offered candidates, or dismiss the recommendation.",
+  ],
+  [
+    "unattributable",
+    "choice not among the candidates",
+    "the chosen identity cannot be attributed; record a new choice from the offered candidates.",
+  ],
+  [
+    "notLinked",
+    "no linked job",
+    "link each recorded choice to the real completed job that ran it.",
+  ],
+  [
+    "jobDeleted",
+    "job deleted",
+    "the linked job no longer exists, so its outcome cannot be verified; nothing can recover this record.",
+  ],
+  [
+    "unfinished",
+    "job still running",
+    "there is no terminal result yet; wait for the job to finish.",
+  ],
+  [
+    "outcomeUnknown",
+    "outcome not recognised",
+    "check the job in Jobs before it can be read as success or failure.",
+  ],
+  [
+    "unverifiableIdentity",
+    "provider identity unverified",
+    "execution could not be verified against the chosen provider; the record stays excluded from learning.",
+  ],
+];
+
+export const healthNextStepLines = (health: EvidenceHealth): string[] =>
+  HEALTH_NEXT_STEPS.filter(([key]) => Number(health[key]) > 0).map(
+    ([key, label, message]) => `${health[key]}× ${label}: ${message}`,
+  );
+
+/** Readiness labels are presentation only; the state itself is backend-computed. */
+const READINESS_STATE_LABELS: Record<ReadinessState, string> = {
+  no_project: "No project open",
+  no_decisions: "No routing decision recorded",
+  evidence_incomplete: "Evidence incomplete",
+  collecting_evidence: "Collecting evidence",
+  analysis_ready: "Analysis available",
+  validation_collecting: "Collecting prospective evidence",
+  validation_blocked: "Validation did not pass",
+  validation_stale: "Validation stale",
+  approval_pending: "Awaiting your decision",
+  approved: "Approved (not activated)",
+  rejected: "Rejected",
+};
+
+export const readinessStateLabel = (state: ReadinessState): string =>
+  READINESS_STATE_LABELS[state] ?? "Unknown state";
+
+export const stepStatusLabel = (status: GuideStatus): string => {
+  switch (status) {
+    case "done":
+      return "Done";
+    case "next":
+      return "Next";
+    default:
+      return "Pending";
+  }
+};
+
+/** Done steps are counted, never estimated as a percentage. */
+export const guideProgressLine = (steps: GuideStep[]): string => {
+  const done = steps.filter((step) => step.status === "done").length;
+  return `${done} of ${steps.length} steps done`;
+};
+
+/** The capability's hard limit, in its own words. */
+export const featureCannotLine = (feature: LearningFeature): string =>
+  `Cannot: ${feature.cannot} Production: ${feature.affectsProduction}.`;
+
+export const getLearningReadiness = (): Promise<LearningReadiness> =>
+  invoke<LearningReadiness>("get_learning_readiness");
 
 const selectionLabels: Record<RoutingSelection, string> = {
   none: "NO CHOICE RECORDED",

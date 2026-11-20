@@ -12196,6 +12196,40 @@ textarea:focus,
   margin-top: 18px;
 }
 
+/* Phase 2A.26: the readiness guide and feature map stay inside Smart Routing. */
+.smart-routing__details {
+  margin-top: 10px;
+}
+
+.smart-routing__details summary {
+  cursor: pointer;
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  color: var(--nx-text-muted);
+}
+
+.smart-routing__details summary:hover {
+  color: inherit;
+}
+
+.smart-routing__step {
+  margin: 4px 0;
+  font-size: 13px;
+}
+
+.smart-routing__step--done {
+  color: var(--nx-text-muted);
+}
+
+.smart-routing__step--next {
+  font-weight: 600;
+}
+
+.smart-routing__step--pending {
+  color: var(--nx-text-muted);
+  font-style: italic;
+}
+
 .smart-routing__advisory {
   margin: 0;
   font-size: 12px;

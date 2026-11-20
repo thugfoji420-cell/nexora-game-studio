@@ -1341,3 +1341,86 @@ export interface ProposalReport {
   approvalNotice: string;
   notice: string;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2A.26 — operational learning readiness
+// ---------------------------------------------------------------------------
+
+/** The furthest stage the stored evidence provably supports. */
+export type ReadinessState =
+  | "no_project"
+  | "no_decisions"
+  | "evidence_incomplete"
+  | "collecting_evidence"
+  | "analysis_ready"
+  | "validation_collecting"
+  | "validation_blocked"
+  | "validation_stale"
+  | "approval_pending"
+  | "approved"
+  | "rejected";
+
+/** Done only from a stored fact; never from elapsed time or effort. */
+export type GuideStatus = "done" | "next" | "pending";
+
+export interface GuideStep {
+  id: string;
+  title: string;
+  detail: string;
+  status: GuideStatus;
+}
+
+/**
+ * What one existing capability consumes, requires and can never do. Returned by
+ * the backend so the UI cannot describe a capability as more than it is.
+ */
+export interface LearningFeature {
+  id: string;
+  name: string;
+  purpose: string;
+  consumes: string;
+  requirement: string;
+  produces: string;
+  cannot: string;
+  readOnly: boolean;
+  /** Always "none": no listed capability changes production routing. */
+  affectsProduction: string;
+}
+
+export interface ReadinessProposalSummary {
+  status: ProposalStatus;
+  validationStatus: ValidationStatus | null;
+  approvalEligible: boolean;
+  pending: number;
+  approved: number;
+  rejected: number;
+  stale: number;
+}
+
+export interface LearningReadiness {
+  schemaVersion: number;
+  generatedAtMs: number;
+  readOnly: boolean;
+  liveInfluence: boolean;
+  productionWeightsChanged: boolean;
+  projectOpen: boolean;
+  state: ReadinessState;
+  headline: string;
+  detail: string;
+  blockingGate: string | null;
+  nextAction: string;
+  evidence: {
+    decisions: number;
+    complete: number;
+    incomplete: number;
+    learningEligible: number;
+    required: number;
+    gateAvailable: number;
+    gatePassed: boolean;
+  };
+  steps: GuideStep[];
+  features: LearningFeature[];
+  proposal: ReadinessProposalSummary | null;
+  validationMinimum: number;
+  notices: string[];
+}

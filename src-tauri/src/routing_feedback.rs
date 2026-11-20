@@ -1940,6 +1940,66 @@ pub fn coverage(
     }
 }
 
+/// Phase 2A.26 — the small, honest evidence summary the readiness view needs.
+/// It reads the same stored decisions and job rows as [`report`] and computes
+/// health with the same classifier, but it runs none of the analysis reports.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceSnapshot {
+    pub health: EvidenceHealth,
+    /// Recommended or alternative chosen; a dismissal is not execution intent.
+    pub chosen: i64,
+    pub linked_jobs: i64,
+    /// Linked jobs whose stored status is succeeded or failed.
+    pub decided_outcomes: i64,
+}
+
+pub fn evidence_snapshot(project: &ProjectState) -> Result<EvidenceSnapshot, FeedbackError> {
+    let stored = {
+        let db = project.db.lock().unwrap();
+        load_stored(&db)?
+    };
+    let job_ids: Vec<String> = stored.iter().filter_map(|row| row.job_id.clone()).collect();
+    let job_rows = jobs::get_many(project, &job_ids)
+        .map_err(|error| FeedbackError::Database(error.to_string()))?;
+    let job_providers = jobs::provider_ids(project, &job_ids)
+        .map_err(|error| FeedbackError::Database(error.to_string()))?;
+    let mut records: Vec<DecisionRecord> = Vec::with_capacity(stored.len());
+    for row in stored {
+        let job_status = row
+            .job_id
+            .as_deref()
+            .and_then(|job_id| job_rows.get(job_id))
+            .map(|job| job.status.clone());
+        records.push(row.decode(job_status)?);
+    }
+    let mut snapshot = EvidenceSnapshot {
+        health: evidence_health(&records, &job_rows, &job_providers),
+        ..EvidenceSnapshot::default()
+    };
+    for record in &records {
+        if matches!(
+            record.selection,
+            Selection::Recommended | Selection::Alternative
+        ) {
+            snapshot.chosen += 1;
+        }
+        let Some(job_id) = record.job_id.as_deref() else {
+            continue;
+        };
+        snapshot.linked_jobs += 1;
+        if job_rows.get(job_id).is_some_and(|job| {
+            matches!(
+                JobOutcome::from_status(&job.status),
+                JobOutcome::Succeeded | JobOutcome::Failed
+            )
+        }) {
+            snapshot.decided_outcomes += 1;
+        }
+    }
+    Ok(snapshot)
+}
+
 /// Read-only aggregate. Every ratio names its own scope; tiny samples are
 /// labelled instead of being presented as a result.
 pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, FeedbackError> {

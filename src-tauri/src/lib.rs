@@ -35,6 +35,7 @@ pub static MODEL_DOWNLOAD_ACTIVE: std::sync::atomic::AtomicBool =
 pub mod engine_logs;
 mod job_admission;
 mod job_creation;
+mod learning_readiness;
 pub mod llm;
 mod maintenance;
 mod model3d_generation;
@@ -3112,6 +3113,77 @@ fn list_routing_decisions(
     let project = routing_project(&state)?;
     routing_feedback::list(&project, limit.unwrap_or(20), offset.unwrap_or(0))
         .map_err(|error| error.to_string())
+}
+
+/// Phase 2A.26 — where the learning cycle stands, what blocks it and what the
+/// next honest action is. Read-only: it records no decision, runs no analysis and
+/// writes no proposal store.
+#[tauri::command]
+fn get_learning_readiness(
+    state: State<'_, AppState>,
+) -> Result<learning_readiness::LearningReadiness, String> {
+    let now_ms = resource_pressure::now_ms() as i64;
+    let project = match routing_project(&state) {
+        Ok(project) => project,
+        Err(_) => {
+            let health = routing_feedback::EvidenceHealth::default();
+            return Ok(learning_readiness::assess(
+                learning_readiness::ReadinessInput {
+                    project_open: false,
+                    health: &health,
+                    gate: None,
+                    chosen: 0,
+                    linked_jobs: 0,
+                    decided_outcomes: 0,
+                    proposals: &[],
+                    prospective_eligible: None,
+                },
+                now_ms,
+            ));
+        }
+    };
+    let snapshot =
+        routing_feedback::evidence_snapshot(&project).map_err(|error| error.to_string())?;
+    let evidence = routing_evidence(&state)?;
+    let scan = weight_proposals::scan(&evidence);
+    let path = weight_proposal_store_path(&state);
+    let mut store = weight_proposals::load_store(&path);
+    // Staleness decides what may be approved, so it is computed against this
+    // read. It is persisted by the proposal commands, never by this report.
+    weight_proposals::mark_stale_proposals(&mut store, &evidence);
+    let report = weight_proposals::report(Some(&scan), &store, Some(&evidence), true, now_ms);
+    let proposals: Vec<learning_readiness::ProposalSnapshot> = report
+        .proposals
+        .iter()
+        .map(|proposal| {
+            let view = report
+                .validation_states
+                .iter()
+                .find(|view| view.proposal_id == proposal.proposal_id);
+            learning_readiness::ProposalSnapshot {
+                created_at_ms: proposal.created_at_ms,
+                status: proposal.status,
+                validation_status: proposal
+                    .validation
+                    .as_ref()
+                    .map(|validation| validation.status),
+                approval_eligible: view.is_some_and(|view| view.approval_eligible),
+            }
+        })
+        .collect();
+    Ok(learning_readiness::assess(
+        learning_readiness::ReadinessInput {
+            project_open: true,
+            health: &snapshot.health,
+            gate: report.gate.as_ref(),
+            chosen: snapshot.chosen,
+            linked_jobs: snapshot.linked_jobs,
+            decided_outcomes: snapshot.decided_outcomes,
+            proposals: &proposals,
+            prospective_eligible: report.validation.as_ref().map(|scan| scan.eligible),
+        },
+        now_ms,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -7781,6 +7853,7 @@ pub fn run() {
             record_routing_feedback,
             get_routing_quality_report,
             list_routing_decisions,
+            get_learning_readiness,
             get_weight_proposals,
             generate_weight_proposal,
             decide_weight_proposal,

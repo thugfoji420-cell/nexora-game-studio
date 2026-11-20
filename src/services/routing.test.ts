@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { EvidenceHealth } from "../types/routing";
+import type { EvidenceHealth, GuideStep, LearningFeature, ReadinessState } from "../types/routing";
 import {
   attemptsLine,
   candidateBlockerLines,
@@ -34,9 +34,12 @@ import {
   failureLine,
   firstAttemptLine,
   formatDuration,
+  featureCannotLine,
+  guideProgressLine,
   healthAttributionLine,
   healthExclusionLine,
   healthLatestLine,
+  healthNextStepLines,
   healthSummaryLine,
   jobOutcomeLabel,
   latencyExclusions,
@@ -44,6 +47,7 @@ import {
   outputEvaluationLabel,
   outputFeedbackAvailability,
   ratioLine,
+  readinessStateLabel,
   replayCheckCountsLine,
   replayCoverageLine,
   replayDecisionLine,
@@ -68,6 +72,7 @@ import {
   shadowStrategyDocLine,
   shadowStrategyLabel,
   shadowStrategyLimitLine,
+  stepStatusLabel,
   shadowStrategyStatusLabel,
   stageEvidenceLine,
   presentRoutingError,
@@ -1716,5 +1721,104 @@ describe("Phase 2A.25 evidence health presentation", () => {
     expect(
       healthLatestLine(health({ latestDecidedAtMs: 1_700_000_000_000 })),
     ).toContain("Most recent decision");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2A.26 — operational learning readiness presentation
+// ---------------------------------------------------------------------------
+
+describe("learning readiness presentation", () => {
+  // Test fixture only: these counts are not operational evidence.
+  const health = (overrides: Partial<EvidenceHealth> = {}): EvidenceHealth => ({
+    decisions: 0,
+    complete: 0,
+    incomplete: 0,
+    missingScores: 0,
+    noChoice: 0,
+    unattributable: 0,
+    notLinked: 0,
+    jobDeleted: 0,
+    unfinished: 0,
+    outcomeUnknown: 0,
+    unverifiableIdentity: 0,
+    outcomeAttributable: 0,
+    learningEligible: 0,
+    latestDecidedAtMs: null,
+    notes: [],
+    ...overrides,
+  });
+
+  const step = (id: string, status: GuideStep["status"]): GuideStep => ({
+    id,
+    title: id,
+    detail: "",
+    status,
+  });
+
+  it("labels every backend state without implying activation", () => {
+    const states: ReadinessState[] = [
+      "no_project",
+      "no_decisions",
+      "evidence_incomplete",
+      "collecting_evidence",
+      "analysis_ready",
+      "validation_collecting",
+      "validation_blocked",
+      "validation_stale",
+      "approval_pending",
+      "approved",
+      "rejected",
+    ];
+    for (const state of states) {
+      expect(readinessStateLabel(state)).not.toBe("Unknown state");
+    }
+    expect(readinessStateLabel("approval_pending")).toBe("Awaiting your decision");
+    expect(readinessStateLabel("approved")).toBe("Approved (not activated)");
+  });
+
+  it("counts only done steps and never estimates a percentage", () => {
+    expect(
+      guideProgressLine([step("a", "done"), step("b", "next"), step("c", "pending")]),
+    ).toBe("1 of 3 steps done");
+    expect(guideProgressLine([])).toBe("0 of 0 steps done");
+  });
+
+  it("labels the three guide statuses plainly", () => {
+    expect(stepStatusLabel("done")).toBe("Done");
+    expect(stepStatusLabel("next")).toBe("Next");
+    expect(stepStatusLabel("pending")).toBe("Pending");
+  });
+
+  it("turns each real exclusion into one actionable line with its count", () => {
+    const lines = healthNextStepLines(
+      health({ decisions: 3, incomplete: 3, notLinked: 2, unfinished: 1 }),
+    );
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain("2× no linked job");
+    expect(lines[0]).toContain("link each recorded choice");
+    expect(lines[1]).toContain("1× job still running");
+    expect(lines[1]).toContain("wait for the job to finish");
+  });
+
+  it("says nothing when every record is complete", () => {
+    expect(healthNextStepLines(health({ decisions: 2, complete: 2 }))).toEqual([]);
+  });
+
+  it("states the hard limit of a capability in its own words", () => {
+    const feature: LearningFeature = {
+      id: "learned_weight_proposal",
+      name: "Learned-weight proposal",
+      purpose: "Suggest a bounded change.",
+      consumes: "Evaluable decisions.",
+      requirement: "20 evaluable decisions.",
+      produces: "A stored proposal artifact.",
+      cannot: "apply, promote or activate a weight.",
+      readOnly: false,
+      affectsProduction: "none",
+    };
+    const line = featureCannotLine(feature);
+    expect(line).toContain("Cannot: apply, promote or activate a weight.");
+    expect(line).toContain("Production: none.");
   });
 });

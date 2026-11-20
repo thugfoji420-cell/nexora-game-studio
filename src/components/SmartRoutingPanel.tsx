@@ -28,11 +28,15 @@ import {
   evidenceFreshnessLine,
   attemptsLine,
   failureLine,
+  featureCannotLine,
   firstAttemptLine,
+  getLearningReadiness,
   getRoutingQualityReport,
+  guideProgressLine,
   healthAttributionLine,
   healthExclusionLine,
   healthLatestLine,
+  healthNextStepLines,
   healthSummaryLine,
   jobOutcomeLabel,
   latencyLine,
@@ -43,6 +47,7 @@ import {
   outputFeedbackAvailability,
   presentRoutingError,
   ratioLine,
+  readinessStateLabel,
   recommendRoute,
   recordRoutingFeedback,
   replayCheckCountsLine,
@@ -72,11 +77,14 @@ import {
   shadowStrategyDocLine,
   shadowStrategyLimitLine,
   stageEvidenceLine,
+  stepStatusLabel,
   taskCategoryLabel,
 } from "../services/routing";
+import { proposalStatusLabel, validationStatusLabel } from "../services/weightProposals";
 import { RoutingPreferencesSection } from "./RoutingPreferencesSection";
 import { WeightProposalsSection } from "./WeightProposalsSection";
 import type {
+  LearningReadiness,
   LinkableJob,
   RouteRecommendation,
   RoutingDecision,
@@ -103,20 +111,20 @@ export function SmartRoutingPanel() {
   const [jobId, setJobId] = useState("");
   const [recorded, setRecorded] = useState<RoutingDecision | null>(null);
   const [linkableJobs, setLinkableJobs] = useState<LinkableJob[]>([]);
+  const [readiness, setReadiness] = useState<LearningReadiness | null>(null);
 
   const refreshHistory = async () => {
-    try {
-      const [history, quality] = await Promise.all([
-        listRoutingDecisions(10, 0),
-        getRoutingQualityReport(),
-      ]);
-      setDecisions(history);
-      setReport(quality);
-    } catch {
-      // History is optional; a project without an open database simply has none.
-      setDecisions([]);
-      setReport(null);
-    }
+    // History is optional; a project without an open database simply has none.
+    // Readiness answers the no-project state itself, so one failed call must not
+    // hide it — each result is settled on its own.
+    const [history, quality, nextReadiness] = await Promise.allSettled([
+      listRoutingDecisions(10, 0),
+      getRoutingQualityReport(),
+      getLearningReadiness(),
+    ]);
+    setDecisions(history.status === "fulfilled" ? history.value : []);
+    setReport(quality.status === "fulfilled" ? quality.value : null);
+    setReadiness(nextReadiness.status === "fulfilled" ? nextReadiness.value : null);
   };
 
   useEffect(() => {
@@ -515,6 +523,11 @@ export function SmartRoutingPanel() {
             )}
             <p className="smart-routing__line">{healthAttributionLine(report.health)}</p>
             <p className="smart-routing__line">{healthLatestLine(report.health)}</p>
+            {healthNextStepLines(report.health).map((line) => (
+              <p className="smart-routing__line" key={line}>
+                {line}
+              </p>
+            ))}
             <p className="smart-routing__line smart-routing__line--unknown">
               A decision is complete only with at least two stored score components, a choice from
               that candidate list, a linked job whose provider verifies the choice, and a decided
@@ -528,6 +541,72 @@ export function SmartRoutingPanel() {
           </p>
         )}
       </div>
+      {readiness && (
+        <div className="smart-routing__list">
+          <div className="panel-label">LEARNING READINESS</div>
+          <p className="smart-routing__line">
+            <strong>{readinessStateLabel(readiness.state)}</strong> — {readiness.headline}
+          </p>
+          <p className="smart-routing__line">{readiness.detail}</p>
+          <p className="smart-routing__line">
+            {readiness.evidence.learningEligible} of {readiness.evidence.required} learning-eligible ·{" "}
+            {readiness.evidence.complete} complete · {readiness.evidence.incomplete} incomplete
+          </p>
+          {readiness.blockingGate && (
+            <p className="smart-routing__line smart-routing__line--unknown">
+              Blocking gate: {readiness.blockingGate}.
+            </p>
+          )}
+          <p className="smart-routing__line">Next action: {readiness.nextAction}</p>
+          {readiness.proposal && (
+            <p className="smart-routing__line">
+              Latest proposal: {proposalStatusLabel(readiness.proposal.status)} · validation{" "}
+              {readiness.proposal.validationStatus
+                ? validationStatusLabel(readiness.proposal.validationStatus)
+                : "not run"}{" "}
+              · {readiness.proposal.pending} pending · {readiness.proposal.approved} approved ·{" "}
+              {readiness.proposal.rejected} rejected · {readiness.proposal.stale} stale
+            </p>
+          )}
+          <details className="smart-routing__details" open={!readiness.evidence.gatePassed}>
+            <summary>
+              FIRST EVIDENCE — WHAT TO DO NEXT · {guideProgressLine(readiness.steps)}
+            </summary>
+            {readiness.steps.map((step) => (
+              <p
+                className={`smart-routing__step smart-routing__step--${step.status}`}
+                key={step.id}
+              >
+                <strong>{stepStatusLabel(step.status)}</strong> · {step.title} — {step.detail}
+              </p>
+            ))}
+          </details>
+          <details className="smart-routing__details">
+            <summary>LEARNING FEATURES — WHAT EACH CAN AND CANNOT DO</summary>
+            {readiness.features.map((feature) => (
+              <div className="smart-routing__candidate" key={feature.id}>
+                <strong>{feature.name}</strong>
+                <span className="smart-routing__meta">
+                  {" "}· {feature.readOnly ? "read-only" : "records your action"} · production:{" "}
+                  {feature.affectsProduction}
+                </span>
+                <p className="smart-routing__line">{feature.purpose}</p>
+                <p className="smart-routing__meta">Consumes: {feature.consumes}</p>
+                <p className="smart-routing__meta">Requires: {feature.requirement}</p>
+                <p className="smart-routing__meta">Produces: {feature.produces}</p>
+                <p className="smart-routing__line smart-routing__line--unknown">
+                  {featureCannotLine(feature)}
+                </p>
+              </div>
+            ))}
+          </details>
+          {readiness.notices.map((notice) => (
+            <p className="smart-routing__line smart-routing__line--unknown" key={notice}>
+              {notice}
+            </p>
+          ))}
+        </div>
+      )}
       {report && (
         <div className="smart-routing__list">
           <div className="panel-label">WHAT THE RECORDED EVIDENCE SHOWS</div>
