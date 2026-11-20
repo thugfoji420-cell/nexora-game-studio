@@ -340,6 +340,8 @@ export interface RoutingQualityReport {
   calibration: CalibrationReport;
   /** Phase 2A.20 — offline replay: read-only, historical, no live execution. */
   replay: ReplayReport;
+  /** Phase 2A.21 — shadow ranking: alternative orders, production unaffected. */
+  shadowRanking: ShadowRankingReport;
   byTask: TaskQuality[];
   byProvider: ProviderQuality[];
   notes: string[];
@@ -915,5 +917,145 @@ export interface ReplayReport {
   detailLimit: number;
   detailOmitted: number;
   decisions: ReplayedDecision[];
+  notes: string[];
+}
+
+/**
+ * Phase 2A.21 — shadow ranking.
+ *
+ * The baseline is the candidate order the router recorded; candidate scores were
+ * never stored, so orders are compared and no score or margin is claimed. The
+ * two shadow strategies re-order the same candidate set using only evidence
+ * recorded before each decision. Missing history is never a zero rate: a
+ * strategy that needs it declines and says which candidate it lacked.
+ *
+ * Nothing here can change production ranking, and no strategy is ever declared
+ * the winner.
+ */
+export type ShadowStrategyId =
+  | "recorded_baseline"
+  | "historical_outcome"
+  | "latency_aware";
+
+export interface ShadowStrategyDoc {
+  strategy: ShadowStrategyId;
+  label: string;
+  baseline: boolean;
+  uses: string[];
+  ignores: string[];
+  limitation: string;
+  minSamplePerCandidate: number;
+}
+
+export type ShadowStatus =
+  | "no_evidence"
+  | "no_rankable_decision"
+  | "insufficient_evidence"
+  | "partial_evidence"
+  | "evaluated";
+
+export type ShadowStrategyStatus = "unavailable" | "preliminary" | "evaluated";
+
+export type ShadowCandidateEvidence = "sufficient" | "insufficient" | "none";
+
+export interface ShadowCandidate {
+  providerId: string;
+  modelId: string | null;
+  baselineRank: number;
+  priorDecided: number;
+  priorSuccess: Ratio | null;
+  priorMedianDurationMs: number | null;
+  evidence: ShadowCandidateEvidence;
+}
+
+export interface ShadowStrategyComparison {
+  strategy: ShadowStrategyId;
+  ranked: boolean;
+  /** Indices into the decision's `candidates`, best first. */
+  order: number[];
+  top1Changed: boolean;
+  identicalOrder: boolean;
+  rankDisplacement: number;
+  pairsAgreed: number;
+  pairsDisagreed: number;
+  evidenceTies: number;
+  detail: string;
+}
+
+export interface ShadowDecision {
+  decisionId: string;
+  decidedAtMs: number;
+  taskCategory: string;
+  recordedOutcome: string;
+  candidates: ShadowCandidate[];
+  comparisons: ShadowStrategyComparison[];
+  selectedProviderId: string | null;
+  selectedModelId: string | null;
+  executedOutcome: ReplayOutcomeState;
+}
+
+export interface ShadowStrategyResult {
+  strategy: ShadowStrategyId;
+  status: ShadowStrategyStatus;
+  comparisons: number;
+  declined: number;
+  top1Changed: number;
+  identicalOrder: number;
+  rankDisplacement: number;
+  pairsAgreed: number;
+  pairsDisagreed: number;
+  evidenceTies: number;
+  agreement: Ratio;
+  shadowTop1Succeeded: number;
+  shadowTop1Failed: number;
+  shadowTop1NeverRan: number;
+  baselineTop1Succeeded: number;
+  baselineTop1Failed: number;
+  reason: string;
+}
+
+export interface ShadowCoverage {
+  decisions: number;
+  rankable: number;
+  singleCandidate: number;
+  withoutCandidates: number;
+  duplicateIdentity: number;
+  oversized: number;
+}
+
+export interface ShadowEvidence {
+  identities: number;
+  identitiesWithDecidedOutcomes: number;
+  identitiesWithEnoughOutcomes: number;
+  identitiesWithDurations: number;
+  identitiesWithEnoughDurations: number;
+  decidedObservations: number;
+  excludedObservations: number;
+  withoutExecution: number;
+  unattributable: number;
+  durationSamples: number;
+  minSample: number;
+  usableSample: number;
+  thresholdRationale: string;
+}
+
+export interface ShadowRankingReport {
+  schemaVersion: number;
+  generatedAtMs: number;
+  readOnly: boolean;
+  liveInfluence: boolean;
+  productionRankingChanged: boolean;
+  strategies: ShadowStrategyDoc[];
+  status: ShadowStatus;
+  statusReason: string;
+  coverage: ShadowCoverage;
+  evidence: ShadowEvidence;
+  results: ShadowStrategyResult[];
+  sufficientForInvestigation: boolean;
+  digest: string;
+  deterministic: boolean;
+  detailLimit: number;
+  detailOmitted: number;
+  decisions: ShadowDecision[];
   notes: string[];
 }

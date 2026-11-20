@@ -56,6 +56,16 @@ import {
   routingOutcomeTone,
   selectRoutingCandidate,
   selectionLabel,
+  shadowAvailabilityLine,
+  shadowCoverageLine,
+  shadowDecisionLine,
+  shadowEvidenceLine,
+  shadowOrderLine,
+  shadowResultLine,
+  shadowScopeLine,
+  shadowStatusLine,
+  shadowStrategyDocLine,
+  shadowStrategyLimitLine,
   stageEvidenceLine,
   taskCategoryLabel,
 } from "../services/routing";
@@ -786,6 +796,63 @@ export function SmartRoutingPanel() {
             </div>
           ))}
           {report.replay.notes.map((note) => (
+            <p className="smart-routing__line smart-routing__line--unknown" key={note}>
+              {note}
+            </p>
+          ))}
+        </div>
+      )}
+      {report && (
+        <div className="smart-routing__list">
+          <div className="panel-label">SHADOW RANKING</div>
+          <p className="smart-routing__line">{shadowScopeLine(report.shadowRanking)}</p>
+          <p className="smart-routing__line">{shadowStatusLine(report.shadowRanking)}</p>
+          {shadowAvailabilityLine(report.shadowRanking) && (
+            <p className="smart-routing__line smart-routing__line--unknown">
+              {shadowAvailabilityLine(report.shadowRanking)}
+            </p>
+          )}
+          <p className="smart-routing__line">
+            {shadowCoverageLine(report.shadowRanking.coverage)}
+          </p>
+          <p className="smart-routing__line">
+            {shadowEvidenceLine(report.shadowRanking.evidence)}
+          </p>
+          {report.shadowRanking.strategies.map((strategy) => (
+            <div key={`shadow-strategy-${strategy.strategy}`}>
+              <p className="smart-routing__line">{shadowStrategyDocLine(strategy)}</p>
+              <p className="smart-routing__line smart-routing__line--unknown">
+                {shadowStrategyLimitLine(strategy)}
+              </p>
+            </div>
+          ))}
+          {report.shadowRanking.results.map((result) => (
+            <p className="smart-routing__line" key={`shadow-result-${result.strategy}`}>
+              {shadowResultLine(result)}
+            </p>
+          ))}
+          {report.shadowRanking.decisions.map((decision) => (
+            <div className="smart-routing__candidate" key={`shadow-${decision.decisionId}`}>
+              <strong>
+                {taskCategoryLabel(decision.taskCategory as RoutingTaskCategory)}
+              </strong>
+              <span className="smart-routing__meta"> · shadowed</span>
+              <p className="smart-routing__line">{shadowDecisionLine(decision)}</p>
+              {decision.comparisons
+                .filter((comparison) => comparison.strategy !== "recorded_baseline")
+                .map((comparison) => (
+                  <p
+                    className={`smart-routing__line${
+                      comparison.ranked ? "" : " smart-routing__line--unknown"
+                    }`}
+                    key={`shadow-order-${decision.decisionId}-${comparison.strategy}`}
+                  >
+                    {shadowOrderLine(decision, comparison)}
+                  </p>
+                ))}
+            </div>
+          ))}
+          {report.shadowRanking.notes.map((note) => (
             <p className="smart-routing__line smart-routing__line--unknown" key={note}>
               {note}
             </p>

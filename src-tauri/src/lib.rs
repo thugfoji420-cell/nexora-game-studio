@@ -58,6 +58,7 @@ mod routing;
 mod routing_feedback;
 pub mod runtime_manager;
 mod settings;
+pub mod shadow_ranking;
 mod source_normalization;
 mod startup_policy;
 mod unity_scripts;

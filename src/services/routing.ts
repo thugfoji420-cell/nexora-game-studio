@@ -49,6 +49,17 @@ import type {
   RoutingQualityReport,
   RoutingSelection,
   RoutingTaskCategory,
+  ShadowCoverage,
+  ShadowDecision,
+  ShadowEvidence,
+  ShadowRankingReport,
+  ShadowStatus,
+  ShadowStrategyComparison,
+  ShadowStrategyDoc,
+  ShadowStrategyId,
+  ShadowStrategyResult,
+  ShadowStrategyStatus,
+  ShadowCandidate,
   StageEvidence,
 } from "../types/routing";
 
@@ -817,3 +828,161 @@ export const replayDigestLine = (report: ReplayReport): string =>
       ? "deterministic: the same evidence replayed identically"
       : "NOT deterministic: treat the detail as unconfirmed"
   }`;
+
+/**
+ * Phase 2A.21 — shadow ranking presentation.
+ *
+ * The rule the copy enforces: shadow ranking always says that production
+ * routing is unaffected, never names a winning strategy, and shows missing
+ * history as missing. A rank difference is worded as a difference in the
+ * recorded orders, never as an improvement.
+ */
+const shadowStatusLabels: Record<ShadowStatus, string> = {
+  no_evidence: "NO EVIDENCE",
+  no_rankable_decision: "NO RANKABLE DECISION",
+  insufficient_evidence: "INSUFFICIENT EVIDENCE",
+  partial_evidence: "PARTIAL EVIDENCE",
+  evaluated: "EVALUATED",
+};
+
+export const shadowStatusLabel = (status: ShadowStatus | string): string =>
+  shadowStatusLabels[status as ShadowStatus] ?? "NO EVIDENCE";
+
+const shadowStrategyLabels: Record<ShadowStrategyId, string> = {
+  recorded_baseline: "RECORDED BASELINE",
+  historical_outcome: "HISTORICAL OUTCOME",
+  latency_aware: "LATENCY AWARE",
+};
+
+export const shadowStrategyLabel = (strategy: ShadowStrategyId | string): string =>
+  shadowStrategyLabels[strategy as ShadowStrategyId] ?? "UNKNOWN STRATEGY";
+
+const shadowStrategyStatusLabels: Record<ShadowStrategyStatus, string> = {
+  unavailable: "UNAVAILABLE",
+  preliminary: "PRELIMINARY",
+  evaluated: "EVALUATED",
+};
+
+export const shadowStrategyStatusLabel = (
+  status: ShadowStrategyStatus | string,
+): string =>
+  shadowStrategyStatusLabels[status as ShadowStrategyStatus] ?? "UNAVAILABLE";
+
+/** The three honesty tags, with the current evaluation state. */
+export const shadowScopeLine = (report: ShadowRankingReport): string =>
+  `SHADOW ONLY · READ-ONLY · PRODUCTION ROUTING UNAFFECTED · ${shadowStatusLabel(
+    report.status,
+  )}`;
+
+/** The state with the backend's own reason attached. */
+export const shadowStatusLine = (report: ShadowRankingReport): string =>
+  `${shadowStatusLabel(report.status)} · ${report.statusReason}`;
+
+/**
+ * The truthful empty state, or `null` when a usable comparison exists. The
+ * wording distinguishes "no evidence" from "not enough evidence" instead of
+ * implying a failed evaluation.
+ */
+export const shadowAvailabilityLine = (
+  report: ShadowRankingReport,
+): string | null => {
+  if (report.sufficientForInvestigation) {
+    return null;
+  }
+  const cause =
+    report.status === "partial_evidence" ? "insufficient" : "unavailable";
+  return `Shadow ranking is available, but cannot yet evaluate real historical performance because eligible routing evidence is ${cause}.`;
+};
+
+/** Every recorded decision lands in exactly one of these buckets. */
+export const shadowCoverageLine = (coverage: ShadowCoverage): string =>
+  `${coverage.decisions} recorded · ${coverage.rankable} rankable · ${
+    coverage.singleCandidate
+  } single-candidate · ${coverage.withoutCandidates} no-candidate · ${
+    coverage.duplicateIdentity
+  } repeated-identity · ${coverage.oversized} oversized`;
+
+/** What evidence exists, and what was kept out of the rates. */
+export const shadowEvidenceLine = (evidence: ShadowEvidence): string =>
+  `Eligible history: ${evidence.decidedObservations} decided observation${
+    evidence.decidedObservations === 1 ? "" : "s"
+  } across ${evidence.identities} identit${
+    evidence.identities === 1 ? "y" : "ies"
+  } · ${evidence.identitiesWithEnoughOutcomes} with ≥${evidence.minSample} outcomes · ${
+    evidence.identitiesWithEnoughDurations
+  } with ≥${evidence.minSample} durations (${evidence.durationSamples} sample${
+    evidence.durationSamples === 1 ? "" : "s"
+  }) · ${evidence.excludedObservations} excluded · ${
+    evidence.withoutExecution
+  } never executed · ${evidence.unattributable} unattributable`;
+
+/** One strategy: whether it is the baseline, what it needs, what it uses. */
+export const shadowStrategyDocLine = (doc: ShadowStrategyDoc): string => {
+  const role = doc.baseline
+    ? "BASELINE (reference, not a contender)"
+    : `SHADOW · needs ≥${doc.minSamplePerCandidate} observations per candidate`;
+  return `${shadowStrategyLabel(doc.strategy)} · ${role} · uses ${doc.uses.join("; ")}`;
+};
+
+/** What the strategy cannot use, and the limit of any conclusion drawn from it. */
+export const shadowStrategyLimitLine = (doc: ShadowStrategyDoc): string =>
+  `${doc.label} ignores ${doc.ignores.join("; ")}. ${doc.limitation}`;
+
+/** One strategy's aggregate result. Never phrased as an improvement. */
+export const shadowResultLine = (result: ShadowStrategyResult): string => {
+  const head = `${shadowStrategyLabel(result.strategy)} · ${shadowStrategyStatusLabel(
+    result.status,
+  )}`;
+  if (result.comparisons === 0) {
+    return `${head} · no comparison possible · ${result.declined} decision${
+      result.declined === 1 ? "" : "s"
+    } declined`;
+  }
+  const agreement =
+    result.agreement.percent === null
+      ? "no comparable pair"
+      : `${result.agreement.percent}% pairwise agreement (${result.pairsAgreed}/${
+          result.pairsAgreed + result.pairsDisagreed
+        })`;
+  return `${head} · ${result.comparisons} comparison${
+    result.comparisons === 1 ? "" : "s"
+  } · ${result.top1Changed} top-1 change${
+    result.top1Changed === 1 ? "" : "s"
+  } · displacement ${result.rankDisplacement} · ${agreement} · ${
+    result.evidenceTies
+  } evidence tie${result.evidenceTies === 1 ? "" : "s"} · shadow top-1 ran: ${
+    result.shadowTop1Succeeded
+  } succeeded, ${result.shadowTop1Failed} failed, ${
+    result.shadowTop1NeverRan
+  } never ran`;
+};
+
+/** One candidate, identified the same way the decision history identifies it. */
+export const shadowCandidateLabel = (candidate: ShadowCandidate): string =>
+  `${candidate.providerId} · ${candidate.modelId ?? "model unknown"}`;
+
+/** One re-ordered candidate list, or the reason the strategy declined. */
+export const shadowOrderLine = (
+  decision: ShadowDecision,
+  comparison: ShadowStrategyComparison,
+): string => {
+  if (!comparison.ranked) {
+    return `${shadowStrategyLabel(comparison.strategy)} · ${comparison.detail}`;
+  }
+  const order = comparison.order
+    .map((index) => decision.candidates[index])
+    .filter((candidate): candidate is ShadowCandidate => candidate !== undefined)
+    .map(shadowCandidateLabel)
+    .join(" > ");
+  return `${shadowStrategyLabel(comparison.strategy)} · ${order} · ${
+    comparison.top1Changed
+      ? "top-1 differs from the recorded order"
+      : "same top-1 as the recorded order"
+  }`;
+};
+
+/** One shadowed decision: what ran, and the order it was recorded in. */
+export const shadowDecisionLine = (decision: ShadowDecision): string =>
+  `${decision.taskCategory.replace(/_/g, " ")} · executed ${
+    decision.executedOutcome
+  } · recorded order ${decision.candidates.map(shadowCandidateLabel).join(" > ")}`;

@@ -1255,6 +1255,11 @@ pub struct QualityReport {
     /// evidence stored with it, writes nothing, and no routing, ranking,
     /// admission, retry or execution path reads it.
     pub replay: crate::offline_replay::ReplayReport,
+    /// Phase 2A.21 — shadow ranking. Descriptive only: it re-orders the
+    /// candidates a decision already recorded using alternative strategies and
+    /// compares the orders. It changes no ranking, selects nothing, and no
+    /// production routing or execution path reads it.
+    pub shadow_ranking: crate::shadow_ranking::ShadowReport,
     pub by_task: Vec<TaskQuality>,
     pub by_provider: Vec<ProviderQuality>,
     pub notes: Vec<String>,
@@ -1750,6 +1755,7 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
         .map_err(|error| FeedbackError::Database(error.to_string()))?;
     let calibration = crate::calibration_evidence::report(&records, &job_rows, now_ms);
     let replay = crate::offline_replay::report(&records, &job_rows, now_ms);
+    let shadow_ranking = crate::shadow_ranking::report(&records, &job_rows, now_ms);
 
     Ok(QualityReport {
         generated_at_ms: now_ms,
@@ -1771,6 +1777,7 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
         cost,
         calibration,
         replay,
+        shadow_ranking,
         by_task: by_task.into_values().collect(),
         by_provider,
         notes,
@@ -2682,6 +2689,44 @@ mod tests {
         assert_eq!(stored.selection, Selection::Recommended);
         assert_eq!(stored.job_id.as_deref(), Some(job.job_id.as_str()));
         assert_eq!(stored.confidence, "high");
+    }
+
+    /// Phase 2A.21 — the quality report carries the shadow evaluation, and it
+    /// changes neither the stored decision nor anything the Brain routes on.
+    #[test]
+    fn the_quality_report_carries_an_isolated_shadow_ranking() {
+        let (_dir, project) = project();
+        let job = settled_job(&project, DECISION);
+        let report = super::report(&project, 3_000).unwrap();
+        let shadow = &report.shadow_ranking;
+        assert!(shadow.read_only);
+        assert!(!shadow.live_influence);
+        assert!(!shadow.production_ranking_changed);
+        assert!(shadow.deterministic);
+        assert_eq!(shadow.coverage.decisions, 1);
+        assert!(shadow.coverage.reconciles());
+        // One decision with two candidates is rankable, but it has no earlier
+        // evidence, so no shadow strategy may invent an order for it.
+        assert_eq!(shadow.coverage.rankable, 1);
+        assert_eq!(
+            shadow.status,
+            crate::shadow_ranking::ShadowStatus::InsufficientEvidence
+        );
+        assert!(shadow.results.iter().all(|result| result.comparisons == 0));
+        assert!(!shadow.sufficient_for_investigation);
+        assert!(
+            shadow
+                .decisions
+                .iter()
+                .flat_map(|decision| decision.candidates.iter())
+                .all(|candidate| candidate.prior_success.is_none()),
+            "absent history must stay absent, never become a zero rate"
+        );
+        // Read-only: the stored decision and its link are untouched.
+        let stored = read(&project, DECISION).unwrap().unwrap();
+        assert_eq!(stored.selection, Selection::Recommended);
+        assert_eq!(stored.job_id.as_deref(), Some(job.job_id.as_str()));
+        assert_eq!(stored.summary.candidates.len(), 2);
     }
 
     #[test]

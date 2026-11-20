@@ -52,6 +52,18 @@ import {
   retryRateLine,
   retryWaitLine,
   selectionLabel,
+  shadowAvailabilityLine,
+  shadowCoverageLine,
+  shadowDecisionLine,
+  shadowEvidenceLine,
+  shadowOrderLine,
+  shadowResultLine,
+  shadowScopeLine,
+  shadowStatusLabel,
+  shadowStrategyDocLine,
+  shadowStrategyLabel,
+  shadowStrategyLimitLine,
+  shadowStrategyStatusLabel,
   stageEvidenceLine,
   presentRoutingError,
   routingConfidenceLabel,
@@ -89,6 +101,13 @@ import type {
   RouteCandidate,
   RouteRecommendation,
   RoutingDecision,
+  ShadowCandidate,
+  ShadowCoverage,
+  ShadowDecision,
+  ShadowEvidence,
+  ShadowRankingReport,
+  ShadowStrategyDoc,
+  ShadowStrategyResult,
 } from "../types/routing";
 
 const candidate = (overrides: Partial<RouteCandidate> = {}): RouteCandidate => ({
@@ -1270,5 +1289,290 @@ describe("offline replay presentation", () => {
     expect(replayDigestLine(replayReport({ deterministic: false }))).toContain(
       "NOT deterministic",
     );
+  });
+});
+
+describe("shadow ranking presentation", () => {
+  const shadowCoverage = (overrides: Partial<ShadowCoverage> = {}): ShadowCoverage => ({
+    decisions: 6,
+    rankable: 4,
+    singleCandidate: 1,
+    withoutCandidates: 1,
+    duplicateIdentity: 0,
+    oversized: 0,
+    ...overrides,
+  });
+
+  const shadowEvidence = (overrides: Partial<ShadowEvidence> = {}): ShadowEvidence => ({
+    identities: 3,
+    identitiesWithDecidedOutcomes: 2,
+    identitiesWithEnoughOutcomes: 1,
+    identitiesWithDurations: 1,
+    identitiesWithEnoughDurations: 0,
+    decidedObservations: 7,
+    excludedObservations: 2,
+    withoutExecution: 1,
+    unattributable: 0,
+    durationSamples: 3,
+    minSample: 5,
+    usableSample: 20,
+    thresholdRationale: "Five is an engineering floor.",
+    ...overrides,
+  });
+
+  const shadowDoc = (overrides: Partial<ShadowStrategyDoc> = {}): ShadowStrategyDoc => ({
+    strategy: "historical_outcome",
+    label: "Historical outcome (success rate)",
+    baseline: false,
+    uses: ["earlier outcomes for that identity"],
+    ignores: ["compatibility evidence, which was never stored"],
+    limitation: "Only the candidate that ran produces outcome evidence.",
+    minSamplePerCandidate: 5,
+    ...overrides,
+  });
+
+  const shadowResult = (
+    overrides: Partial<ShadowStrategyResult> = {},
+  ): ShadowStrategyResult => ({
+    strategy: "historical_outcome",
+    status: "preliminary",
+    comparisons: 2,
+    declined: 2,
+    top1Changed: 1,
+    identicalOrder: 1,
+    rankDisplacement: 2,
+    pairsAgreed: 1,
+    pairsDisagreed: 1,
+    evidenceTies: 0,
+    agreement: { numerator: 1, denominator: 2, percent: 50, level: "insufficient" },
+    shadowTop1Succeeded: 1,
+    shadowTop1Failed: 0,
+    shadowTop1NeverRan: 0,
+    baselineTop1Succeeded: 1,
+    baselineTop1Failed: 0,
+    reason: "Ranked 2 of 4 rankable decision(s); preliminary and anecdotal.",
+    ...overrides,
+  });
+
+  const shadowCandidate = (
+    overrides: Partial<ShadowCandidate> = {},
+  ): ShadowCandidate => ({
+    providerId: "local.a1111",
+    modelId: "sdxl.safetensors",
+    baselineRank: 1,
+    priorDecided: 5,
+    priorSuccess: { numerator: 5, denominator: 5, percent: 100, level: "preliminary" },
+    priorMedianDurationMs: 900,
+    evidence: "sufficient",
+    ...overrides,
+  });
+
+  const shadowDecision = (
+    overrides: Partial<ShadowDecision> = {},
+  ): ShadowDecision => ({
+    decisionId: "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e60",
+    decidedAtMs: 1_700_000_000_000,
+    taskCategory: "text_to_image",
+    recordedOutcome: "recommended",
+    candidates: [
+      shadowCandidate(),
+      shadowCandidate({ providerId: "remote.gemini", modelId: null, baselineRank: 2 }),
+    ],
+    comparisons: [
+      {
+        strategy: "recorded_baseline",
+        ranked: true,
+        order: [0, 1],
+        top1Changed: false,
+        identicalOrder: true,
+        rankDisplacement: 0,
+        pairsAgreed: 1,
+        pairsDisagreed: 0,
+        evidenceTies: 0,
+        detail: "the order the router recorded",
+      },
+      {
+        strategy: "historical_outcome",
+        ranked: true,
+        order: [1, 0],
+        top1Changed: true,
+        identicalOrder: false,
+        rankDisplacement: 2,
+        pairsAgreed: 0,
+        pairsDisagreed: 1,
+        evidenceTies: 0,
+        detail: "ordered by earlier success rate",
+      },
+      {
+        strategy: "latency_aware",
+        ranked: false,
+        order: [],
+        top1Changed: false,
+        identicalOrder: false,
+        rankDisplacement: 0,
+        pairsAgreed: 0,
+        pairsDisagreed: 0,
+        evidenceTies: 0,
+        detail: "declined: remote.gemini has no 5 duration samples yet",
+      },
+    ],
+    selectedProviderId: "local.a1111",
+    selectedModelId: "sdxl.safetensors",
+    executedOutcome: "succeeded",
+    ...overrides,
+  });
+
+  const shadowReport = (
+    overrides: Partial<ShadowRankingReport> = {},
+  ): ShadowRankingReport => ({
+    schemaVersion: 1,
+    generatedAtMs: 3_000,
+    readOnly: true,
+    liveInfluence: false,
+    productionRankingChanged: false,
+    strategies: [shadowDoc({ baseline: true, strategy: "recorded_baseline" })],
+    status: "partial_evidence",
+    statusReason: "At most 2 comparison(s) could be calculated.",
+    coverage: shadowCoverage(),
+    evidence: shadowEvidence(),
+    results: [shadowResult()],
+    sufficientForInvestigation: false,
+    digest: "0123456789abcdef",
+    deterministic: true,
+    detailLimit: 100,
+    detailOmitted: 0,
+    decisions: [shadowDecision()],
+    notes: [],
+    ...overrides,
+  });
+
+  it("always states that production routing is unaffected", () => {
+    const line = shadowScopeLine(shadowReport());
+    expect(line).toContain("SHADOW ONLY");
+    expect(line).toContain("READ-ONLY");
+    expect(line).toContain("PRODUCTION ROUTING UNAFFECTED");
+  });
+
+  it("labels every evaluation state", () => {
+    expect(shadowStatusLabel("no_evidence")).toBe("NO EVIDENCE");
+    expect(shadowStatusLabel("no_rankable_decision")).toBe("NO RANKABLE DECISION");
+    expect(shadowStatusLabel("insufficient_evidence")).toBe("INSUFFICIENT EVIDENCE");
+    expect(shadowStatusLabel("partial_evidence")).toBe("PARTIAL EVIDENCE");
+    expect(shadowStatusLabel("evaluated")).toBe("EVALUATED");
+    expect(shadowStatusLabel("unexpected")).toBe("NO EVIDENCE");
+    expect(shadowStrategyStatusLabel("unavailable")).toBe("UNAVAILABLE");
+    expect(shadowStrategyStatusLabel("preliminary")).toBe("PRELIMINARY");
+    expect(shadowStrategyLabel("latency_aware")).toBe("LATENCY AWARE");
+  });
+
+  it("states the empty state truthfully and never claims a result", () => {
+    expect(shadowAvailabilityLine(shadowReport({ status: "no_evidence" }))).toBe(
+      "Shadow ranking is available, but cannot yet evaluate real historical performance because eligible routing evidence is unavailable.",
+    );
+    expect(
+      shadowAvailabilityLine(shadowReport({ status: "partial_evidence" })),
+    ).toContain("evidence is insufficient.");
+    expect(
+      shadowAvailabilityLine(
+        shadowReport({ sufficientForInvestigation: true, status: "evaluated" }),
+      ),
+    ).toBeNull();
+  });
+
+  it("reports the evidence scope with real counts", () => {
+    expect(shadowCoverageLine(shadowCoverage())).toBe(
+      "6 recorded · 4 rankable · 1 single-candidate · 1 no-candidate · 0 repeated-identity · 0 oversized",
+    );
+    const line = shadowEvidenceLine(shadowEvidence());
+    expect(line).toContain("7 decided observations across 3 identities");
+    expect(line).toContain("1 with ≥5 outcomes");
+    expect(line).toContain("0 with ≥5 durations (3 samples)");
+    expect(line).toContain("2 excluded");
+  });
+
+  it("documents what each strategy uses and what it cannot use", () => {
+    const doc = shadowDoc();
+    const uses = shadowStrategyDocLine(doc);
+    expect(uses).toContain("SHADOW · needs ≥5 observations per candidate");
+    expect(uses).toContain("earlier outcomes for that identity");
+    expect(shadowStrategyDocLine(shadowDoc({ baseline: true }))).toContain(
+      "BASELINE (reference, not a contender)",
+    );
+    expect(shadowStrategyLimitLine(doc)).toContain("never stored");
+  });
+
+  it("describes a comparison as a difference, never as an improvement", () => {
+    const line = shadowResultLine(shadowResult());
+    expect(line).toContain("HISTORICAL OUTCOME · PRELIMINARY");
+    expect(line).toContain("2 comparisons");
+    expect(line).toContain("1 top-1 change");
+    expect(line).toContain("50% pairwise agreement (1/2)");
+    expect(line).toContain("shadow top-1 ran: 1 succeeded, 0 failed, 0 never ran");
+    expect(line).not.toContain("better");
+    expect(line).not.toContain("improved");
+  });
+
+  it("shows a declined strategy as declined rather than as an empty order", () => {
+    const decision = shadowDecision();
+    const declined = decision.comparisons[2];
+    const line = shadowOrderLine(decision, declined);
+    expect(line).toContain("LATENCY AWARE · declined");
+    expect(line).toContain("no 5 duration samples");
+    expect(line).not.toContain(" > ");
+  });
+
+  it("renders the alternative order with the candidate labels", () => {
+    const decision = shadowDecision();
+    expect(shadowOrderLine(decision, decision.comparisons[1])).toBe(
+      "HISTORICAL OUTCOME · remote.gemini · model unknown > local.a1111 · sdxl.safetensors · top-1 differs from the recorded order",
+    );
+    expect(shadowDecisionLine(decision)).toContain("executed succeeded");
+    expect(shadowDecisionLine(decision)).toContain(
+      "recorded order local.a1111 · sdxl.safetensors > remote.gemini · model unknown",
+    );
+  });
+
+  it("handles a report with no decisions at all", () => {
+    const empty = shadowReport({
+      status: "no_evidence",
+      coverage: shadowCoverage({
+        decisions: 0,
+        rankable: 0,
+        singleCandidate: 0,
+        withoutCandidates: 0,
+      }),
+      evidence: shadowEvidence({
+        identities: 0,
+        identitiesWithDecidedOutcomes: 0,
+        identitiesWithEnoughOutcomes: 0,
+        identitiesWithDurations: 0,
+        identitiesWithEnoughDurations: 0,
+        decidedObservations: 0,
+        excludedObservations: 0,
+        withoutExecution: 0,
+        durationSamples: 0,
+      }),
+      results: [
+        shadowResult({
+          comparisons: 0,
+          declined: 0,
+          status: "unavailable",
+          top1Changed: 0,
+          rankDisplacement: 0,
+          pairsAgreed: 0,
+          pairsDisagreed: 0,
+          evidenceTies: 0,
+          agreement: { numerator: 0, denominator: 0, percent: null, level: "insufficient" },
+        }),
+      ],
+      decisions: [],
+    });
+    expect(shadowCoverageLine(empty.coverage)).toBe(
+      "0 recorded · 0 rankable · 0 single-candidate · 0 no-candidate · 0 repeated-identity · 0 oversized",
+    );
+    expect(shadowResultLine(empty.results[0])).toBe(
+      "HISTORICAL OUTCOME · UNAVAILABLE · no comparison possible · 0 decisions declined",
+    );
+    expect(empty.decisions).toHaveLength(0);
   });
 });
