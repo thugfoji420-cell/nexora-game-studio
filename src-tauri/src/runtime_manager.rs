@@ -352,6 +352,23 @@ pub struct RuntimeManager {
     timeline: Option<Arc<EngineTimeline>>,
 }
 
+/// True when the A1111 base URL accepts a TCP connection. Used only when the
+/// HTTP probe timed out: a busy engine still listens, so it is alive.
+async fn a1111_port_answers(base_url: &str) -> bool {
+    let host_port = base_url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let target = host_port.split('/').next().unwrap_or("127.0.0.1:7860");
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect(target),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
 impl RuntimeManager {
     pub fn new() -> Self {
         Self {
@@ -1143,11 +1160,20 @@ impl RuntimeManager {
             .build()
             .map_err(|error| ProbeFailure::from_reqwest(&error))?;
 
-        let response = client
-            .get(&endpoint)
-            .send()
-            .await
-            .map_err(|error| ProbeFailure::from_reqwest(&error).at(&endpoint))?;
+        let response = match client.get(&endpoint).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                // A1111 serves one API worker: while it samples, its HTTP
+                // endpoints can exceed this probe's 5s budget even though the
+                // service is alive and will answer once the generation ends.
+                // Treat a listening port as alive (the same rule Hunyuan3D
+                // already uses) so a busy engine is never restarted mid-job.
+                if a1111_port_answers(base_url).await {
+                    return Ok(());
+                }
+                return Err(ProbeFailure::from_reqwest(&error).at(&endpoint));
+            }
+        };
 
         if response.status().is_success() {
             Ok(())
@@ -3119,6 +3145,19 @@ mod tests {
         assert!(
             crate::gpu_guard::idle_for() < Duration::from_secs(5),
             "the guard must mark activity again when the attempt ends"
+        );
+    }
+
+    /// A busy A1111 can miss the 5s HTTP probe while its port still accepts
+    /// connections. That is liveness, not death: restarting it mid-generation
+    /// cancels a real job.
+    #[tokio::test]
+    async fn a_listening_a1111_port_is_alive_when_the_http_probe_blocks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        assert!(
+            a1111_port_answers(&format!("http://{address}")).await,
+            "a bound A1111 port must count as alive"
         );
     }
 }

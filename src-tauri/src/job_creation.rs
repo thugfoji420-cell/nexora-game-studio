@@ -226,6 +226,16 @@ pub(crate) fn admission_request(
             .iter()
             .any(|engine| engine == runtime)
     });
+    // A resident engine that is already serving (even while idle between jobs)
+    // must not be judged as a fresh start: its footprint is already committed,
+    // and asking the start preflight for the same memory would refuse every job
+    // after the first one. `already_running` below covers both cases; this flag
+    // only decides whether the start gate applies.
+    let engine_resident = runtime_id.is_some_and(|runtime| {
+        facts.snapshot.engines.iter().any(|engine| {
+            engine.runtime_id == runtime && matches!(engine.state.as_str(), "ready" | "busy")
+        })
+    });
     let startable = match provider_id {
         // Blender is launched per task, never as a resident service.
         "local.blender" => true,
@@ -239,30 +249,34 @@ pub(crate) fn admission_request(
             })
             .unwrap_or(false),
     };
-    let existing_gate = match runtime_id.and_then(resource_guard::demand_for) {
-        Some(demand) => {
-            let holders: Vec<String> = facts
-                .snapshot
-                .engines
-                .iter()
-                .filter(|engine| engine.runtime_id != runtime_id.unwrap_or_default())
-                .filter(|engine| matches!(engine.state.as_str(), "ready" | "busy"))
-                .map(|engine| match engine.process_id {
-                    Some(pid) => format!("{} (pid {pid})", engine.display_name),
-                    None => engine.display_name.clone(),
-                })
-                .collect();
-            match resource_guard::preflight(
-                runtime_id.unwrap_or_default(),
-                demand,
-                facts.memory,
-                &holders,
-            ) {
-                Ok(()) => ExistingGate::Allowed,
-                Err(refusal) => ExistingGate::Refused(refusal.to_string()),
+    let existing_gate = if engine_resident {
+        ExistingGate::Allowed
+    } else {
+        match runtime_id.and_then(resource_guard::demand_for) {
+            Some(demand) => {
+                let holders: Vec<String> = facts
+                    .snapshot
+                    .engines
+                    .iter()
+                    .filter(|engine| engine.runtime_id != runtime_id.unwrap_or_default())
+                    .filter(|engine| matches!(engine.state.as_str(), "ready" | "busy"))
+                    .map(|engine| match engine.process_id {
+                        Some(pid) => format!("{} (pid {pid})", engine.display_name),
+                        None => engine.display_name.clone(),
+                    })
+                    .collect();
+                match resource_guard::preflight(
+                    runtime_id.unwrap_or_default(),
+                    demand,
+                    facts.memory,
+                    &holders,
+                ) {
+                    Ok(()) => ExistingGate::Allowed,
+                    Err(refusal) => ExistingGate::Refused(refusal.to_string()),
+                }
             }
+            None => ExistingGate::NotApplicable,
         }
-        None => ExistingGate::NotApplicable,
     };
     Ok(AdmissionRequest {
         task,
@@ -276,7 +290,7 @@ pub(crate) fn admission_request(
         // not judged by the local engine footprint.
         remote: view.remote,
         task_supported: view.capabilities.contains(&capability_for(task)),
-        already_running: busy,
+        already_running: busy || engine_resident,
         existing_gate,
         estimate: resource_pressure::estimate(
             task,
@@ -683,6 +697,39 @@ mod tests {
         ));
         let admission = resource_pressure::admit(&starved.snapshot, &request, 1_000);
         assert_eq!(admission.state, resource_pressure::AdmissionState::Blocked);
+    }
+
+    #[test]
+    fn a_resident_engine_is_not_judged_as_a_fresh_start() {
+        let mut resident = snapshot(64, 64);
+        resident
+            .engines
+            .push(resource_pressure::EngineResourceView {
+                runtime_id: "automatic1111".into(),
+                display_name: "Automatic1111".into(),
+                state: "ready".into(),
+                process_id: Some(4372),
+                working_set_mib: Some(7132),
+                owned_by_nexora: true,
+            });
+        let facts = facts_with(resident, memory(64));
+        let request = admission_request(
+            resource_pressure::JobTask::TextToImage,
+            image_generation::PROVIDER_ID,
+            &JobScale::default(),
+            &facts,
+        )
+        .unwrap();
+        assert_eq!(
+            request.existing_gate,
+            resource_pressure::ExistingGate::Allowed
+        );
+        assert!(request.already_running);
+        let admission = resource_pressure::admit(&facts.snapshot, &request, 1_000);
+        assert_eq!(
+            admission.state,
+            resource_pressure::AdmissionState::AlreadyRunning
+        );
     }
 
     #[test]
