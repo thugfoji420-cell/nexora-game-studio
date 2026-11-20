@@ -247,6 +247,12 @@ export const CUSTOM_PRESETS: { label: string; baseUrl: string; model: string; no
   { label: "🆓 Jan / Open WebUI", baseUrl: "http://localhost:1337/v1", model: "local-model", note: "Jan's local API server (Open WebUI: use its /api endpoint)" },
   { label: "🆓 KoboldCpp / GPT4All / text-gen-webui", baseUrl: "http://localhost:5001/v1", model: "local-model", note: "Each exposes an OpenAI-compatible server; set the port it prints on start" },
   { label: "LiteLLM gateway", baseUrl: "http://localhost:4000/v1", model: "gpt-4o-mini", note: "Self-hosted LiteLLM proxy — one endpoint for every provider behind it" },
+  // Hosted/local routers with a documented OpenAI-compatible API. Their model
+  // ids are NOT seeded: nothing is invented here — add the key, then Refresh
+  // models and the dropdown fills from the router's own /models list.
+  { label: "🆓 OmniRoute (local router)", baseUrl: "http://localhost:20128/v1", model: "", note: "Self-hosted OmniRoute router (omniroute.online). Start it first, then Refresh models to load every model it fronts." },
+  { label: "Kilo AI Gateway", baseUrl: "https://ai-gateway.kilo.ai/api/v1", model: "", note: "Kilo's hosted OpenAI-compatible gateway — needs a Kilo account key (kilo.ai/docs/gateway). Model ids come from its /models after the key is saved." },
+  { label: "Cline API", baseUrl: "https://api.cline.bot", model: "", note: "Cline's hosted OpenAI-compatible API — needs a Cline API key (docs.cline.bot/api). Model ids come from /models after the key is saved." },
 ];
 
 /** Get the provider display name */
