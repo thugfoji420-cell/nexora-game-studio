@@ -338,6 +338,8 @@ export interface RoutingQualityReport {
   cost: CostReport;
   /** Phase 2A.19 — confidence calibration: ordinal reliability, not probability. */
   calibration: CalibrationReport;
+  /** Phase 2A.20 — offline replay: read-only, historical, no live execution. */
+  replay: ReplayReport;
   byTask: TaskQuality[];
   byProvider: ProviderQuality[];
   notes: string[];
@@ -784,5 +786,134 @@ export interface CalibrationReport {
   ordering: OrderingAssessment;
   byTask: StratumCalibration[];
   byProvider: StratumCalibration[];
+  notes: string[];
+}
+
+/**
+ * Phase 2A.20 — offline replay of recorded routing decisions.
+ *
+ * Replay re-evaluates each stored decision against the evidence stored with it.
+ * It does not re-run the router: the requirements, provider facts, model
+ * evidence, admission verdicts and candidate scores behind a decision were
+ * never persisted, so `route_rederivation` is reported unavailable rather than
+ * faked. A recommendation is therefore always "partially replayable" — its
+ * conclusion is checked, its ranking is not.
+ *
+ * Missing evidence is never a failure and a missing outcome is never a replay
+ * error: both are counted apart from succeeded and failed.
+ */
+export type ReplayModeId =
+  | "recorded_decision_audit"
+  | "outcome_reconciliation"
+  | "determinism"
+  | "evidence_completeness"
+  | "run_comparison"
+  | "route_rederivation";
+
+export interface ReplayMode {
+  mode: ReplayModeId;
+  performed: boolean;
+  reason: string;
+}
+
+export type ReplayIntegrity =
+  | "replayable"
+  | "partially_replayable"
+  | "not_replayable"
+  | "invalid_evidence";
+
+export type ReplayCheckVerdict =
+  | "holds"
+  | "violated"
+  | "missing"
+  | "invalid"
+  | "unverifiable"
+  | "not_applicable";
+
+export type ReplayCheckId =
+  | "schema_version_supported"
+  | "recorded_outcome_recognized"
+  | "recorded_confidence_recognized"
+  | "task_category_consistency"
+  | "recommendation_presence"
+  | "candidate_snapshot_presence"
+  | "recommended_identity_matches_snapshot"
+  | "confidence_matches_outcome"
+  | "user_choice_confidence_low"
+  | "blocked_candidate_evidence"
+  | "reasons_recorded"
+  | "selection_attribution"
+  | "ranking_reproducible";
+
+export interface ReplayCheck {
+  check: ReplayCheckId;
+  verdict: ReplayCheckVerdict;
+  detail: string;
+}
+
+export type ReplayOutcomeState =
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+  | "pending"
+  | "unlinked"
+  | "deleted"
+  | "unknown";
+
+export interface ReplayedDecision {
+  decisionId: string;
+  decidedAtMs: number;
+  taskCategory: string;
+  recordedOutcome: string;
+  recordedConfidence: string;
+  integrity: ReplayIntegrity;
+  outcomeState: ReplayOutcomeState;
+  attemptCount: number | null;
+  retried: boolean;
+  checks: ReplayCheck[];
+  findings: string[];
+}
+
+export interface ReplayCoverage {
+  decisions: number;
+  replayable: number;
+  partiallyReplayable: number;
+  notReplayable: number;
+  invalidEvidence: number;
+}
+
+export interface ReplayCheckCounts {
+  held: number;
+  violated: number;
+  missing: number;
+  invalid: number;
+  unverifiable: number;
+  notApplicable: number;
+}
+
+export interface ReplayOutcomes {
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  pending: number;
+  unlinked: number;
+  deleted: number;
+  unknown: number;
+}
+
+export interface ReplayReport {
+  schemaVersion: number;
+  generatedAtMs: number;
+  readOnly: boolean;
+  liveInfluence: boolean;
+  modes: ReplayMode[];
+  coverage: ReplayCoverage;
+  checks: ReplayCheckCounts;
+  outcomes: ReplayOutcomes;
+  digest: string;
+  deterministic: boolean;
+  detailLimit: number;
+  detailOmitted: number;
+  decisions: ReplayedDecision[];
   notes: string[];
 }

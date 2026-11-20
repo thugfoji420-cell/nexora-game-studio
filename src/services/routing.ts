@@ -27,6 +27,14 @@ import type {
   OutputEvaluation,
   OutcomeCost,
   Ratio,
+  ReplayCheckCounts,
+  ReplayCoverage,
+  ReplayIntegrity,
+  ReplayMode,
+  ReplayModeId,
+  ReplayOutcomes,
+  ReplayReport,
+  ReplayedDecision,
   RouteCandidate,
   RouteIntent,
   RouteRecommendation,
@@ -713,3 +721,99 @@ export const calibrationStratumLine = (label: string, stratum: StratumCalibratio
     stratum.decisions === 1 ? "" : "s"
   } · ${rate} · ${count(stratum.eligible)} decided`;
 };
+
+/**
+ * Phase 2A.20 — offline replay presentation.
+ *
+ * The rule the copy enforces: replay always announces itself as offline,
+ * historical, read-only and free of live execution, and a decision whose
+ * evidence was never stored is described as unevaluable rather than as a bad
+ * decision. A mode that cannot be implemented honestly is shown as UNAVAILABLE
+ * with its reason, never rendered as an empty result.
+ */
+const replayModeLabels: Record<ReplayModeId, string> = {
+  recorded_decision_audit: "RECORDED DECISION AUDIT",
+  outcome_reconciliation: "OUTCOME RECONCILIATION",
+  determinism: "DETERMINISM",
+  evidence_completeness: "EVIDENCE COMPLETENESS",
+  run_comparison: "RUN COMPARISON",
+  route_rederivation: "FULL ROUTE RE-DERIVATION",
+};
+
+export const replayModeLabel = (mode: ReplayModeId | string): string =>
+  replayModeLabels[mode as ReplayModeId] ?? "UNKNOWN MODE";
+
+const replayIntegrityLabels: Record<ReplayIntegrity, string> = {
+  replayable: "REPLAYABLE",
+  partially_replayable: "PARTIALLY REPLAYABLE",
+  not_replayable: "NOT REPLAYABLE",
+  invalid_evidence: "INVALID EVIDENCE",
+};
+
+export const replayIntegrityLabel = (integrity: ReplayIntegrity | string): string =>
+  replayIntegrityLabels[integrity as ReplayIntegrity] ?? "NOT REPLAYABLE";
+
+/** The four honesty tags, always shown together with the scope of the replay. */
+export const replayScopeLine = (report: ReplayReport): string =>
+  `OFFLINE · HISTORICAL · READ-ONLY · NO LIVE EXECUTION · ${
+    report.coverage.decisions
+  } recorded decision${report.coverage.decisions === 1 ? "" : "s"}`;
+
+/** One capability: whether it ran, and — always — what it means or why not. */
+export const replayModeLine = (mode: ReplayMode): string =>
+  `${mode.performed ? "PERFORMED" : "UNAVAILABLE"} · ${replayModeLabel(
+    mode.mode,
+  )} — ${mode.reason}`;
+
+export const replayCoverageLine = (coverage: ReplayCoverage): string =>
+  `${coverage.decisions} decision${coverage.decisions === 1 ? "" : "s"} · ${
+    coverage.replayable
+  } replayable · ${coverage.partiallyReplayable} partially replayable · ${
+    coverage.notReplayable
+  } not replayable · ${coverage.invalidEvidence} invalid evidence`;
+
+/** Every check of every decision, so passing records do not hide missing evidence. */
+export const replayCheckCountsLine = (checks: ReplayCheckCounts): string =>
+  `Checks: ${checks.held} held · ${checks.violated} contradicted · ${checks.missing} missing evidence · ${checks.invalid} invalid · ${checks.unverifiable} unverifiable · ${checks.notApplicable} not applicable`;
+
+/** Decided outcomes and, separately, everything without an available outcome. */
+export const replayOutcomeLine = (outcomes: ReplayOutcomes): string => {
+  const decided = outcomes.succeeded + outcomes.failed;
+  const unavailable =
+    outcomes.cancelled +
+    outcomes.pending +
+    outcomes.unlinked +
+    outcomes.deleted +
+    outcomes.unknown;
+  const parts = [
+    `${outcomes.succeeded} succeeded`,
+    `${outcomes.failed} failed`,
+    outcomes.cancelled > 0 ? `${outcomes.cancelled} cancelled` : "",
+    outcomes.pending > 0 ? `${outcomes.pending} not finished` : "",
+    outcomes.unlinked > 0 ? `${outcomes.unlinked} with no linked job` : "",
+    outcomes.deleted > 0 ? `${outcomes.deleted} whose job no longer exists` : "",
+    outcomes.unknown > 0 ? `${outcomes.unknown} with an unknown outcome` : "",
+  ].filter(Boolean);
+  return `Outcomes: ${parts.join(" · ")} · ${decided} decided, ${unavailable} without an available outcome`;
+};
+
+/** One replayed decision: what was recorded, and how far it could be checked. */
+export const replayDecisionLine = (decision: ReplayedDecision): string => {
+  const retried = decision.retried
+    ? ` · ${decision.attemptCount ?? 0} attempts`
+    : "";
+  return `${decision.taskCategory.replace(/_/g, " ")} · ${decision.recordedOutcome.replace(
+    /_/g,
+    " ",
+  )} · ${decision.recordedConfidence} confidence · outcome ${
+    decision.outcomeState
+  }${retried}`;
+};
+
+/** The digest is what makes a repeated replay comparable at all. */
+export const replayDigestLine = (report: ReplayReport): string =>
+  `Snapshot digest ${report.digest} · ${
+    report.deterministic
+      ? "deterministic: the same evidence replayed identically"
+      : "NOT deterministic: treat the detail as unconfirmed"
+  }`;

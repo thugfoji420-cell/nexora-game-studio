@@ -40,6 +40,14 @@ import {
   ratioLine,
   recommendRoute,
   recordRoutingFeedback,
+  replayCheckCountsLine,
+  replayCoverageLine,
+  replayDecisionLine,
+  replayDigestLine,
+  replayIntegrityLabel,
+  replayModeLine,
+  replayOutcomeLine,
+  replayScopeLine,
   retryIntegrityLine,
   retryRateLine,
   retryWaitLine,
@@ -736,6 +744,48 @@ export function SmartRoutingPanel() {
             </p>
           ))}
           {report.calibration.notes.map((note) => (
+            <p className="smart-routing__line smart-routing__line--unknown" key={note}>
+              {note}
+            </p>
+          ))}
+        </div>
+      )}
+      {report && (
+        <div className="smart-routing__list">
+          <div className="panel-label">OFFLINE REPLAY</div>
+          <p className="smart-routing__line">{replayScopeLine(report.replay)}</p>
+          <p className="smart-routing__line">
+            {replayCoverageLine(report.replay.coverage)}
+          </p>
+          <p className="smart-routing__line">{replayCheckCountsLine(report.replay.checks)}</p>
+          <p className="smart-routing__line">{replayOutcomeLine(report.replay.outcomes)}</p>
+          <p className="smart-routing__line">{replayDigestLine(report.replay)}</p>
+          {report.replay.modes.map((mode) => (
+            <p
+              className={`smart-routing__line${
+                mode.performed ? "" : " smart-routing__line--unknown"
+              }`}
+              key={`replay-mode-${mode.mode}`}
+            >
+              {replayModeLine(mode)}
+            </p>
+          ))}
+          {report.replay.decisions.map((decision) => (
+            <div className="smart-routing__candidate" key={`replay-${decision.decisionId}`}>
+              <strong>{replayIntegrityLabel(decision.integrity)}</strong>
+              <span className="smart-routing__meta"> · {decision.recordedOutcome}</span>
+              <p className="smart-routing__line">{replayDecisionLine(decision)}</p>
+              {decision.findings.map((finding) => (
+                <p
+                  className="smart-routing__line smart-routing__line--unknown"
+                  key={`${decision.decisionId}-${finding}`}
+                >
+                  {finding}
+                </p>
+              ))}
+            </div>
+          ))}
+          {report.replay.notes.map((note) => (
             <p className="smart-routing__line smart-routing__line--unknown" key={note}>
               {note}
             </p>

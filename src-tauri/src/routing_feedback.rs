@@ -1250,6 +1250,11 @@ pub struct QualityReport {
     /// measures whether the stored ordinal labels predicted outcomes and can
     /// never change a confidence, a route or a job.
     pub calibration: crate::calibration_evidence::CalibrationReport,
+    /// Phase 2A.20 — offline replay of the recorded decisions. Read-only and
+    /// deterministic: it re-evaluates each stored conclusion against the
+    /// evidence stored with it, writes nothing, and no routing, ranking,
+    /// admission, retry or execution path reads it.
+    pub replay: crate::offline_replay::ReplayReport,
     pub by_task: Vec<TaskQuality>,
     pub by_provider: Vec<ProviderQuality>,
     pub notes: Vec<String>,
@@ -1744,6 +1749,7 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
     let cost = crate::cost_evidence::report(project)
         .map_err(|error| FeedbackError::Database(error.to_string()))?;
     let calibration = crate::calibration_evidence::report(&records, &job_rows, now_ms);
+    let replay = crate::offline_replay::report(&records, &job_rows, now_ms);
 
     Ok(QualityReport {
         generated_at_ms: now_ms,
@@ -1764,6 +1770,7 @@ pub fn report(project: &ProjectState, now_ms: i64) -> Result<QualityReport, Feed
         retries,
         cost,
         calibration,
+        replay,
         by_task: by_task.into_values().collect(),
         by_provider,
         notes,
@@ -2640,6 +2647,41 @@ mod tests {
         // is descriptive evidence only and cannot have altered it.
         let stored = read(&project, DECISION).unwrap().unwrap();
         assert_eq!(stored.selection, Selection::Recommended);
+    }
+
+    /// Phase 2A.20 — the quality report carries the offline replay, and replay
+    /// neither rewrites the decision it reads nor reaches any live path.
+    #[test]
+    fn the_quality_report_carries_an_isolated_offline_replay() {
+        let (_dir, project) = project();
+        let job = settled_job(&project, DECISION);
+        let report = super::report(&project, 3_000).unwrap();
+        let replay = &report.replay;
+        assert!(replay.read_only);
+        assert!(!replay.live_influence);
+        assert!(replay.deterministic);
+        assert_eq!(replay.coverage.decisions, 1);
+        assert!(replay.coverage.reconciles());
+        // The recommendation's conclusion follows from its recorded evidence;
+        // its ranking was never stored, so it is not called fully replayed.
+        assert_eq!(
+            replay.decisions[0].integrity,
+            crate::offline_replay::ReplayIntegrity::PartiallyReplayable
+        );
+        assert_eq!(
+            replay.decisions[0].outcome_state,
+            crate::offline_replay::ReplayOutcomeState::Succeeded
+        );
+        assert_eq!(
+            replay.decisions[0].recorded_outcome, "recommended",
+            "replay must report the stored outcome, never invent a new one"
+        );
+        // Read-only: the stored decision, its selection and its link are as the
+        // lifecycle left them.
+        let stored = read(&project, DECISION).unwrap().unwrap();
+        assert_eq!(stored.selection, Selection::Recommended);
+        assert_eq!(stored.job_id.as_deref(), Some(job.job_id.as_str()));
+        assert_eq!(stored.confidence, "high");
     }
 
     #[test]

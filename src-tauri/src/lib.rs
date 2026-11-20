@@ -43,6 +43,7 @@ mod model3d_processing;
 mod model3d_validation;
 mod model_registry;
 mod model_strategy;
+pub mod offline_replay;
 pub mod probe_error;
 mod project;
 mod provider_orchestrator;

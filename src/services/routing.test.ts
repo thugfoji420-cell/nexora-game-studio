@@ -39,6 +39,15 @@ import {
   outputEvaluationLabel,
   outputFeedbackAvailability,
   ratioLine,
+  replayCheckCountsLine,
+  replayCoverageLine,
+  replayDecisionLine,
+  replayDigestLine,
+  replayIntegrityLabel,
+  replayModeLabel,
+  replayModeLine,
+  replayOutcomeLine,
+  replayScopeLine,
   retryIntegrityLine,
   retryRateLine,
   retryWaitLine,
@@ -68,6 +77,12 @@ import type {
   LevelCalibration,
   OrderingAssessment,
   Ratio,
+  ReplayCheckCounts,
+  ReplayCoverage,
+  ReplayMode,
+  ReplayOutcomes,
+  ReplayReport,
+  ReplayedDecision,
   RetryIntegrity,
   RetryWait,
   StratumCalibration,
@@ -1116,5 +1131,144 @@ describe("confidence calibration presentation", () => {
     expect(
       calibrationStratumLine("Local A1111", calibrationStratum({ eligible: 0, success: ratio(0, 0) })),
     ).toContain("no decided outcome");
+  });
+});
+
+describe("offline replay presentation", () => {
+  const replayCoverage = (overrides: Partial<ReplayCoverage> = {}): ReplayCoverage => ({
+    decisions: 4,
+    replayable: 1,
+    partiallyReplayable: 2,
+    notReplayable: 0,
+    invalidEvidence: 1,
+    ...overrides,
+  });
+
+  const replayChecks = (overrides: Partial<ReplayCheckCounts> = {}): ReplayCheckCounts => ({
+    held: 40,
+    violated: 2,
+    missing: 0,
+    invalid: 3,
+    unverifiable: 8,
+    notApplicable: 39,
+    ...overrides,
+  });
+
+  const replayOutcomes = (overrides: Partial<ReplayOutcomes> = {}): ReplayOutcomes => ({
+    succeeded: 1,
+    failed: 1,
+    cancelled: 1,
+    pending: 0,
+    unlinked: 1,
+    deleted: 0,
+    unknown: 0,
+    ...overrides,
+  });
+
+  const replayedDecision = (overrides: Partial<ReplayedDecision> = {}): ReplayedDecision => ({
+    decisionId: "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e60",
+    decidedAtMs: 1_700_000_000_000,
+    taskCategory: "text_to_image",
+    recordedOutcome: "recommended",
+    recordedConfidence: "high",
+    integrity: "partially_replayable",
+    outcomeState: "succeeded",
+    attemptCount: 1,
+    retried: false,
+    checks: [],
+    findings: ["ranking: the candidate scores were not stored"],
+    ...overrides,
+  });
+
+  const replayReport = (overrides: Partial<ReplayReport> = {}): ReplayReport => ({
+    schemaVersion: 1,
+    generatedAtMs: 3_000,
+    readOnly: true,
+    liveInfluence: false,
+    modes: [],
+    coverage: replayCoverage(),
+    checks: replayChecks(),
+    outcomes: replayOutcomes(),
+    digest: "0123456789abcdef",
+    deterministic: true,
+    detailLimit: 200,
+    detailOmitted: 0,
+    decisions: [replayedDecision()],
+    notes: [],
+    ...overrides,
+  });
+
+  it("labels every replay mode", () => {
+    expect(replayModeLabel("recorded_decision_audit")).toBe("RECORDED DECISION AUDIT");
+    expect(replayModeLabel("outcome_reconciliation")).toBe("OUTCOME RECONCILIATION");
+    expect(replayModeLabel("evidence_completeness")).toBe("EVIDENCE COMPLETENESS");
+    expect(replayModeLabel("route_rederivation")).toBe("FULL ROUTE RE-DERIVATION");
+    expect(replayModeLabel("something-new")).toBe("UNKNOWN MODE");
+  });
+
+  it("says whether a mode ran and always carries its reason", () => {
+    const skipped: ReplayMode = {
+      mode: "route_rederivation",
+      performed: false,
+      reason: "the candidate scores were never stored",
+    };
+    expect(replayModeLine(skipped)).toBe(
+      "UNAVAILABLE · FULL ROUTE RE-DERIVATION — the candidate scores were never stored",
+    );
+    expect(
+      replayModeLine({ mode: "determinism", performed: true, reason: "evaluated twice" }),
+    ).toBe("PERFORMED · DETERMINISM — evaluated twice");
+  });
+
+  it("announces offline, historical, read-only and no live execution", () => {
+    const line = replayScopeLine(replayReport());
+    expect(line).toContain("OFFLINE");
+    expect(line).toContain("HISTORICAL");
+    expect(line).toContain("READ-ONLY");
+    expect(line).toContain("NO LIVE EXECUTION");
+    expect(line).toContain("4 recorded decisions");
+  });
+
+  it("counts each integrity bucket without hiding invalid evidence", () => {
+    expect(replayCoverageLine(replayCoverage())).toBe(
+      "4 decisions · 1 replayable · 2 partially replayable · 0 not replayable · 1 invalid evidence",
+    );
+    expect(replayCoverageLine(replayCoverage({ decisions: 1, replayable: 1 }))).toContain(
+      "1 decision · ",
+    );
+  });
+
+  it("counts the checks, including missing and unverifiable evidence", () => {
+    expect(replayCheckCountsLine(replayChecks())).toBe(
+      "Checks: 40 held · 2 contradicted · 0 missing evidence · 3 invalid · 8 unverifiable · 39 not applicable",
+    );
+  });
+
+  it("separates decided outcomes from unavailable ones", () => {
+    expect(replayOutcomeLine(replayOutcomes())).toBe(
+      "Outcomes: 1 succeeded · 1 failed · 1 cancelled · 1 with no linked job · 2 decided, 2 without an available outcome",
+    );
+    expect(
+      replayOutcomeLine(replayOutcomes({ cancelled: 0, unlinked: 0, succeeded: 0, failed: 0 })),
+    ).toBe("Outcomes: 0 succeeded · 0 failed · 0 decided, 0 without an available outcome");
+  });
+
+  it("describes a replayed decision with its attempts and never as two observations", () => {
+    expect(replayDecisionLine(replayedDecision())).toBe(
+      "text to image · recommended · high confidence · outcome succeeded",
+    );
+    expect(
+      replayDecisionLine(replayedDecision({ attemptCount: 3, retried: true })),
+    ).toBe("text to image · recommended · high confidence · outcome succeeded · 3 attempts");
+    expect(replayIntegrityLabel("partially_replayable")).toBe("PARTIALLY REPLAYABLE");
+    expect(replayIntegrityLabel("unexpected")).toBe("NOT REPLAYABLE");
+  });
+
+  it("shows the digest and whether the replay was deterministic", () => {
+    expect(replayDigestLine(replayReport())).toContain("0123456789abcdef");
+    expect(replayDigestLine(replayReport())).toContain("deterministic");
+    expect(replayDigestLine(replayReport({ deterministic: false }))).toContain(
+      "NOT deterministic",
+    );
   });
 });
