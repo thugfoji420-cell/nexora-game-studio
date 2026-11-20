@@ -19,6 +19,7 @@ mod command_exec;
 mod connectivity;
 pub mod cost_evidence;
 mod diagnostics;
+mod ecosystem;
 mod engine_state;
 mod engine_timeline;
 mod gpu_guard;
@@ -5989,9 +5990,11 @@ async fn autopilot_run(state: State<'_, AppState>) -> Result<autopilot::Autopilo
         let gemini_key = active_gemini_key(&state);
         let custom = llm::custom_endpoint(&state.llm_config.lock().unwrap());
         let gateways = llm::gateway_endpoints(&state.llm_config.lock().unwrap());
-        let chip = autopilot::refresh_model_catalog(custom, gemini_key, gateways)
-            .await
-            .into_outcome();
+        let openrouter_public = llm::openrouter_catalog_opt_in(&state.llm_config.lock().unwrap());
+        let chip =
+            autopilot::refresh_model_catalog(custom, gemini_key, gateways, openrouter_public)
+                .await
+                .into_outcome();
         log_autopilot_outcome(&state, &chip);
         outcomes.push(chip);
     } else {
@@ -8009,6 +8012,7 @@ pub fn run() {
             llm::cancel_llm_run,
             llm::llm_list_providers,
             llm::llm_refresh_model_lists,
+            ecosystem::ecosystem_registry,
             llm::get_chat_routing_trace,
             llm::llm_test_connection,
             llm::open_external_url,

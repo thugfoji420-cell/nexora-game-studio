@@ -24,6 +24,7 @@ import type { ModelRefreshOutcome } from "../services/llm";
 import type { SetupStage } from "../services/llm";
 import type { ChatResponse, LlmConfig, LlmProviderInfo, LlmProviderConfig, LlmProviderId } from "../types/llm";
 import { CUSTOM_PRESETS } from "../services/llm";
+import ModelMarketplace from "../components/ModelMarketplace";
 
 /** Human-readable text from a Tauri invoke rejection (object, array, string). */
 function extractInvokeErrorMessage(e: unknown): string {
@@ -350,6 +351,9 @@ export default function LlmSettingsPage() {
   const [dlBusy, setDlBusy] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [refreshNote, setRefreshNote] = useState<string | null>(null);
+  // Bumped after a catalog refresh so the ecosystem panel re-reads the registry
+  // (it reads the same on-disk catalog the dropdown just reloaded).
+  const [catalogVersion, setCatalogVersion] = useState(0);
 
   const load = useCallback(async () => {
     if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
@@ -615,6 +619,7 @@ export default function LlmSettingsPage() {
       const report = await refreshLlmModelLists();
       setProviders(report.providers);
       setRefreshNote(describeModelRefresh(report.outcome));
+      setCatalogVersion((version) => version + 1);
     } catch (e) {
       setRefreshNote(`Could not refresh the model list: ${extractInvokeErrorMessage(e)}`);
     } finally {
@@ -740,6 +745,11 @@ export default function LlmSettingsPage() {
           )}
         </div>
       </div>
+
+      {/* Universal AI ecosystem: every model family and platform the registry
+          knows, with honest integration/verification classes. Media models are
+          cataloged only — they are never presented as routable. */}
+      <ModelMarketplace version={catalogVersion} />
 
       {/* Offline local AI — no key, no internet */}
       <div className="llm-provider-card llm-provider-card--local" style={{ marginBottom: 15 }}>

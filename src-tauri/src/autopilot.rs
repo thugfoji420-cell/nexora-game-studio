@@ -254,6 +254,9 @@ fn chat_capable_discovered(provider_key: &str, discovered: &[String]) -> Vec<Str
 /// and the home of every id discovered under the legacy `"custom"` key.
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
+/// OpenRouter's public catalog endpoint (no key required).
+pub const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
+
 /// Endpoint-scoped catalog key for the Custom provider. Custom can point at
 /// any OpenAI-compatible server, and each serves its own model ids (an
 /// OpenRouter `:free` id is meaningless on NVIDIA NIM), so discoveries are
@@ -282,6 +285,21 @@ pub fn discovered_for_custom(catalog: &ModelCatalog, base_url: Option<&str>) -> 
 /// The app's philosophy is free-first (see `model_info_for`), so only free
 /// models are surfaced from the (very large) live catalog.
 pub fn parse_openrouter_free_models(json: &str) -> Vec<String> {
+    parse_openrouter_models(json)
+        .into_iter()
+        .filter(|id| id.ends_with(":free"))
+        .collect()
+}
+
+/// OpenRouter `/models` payload → *every* chat-capable id it serves (free and
+/// paid), sorted.
+///
+/// This is the complete public catalog: the endpoint needs no key, which is why
+/// the whole slate can be listed. Free variants keep their `:free` suffix — that
+/// suffix is exactly what `llm::model_info_for` keys the free class off — so a
+/// paid id merged in from here can never enter automatic routing without the
+/// user's explicit paid approval.
+pub fn parse_openrouter_models(json: &str) -> Vec<String> {
     #[derive(Deserialize)]
     struct Models {
         data: Vec<Model>,
@@ -298,7 +316,7 @@ pub fn parse_openrouter_free_models(json: &str) -> Vec<String> {
         .data
         .into_iter()
         .map(|model| model.id)
-        .filter(|id| id.ends_with(":free"))
+        .filter(|id| crate::llm::is_chat_model(id))
         .collect();
     ids.sort();
     ids.dedup();
@@ -427,8 +445,25 @@ pub async fn refresh_model_catalog(
     custom: Option<CustomEndpoint>,
     gemini_key: Option<String>,
     gateways: Vec<GatewayEndpoint>,
+    openrouter_public: bool,
 ) -> ModelRefreshOutcome {
     let mut outcome = ModelRefreshOutcome::default();
+
+    // OpenRouter publishes its catalog publicly, so its *whole* slate (free and
+    // paid) is discoverable without a key. Only fetched when the user enabled
+    // the provider: no request is made for a provider they have not opted into.
+    if openrouter_public {
+        match fetch_text(OPENROUTER_MODELS_URL, None).await {
+            Ok(body) => {
+                let models = parse_openrouter_models(&body);
+                if !models.is_empty() {
+                    outcome.discovered.insert("openrouter".into(), models.len());
+                    record_merge(&mut outcome, "openrouter", "openrouter", models);
+                }
+            }
+            Err(error) => outcome.errors.push(format!("openrouter: {error}")),
+        }
+    }
 
     // Local Ollama engine — the offline model slate.
     match fetch_text("http://localhost:11434/api/tags", None).await {
@@ -816,6 +851,26 @@ mod tests {
             ]
         );
         assert!(parse_openrouter_free_models("not json").is_empty());
+    }
+
+    #[test]
+    fn openrouter_full_parser_keeps_free_and_paid_but_drops_non_chat() {
+        let models = parse_openrouter_models(
+            r#"{"data":[{"id":"openai/gpt-6"},{"id":"nvidia/nemotron-3-super-120b-a12b:free"},{"id":"google/gemma-4:free"},{"id":"openai/text-embedding-3-large"}]}"#,
+        );
+        // Paid ids are part of the catalog the user asked for; the free suffix
+        // is what keeps them out of automatic routing until paid use is approved.
+        assert_eq!(
+            models,
+            vec![
+                "google/gemma-4:free",
+                "nvidia/nemotron-3-super-120b-a12b:free",
+                "openai/gpt-6"
+            ]
+        );
+        // An embedding id cannot answer a prompt, so it never enters the chat slate.
+        assert!(!models.iter().any(|id| id.contains("embedding")));
+        assert!(parse_openrouter_models("not json").is_empty());
     }
 
     #[test]

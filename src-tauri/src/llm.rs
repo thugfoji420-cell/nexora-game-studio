@@ -3900,6 +3900,16 @@ pub fn custom_endpoint(config: &LlmConfig) -> Option<crate::autopilot::CustomEnd
     })
 }
 
+/// OpenRouter publishes its model catalog publicly, so the *complete* slate can
+/// be read without a key — but only once the user has switched the provider on.
+/// This is the opt-in gate: no catalog request for a provider they never enabled.
+pub fn openrouter_catalog_opt_in(config: &LlmConfig) -> bool {
+    config
+        .providers
+        .get(&LlmProvider::OpenRouter)
+        .is_some_and(|entry| entry.enabled)
+}
+
 /// Hosted OpenAI-compatible gateways the user has actually enabled *and*
 /// keyed — the only ones whose `/models` may be probed. A provider without a
 /// key is not listed here: no credential, no request.
@@ -4288,7 +4298,10 @@ pub(crate) async fn llm_refresh_model_lists(
     let gemini_key = crate::active_gemini_key(&state);
     let custom = custom_endpoint(&state.llm_config.lock().unwrap());
     let gateways = gateway_endpoints(&state.llm_config.lock().unwrap());
-    let outcome = crate::autopilot::refresh_model_catalog(custom, gemini_key, gateways).await;
+    let openrouter_public = openrouter_catalog_opt_in(&state.llm_config.lock().unwrap());
+    let outcome =
+        crate::autopilot::refresh_model_catalog(custom, gemini_key, gateways, openrouter_public)
+            .await;
     let chip = outcome.clone().into_outcome();
     state.logger.info(
         "autopilot",
