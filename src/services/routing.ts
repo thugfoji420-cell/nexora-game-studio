@@ -26,8 +26,13 @@ import type {
   CurrencyTotal,
   FailureCounts,
   FirstAttemptCounts,
+  AttributionJobCandidate,
+  AttributionJobReport,
+  EvidenceBucket,
   EvidenceHealth,
+  EvidenceInspectionReport,
   EvidenceLevel,
+  EvidenceRecordView,
   GuideStatus,
   GuideStep,
   LatencyMetric,
@@ -369,6 +374,101 @@ export const featureCannotLine = (feature: LearningFeature): string =>
 
 export const getLearningReadiness = (): Promise<LearningReadiness> =>
   invoke<LearningReadiness>("get_learning_readiness");
+
+// ---------------------------------------------------------------------------
+// Phase 2A.27 — record inspection
+// ---------------------------------------------------------------------------
+
+/**
+ * One bounded page of the real decisions behind an evidence bucket. Read-only:
+ * it links nothing, repairs nothing and runs no analysis.
+ */
+export const inspectRoutingEvidence = (input: {
+  bucket: EvidenceBucket | null;
+  offset?: number;
+  limit?: number;
+}): Promise<EvidenceInspectionReport> =>
+  invoke<EvidenceInspectionReport>("inspect_routing_evidence", {
+    bucket: input.bucket,
+    offset: input.offset ?? 0,
+    limit: input.limit ?? 10,
+  });
+
+/** The real unlinked jobs considered for one decision, with reasons. */
+export const listDecisionJobCandidates = (
+  decisionId: string,
+): Promise<AttributionJobReport> =>
+  invoke<AttributionJobReport>("list_decision_job_candidates", { decisionId });
+
+export const jobCandidateSummary = (candidate: AttributionJobCandidate): string =>
+  `${candidate.jobType} · ${candidate.status} · ${candidate.providerId ?? "no provider"}/${
+    candidate.modelId ?? "model unknown"
+  } · ${candidate.terminal ? "terminal" : "not terminal"}`;
+
+export const jobCandidateVerdict = (candidate: AttributionJobCandidate): string =>
+  candidate.linkable
+    ? "Linkable: it is not linked elsewhere, matches this task, provider and model."
+    : `Not linkable: ${candidate.reason ?? "no reason was reported."}`;
+
+export const EVIDENCE_BUCKET_LABELS: Record<EvidenceBucket, string> = {
+  complete: "Complete",
+  missing_scores: "Missing candidate scores",
+  no_choice: "No choice recorded",
+  unattributable: "Choice not among the candidates",
+  not_linked: "No linked job",
+  job_deleted: "Linked job deleted",
+  unfinished: "Job still unfinished",
+  outcome_unknown: "Outcome not recognised",
+  unverifiable_identity: "Provider identity unverified",
+};
+
+export const evidenceBucketLabel = (bucket: EvidenceBucket | string): string =>
+  EVIDENCE_BUCKET_LABELS[bucket as EvidenceBucket] ?? "Unknown bucket";
+
+/** A stable short identifier for display; the full id remains in the payload. */
+export const shortDecisionId = (decisionId: string): string =>
+  decisionId.length > 8 ? `${decisionId.slice(0, 8)}…` : decisionId;
+
+export const shortJobId = (jobId: string): string =>
+  jobId.length > 12 ? `${jobId.slice(0, 12)}…` : jobId;
+
+/** Scanned population, truncation and reconciliation in one honest line. */
+export const inspectionScanLine = (report: EvidenceInspectionReport): string => {
+  const population = `${report.decisionsScanned} decision${
+    report.decisionsScanned === 1 ? "" : "s"
+  } scanned`;
+  if (report.scanTruncated)
+    return `${population} of the newest ${report.scanLimit}; older records are not counted here, so these totals do not reconcile with Evidence Health.`;
+  return report.healthReconciled
+    ? `${population} · counts reconcile with Evidence Health.`
+    : `${population} · this population does not reconcile with Evidence Health.`;
+};
+
+export const inspectionPageLine = (report: EvidenceInspectionReport): string =>
+  report.bucketTotal === 0
+    ? "No record in this bucket."
+    : `Showing ${report.records.length} of ${report.bucketTotal} record${
+        report.bucketTotal === 1 ? "" : "s"
+      }${report.pageTruncated ? " · more exist" : ""}.`;
+
+/** Complete is not the same as learning-eligible; say both facts. */
+export const recordEligibilityLabel = (
+  record: Pick<EvidenceRecordView, "complete" | "learningEligible" | "outcomeAttributable">,
+): string => {
+  const completeness = record.complete ? "Complete" : "Incomplete";
+  const learning = record.learningEligible
+    ? "learning-eligible"
+    : "not learning-eligible";
+  const execution = record.outcomeAttributable
+    ? "verified execution and decided outcome"
+    : "execution not attributable";
+  return `${completeness} · ${learning} · ${execution}`;
+};
+
+export const recordAnalysisLine = (record: Pick<EvidenceRecordView, "analyses">): string =>
+  record.analyses.length === 0
+    ? "No read-only analysis can use this record."
+    : `Read-only feeds: ${record.analyses.join(" · ")}.`;
 
 const selectionLabels: Record<RoutingSelection, string> = {
   none: "NO CHOICE RECORDED",

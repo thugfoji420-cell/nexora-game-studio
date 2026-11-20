@@ -1424,3 +1424,121 @@ export interface LearningReadiness {
   validationMinimum: number;
   notices: string[];
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2A.27 — bounded record-level evidence inspection
+// ---------------------------------------------------------------------------
+
+/** The mutually exclusive completeness buckets reported by the backend. */
+export type EvidenceBucket =
+  | "complete"
+  | "missing_scores"
+  | "no_choice"
+  | "unattributable"
+  | "not_linked"
+  | "job_deleted"
+  | "unfinished"
+  | "outcome_unknown"
+  | "unverifiable_identity";
+
+/** The stored score snapshot, with its identity, as the decision recorded it. */
+export interface ScoredCandidate {
+  providerId: string;
+  modelId: string | null;
+  compatibility: number;
+  availability: number;
+  admission: number;
+  preference: number;
+  total: number;
+}
+
+export interface InspectionCounts {
+  decisions: number;
+  complete: number;
+  missingScores: number;
+  noChoice: number;
+  unattributable: number;
+  notLinked: number;
+  jobDeleted: number;
+  unfinished: number;
+  outcomeUnknown: number;
+  unverifiableIdentity: number;
+}
+
+export interface InspectionExclusion {
+  code: EvidenceBucket;
+  label: string;
+  detail: string;
+  action: string;
+}
+
+export interface InspectionJob {
+  jobId: string;
+  status: string | null;
+  outcome: RecordedJobOutcome;
+  exists: boolean;
+}
+
+/** One real decision, reduced to safe evidence metadata. */
+export interface EvidenceRecordView {
+  decisionId: string;
+  decidedAtMs: number;
+  taskCategory: string;
+  selection: RoutingSelection;
+  recommended: RoutingIdentity | null;
+  selected: RoutingIdentity | null;
+  choiceValid: boolean;
+  candidates: ScoredCandidate[];
+  job: InspectionJob | null;
+  bucket: EvidenceBucket;
+  complete: boolean;
+  learningEligible: boolean;
+  outcomeAttributable: boolean;
+  exclusion: InspectionExclusion | null;
+  analyses: string[];
+}
+
+export interface EvidenceInspectionReport {
+  readOnly: boolean;
+  generatedAtMs: number;
+  bucket: EvidenceBucket | null;
+  bucketLabel: string | null;
+  decisionsScanned: number;
+  scanLimit: number;
+  scanTruncated: boolean;
+  healthReconciled: boolean;
+  bucketTotal: number;
+  returned: number;
+  offset: number;
+  limit: number;
+  pageTruncated: boolean;
+  counts: InspectionCounts;
+  records: EvidenceRecordView[];
+  notes: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2A.27 — real job candidates for one decision
+// ---------------------------------------------------------------------------
+
+export interface AttributionJobCandidate {
+  jobId: string;
+  jobType: string;
+  status: string;
+  createdAtMs: number;
+  providerId: string | null;
+  modelId: string | null;
+  terminal: boolean;
+  linkable: boolean;
+  reason: string | null;
+}
+
+export interface AttributionJobReport {
+  decisionId: string;
+  selected: RoutingIdentity;
+  taskCategory: string;
+  scanned: number;
+  truncated: boolean;
+  candidates: AttributionJobCandidate[];
+  notes: string[];
+}

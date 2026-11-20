@@ -561,6 +561,19 @@ fn load_stored(db: &rusqlite::Connection) -> Result<Vec<StoredDecision>, Feedbac
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+/// Phase 2A.27 — newest-first, explicitly bounded. One extra row is read so the
+/// caller can say truthfully whether older records exist beyond the scan.
+fn load_stored_limited(
+    db: &rusqlite::Connection,
+    limit: usize,
+) -> Result<Vec<StoredDecision>, FeedbackError> {
+    let mut statement = db.prepare(&format!(
+        "SELECT {DECISION_COLUMNS} FROM routing_decisions ORDER BY decided_at_ms DESC, decision_id DESC LIMIT ?1"
+    ))?;
+    let rows = statement.query_map([limit as i64], decode_stored_row)?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 pub fn read(
     project: &ProjectState,
     decision_id: &str,
@@ -691,37 +704,19 @@ pub fn link_job(
     };
     let job: JobInfo = jobs::get(project, job_id)
         .map_err(|_| FeedbackError::Invalid("job not found with that id".into()))?;
-    if !job_type_supports_category(&job.job_type, &current.task_category) {
-        return Err(FeedbackError::Conflict(format!(
-            "job is {}, but the decision is for {}",
-            job.job_type, current.task_category
-        )));
-    }
     let job_provider = jobs::stored_job_provider_id(project, job_id);
-    match job_provider {
-        Some(provider) if provider == selected.provider_id => {}
-        Some(provider) => {
-            return Err(FeedbackError::Conflict(format!(
-                "job ran on {provider}, not the selected provider {}",
-                selected.provider_id
-            )));
-        }
-        None => {
-            return Err(FeedbackError::Conflict(
-                "job does not name a provider, so it cannot be attributed to this decision".into(),
-            ));
-        }
-    }
-    if let Some(job_model) = jobs::resource_admission(project, job_id)
+    let job_model = jobs::resource_admission(project, job_id)
         .ok()
         .flatten()
-        .and_then(|record| record.model_id)
-        && let Some(selected_model) = selected.model_id.as_deref()
-        && job_model != selected_model
-    {
-        return Err(FeedbackError::Conflict(format!(
-            "job ran model {job_model}, not the selected model {selected_model}"
-        )));
+        .and_then(|record| record.model_id);
+    if let Some(reason) = attribution_blocker(
+        &job.job_type,
+        &current.task_category,
+        &selected,
+        job_provider.as_deref(),
+        job_model.as_deref(),
+    ) {
+        return Err(FeedbackError::Conflict(reason));
     }
     let linked = {
         let db = project.db.lock().unwrap();
@@ -740,6 +735,46 @@ pub fn link_job(
         return Err(FeedbackError::NotFound("routing decision".into()));
     }
     read(project, decision_id)?.ok_or_else(|| FeedbackError::NotFound("routing decision".into()))
+}
+
+/// The one shared rule for whether an existing job may be attributed to a
+/// decision. Used by the linker and by the read-only candidate inspector, so a
+/// job can never be described as linkable and then refused.
+fn attribution_blocker(
+    job_type: &str,
+    task_category: &str,
+    selected: &Identity,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+) -> Option<String> {
+    if !job_type_supports_category(job_type, task_category) {
+        return Some(format!(
+            "job is {job_type}, but the decision is for {task_category}"
+        ));
+    }
+    match provider_id {
+        Some(provider) if provider == selected.provider_id => {}
+        Some(provider) => {
+            return Some(format!(
+                "job ran on {provider}, not the selected provider {}",
+                selected.provider_id
+            ));
+        }
+        None => {
+            return Some(
+                "job does not name a provider, so it cannot be attributed to this decision"
+                    .to_string(),
+            );
+        }
+    }
+    if let (Some(selected_model), Some(job_model)) = (selected.model_id.as_deref(), model_id)
+        && selected_model != job_model
+    {
+        return Some(format!(
+            "job ran model {job_model}, not the selected model {selected_model}"
+        ));
+    }
+    None
 }
 
 /// A real job that could legitimately be linked to this decision: it is not
@@ -835,6 +870,137 @@ pub fn linkable_jobs(
         }
     }
     Ok(candidates)
+}
+
+/// One existing job considered for attribution to a decision, with the real
+/// reason it is or is not linkable. Read-only: nothing is attached here.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttributionJobCandidate {
+    pub job_id: String,
+    pub job_type: String,
+    pub status: String,
+    pub created_at_ms: i64,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub terminal: bool,
+    pub linkable: bool,
+    /// Exactly why this job cannot be attributed; `None` only when linkable.
+    pub reason: Option<String>,
+}
+
+/// The bounded, read-only job-candidate view for one decision. It never links a
+/// job; a link still requires the explicit [`link_job`] action.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttributionJobReport {
+    pub decision_id: String,
+    pub selected: Identity,
+    pub task_category: String,
+    pub scanned: i64,
+    pub truncated: bool,
+    pub candidates: Vec<AttributionJobCandidate>,
+    pub notes: Vec<String>,
+}
+
+pub const MAX_ATTRIBUTION_CANDIDATES: usize = 12;
+
+/// Every existing unlinked job that was considered, linkable ones first, newest
+/// first within each group. `scanned` is the real number evaluated, so the UI can
+/// say truthfully whether the list is complete.
+pub fn attribution_candidates(
+    project: &ProjectState,
+    decision_id: &str,
+) -> Result<AttributionJobReport, FeedbackError> {
+    let current = read(project, decision_id)?
+        .ok_or_else(|| FeedbackError::NotFound("routing decision".into()))?;
+    if let Some(job_id) = &current.job_id {
+        return Err(FeedbackError::Conflict(format!(
+            "decision is already linked to job {job_id}"
+        )));
+    }
+    if !matches!(
+        current.selection,
+        Selection::Recommended | Selection::Alternative
+    ) {
+        return Err(FeedbackError::Conflict(
+            "record which candidate was chosen before inspecting candidate jobs".into(),
+        ));
+    }
+    let Some(selected) = current
+        .selected
+        .clone()
+        .filter(|identity| current.summary.candidates.contains(identity))
+    else {
+        return Err(FeedbackError::Conflict(
+            "the recorded choice is not one of this decision's candidates".into(),
+        ));
+    };
+    let scanned: Vec<AttributionJobCandidate> = {
+        let db = project.db.lock().unwrap();
+        let mut statement = db.prepare(
+            "SELECT j.job_id, j.job_type, j.status, j.created_at_ms,
+                    json_extract(j.payload_json, '$.providerId'),
+                    json_extract(a.record_json, '$.modelId')
+             FROM jobs j
+             LEFT JOIN job_resource_admissions a ON a.job_id = j.job_id
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM routing_decisions d WHERE d.job_id = j.job_id
+             )
+             ORDER BY j.created_at_ms DESC, j.job_id DESC
+             LIMIT ?1",
+        )?;
+        let rows = statement.query_map(rusqlite::params![LINKABLE_JOB_SCAN], |row| {
+            Ok(AttributionJobCandidate {
+                job_id: row.get(0)?,
+                job_type: row.get(1)?,
+                status: row.get(2)?,
+                created_at_ms: row.get(3)?,
+                provider_id: row.get(4)?,
+                model_id: row.get(5)?,
+                terminal: false,
+                linkable: false,
+                reason: None,
+            })
+        })?;
+        let mut jobs = Vec::new();
+        for row in rows {
+            let mut job = row?;
+            job.reason = attribution_blocker(
+                &job.job_type,
+                &current.task_category,
+                &selected,
+                job.provider_id.as_deref(),
+                job.model_id.as_deref(),
+            );
+            job.linkable = job.reason.is_none();
+            job.terminal = matches!(
+                JobOutcome::from_status(&job.status),
+                JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Cancelled
+            );
+            jobs.push(job);
+        }
+        jobs
+    };
+    let total = scanned.len();
+    let (mut linkable, blocked): (Vec<_>, Vec<_>) =
+        scanned.into_iter().partition(|job| job.linkable);
+    linkable.extend(blocked);
+    let truncated = linkable.len() > MAX_ATTRIBUTION_CANDIDATES;
+    linkable.truncate(MAX_ATTRIBUTION_CANDIDATES);
+    Ok(AttributionJobReport {
+        decision_id: decision_id.to_string(),
+        selected,
+        task_category: current.task_category,
+        scanned: total as i64,
+        truncated,
+        candidates: linkable,
+        notes: vec![
+            "Only existing, unlinked jobs are considered; nothing is created or probed.".into(),
+            "Linking remains an explicit action. A candidate is never attached automatically, even when it is the only plausible job.".into(),
+            "A job whose provider or model contradicts the recorded choice is shown with the reason instead of being hidden.".into(),
+        ],
+    })
 }
 
 /// Whether a decision has an output that can actually be judged. Output
@@ -1435,6 +1601,139 @@ impl EvidenceHealth {
     }
 }
 
+/// The single completeness classification a decision can occupy. The buckets
+/// are mutually exclusive: a record is reported under the first fact it is
+/// missing, in the same order the health report counts them. Phase 2A.27 exposes
+/// this classification per record instead of deriving it again anywhere else.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceBucket {
+    Complete,
+    MissingScores,
+    NoChoice,
+    Unattributable,
+    NotLinked,
+    JobDeleted,
+    Unfinished,
+    OutcomeUnknown,
+    UnverifiableIdentity,
+}
+
+impl EvidenceBucket {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EvidenceBucket::Complete => "complete",
+            EvidenceBucket::MissingScores => "missing_scores",
+            EvidenceBucket::NoChoice => "no_choice",
+            EvidenceBucket::Unattributable => "unattributable",
+            EvidenceBucket::NotLinked => "not_linked",
+            EvidenceBucket::JobDeleted => "job_deleted",
+            EvidenceBucket::Unfinished => "unfinished",
+            EvidenceBucket::OutcomeUnknown => "outcome_unknown",
+            EvidenceBucket::UnverifiableIdentity => "unverifiable_identity",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "complete" => Some(EvidenceBucket::Complete),
+            "missing_scores" => Some(EvidenceBucket::MissingScores),
+            "no_choice" => Some(EvidenceBucket::NoChoice),
+            "unattributable" => Some(EvidenceBucket::Unattributable),
+            "not_linked" => Some(EvidenceBucket::NotLinked),
+            "job_deleted" => Some(EvidenceBucket::JobDeleted),
+            "unfinished" => Some(EvidenceBucket::Unfinished),
+            "outcome_unknown" => Some(EvidenceBucket::OutcomeUnknown),
+            "unverifiable_identity" => Some(EvidenceBucket::UnverifiableIdentity),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EvidenceBucket::Complete => "Complete",
+            EvidenceBucket::MissingScores => "Missing candidate scores",
+            EvidenceBucket::NoChoice => "No choice recorded",
+            EvidenceBucket::Unattributable => "Choice not among the candidates",
+            EvidenceBucket::NotLinked => "No linked job",
+            EvidenceBucket::JobDeleted => "Linked job deleted",
+            EvidenceBucket::Unfinished => "Job still unfinished",
+            EvidenceBucket::OutcomeUnknown => "Outcome not recognised",
+            EvidenceBucket::UnverifiableIdentity => "Provider identity unverified",
+        }
+    }
+}
+
+/// The authoritative classification of one stored decision, computed from the
+/// same stored facts the health report uses.
+#[derive(Clone, Copy, Debug)]
+pub struct RecordClassification {
+    pub bucket: EvidenceBucket,
+    pub complete: bool,
+    pub learning_eligible: bool,
+    pub outcome_attributable: bool,
+    /// The recorded selected identity is one this decision actually offered.
+    pub choice_valid: bool,
+}
+
+/// Classify one decision exactly once. A legacy or damaged record is reported in
+/// its first missing bucket and is never upgraded.
+pub fn classify_decision(
+    decision: &DecisionRecord,
+    jobs: &std::collections::HashMap<String, JobInfo>,
+    job_providers: &std::collections::HashMap<String, String>,
+) -> RecordClassification {
+    let selected = decision
+        .selected
+        .as_ref()
+        .filter(|identity| decision.summary.candidates.contains(identity));
+    let chosen = matches!(
+        decision.selection,
+        Selection::Recommended | Selection::Alternative
+    );
+    let job = decision.job_id.as_deref().and_then(|id| jobs.get(id));
+    let provider_verified = job.is_some_and(|job| {
+        job_providers
+            .get(&job.job_id)
+            .is_some_and(|provider| selected.is_some_and(|s| &s.provider_id == provider))
+    });
+    let terminal = job
+        .map(|job| JobOutcome::from_status(&job.status))
+        .is_some_and(|outcome| {
+            matches!(
+                outcome,
+                JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Cancelled
+            )
+        });
+    let learning_eligible = learning_ready(decision, jobs, job_providers);
+
+    let bucket = if decision.summary.scored.len() < 2 {
+        EvidenceBucket::MissingScores
+    } else if !chosen || decision.selection == Selection::Dismissed {
+        EvidenceBucket::NoChoice
+    } else if selected.is_none() {
+        EvidenceBucket::Unattributable
+    } else if decision.job_id.is_none() {
+        EvidenceBucket::NotLinked
+    } else if job.is_none() {
+        EvidenceBucket::JobDeleted
+    } else {
+        match job.map(|job| JobOutcome::from_status(&job.status)) {
+            Some(JobOutcome::Queued | JobOutcome::Running) => EvidenceBucket::Unfinished,
+            Some(JobOutcome::Unknown) => EvidenceBucket::OutcomeUnknown,
+            _ if !provider_verified => EvidenceBucket::UnverifiableIdentity,
+            _ => EvidenceBucket::Complete,
+        }
+    };
+    RecordClassification {
+        bucket,
+        complete: bucket == EvidenceBucket::Complete,
+        learning_eligible,
+        outcome_attributable: chosen && provider_verified && terminal,
+        choice_valid: selected.is_some(),
+    }
+}
+
 /// The shared bar for one decision to be usable as a learning observation: a
 /// rankable candidate snapshot, a choice from it, a verified linked job, and a
 /// decided succeeded/failed outcome. Only the candidate that ran is attributed.
@@ -1501,71 +1800,24 @@ pub fn evidence_health(
         ..EvidenceHealth::default()
     };
     for decision in decisions {
-        let selected = decision
-            .selected
-            .as_ref()
-            .filter(|identity| decision.summary.candidates.contains(identity));
-        let chosen = matches!(
-            decision.selection,
-            Selection::Recommended | Selection::Alternative
-        );
-        let job = decision.job_id.as_deref().and_then(|id| jobs.get(id));
-        let provider_verified = job.is_some_and(|job| {
-            job_providers
-                .get(&job.job_id)
-                .is_some_and(|provider| selected.is_some_and(|s| &s.provider_id == provider))
-        });
-        let terminal = job
-            .map(|job| JobOutcome::from_status(&job.status))
-            .is_some_and(|outcome| {
-                matches!(
-                    outcome,
-                    JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Cancelled
-                )
-            });
-        if chosen && provider_verified && terminal {
+        let classification = classify_decision(decision, jobs, job_providers);
+        if classification.outcome_attributable {
             health.outcome_attributable += 1;
         }
-        if learning_ready(decision, jobs, job_providers) {
+        if classification.learning_eligible {
             health.learning_eligible += 1;
         }
-
-        if decision.summary.scored.len() < 2 {
-            health.missing_scores += 1;
-            continue;
+        match classification.bucket {
+            EvidenceBucket::Complete => health.complete += 1,
+            EvidenceBucket::MissingScores => health.missing_scores += 1,
+            EvidenceBucket::NoChoice => health.no_choice += 1,
+            EvidenceBucket::Unattributable => health.unattributable += 1,
+            EvidenceBucket::NotLinked => health.not_linked += 1,
+            EvidenceBucket::JobDeleted => health.job_deleted += 1,
+            EvidenceBucket::Unfinished => health.unfinished += 1,
+            EvidenceBucket::OutcomeUnknown => health.outcome_unknown += 1,
+            EvidenceBucket::UnverifiableIdentity => health.unverifiable_identity += 1,
         }
-        if !chosen || decision.selection == Selection::Dismissed {
-            health.no_choice += 1;
-            continue;
-        }
-        if selected.is_none() {
-            health.unattributable += 1;
-            continue;
-        }
-        let Some(job_id) = decision.job_id.as_deref() else {
-            health.not_linked += 1;
-            continue;
-        };
-        let Some(job) = jobs.get(job_id) else {
-            health.job_deleted += 1;
-            continue;
-        };
-        match JobOutcome::from_status(&job.status) {
-            JobOutcome::Queued | JobOutcome::Running => {
-                health.unfinished += 1;
-                continue;
-            }
-            JobOutcome::Unknown => {
-                health.outcome_unknown += 1;
-                continue;
-            }
-            _ => {}
-        }
-        if !provider_verified {
-            health.unverifiable_identity += 1;
-            continue;
-        }
-        health.complete += 1;
     }
     health.incomplete = health.decisions - health.complete;
     debug_assert!(
@@ -1998,6 +2250,53 @@ pub fn evidence_snapshot(project: &ProjectState) -> Result<EvidenceSnapshot, Fee
         }
     }
     Ok(snapshot)
+}
+
+/// Phase 2A.27 — the bounded source for record-level inspection. It uses the
+/// same decision decoding and the same bulk job reads as the health report, so a
+/// record's classification cannot disagree with the aggregate it came from.
+pub const MAX_INSPECTION_SCAN: usize = 2_000;
+
+pub struct EvidenceInspectionSource {
+    pub records: Vec<DecisionRecord>,
+    pub jobs: std::collections::HashMap<String, JobInfo>,
+    pub job_providers: std::collections::HashMap<String, String>,
+    pub scan_limit: i64,
+    /// True when older records exist beyond [`MAX_INSPECTION_SCAN`]. The report
+    /// then says explicitly that its counts cover only the newest scanned rows.
+    pub scan_truncated: bool,
+}
+
+pub fn inspection_source(
+    project: &ProjectState,
+) -> Result<EvidenceInspectionSource, FeedbackError> {
+    let stored = {
+        let db = project.db.lock().unwrap();
+        load_stored_limited(&db, MAX_INSPECTION_SCAN + 1)?
+    };
+    let scan_truncated = stored.len() > MAX_INSPECTION_SCAN;
+    let stored: Vec<StoredDecision> = stored.into_iter().take(MAX_INSPECTION_SCAN).collect();
+    let job_ids: Vec<String> = stored.iter().filter_map(|row| row.job_id.clone()).collect();
+    let job_rows = jobs::get_many(project, &job_ids)
+        .map_err(|error| FeedbackError::Database(error.to_string()))?;
+    let job_providers = jobs::provider_ids(project, &job_ids)
+        .map_err(|error| FeedbackError::Database(error.to_string()))?;
+    let mut records: Vec<DecisionRecord> = Vec::with_capacity(stored.len());
+    for row in stored {
+        let job_status = row
+            .job_id
+            .as_deref()
+            .and_then(|job_id| job_rows.get(job_id))
+            .map(|job| job.status.clone());
+        records.push(row.decode(job_status)?);
+    }
+    Ok(EvidenceInspectionSource {
+        records,
+        jobs: job_rows,
+        job_providers,
+        scan_limit: MAX_INSPECTION_SCAN as i64,
+        scan_truncated,
+    })
 }
 
 /// Read-only aggregate. Every ratio names its own scope; tiny samples are
@@ -4305,6 +4604,94 @@ mod tests {
         let first = super::report(&project, 4_000).unwrap().health;
         let second = super::report(&project, 9_000).unwrap().health;
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn attribution_candidates_list_real_jobs_without_linking_them() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION);
+        let _job = image_job(&project);
+        let report = super::attribution_candidates(&project, DECISION).unwrap();
+        assert_eq!(report.scanned, 1);
+        assert_eq!(report.candidates.len(), 1);
+        assert!(!report.truncated);
+        assert!(
+            report.candidates[0].linkable || report.candidates[0].reason.is_some(),
+            "every candidate either fits or carries a reason"
+        );
+        assert!(
+            super::read(&project, DECISION)
+                .unwrap()
+                .unwrap()
+                .job_id
+                .is_none(),
+            "inspecting candidates must not link one"
+        );
+    }
+
+    #[test]
+    fn an_already_linked_decision_refuses_candidate_inspection() {
+        let (_dir, project) = project();
+        linked_job_in(&project, DECISION, "completed", true, true);
+        let error = super::attribution_candidates(&project, DECISION).unwrap_err();
+        assert!(error.to_string().contains("already linked"), "{error}");
+    }
+
+    #[test]
+    fn attribution_reasons_are_specific_and_shared_with_linking() {
+        let selected = Identity {
+            provider_id: "local.a1111".into(),
+            model_id: Some("sdxl.safetensors".into()),
+        };
+        assert!(
+            super::attribution_blocker(
+                "image.generate",
+                "text_to_image",
+                &selected,
+                Some("local.a1111"),
+                Some("sdxl.safetensors")
+            )
+            .is_none()
+        );
+        assert!(
+            super::attribution_blocker(
+                "model3d.processing",
+                "text_to_image",
+                &selected,
+                Some("local.a1111"),
+                None
+            )
+            .unwrap()
+            .contains("but the decision is for")
+        );
+        assert!(
+            super::attribution_blocker(
+                "image.generate",
+                "text_to_image",
+                &selected,
+                Some("cloud.gemini"),
+                None
+            )
+            .unwrap()
+            .contains("not the selected provider")
+        );
+        assert!(
+            super::attribution_blocker("image.generate", "text_to_image", &selected, None, None)
+                .unwrap()
+                .contains("does not name a provider")
+        );
+        assert!(
+            super::attribution_blocker(
+                "image.generate",
+                "text_to_image",
+                &selected,
+                Some("local.a1111"),
+                Some("other.safetensors")
+            )
+            .unwrap()
+            .contains("ran model")
+        );
     }
 
     #[test]

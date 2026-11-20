@@ -25,6 +25,7 @@ import {
   coverageExclusions,
   coverageLine,
   decisionLinkLine,
+  evidenceBucketLabel,
   evidenceFreshnessLine,
   attemptsLine,
   failureLine,
@@ -38,9 +39,15 @@ import {
   healthLatestLine,
   healthNextStepLines,
   healthSummaryLine,
+  inspectRoutingEvidence,
+  inspectionPageLine,
+  inspectionScanLine,
+  jobCandidateSummary,
+  jobCandidateVerdict,
   jobOutcomeLabel,
   latencyLine,
   linkRoutingDecisionJob,
+  listDecisionJobCandidates,
   listLinkableJobs,
   listRoutingDecisions,
   outputEvaluationLabel,
@@ -48,6 +55,8 @@ import {
   presentRoutingError,
   ratioLine,
   readinessStateLabel,
+  recordAnalysisLine,
+  recordEligibilityLabel,
   recommendRoute,
   recordRoutingFeedback,
   replayCheckCountsLine,
@@ -76,6 +85,8 @@ import {
   shadowStatusLine,
   shadowStrategyDocLine,
   shadowStrategyLimitLine,
+  shortDecisionId,
+  shortJobId,
   stageEvidenceLine,
   stepStatusLabel,
   taskCategoryLabel,
@@ -84,6 +95,10 @@ import { proposalStatusLabel, validationStatusLabel } from "../services/weightPr
 import { RoutingPreferencesSection } from "./RoutingPreferencesSection";
 import { WeightProposalsSection } from "./WeightProposalsSection";
 import type {
+  AttributionJobReport,
+  EvidenceBucket,
+  EvidenceHealth,
+  EvidenceInspectionReport,
   LearningReadiness,
   LinkableJob,
   RouteRecommendation,
@@ -101,6 +116,21 @@ import type {
  * run button and never creates a job: choosing a candidate here records a
  * choice, and linking a job merely attributes one the user already started.
  */
+/** The health buckets that can be opened as real records, in report order. */
+const INSPECTABLE_BUCKETS: Array<[EvidenceBucket, keyof EvidenceHealth]> = [
+  ["complete", "complete"],
+  ["missing_scores", "missingScores"],
+  ["no_choice", "noChoice"],
+  ["unattributable", "unattributable"],
+  ["not_linked", "notLinked"],
+  ["job_deleted", "jobDeleted"],
+  ["unfinished", "unfinished"],
+  ["outcome_unknown", "outcomeUnknown"],
+  ["unverifiable_identity", "unverifiableIdentity"],
+];
+
+const INSPECTION_PAGE_SIZE = 10;
+
 export function SmartRoutingPanel() {
   const [category, setCategory] = useState<RoutingTaskCategory>("text_to_image");
   const [recommendation, setRecommendation] = useState<RouteRecommendation | null>(null);
@@ -112,6 +142,15 @@ export function SmartRoutingPanel() {
   const [recorded, setRecorded] = useState<RoutingDecision | null>(null);
   const [linkableJobs, setLinkableJobs] = useState<LinkableJob[]>([]);
   const [readiness, setReadiness] = useState<LearningReadiness | null>(null);
+  const [inspection, setInspection] = useState<EvidenceInspectionReport | null>(null);
+  const [inspectionBucket, setInspectionBucket] = useState<EvidenceBucket | null>(null);
+  const [inspectionNextOffset, setInspectionNextOffset] = useState(0);
+  const [inspectionLoading, setInspectionLoading] = useState(false);
+  const [inspectionError, setInspectionError] = useState<string | null>(null);
+  const [jobCandidates, setJobCandidates] = useState<Record<string, AttributionJobReport>>({});
+  const [jobCandidateErrors, setJobCandidateErrors] = useState<Record<string, string>>({});
+  const [jobCandidateBusy, setJobCandidateBusy] = useState<string | null>(null);
+  const [recordNotice, setRecordNotice] = useState<string | null>(null);
 
   const refreshHistory = async () => {
     // History is optional; a project without an open database simply has none.
@@ -153,6 +192,77 @@ export function SmartRoutingPanel() {
       cancelled = true;
     };
   }, [recorded?.decisionId, recorded?.selection, recorded?.jobId]);
+
+  // Read-only: a bucket click only asks the backend for that page. Nothing is
+  // linked, repaired or analysed, and a failure is shown rather than emptied.
+  const inspect = async (bucket: EvidenceBucket | null, offset = 0) => {
+    setInspectionLoading(true);
+    setInspectionError(null);
+    setRecordNotice(null);
+    setInspectionBucket(bucket);
+    try {
+      const next = await inspectRoutingEvidence({
+        bucket,
+        offset,
+        limit: INSPECTION_PAGE_SIZE,
+      });
+      setInspection((previous) =>
+        offset > 0 && previous
+          ? { ...next, records: [...previous.records, ...next.records] }
+          : next,
+      );
+      setInspectionNextOffset(offset + next.returned);
+    } catch (reason) {
+      setInspectionError(presentRoutingError(reason));
+    } finally {
+      setInspectionLoading(false);
+    }
+  };
+
+  // Read-only: the list itself links nothing. An explicit click on a linkable
+  // job goes through the existing validated link command.
+  const findJobs = async (decisionId: string) => {
+    setJobCandidateBusy(decisionId);
+    setRecordNotice(null);
+    try {
+      const found = await listDecisionJobCandidates(decisionId);
+      setJobCandidates((previous) => ({ ...previous, [decisionId]: found }));
+      setJobCandidateErrors((previous) => {
+        const next = { ...previous };
+        delete next[decisionId];
+        return next;
+      });
+    } catch (reason) {
+      setJobCandidateErrors((previous) => ({
+        ...previous,
+        [decisionId]: presentRoutingError(reason),
+      }));
+    } finally {
+      setJobCandidateBusy(null);
+    }
+  };
+
+  const linkFoundJob = async (decisionId: string, jobId: string) => {
+    setJobCandidateBusy(decisionId);
+    setRecordNotice(null);
+    try {
+      await linkRoutingDecisionJob(decisionId, jobId);
+      setRecordNotice(
+        `Linked job ${shortJobId(jobId)} to decision ${shortDecisionId(
+          decisionId,
+        )}. Production routing is unchanged.`,
+      );
+      await refreshHistory();
+      if (inspection) await inspect(inspectionBucket, 0);
+    } catch (reason) {
+      setJobCandidateErrors((previous) => ({
+        ...previous,
+        [decisionId]: presentRoutingError(reason),
+      }));
+    } finally {
+      setJobCandidateBusy(null);
+    }
+  };
 
   const requestRecommendation = async () => {
     setPending(true);
@@ -536,9 +646,216 @@ export function SmartRoutingPanel() {
           </>
         ) : (
           <p className="smart-routing__line smart-routing__line--unknown">
-            No evidence health is readable: routing decisions live inside a project, and no project
-            is open.
+                        No evidence health is readable: routing decisions live inside a project, and no
+            project is open.
           </p>
+        )}
+      </div>
+      <div className="smart-routing__list">
+        <div className="panel-label">EVIDENCE RECORDS</div>
+        <p className="smart-routing__line">
+          Inspect the real decision behind any Evidence Health count. This view is read-only: it
+          links nothing, repairs nothing and runs no analysis.
+        </p>
+        {!report ? (
+          <p className="smart-routing__line smart-routing__line--unknown">
+            Open a project to inspect its routing records.
+          </p>
+        ) : report.health.decisions === 0 ? (
+          <p className="smart-routing__line smart-routing__line--unknown">
+            No routing decision has been recorded, so there are no records to inspect.
+          </p>
+        ) : (
+          <>
+            <div className="smart-routing__actions smart-routing__actions--wrap">
+              <button
+                className={`btn ${inspectionBucket === null ? "btn--primary" : "btn--secondary"}`}
+                type="button"
+                disabled={inspectionLoading}
+                onClick={() => void inspect(null)}
+              >
+                All · {report.health.decisions}
+              </button>
+              {INSPECTABLE_BUCKETS.filter(([, field]) => Number(report.health[field]) > 0).map(
+                ([bucket, field]) => (
+                  <button
+                    className={`btn ${
+                      inspectionBucket === bucket ? "btn--primary" : "btn--secondary"
+                    }`}
+                    type="button"
+                    key={bucket}
+                    disabled={inspectionLoading}
+                    onClick={() => void inspect(bucket)}
+                  >
+                    {evidenceBucketLabel(bucket)} · {report.health[field]}
+                  </button>
+                ),
+              )}
+            </div>
+            {inspectionLoading && (
+              <p className="smart-routing__meta">Reading evidence records…</p>
+            )}
+            {inspectionError && (
+              <div className="smart-routing__actions">
+                <p className="smart-routing__error">{inspectionError}</p>
+                <button
+                  className="btn btn--secondary"
+                  type="button"
+                  disabled={inspectionLoading}
+                  onClick={() => void inspect(inspectionBucket, 0)}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+            {inspection && (
+              <div className="smart-routing__list">
+                <p className="smart-routing__line">{inspectionScanLine(inspection)}</p>
+                <p className="smart-routing__meta">{inspectionPageLine(inspection)}</p>
+                {recordNotice && <p className="smart-routing__meta">{recordNotice}</p>}
+                {inspection.records.length === 0 ? (
+                  <p className="smart-routing__line smart-routing__line--unknown">
+                    No record in this bucket. Nothing was omitted.
+                  </p>
+                ) : (
+                  inspection.records.map((record) => (
+                    <div className="smart-routing__candidate" key={record.decisionId}>
+                      <strong>
+                        {taskCategoryLabel(record.taskCategory as RoutingTaskCategory)} ·{" "}
+                        {shortDecisionId(record.decisionId)}
+                      </strong>
+                      <span className="smart-routing__meta">
+                        {" "}· {new Date(record.decidedAtMs).toLocaleString()}
+                      </span>
+                      <p className="smart-routing__line">
+                        {record.selected
+                          ? `Chosen: ${record.selected.providerId} · ${
+                              record.selected.modelId ?? "model unknown"
+                            }${record.choiceValid ? "" : " (not among the offered candidates)"}`
+                          : "No candidate was chosen"}
+                      </p>
+                      <p className="smart-routing__meta">
+                        Candidates:{" "}
+                        {record.candidates.length === 0
+                          ? "none recorded"
+                          : record.candidates
+                              .map(
+                                (candidate) =>
+                                  `${candidate.providerId}/${candidate.modelId ?? "model unknown"}`,
+                              )
+                              .join(" · ")}
+                      </p>
+                      <p className="smart-routing__line">
+                        {record.job
+                          ? `Job ${shortJobId(record.job.jobId)} · ${
+                              record.job.status ?? "status unknown"
+                            } · ${jobOutcomeLabel(record.job.outcome)}${
+                              record.job.exists ? "" : " · job row missing"
+                            }`
+                          : "No linked job"}
+                      </p>
+                      <p className="smart-routing__line">{recordEligibilityLabel(record)}</p>
+                      {record.exclusion && (
+                        <>
+                          <p className="smart-routing__line smart-routing__line--unknown">
+                            Excluded: {record.exclusion.label} — {record.exclusion.detail}
+                          </p>
+                          <p className="smart-routing__line">
+                            Next: {record.exclusion.action}
+                          </p>
+                        </>
+                      )}
+                      <p className="smart-routing__meta">{recordAnalysisLine(record)}</p>
+                      {record.bucket === "not_linked" && (
+                        <div>
+                          <div className="smart-routing__actions">
+                            <button
+                              className="btn btn--secondary"
+                              type="button"
+                              disabled={jobCandidateBusy === record.decisionId}
+                              onClick={() => void findJobs(record.decisionId)}
+                            >
+                              {jobCandidateBusy === record.decisionId
+                                ? "Checking jobs…"
+                                : "Check real jobs"}
+                            </button>
+                          </div>
+                          {jobCandidateErrors[record.decisionId] && (
+                            <p className="smart-routing__error">
+                              {jobCandidateErrors[record.decisionId]}
+                            </p>
+                          )}
+                          {jobCandidates[record.decisionId] && (
+                            <div>
+                              <p className="smart-routing__meta">
+                                {jobCandidates[record.decisionId].scanned} unlinked job
+                                {jobCandidates[record.decisionId].scanned === 1 ? "" : "s"} scanned ·{" "}
+                                {jobCandidates[record.decisionId].candidates.length} shown
+                                {jobCandidates[record.decisionId].truncated
+                                  ? " · bounded list, more may exist"
+                                  : ""}
+                              </p>
+                              {jobCandidates[record.decisionId].candidates.length === 0 ? (
+                                <p className="smart-routing__line smart-routing__line--unknown">
+                                  No existing unlinked job was found for this decision.
+                                </p>
+                              ) : (
+                                jobCandidates[record.decisionId].candidates.map((candidate) => (
+                                  <div
+                                    className="smart-routing__candidate"
+                                    key={candidate.jobId}
+                                  >
+                                    <strong>
+                                      {candidate.jobType} · {shortJobId(candidate.jobId)}
+                                    </strong>
+                                    <p className="smart-routing__line">
+                                      {jobCandidateSummary(candidate)}
+                                    </p>
+                                    <p className="smart-routing__meta">
+                                      {jobCandidateVerdict(candidate)}
+                                    </p>
+                                    {candidate.linkable && (
+                                      <button
+                                        className="btn btn--secondary"
+                                        type="button"
+                                        disabled={jobCandidateBusy === record.decisionId}
+                                        onClick={() =>
+                                          void linkFoundJob(record.decisionId, candidate.jobId)
+                                        }
+                                      >
+                                        Link this job
+                                      </button>
+                                    )}
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+                {inspection.pageTruncated && (
+                  <div className="smart-routing__actions">
+                    <button
+                      className="btn btn--secondary"
+                      type="button"
+                      disabled={inspectionLoading}
+                      onClick={() => void inspect(inspectionBucket, inspectionNextOffset)}
+                    >
+                      Show more records
+                    </button>
+                  </div>
+                )}
+                {inspection.notes.map((note) => (
+                  <p className="smart-routing__line smart-routing__line--unknown" key={note}>
+                    {note}
+                  </p>
+                ))}
+              </div>
+            )}
+          </>
         )}
       </div>
       {readiness && (

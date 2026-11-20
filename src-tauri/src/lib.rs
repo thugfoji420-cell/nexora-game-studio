@@ -33,6 +33,7 @@ pub mod retry_evidence;
 pub static MODEL_DOWNLOAD_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 pub mod engine_logs;
+mod evidence_inspection;
 mod job_admission;
 mod job_creation;
 mod learning_readiness;
@@ -3113,6 +3114,53 @@ fn list_routing_decisions(
     let project = routing_project(&state)?;
     routing_feedback::list(&project, limit.unwrap_or(20), offset.unwrap_or(0))
         .map_err(|error| error.to_string())
+}
+
+/// Phase 2A.27 — one bounded, read-only page of the real decisions behind an
+/// evidence bucket. Classification comes from the same classifier the health
+/// report uses; no record is repaired, linked or written.
+/// Phase 2A.27 — the real unlinked jobs considered for one decision, each with
+/// the exact reason it may or may not be attributed. Read-only: linking remains
+/// the existing explicit action.
+#[tauri::command]
+fn list_decision_job_candidates(
+    decision_id: String,
+    state: State<'_, AppState>,
+) -> Result<routing_feedback::AttributionJobReport, String> {
+    let project = routing_project(&state)?;
+    routing_feedback::attribution_candidates(&project, &decision_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn inspect_routing_evidence(
+    bucket: Option<String>,
+    offset: Option<i64>,
+    limit: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<evidence_inspection::EvidenceInspectionReport, String> {
+    let project = routing_project(&state)
+        .map_err(|error| format!("no routing evidence is readable: {error}"))?;
+    let bucket = match bucket.as_deref().map(str::trim) {
+        None | Some("") | Some("all") => None,
+        Some(value) => Some(
+            routing_feedback::EvidenceBucket::parse(value)
+                .ok_or_else(|| format!("unknown evidence bucket: {value}"))?,
+        ),
+    };
+    let source =
+        routing_feedback::inspection_source(&project).map_err(|error| error.to_string())?;
+    Ok(evidence_inspection::build(
+        &source.records,
+        &source.jobs,
+        &source.job_providers,
+        bucket,
+        offset.unwrap_or(0),
+        limit.unwrap_or(evidence_inspection::DEFAULT_INSPECTION_PAGE),
+        source.scan_limit,
+        source.scan_truncated,
+        resource_pressure::now_ms() as i64,
+    ))
 }
 
 /// Phase 2A.26 — where the learning cycle stands, what blocks it and what the
@@ -7854,6 +7902,8 @@ pub fn run() {
             get_routing_quality_report,
             list_routing_decisions,
             get_learning_readiness,
+            inspect_routing_evidence,
+            list_decision_job_candidates,
             get_weight_proposals,
             generate_weight_proposal,
             decide_weight_proposal,

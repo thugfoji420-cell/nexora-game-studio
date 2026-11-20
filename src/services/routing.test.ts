@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import type { EvidenceHealth, GuideStep, LearningFeature, ReadinessState } from "../types/routing";
+import type {
+  AttributionJobCandidate,
+  EvidenceBucket,
+  EvidenceHealth,
+  EvidenceInspectionReport,
+  GuideStep,
+  LearningFeature,
+  ReadinessState,
+} from "../types/routing";
 import {
   attemptsLine,
   candidateBlockerLines,
@@ -29,6 +37,7 @@ import {
   coverageLine,
   coverageStatusLabel,
   decisionLinkLine,
+  evidenceBucketLabel,
   evidenceFreshnessLine,
   evidenceLevelLabel,
   failureLine,
@@ -41,6 +50,10 @@ import {
   healthLatestLine,
   healthNextStepLines,
   healthSummaryLine,
+  inspectionPageLine,
+  inspectionScanLine,
+  jobCandidateSummary,
+  jobCandidateVerdict,
   jobOutcomeLabel,
   latencyExclusions,
   latencyLine,
@@ -48,6 +61,8 @@ import {
   outputFeedbackAvailability,
   ratioLine,
   readinessStateLabel,
+  recordAnalysisLine,
+  recordEligibilityLabel,
   replayCheckCountsLine,
   replayCoverageLine,
   replayDecisionLine,
@@ -62,6 +77,8 @@ import {
   retryWaitLine,
   selectionLabel,
   shadowAvailabilityLine,
+  shortDecisionId,
+  shortJobId,
   shadowCoverageLine,
   shadowDecisionLine,
   shadowEvidenceLine,
@@ -1820,5 +1837,173 @@ describe("learning readiness presentation", () => {
     const line = featureCannotLine(feature);
     expect(line).toContain("Cannot: apply, promote or activate a weight.");
     expect(line).toContain("Production: none.");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2A.27 — record inspection presentation
+// ---------------------------------------------------------------------------
+
+describe("evidence record inspection presentation", () => {
+  // Test fixture only: these counts are not operational evidence.
+  const report = (
+    overrides: Partial<EvidenceInspectionReport> = {},
+  ): EvidenceInspectionReport => ({
+    readOnly: true,
+    generatedAtMs: 1_700_000_000_000,
+    bucket: null,
+    bucketLabel: null,
+    decisionsScanned: 0,
+    scanLimit: 2000,
+    scanTruncated: false,
+    healthReconciled: true,
+    bucketTotal: 0,
+    returned: 0,
+    offset: 0,
+    limit: 10,
+    pageTruncated: false,
+    counts: {
+      decisions: 0,
+      complete: 0,
+      missingScores: 0,
+      noChoice: 0,
+      unattributable: 0,
+      notLinked: 0,
+      jobDeleted: 0,
+      unfinished: 0,
+      outcomeUnknown: 0,
+      unverifiableIdentity: 0,
+    },
+    records: [],
+    notes: [],
+    ...overrides,
+  });
+
+  it("labels every backend bucket", () => {
+    const buckets: EvidenceBucket[] = [
+      "complete",
+      "missing_scores",
+      "no_choice",
+      "unattributable",
+      "not_linked",
+      "job_deleted",
+      "unfinished",
+      "outcome_unknown",
+      "unverifiable_identity",
+    ];
+    for (const bucket of buckets) {
+      expect(evidenceBucketLabel(bucket)).not.toBe("Unknown bucket");
+    }
+    expect(evidenceBucketLabel("job_deleted")).toBe("Linked job deleted");
+  });
+
+  it("shortens identifiers without changing short ones", () => {
+    expect(shortDecisionId("0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e60")).toBe("0192f1c9…");
+    expect(shortDecisionId("short")).toBe("short");
+    expect(shortJobId("job-1234567890123")).toBe("job-12345678…");
+  });
+
+  it("states the scanned population and reconciliation honestly", () => {
+    expect(inspectionScanLine(report({ decisionsScanned: 1 }))).toBe(
+      "1 decision scanned · counts reconcile with Evidence Health.",
+    );
+    expect(inspectionScanLine(report({ decisionsScanned: 3 }))).toContain(
+      "3 decisions scanned",
+    );
+    const truncated = inspectionScanLine(
+      report({ decisionsScanned: 2000, scanTruncated: true, healthReconciled: false }),
+    );
+    expect(truncated).toContain("newest 2000");
+    expect(truncated).toContain("do not reconcile");
+  });
+
+  it("reports empty, partial and complete pages from real counts", () => {
+    expect(inspectionPageLine(report())).toBe("No record in this bucket.");
+    const partial = report({
+      bucketTotal: 12,
+      returned: 10,
+      pageTruncated: true,
+      records: Array.from({ length: 10 }, (_, index) => ({
+        decisionId: `d-${index}`,
+      })) as EvidenceInspectionReport["records"],
+    });
+    expect(inspectionPageLine(partial)).toBe("Showing 10 of 12 records · more exist.");
+    const complete = report({
+      bucketTotal: 1,
+      returned: 1,
+      records: [{ decisionId: "d-1" }] as EvidenceInspectionReport["records"],
+    });
+    expect(inspectionPageLine(complete)).toBe("Showing 1 of 1 record.");
+  });
+
+  it("keeps completeness, learning eligibility and attribution separate", () => {
+    expect(
+      recordEligibilityLabel({
+        complete: true,
+        learningEligible: true,
+        outcomeAttributable: true,
+      }),
+    ).toBe("Complete · learning-eligible · verified execution and decided outcome");
+    expect(
+      recordEligibilityLabel({
+        complete: true,
+        learningEligible: false,
+        outcomeAttributable: true,
+      }),
+    ).toBe("Complete · not learning-eligible · verified execution and decided outcome");
+    expect(
+      recordEligibilityLabel({
+        complete: false,
+        learningEligible: false,
+        outcomeAttributable: false,
+      }),
+    ).toBe("Incomplete · not learning-eligible · execution not attributable");
+  });
+
+  it("names only the read-only analyses the backend listed", () => {
+    expect(recordAnalysisLine({ analyses: [] })).toBe(
+      "No read-only analysis can use this record.",
+    );
+    expect(
+      recordAnalysisLine({ analyses: ["Offline replay", "Learning observation"] }),
+    ).toBe("Read-only feeds: Offline replay · Learning observation.");
+  });
+});
+
+describe("job candidate attribution presentation", () => {
+  // Test fixture only.
+  const candidate = (overrides: Partial<AttributionJobCandidate> = {}): AttributionJobCandidate => ({
+    jobId: "job-1234567890123",
+    jobType: "image.generate",
+    status: "completed",
+    createdAtMs: 1_700_000_000_000,
+    providerId: "local.a1111",
+    modelId: "sdxl.safetensors",
+    terminal: true,
+    linkable: true,
+    reason: null,
+    ...overrides,
+  });
+
+  it("shows the real job identity and lifecycle without inventing values", () => {
+    expect(jobCandidateSummary(candidate())).toBe(
+      "image.generate · completed · local.a1111/sdxl.safetensors · terminal",
+    );
+    expect(jobCandidateSummary(candidate({ providerId: null, modelId: null }))).toContain(
+      "no provider/model unknown",
+    );
+    expect(jobCandidateSummary(candidate({ terminal: false }))).toContain("not terminal");
+  });
+
+  it("states the backend's linkability verdict and its reason", () => {
+    expect(jobCandidateVerdict(candidate())).toContain("Linkable:");
+    expect(
+      jobCandidateVerdict(
+        candidate({ linkable: false, reason: "job ran on cloud, not the selected provider" }),
+      ),
+    ).toBe("Not linkable: job ran on cloud, not the selected provider");
+    expect(
+      jobCandidateVerdict(candidate({ linkable: false, reason: null })),
+    ).toBe("Not linkable: no reason was reported.");
   });
 });

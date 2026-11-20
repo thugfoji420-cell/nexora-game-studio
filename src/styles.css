@@ -12139,6 +12139,10 @@ textarea:focus,
   gap: var(--nx-space-sm);
 }
 
+.smart-routing__actions--wrap {
+  flex-wrap: wrap;
+}
+
 .smart-routing__intro {
   color: var(--nx-text-muted);
   margin: 0 0 var(--nx-space-md);
