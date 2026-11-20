@@ -1124,6 +1124,7 @@ export type ChatStreamEvent =
       isFallback: boolean;
       fallbackFrom: string | null;
     }
+  | { type: "recovering"; from: string; to: string; model: string; reason: string }
   | { type: "error"; message: string; provider: string; errorType: string };
 
 /**
@@ -1159,6 +1160,7 @@ export async function invokeChatStream(
   temperature: number,
   onDelta: (accumulated: string) => void,
   images: ChatImage[] = [],
+  onRecovery?: (notice: { from: string; to: string; model: string; reason: string }) => void,
 ): Promise<ChatResponse & { content: string }> {
   const channel = new Channel<ChatStreamEvent>();
   const runId = `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1172,6 +1174,10 @@ export async function invokeChatStream(
       if (activeRunStopped) return;
       accumulated += event.text;
       onDelta(accumulated);
+    } else if (event.type === "recovering" && !accumulated) {
+      // Only before any text: a switch after a partial reply would overwrite
+      // what the user can already read.
+      onRecovery?.(event);
     } else if (event.type === "done") {
       done = event;
     }
@@ -1284,6 +1290,33 @@ export function isLocalEngineTransportError(error: unknown): boolean {
   const transport =
     /(error sending request|connection refused|connection reset|failed to fetch|transport error|socket hang up|actively refused)/i.test(message);
   return loopback && transport;
+}
+
+/**
+ * One readable message for a failed chat turn.
+ *
+ * The backend already writes a complete explanation when it recovered a route
+ * or when no route could take an image, so that text is shown verbatim — adding
+ * "the model call failed" or a "pick another model" hint on top of it would
+ * contradict what actually happened. Bare transport/provider errors still get
+ * the context that makes them actionable.
+ */
+export function chatFailureText(raw: string, hasImages: boolean): string {
+  const trimmed = raw.trim();
+  if (
+    /^I received your image, but no configured AI model can analyze images/i.test(trimmed) ||
+    /^Every suitable AI model failed/i.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  const body = `The model call failed: ${trimmed}`;
+  if (hasImages) {
+    return `${body}\n🖼️ Image analysis needs a working vision model (Gemini, OpenAI or Claude). Image turns are routed to one automatically — a text-only endpoint is never sent your image.`;
+  }
+  if (/not reachable|runtime/i.test(trimmed)) {
+    return `${body}\n🏠 Your offline engine isn't running — open ⚙️ AI Settings and click 🚀 Set up offline AI once; after that I chat fully offline.`;
+  }
+  return `${body}\nEvery compatible configured model was tried. Check that provider's key and quota in ⚙️ AI Settings, or open Diagnostics for the details.`;
 }
 
 export const FILE_CITATION_MARKER = "📄 **Read for this answer:**";
@@ -3318,10 +3351,14 @@ ${graphicsReport}`,
           0.7,
           (text) => updateMsg(msgId, { text }),
           attachmentImages(files),
+          (notice) =>
+            updateMsg(msgId, {
+              text: `⚡ ${notice.reason} — retrying with ${providerDisplayName(notice.to)}…`,
+            }),
         );
         const answerText =
           response.isFallback && response.fallbackFrom
-            ? `${response.content}\n⚡ ${providerDisplayName(response.provider)} — ${response.model} ne jawab diya (${providerDisplayName(response.fallbackFrom)} ki limit hit ho gayi thi).`
+            ? `${response.content}\n⚡ ${providerDisplayName(response.provider)} — ${response.model} ne jawab diya (${providerDisplayName(response.fallbackFrom)} se jawab nahi mila).`
             : response.content;
         if (readId) completeWorkStep(msgId, readId, usedFiles.length ? `${usedFiles.length} files` : "general question");
         if (thinkId) completeWorkStep(msgId, thinkId, "answered");
@@ -3332,13 +3369,8 @@ ${graphicsReport}`,
       } catch (err) {
         const raw = describeError(err);
         if (thinkId) failWorkStep(msgId, thinkId, raw);
-        const hint = hasImages
-          ? "\n🖼️ Image analysis needs a working vision model (Gemini, OpenAI or Claude). Enable one in ⚙️ AI Settings and check its quota/key — image turns are routed to it automatically; text-only endpoints are not sent your image."
-          : /not reachable|runtime/i.test(raw)
-          ? "\n🏠 Your offline engine isn't running — open ⚙️ AI Settings and click 🚀 Set up offline AI once; after that I chat fully offline."
-          : "\n(Free Gemini models often return 503 “high demand” — try again in a few seconds, or pick another model above. Verify the key via Test in ⚙️ AI Settings.)";
         updateMsg(msgId, {
-          text: `The model call failed: ${raw}${hint}`,
+          text: chatFailureText(raw, hasImages),
           card: undefined,
         });
       }
@@ -3535,7 +3567,7 @@ ${graphicsReport}`,
               ? "\n(AI model call failed — using built-in understanding. Free models sometimes return 503 “high demand”; try again in a few seconds.)"
               : "\n(No AI provider configured — using built-in understanding.)"
             : plan.planIsFallback && plan.planProvider
-              ? `\n⚡ ${providerDisplayName(plan.planProvider)} — ${plan.planModel ?? "model"} ne jawab diya (active model ki limit hit ho gayi thi).`
+              ? `\n⚡ ${providerDisplayName(plan.planProvider)} — ${plan.planModel ?? "model"} ne jawab diya (active model se jawab nahi mila).`
               : ""
         }`,
       });

@@ -10,6 +10,7 @@ pub mod calibration_evidence;
 mod capability_registry;
 mod chat_attachments;
 mod chat_history;
+mod chat_router;
 mod code_agent;
 mod code_agent_protocol;
 mod code_workspace;

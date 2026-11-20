@@ -402,6 +402,31 @@ pub async fn chat(config: &LlmConfig, request: ChatRequest) -> Result<ChatRespon
 }
 
 async fn chat_inner(config: &LlmConfig, request: ChatRequest) -> Result<ChatResponse, ChatError> {
+    // One attempt, one health record — whether it is the first call, a quota
+    // auto-pick, or a router leg.
+    let attempted = config.get_active().map(|entry| {
+        (
+            entry.provider.clone(),
+            entry.model.clone(),
+            config.get_active_base_url(),
+        )
+    });
+    let had_images = !request.images.is_empty();
+    let result = chat_inner_raw(config, request).await;
+    if let Some((provider, model, base)) = attempted {
+        let model = result
+            .as_ref()
+            .map(|response| response.model.clone())
+            .unwrap_or(model);
+        crate::chat_router::record_call(&provider, &model, &base, had_images, &result);
+    }
+    result
+}
+
+async fn chat_inner_raw(
+    config: &LlmConfig,
+    request: ChatRequest,
+) -> Result<ChatResponse, ChatError> {
     let provider_config = config.get_active().ok_or_else(|| ChatError {
         message: "No active LLM provider configured".into(),
         provider: "none".into(),
@@ -437,6 +462,30 @@ async fn chat_inner(config: &LlmConfig, request: ChatRequest) -> Result<ChatResp
     };
 
     let model = provider_config.model.clone();
+
+    // Hard capability gate, before any request is built. An image is never
+    // handed to a model whose image support is unknown or absent — that is what
+    // produced "Received multimodal data but multimodal processing is not
+    // enabled" from a text-only endpoint.
+    if !request.images.is_empty() {
+        let capability = crate::chat_router::capability_for(
+            &provider_config.provider,
+            &model,
+            &config.get_active_base_url(),
+            false,
+        );
+        if !capability.vision.accepts_images() {
+            return Err(ChatError {
+                message: format!(
+                    "{} cannot read images (vision support: {}). The image was not sent to this model.",
+                    provider_config.provider.display_name(),
+                    capability.vision.label()
+                ),
+                provider: provider_config.provider.to_string(),
+                error_type: "unsupported_capability".into(),
+            });
+        }
+    }
 
     match &provider_config.provider {
         LlmProvider::OpenAI => call_openai(api_key, &model, &request).await,
@@ -1448,7 +1497,7 @@ async fn call_gemini(
     // Free-tier Gemini frequently returns 429 (quota) / 503 (high demand).
     // Retry those with a short backoff instead of failing the first time.
     let mut last_error: Option<ChatError> = None;
-    for attempt in 0..3u32 {
+    for attempt in 0..2u32 {
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(1500 * u64::from(attempt))).await;
         }
@@ -1474,11 +1523,22 @@ async fn call_gemini(
         let status = resp.status();
         if status.as_u16() == 429 || status.as_u16() == 503 {
             let text = bounded_response_error(resp).await;
-            last_error = Some(ChatError {
+            let error = ChatError {
                 message: friendly_api_error("Gemini", model, status.as_u16(), &text),
                 provider: "Gemini".into(),
                 error_type: "rate_limit".into(),
-            });
+            };
+            // An exhausted quota does not refill during this turn: return at
+            // once and let the router choose another model or provider instead
+            // of burning the same exhausted model three times. A 503 ("high
+            // demand") is transient and worth one quick retry.
+            if matches!(
+                crate::chat_router::classify(&error),
+                crate::chat_router::FailureClass::QuotaExhausted
+            ) {
+                return Err(error);
+            }
+            last_error = Some(error);
             continue;
         }
         if !status.is_success() {
@@ -1567,63 +1627,590 @@ pub(crate) fn save_llm_config(
     Ok(config)
 }
 
-/// Chat with the auto-switch fallback chain (direct replies).
+/// Chat with automatic, capability-aware recovery (direct replies).
 ///
-/// Tries the active provider first; on transient failures (429 / quota,
-/// network, hang-timeout) it walks `ranked_fallback_configs` — free-tier
-/// providers before paid ones, each with its best free model. The response
-/// carries `is_fallback` + `fallback_from` so the UI can badge the reply.
-/// When auto-switching is disabled this behaves exactly like `chat`.
+/// Routes come from [`crate::chat_router::plan`]: the configured active provider
+/// first while it is healthy, then the best remaining compatible route by
+/// capability, cost class and recorded evidence. A route that is cooling down
+/// after a classified failure is skipped instead of being hammered again, and
+/// an image is never planned onto a model that does not accept images.
+///
+/// The trial config is rebuilt per route, so each provider's own adapter builds
+/// its own request format (OpenAI messages, Anthropic blocks, Gemini contents).
 pub async fn chat_with_fallback(
     config: &LlmConfig,
     request: ChatRequest,
 ) -> Result<ChatResponse, ChatError> {
-    let active_id = config.active_provider.clone();
-    let chain = if request.images.is_empty() {
-        ranked_fallback_configs(config)
-    } else {
-        vision_first_configs(config)
+    let health = crate::chat_router::snapshot();
+    chat_chain_with(
+        config,
+        request,
+        &health,
+        crate::chat_router::now_ms(),
+        |trial, req| async move { chat(&trial, req).await },
+    )
+    .await
+}
+
+/// The recovery loop with the call injected, so tests can script failures and
+/// assert recovery without a live provider — the production path is this exact
+/// function with [`chat`] as `run`.
+pub async fn chat_chain_with<F, Fut>(
+    config: &LlmConfig,
+    request: ChatRequest,
+    health: &crate::chat_router::ChatHealth,
+    now: u64,
+    run: F,
+) -> Result<ChatResponse, ChatError>
+where
+    F: Fn(LlmConfig, ChatRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<ChatResponse, ChatError>>,
+{
+    use crate::chat_router::{
+        FailureClass, all_failed_error, classify, plan, vision_unavailable_error,
     };
 
-    // Chain[0] is the active provider (ranked list always leads with it).
-    // With auto-switch off, ranked_fallback_configs returns empty and this is
-    // just the plain single-provider call.
-    let mut requested_active = true;
-    for provider_cfg in &chain {
-        let trial_config = LlmConfig {
-            active_provider: provider_cfg.provider.clone(),
+    let vision_turn = !request.images.is_empty();
+    let plan = plan(config, &request, health, now);
+    if plan.routes.is_empty() {
+        if let Some(reason) = plan.vision_blocked.as_deref() {
+            return Err(vision_unavailable_error(reason));
+        }
+        return Err(ChatError {
+            message: "No usable AI model is configured. Open AI Settings and add a provider key or start the offline engine.".into(),
+            provider: "none".into(),
+            error_type: "configuration".into(),
+        });
+    }
+
+    let active_id = config.active_provider.clone();
+    let mut failures: Vec<(String, FailureClass, String)> = Vec::new();
+    for route in &plan.routes {
+        let trial = LlmConfig {
+            active_provider: route.config.provider.clone(),
             providers: {
-                let mut m = HashMap::new();
-                m.insert(provider_cfg.provider.clone(), provider_cfg.clone());
-                m
+                let mut map = HashMap::new();
+                map.insert(route.config.provider.clone(), route.config.clone());
+                map
             },
-            // Carried through so the quota auto-pick inside chat() honors
-            // the user's auto-switch switch per leg. The trial already picked
-            // its provider — nothing walks a chain here.
             auto_switch_on_quota_hit: config.auto_switch_on_quota_hit,
         };
-        match chat(&trial_config, request.clone()).await {
-            Ok(mut resp) => {
-                if !requested_active && provider_cfg.provider != active_id {
-                    resp.is_fallback = true;
-                    resp.fallback_from = Some(active_id.to_string());
-                }
-                return Ok(resp);
+        match run(trial, request.clone()).await {
+            // An empty reply is not an answer: treat it as a failed route so a
+            // working model gets the turn instead of an empty bubble.
+            Ok(response) if response.content.trim().is_empty() => {
+                let error = ChatError {
+                    message: "The model returned an empty reply.".into(),
+                    provider: route.config.provider.to_string(),
+                    error_type: "empty_response".into(),
+                };
+                failures.push((
+                    error.provider.clone(),
+                    classify(&error),
+                    error.message.clone(),
+                ));
             }
-            Err(err) => {
+            Ok(mut response) => {
+                if !route.is_active {
+                    response.is_fallback = true;
+                    response.fallback_from = Some(active_id.to_string());
+                }
+                return Ok(response);
+            }
+            Err(error) => {
+                let class = classify(&error);
+                if matches!(class, FailureClass::Cancelled) {
+                    return Err(error);
+                }
                 tracing::warn!(
-                    "chat_with_fallback provider failed: provider={provider} error_type={error_type}",
-                    provider = provider_cfg.provider.to_string(),
-                    error_type = err.error_type,
+                    "chat_chain route failed: provider={provider} model={model} class={class:?}",
+                    provider = error.provider,
+                    model = route.config.model,
+                    class = class,
                 );
-                requested_active = false;
-                // Fall through to the next provider in the chain.
+                failures.push((error.provider.clone(), class, error.message.clone()));
             }
         }
     }
 
-    // Empty chain (auto-switch off, or nothing configured): single try.
-    chat(config, request).await
+    Err(all_failed_error(&failures, vision_turn))
+}
+
+/// Recovery-path tests. `chat_chain_with` is the production loop; only the
+/// provider call is scripted here, so routing, classification, request
+/// preservation and the retry budget are all the real code.
+#[cfg(test)]
+mod chat_chain_tests {
+    use super::*;
+    use crate::chat_router::{ChatHealth, MAX_ROUTES};
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    type Script = Arc<Mutex<Vec<Result<ChatResponse, ChatError>>>>;
+    type Seen = Arc<Mutex<Vec<(String, String, usize)>>>;
+
+    fn entry(
+        provider: LlmProvider,
+        model: &str,
+        key: Option<&str>,
+        base: Option<&str>,
+    ) -> LlmProviderConfig {
+        LlmProviderConfig {
+            provider,
+            api_key: key.map(str::to_string),
+            model: model.to_string(),
+            enabled: true,
+            base_url: base.map(str::to_string),
+        }
+    }
+
+    fn custom_entry() -> LlmProviderConfig {
+        entry(
+            LlmProvider::Custom,
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            Some("nim"),
+            Some("https://integrate.api.nvidia.com/v1"),
+        )
+    }
+
+    fn config(active: LlmProvider, entries: Vec<LlmProviderConfig>) -> LlmConfig {
+        LlmConfig {
+            active_provider: active,
+            providers: entries
+                .into_iter()
+                .map(|entry| (entry.provider.clone(), entry))
+                .collect(),
+            auto_switch_on_quota_hit: true,
+        }
+    }
+
+    fn text_request(text: &str) -> ChatRequest {
+        ChatRequest {
+            messages: vec![ChatMessage {
+                role: MessageRole::User,
+                content: text.into(),
+            }],
+            max_tokens: Some(900),
+            temperature: Some(0.7),
+            images: Vec::new(),
+        }
+    }
+
+    fn image_request() -> ChatRequest {
+        let mut request = text_request("Describe this image in one sentence.");
+        request.images = vec![ChatImage {
+            mime_type: "image/png".into(),
+            data_base64: "QUJD".into(),
+        }];
+        request
+    }
+
+    fn ok(provider: &str, model: &str, content: &str) -> ChatResponse {
+        ChatResponse {
+            content: content.into(),
+            model: model.into(),
+            provider: provider.into(),
+            tokens_used: None,
+            finish_reason: Some("stop".into()),
+            is_fallback: false,
+            fallback_from: None,
+        }
+    }
+
+    fn fail(provider: &str, message: &str, error_type: &str) -> ChatError {
+        ChatError {
+            message: message.into(),
+            provider: provider.into(),
+            error_type: error_type.into(),
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn executor(
+        script: Script,
+        seen: Seen,
+    ) -> impl Fn(
+        LlmConfig,
+        ChatRequest,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<ChatResponse, ChatError>>>> {
+        move |trial, request| {
+            let script = script.clone();
+            let seen = seen.clone();
+            Box::pin(async move {
+                let model = trial
+                    .get_active()
+                    .map(|entry| entry.model.clone())
+                    .unwrap_or_default();
+                seen.lock().unwrap().push((
+                    trial.active_provider.to_string(),
+                    model,
+                    request.images.len(),
+                ));
+                script
+                    .lock()
+                    .unwrap()
+                    .pop()
+                    .expect("the router planned more routes than the script allowed")
+            })
+        }
+    }
+
+    fn health_with_quota_cooldown(provider: LlmProvider, model: &str, base: &str) -> ChatHealth {
+        let mut health = ChatHealth::default();
+        health.apply_failure(
+            &crate::chat_router::route_key(&provider, model, base),
+            crate::chat_router::FailureClass::QuotaExhausted,
+            Some(3600),
+            1_000,
+        );
+        health
+    }
+
+    #[tokio::test]
+    async fn a_healthy_first_choice_answers_without_a_fallback_badge() {
+        let config = config(LlmProvider::Custom, vec![custom_entry()]);
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(Mutex::new(vec![Ok(ok(
+            "Custom",
+            "nvidia/nemotron",
+            "An engine.",
+        ))]));
+        let result = chat_chain_with(
+            &config,
+            text_request("Explain what a game engine is."),
+            &ChatHealth::default(),
+            1_000,
+            executor(script, seen.clone()),
+        )
+        .await
+        .expect("a healthy provider answers");
+        assert_eq!(result.content, "An engine.");
+        assert!(!result.is_fallback, "no unnecessary fallback");
+        assert!(result.fallback_from.is_none());
+        assert_eq!(seen.lock().unwrap().len(), 1, "exactly one call");
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_quota_recovers_on_the_next_compatible_route() {
+        let config = config(
+            LlmProvider::Custom,
+            vec![
+                custom_entry(),
+                entry(LlmProvider::Gemini, "gemini-3.5-flash", Some("g"), None),
+            ],
+        );
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(Mutex::new(vec![
+            Ok(ok("Gemini", "gemini-3.5-flash", "Recovered answer.")),
+            Err(fail(
+                "Custom",
+                "API key accepted, but the free quota for nvidia/nemotron is exhausted (429, retry in 17h14m).",
+                "rate_limit",
+            )),
+        ]));
+        let result = chat_chain_with(
+            &config,
+            text_request("hello"),
+            &ChatHealth::default(),
+            1_000,
+            executor(script, seen.clone()),
+        )
+        .await
+        .expect("the alternative answers");
+        assert_eq!(result.content, "Recovered answer.");
+        assert_eq!(result.provider, "Gemini");
+        assert!(result.is_fallback);
+        assert_eq!(
+            result.fallback_from.as_deref(),
+            Some("Custom (OpenAI-compatible)")
+        );
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].0, "Custom (OpenAI-compatible)",
+            "the active provider gets the first try"
+        );
+        assert_eq!(calls[1].0, "Google Gemini");
+    }
+
+    #[tokio::test]
+    async fn an_image_survives_the_switch_to_another_vision_provider() {
+        let config = config(
+            LlmProvider::Gemini,
+            vec![
+                entry(LlmProvider::Gemini, "gemini-3.5-flash", Some("g"), None),
+                entry(LlmProvider::OpenAI, "gpt-5", Some("o"), None),
+            ],
+        );
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(Mutex::new(vec![
+            Ok(ok("OpenAI", "gpt-5", "A red square.")),
+            Err(fail(
+                "Gemini",
+                "API key accepted, but the free quota for gemini-3.5-flash is exhausted (429).",
+                "rate_limit",
+            )),
+        ]));
+        let result = chat_chain_with(
+            &config,
+            image_request(),
+            &ChatHealth::default(),
+            1_000,
+            executor(script, seen.clone()),
+        )
+        .await
+        .expect("the second vision provider answers");
+        assert_eq!(result.content, "A red square.");
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls.iter().all(|(_, _, images)| *images == 1),
+            "the attachment must reach every leg, not be dropped on retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_turn_never_calls_a_text_only_endpoint() {
+        let config = config(LlmProvider::Custom, vec![custom_entry()]);
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(Mutex::new(vec![Ok(ok("Custom", "x", "impossible"))]));
+        let error = chat_chain_with(
+            &config,
+            image_request(),
+            &ChatHealth::default(),
+            1_000,
+            executor(script, seen.clone()),
+        )
+        .await
+        .expect_err("no vision route exists");
+        assert_eq!(error.error_type, "vision_unavailable");
+        assert!(
+            error.message.contains("attached and preserved"),
+            "{}",
+            error.message
+        );
+        assert!(seen.lock().unwrap().is_empty(), "the image was never sent");
+    }
+
+    #[tokio::test]
+    async fn a_multimodal_rejection_moves_to_the_next_vision_route() {
+        let config = config(
+            LlmProvider::Gemini,
+            vec![
+                entry(LlmProvider::Gemini, "gemini-3.5-flash", Some("g"), None),
+                entry(LlmProvider::OpenAI, "gpt-5", Some("o"), None),
+            ],
+        );
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(Mutex::new(vec![
+            Ok(ok("OpenAI", "gpt-5", "A cat on a mat.")),
+            Err(fail(
+                "Gemini",
+                "API error (400): Received multimodal data but multimodal processing is not enabled.",
+                "api",
+            )),
+        ]));
+        let result = chat_chain_with(
+            &config,
+            image_request(),
+            &ChatHealth::default(),
+            1_000,
+            executor(script, seen.clone()),
+        )
+        .await
+        .expect("the compatible route answers");
+        assert_eq!(result.content, "A cat on a mat.");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cooling_route_is_not_retried_on_the_next_turn() {
+        let config = config(
+            LlmProvider::Custom,
+            vec![
+                custom_entry(),
+                entry(LlmProvider::Gemini, "gemini-3.5-flash", Some("g"), None),
+            ],
+        );
+        let health = health_with_quota_cooldown(
+            LlmProvider::Custom,
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            "https://integrate.api.nvidia.com/v1",
+        );
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(Mutex::new(vec![Ok(ok("Gemini", "gemini-3.5-flash", "ok"))]));
+        chat_chain_with(
+            &config,
+            text_request("hello again"),
+            &health,
+            2_000,
+            executor(script, seen.clone()),
+        )
+        .await
+        .expect("the healthy route answers");
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "Google Gemini");
+    }
+
+    #[tokio::test]
+    async fn an_empty_reply_falls_through_to_a_working_model() {
+        let config = config(
+            LlmProvider::Custom,
+            vec![
+                custom_entry(),
+                entry(LlmProvider::Gemini, "gemini-3.5-flash", Some("g"), None),
+            ],
+        );
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(Mutex::new(vec![
+            Ok(ok("Gemini", "gemini-3.5-flash", "A real answer.")),
+            Ok(ok("Custom", "nvidia/nemotron", "   ")),
+        ]));
+        let result = chat_chain_with(
+            &config,
+            text_request("hello"),
+            &ChatHealth::default(),
+            1_000,
+            executor(script, seen.clone()),
+        )
+        .await
+        .expect("the second model answers");
+        assert_eq!(result.content, "A real answer.");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn every_route_failing_yields_one_honest_error() {
+        let config = config(
+            LlmProvider::Custom,
+            vec![
+                custom_entry(),
+                entry(LlmProvider::Gemini, "gemini-3.5-flash", Some("g"), None),
+            ],
+        );
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(Mutex::new(vec![
+            Err(fail("Gemini", "API error (503): high demand", "rate_limit")),
+            Err(fail(
+                "Custom",
+                "API key accepted, but the free quota is exhausted (429).",
+                "rate_limit",
+            )),
+        ]));
+        let error = chat_chain_with(
+            &config,
+            text_request("hello"),
+            &ChatHealth::default(),
+            1_000,
+            executor(script, seen.clone()),
+        )
+        .await
+        .expect_err("nothing answered");
+        assert_eq!(error.error_type, "all_routes_failed");
+        assert!(error.message.contains("quota"), "{}", error.message);
+        assert!(
+            error.message.contains("Also tried: Gemini"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("the provider is overloaded"),
+            "the second failure is summarised, not dumped: {}",
+            error.message
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_retry_budget_is_finite() {
+        let config = config(
+            LlmProvider::Custom,
+            vec![
+                custom_entry(),
+                entry(LlmProvider::Gemini, "gemini-3.5-flash", Some("g"), None),
+                entry(LlmProvider::OpenAI, "gpt-5", Some("o"), None),
+                entry(LlmProvider::Anthropic, "claude-haiku-5-5", Some("a"), None),
+                entry(
+                    LlmProvider::Local,
+                    "qwen2.5-coder:7b",
+                    None,
+                    Some("http://localhost:8080/v1"),
+                ),
+            ],
+        );
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(Mutex::new(
+            (0..8)
+                .map(|_| {
+                    Err(fail(
+                        "x",
+                        "Request failed: error sending request",
+                        "network",
+                    ))
+                })
+                .collect(),
+        ));
+        let _ = chat_chain_with(
+            &config,
+            text_request("hello"),
+            &ChatHealth::default(),
+            1_000,
+            executor(script, seen.clone()),
+        )
+        .await;
+        let calls = seen.lock().unwrap().len();
+        assert!(
+            calls <= MAX_ROUTES,
+            "the budget must be finite, got {calls}"
+        );
+        assert!(calls >= 1);
+    }
+
+    #[tokio::test]
+    async fn the_user_prompt_and_history_reach_every_recovered_attempt() {
+        let config = config(
+            LlmProvider::Custom,
+            vec![
+                custom_entry(),
+                entry(LlmProvider::Gemini, "gemini-3.5-flash", Some("g"), None),
+            ],
+        );
+        let health = ChatHealth::default();
+        let mut request = text_request("the original prompt");
+        request.messages.insert(
+            0,
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "earlier answer".into(),
+            },
+        );
+        let expected = request.messages.len();
+        let seen_messages: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let script: Script = Arc::new(Mutex::new(vec![
+            Ok(ok("Gemini", "gemini-3.5-flash", "answer")),
+            Err(fail("Custom", "API error (400): invalid request", "api")),
+        ]));
+        let capture = seen_messages.clone();
+        let result = chat_chain_with(&config, request, &health, 1_000, |trial, req| {
+            let script = script.clone();
+            let capture = capture.clone();
+            async move {
+                capture.lock().unwrap().push(req.messages.len());
+                let _ = trial;
+                script.lock().unwrap().pop().unwrap()
+            }
+        })
+        .await
+        .expect("recovered");
+        assert_eq!(result.content, "answer");
+        let lengths = seen_messages.lock().unwrap().clone();
+        assert_eq!(
+            lengths,
+            vec![expected, expected],
+            "history survives retries"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1641,14 +2228,69 @@ pub enum ChatStreamEvent {
         content: String,
         provider: String,
         model: String,
+        // `rename_all` on an enum renames the variants, not their fields —
+        // without these the composer read `undefined` and silently dropped the
+        // "another model answered" badge.
+        #[serde(rename = "isFallback")]
         is_fallback: bool,
+        #[serde(rename = "fallbackFrom")]
         fallback_from: Option<String>,
+    },
+    /// A route failed and the next compatible one is being tried. The UI may
+    /// show this, but it is never the final answer.
+    Recovering {
+        from: String,
+        to: String,
+        model: String,
+        reason: String,
     },
     Error {
         message: String,
         provider: String,
+        #[serde(rename = "errorType")]
         error_type: String,
     },
+}
+
+#[cfg(test)]
+mod chat_stream_event_tests {
+    use super::*;
+
+    /// The composer reads `isFallback`/`fallbackFrom`; the wire names are part
+    /// of the frontend contract, so they are asserted directly.
+    #[test]
+    fn stream_event_fields_keep_the_camel_case_names_the_composer_reads() {
+        let done = ChatStreamEvent::Done {
+            content: "answer".into(),
+            provider: "Custom (OpenAI-compatible)".into(),
+            model: "nvidia/nemotron".into(),
+            is_fallback: true,
+            fallback_from: Some("Google Gemini".into()),
+        };
+        let json = serde_json::to_value(&done).unwrap();
+        assert_eq!(json["type"], "done");
+        assert_eq!(json["content"], "answer");
+        assert_eq!(json["isFallback"], true);
+        assert_eq!(json["fallbackFrom"], "Google Gemini");
+
+        let recovering = ChatStreamEvent::Recovering {
+            from: "Google Gemini".into(),
+            to: "Custom (OpenAI-compatible)".into(),
+            model: "nvidia/nemotron".into(),
+            reason: "the free quota is exhausted".into(),
+        };
+        let json = serde_json::to_value(&recovering).unwrap();
+        assert_eq!(json["type"], "recovering");
+        assert_eq!(json["reason"], "the free quota is exhausted");
+
+        let error = ChatStreamEvent::Error {
+            message: "x".into(),
+            provider: "Gemini".into(),
+            error_type: "vision_unavailable".into(),
+        };
+        let json = serde_json::to_value(&error).unwrap();
+        assert_eq!(json["errorType"], "vision_unavailable");
+    }
 }
 
 /// Text carried by one SSE `data:` frame. Each provider names the same thing
@@ -1750,7 +2392,55 @@ pub async fn chat_stream<F>(
 where
     F: FnMut(&str),
 {
+    // Recorded once, here, so the routing health table learns from every
+    // streamed attempt without the chain loop counting it twice.
+    let attempted = config.get_active().map(|entry| {
+        (
+            entry.provider.clone(),
+            entry.model.clone(),
+            config.get_active_base_url(),
+        )
+    });
+    let had_images = !request.images.is_empty();
+    let result = chat_stream_raw(config, request, on_delta, emitted, cancel).await;
+    if let Some((provider, model, base)) = attempted {
+        let model = result
+            .as_ref()
+            .map(|response| response.model.clone())
+            .unwrap_or(model);
+        crate::chat_router::record_call(&provider, &model, &base, had_images, &result);
+    }
+    result
+}
+
+async fn chat_stream_raw<F>(
+    config: &LlmConfig,
+    request: ChatRequest,
+    on_delta: &mut F,
+    emitted: &mut bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<ChatResponse, ChatError>
+where
+    F: FnMut(&str),
+{
     let route = stream_route(config)?;
+    // The same hard gate the blocking path applies: no image ever reaches a
+    // model that is not known to read images.
+    if !request.images.is_empty() {
+        let capability =
+            crate::chat_router::capability_for(&route.provider, &route.model, &route.base, false);
+        if !capability.vision.accepts_images() {
+            return Err(ChatError {
+                message: format!(
+                    "{} cannot read images (vision support: {}). The image was not sent to this model.",
+                    route.provider.display_name(),
+                    capability.vision.label()
+                ),
+                provider: route.provider.to_string(),
+                error_type: "unsupported_capability".into(),
+            });
+        }
+    }
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return Err(ChatError {
             message: "reply cancelled".into(),
@@ -2109,32 +2799,86 @@ pub(crate) async fn llm_chat_stream_command(
     };
 
     let active_id = config.active_provider.clone();
-    let ranked = if request.images.is_empty() {
-        ranked_fallback_configs(&config)
-    } else {
-        vision_first_configs(&config)
-    };
-    let single_provider: Vec<LlmProviderConfig> = if ranked.is_empty() {
-        config.get_active().cloned().into_iter().collect()
-    } else {
-        Vec::new()
-    };
-    let chain: &[LlmProviderConfig] = if ranked.is_empty() {
-        &single_provider
-    } else {
-        &ranked
-    };
+    // Same planner as the blocking path: capability-gated, health-aware and
+    // bounded. This is where the Dashboard's replies actually go.
+    let health = crate::chat_router::snapshot();
+    let plan = crate::chat_router::plan(&config, &request, &health, crate::chat_router::now_ms());
 
-    let mut last_error: Option<ChatError> = None;
-    for provider_cfg in chain {
+    if plan.routes.is_empty() {
+        let error = match plan.vision_blocked.as_deref() {
+            Some(reason) => crate::chat_router::vision_unavailable_error(reason),
+            None => ChatError {
+                message: "No usable AI model is configured. Open AI Settings and add a provider key or start the offline engine.".into(),
+                provider: "none".into(),
+                error_type: "configuration".into(),
+            },
+        };
+        // Why nothing was usable is diagnostics, not chat: every excluded
+        // route and its reason lands in the log for the Diagnostics view.
+        let excluded: Vec<String> = plan
+            .skipped
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{} {}: {:?} ({})",
+                    entry.provider.display_name(),
+                    entry.model,
+                    entry.reason,
+                    entry.detail
+                )
+            })
+            .collect();
+        state.logger.info(
+            "llm_chat_route",
+            &format!("no usable route — {}", excluded.join("; ")),
+        );
+        if let Ok(mut runs) = active_streams().lock() {
+            runs.remove(&run_id);
+        }
+        state.logger.error(
+            "llm_stream_failed",
+            &format!("{} ({})", error.message, error.provider),
+        );
+        let _ = on_event.send(ChatStreamEvent::Error {
+            message: error.message.clone(),
+            provider: error.provider.clone(),
+            error_type: error.error_type.clone(),
+        });
+        return Err(error);
+    }
+
+    let mut failures: Vec<(String, crate::chat_router::FailureClass, String)> = Vec::new();
+    let mut previous: Option<String> = None;
+    for route in &plan.routes {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        // Tell the composer a recovery is happening, so a slow second model
+        // does not look like a hang and the raw first error never becomes the
+        // visible answer.
+        if let Some(from) = previous.clone() {
+            let reason = failures
+                .last()
+                .map(|(_, class, _)| class.summary())
+                .unwrap_or("the previous model failed");
+            let _ = on_event.send(ChatStreamEvent::Recovering {
+                from,
+                to: route.config.provider.to_string(),
+                model: route.config.model.clone(),
+                reason: reason.to_string(),
+            });
+        }
+        tracing::debug!(
+            "chat route selected: provider={provider} model={model} note={note}",
+            provider = route.capability.provider.display_name(),
+            model = route.capability.model,
+            note = route.note,
+        );
         let trial = LlmConfig {
-            active_provider: provider_cfg.provider.clone(),
+            active_provider: route.config.provider.clone(),
             providers: {
                 let mut map = std::collections::HashMap::new();
-                map.insert(provider_cfg.provider.clone(), provider_cfg.clone());
+                map.insert(route.config.provider.clone(), route.config.clone());
                 map
             },
             auto_switch_on_quota_hit: config.auto_switch_on_quota_hit,
@@ -2154,8 +2898,21 @@ pub(crate) async fn llm_chat_stream_command(
         )
         .await
         {
+            Ok(response) if response.content.trim().is_empty() => {
+                let error = ChatError {
+                    message: "The model returned an empty reply.".into(),
+                    provider: route.config.provider.to_string(),
+                    error_type: "empty_response".into(),
+                };
+                failures.push((
+                    error.provider.clone(),
+                    crate::chat_router::classify(&error),
+                    error.message.clone(),
+                ));
+                previous = Some(route.config.provider.to_string());
+            }
             Ok(response) => {
-                let switched = provider_cfg.provider != active_id;
+                let switched = !route.is_active;
                 let _ = on_event.send(ChatStreamEvent::Done {
                     content: response.content,
                     provider: response.provider,
@@ -2196,11 +2953,11 @@ pub(crate) async fn llm_chat_stream_command(
                     // The server answered normally instead of streaming: use
                     // the blocking call and show the reply in one piece.
                     match chat(&trial, request.clone()).await {
-                        Ok(response) => {
+                        Ok(response) if !response.content.trim().is_empty() => {
                             let _ = on_event.send(ChatStreamEvent::Delta {
                                 text: response.content.clone(),
                             });
-                            let switched = provider_cfg.provider != active_id;
+                            let switched = !route.is_active;
                             let _ = on_event.send(ChatStreamEvent::Done {
                                 content: response.content,
                                 provider: response.provider,
@@ -2213,16 +2970,40 @@ pub(crate) async fn llm_chat_stream_command(
                             }
                             return Ok(());
                         }
-                        Err(error) => last_error = Some(error),
+                        Ok(_) => {
+                            let error = ChatError {
+                                message: "The model returned an empty reply.".into(),
+                                provider: route.config.provider.to_string(),
+                                error_type: "empty_response".into(),
+                            };
+                            failures.push((
+                                error.provider.clone(),
+                                crate::chat_router::classify(&error),
+                                error.message.clone(),
+                            ));
+                            previous = Some(route.config.provider.to_string());
+                            continue;
+                        }
+                        Err(retry_error) => {
+                            failures.push((
+                                retry_error.provider.clone(),
+                                crate::chat_router::classify(&retry_error),
+                                retry_error.message.clone(),
+                            ));
+                            previous = Some(route.config.provider.to_string());
+                            continue;
+                        }
                     }
-                    continue;
                 }
+                let class = crate::chat_router::classify(&error);
                 tracing::warn!(
-                    "llm_stream provider failed: provider={provider} error_type={error_type}",
-                    provider = provider_cfg.provider.to_string(),
-                    error_type = error.error_type,
+                    "llm_stream route failed: provider={provider} model={model} class={class:?}",
+                    provider = error.provider,
+                    model = route.config.model,
+                    class = class,
                 );
-                last_error = Some(error);
+                failures.push((error.provider.clone(), class, error.message.clone()));
+                previous = Some(route.config.provider.to_string());
             }
         }
     }
@@ -2237,11 +3018,9 @@ pub(crate) async fn llm_chat_stream_command(
             error_type: "cancelled".into(),
         });
     }
-    let error = last_error.unwrap_or(ChatError {
-        message: "No active LLM provider configured".into(),
-        provider: "none".into(),
-        error_type: "configuration".into(),
-    });
+    // One honest explanation of what actually blocked the turn — never the raw
+    // body of whichever provider happened to fail last.
+    let error = crate::chat_router::all_failed_error(&failures, !request.images.is_empty());
     state.logger.error(
         "llm_stream_failed",
         &format!("{} ({})", error.message, error.provider),
@@ -2701,60 +3480,11 @@ pub fn ranked_fallback_configs(config: &LlmConfig) -> Vec<LlmProviderConfig> {
     ordered
 }
 
-/// Image turns need a provider that can actually read visual input. The active
-/// provider may be a text-only endpoint (NVIDIA NIM, a local coding model), so
-/// reorder the configured cloud vision providers ahead of it. Gemini is first
-/// because it is the app's default free vision provider; OpenAI and Anthropic
-/// follow when configured. Text-only providers remain as a last resort so an
-/// explicitly configured custom vision endpoint is still reachable.
-pub fn vision_first_configs(config: &LlmConfig) -> Vec<LlmProviderConfig> {
-    let fallback = ranked_fallback_configs(config);
-    let active = config.get_active().cloned();
-    let mut chain: Vec<LlmProviderConfig> = Vec::new();
-    for provider in [
-        LlmProvider::Gemini,
-        LlmProvider::OpenAI,
-        LlmProvider::Anthropic,
-    ] {
-        let Some(entry) = config.providers.get(&provider) else {
-            continue;
-        };
-        if entry.enabled
-            && entry
-                .api_key
-                .as_ref()
-                .is_some_and(|key| !key.trim().is_empty())
-        {
-            chain.push(entry.clone());
-        }
-    }
-    // A custom or local endpoint is only a vision candidate when its model
-    // says it is one. Otherwise a text-only coder (the common local setup)
-    // would be tried with an image and fail slowly, which is worse than a
-    // clear "no vision model available" error.
-    for entry in fallback.into_iter().chain(active) {
-        if chain
-            .iter()
-            .any(|existing| existing.provider == entry.provider)
-        {
-            continue;
-        }
-        let is_vision_model = model_supports_vision(&entry.model);
-        let is_known_vision_provider = matches!(
-            entry.provider,
-            LlmProvider::Gemini | LlmProvider::OpenAI | LlmProvider::Anthropic
-        );
-        if chain.is_empty() || is_vision_model || is_known_vision_provider {
-            chain.push(entry);
-        }
-    }
-    chain
-}
-
 /// Best-effort capability check for OpenAI-compatible custom/local servers.
 /// Their model names are the only capability signal the app has without an
 /// extra probe request; known vision families are accepted, text-only coders
-/// are not. Cloud providers are handled by `vision_first_configs` directly.
+/// are not. `chat_router::capability_for` wraps this into the full capability
+/// record the route planner gates on.
 pub fn model_supports_vision(model: &str) -> bool {
     let name = model.to_ascii_lowercase();
     [
@@ -2875,6 +3605,24 @@ where
     let Some(picked) = best_free_quota_model(failed) else {
         return Err(error);
     };
+    // A sibling model that is itself cooling down is no alternative — the
+    // router will move to another provider instead.
+    let base = failed
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| failed.provider.default_base_url().to_string());
+    if crate::chat_router::snapshot()
+        .cooling(
+            &crate::chat_router::route_key(&failed.provider, &picked, &base),
+            crate::chat_router::now_ms(),
+        )
+        .is_some()
+    {
+        return Err(error);
+    }
     let mut retry_config = config.clone();
     if let Some(entry) = retry_config.providers.get_mut(&failed.provider) {
         entry.model = picked.clone();
@@ -2967,6 +3715,8 @@ pub async fn llm_test_connection(
     model: Option<String>,
     base_url: Option<String>,
 ) -> Result<ChatResponse, ChatError> {
+    let resolved_model = model.unwrap_or_else(|| provider.default_model().to_string());
+    let resolved_base = base_url.filter(|url| !url.trim().is_empty());
     let config = LlmConfig {
         active_provider: provider.clone(),
         providers: {
@@ -2976,12 +3726,12 @@ pub async fn llm_test_connection(
                 LlmProviderConfig {
                     provider: provider.clone(),
                     api_key: Some(api_key),
-                    model: model.unwrap_or_else(|| provider.default_model().to_string()),
+                    model: resolved_model.clone(),
                     enabled: true,
                     // The user's Base URL, not the provider default — without
                     // this the custom-endpoint test always hit NVIDIA NIM and
                     // OpenRouter/LM Studio/Ollama keys could never pass.
-                    base_url: base_url.filter(|url| !url.trim().is_empty()),
+                    base_url: resolved_base.clone(),
                 },
             );
             m
@@ -3002,7 +3752,17 @@ pub async fn llm_test_connection(
         images: Vec::new(),
     };
 
-    chat(&config, request).await
+    let result = chat(&config, request).await;
+    // A manual test is not routing evidence: it must not leave a cooldown that
+    // blocks the first real turn after the user fixes the key they just pasted.
+    crate::chat_router::forget(
+        &provider,
+        &resolved_model,
+        resolved_base
+            .as_deref()
+            .unwrap_or_else(|| provider.default_base_url()),
+    );
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -4324,35 +5084,63 @@ mod local_provider_tests {
         );
         config.auto_switch_on_quota_hit = true;
 
-        let vision = vision_first_configs(&config);
-        assert_eq!(vision[0].provider, LlmProvider::Gemini);
+        let image = ChatRequest {
+            messages: vec![ChatMessage {
+                role: MessageRole::User,
+                content: "what is this?".into(),
+            }],
+            max_tokens: Some(200),
+            temperature: None,
+            images: vec![ChatImage {
+                mime_type: "image/png".into(),
+                data_base64: "QUJD".into(),
+            }],
+        };
+        let fresh = crate::chat_router::ChatHealth::default();
+        let vision = crate::chat_router::plan(&config, &image, &fresh, 1);
+        assert_eq!(vision.routes[0].capability.provider, LlmProvider::Gemini);
         assert!(
-            !vision.iter().any(|c| c.provider == LlmProvider::Custom),
+            !vision
+                .routes
+                .iter()
+                .any(|route| route.capability.provider == LlmProvider::Custom),
             "a text-only custom endpoint must not receive an image"
         );
 
+        // Same endpoint, now serving a vision model: it is a legitimate route.
         config
             .providers
             .get_mut(&LlmProvider::Custom)
             .unwrap()
             .model = "llava:13b".into();
-        let custom_vision = vision_first_configs(&config);
+        let custom_vision = crate::chat_router::plan(&config, &image, &fresh, 1);
         assert!(
             custom_vision
+                .routes
                 .iter()
-                .any(|c| c.provider == LlmProvider::Custom)
+                .any(|route| route.capability.provider == LlmProvider::Custom)
         );
 
-        let text = ranked_fallback_configs(&config);
-        assert_eq!(text[0].provider, LlmProvider::Custom);
+        let text_request = ChatRequest {
+            messages: image.messages.clone(),
+            max_tokens: Some(200),
+            temperature: None,
+            images: Vec::new(),
+        };
+        let text = crate::chat_router::plan(&config, &text_request, &fresh, 1);
+        assert_eq!(text.routes[0].capability.provider, LlmProvider::Custom);
 
+        // A whitespace key is not a configured provider.
         config
             .providers
             .get_mut(&LlmProvider::Gemini)
             .unwrap()
             .api_key = Some("  ".into());
-        let keyless_vision = vision_first_configs(&config);
-        assert_eq!(keyless_vision[0].provider, LlmProvider::Custom);
+        let keyless_vision = crate::chat_router::plan(&config, &image, &fresh, 1);
+        assert_eq!(
+            keyless_vision.routes[0].capability.provider,
+            LlmProvider::Custom
+        );
     }
 
     #[test]
