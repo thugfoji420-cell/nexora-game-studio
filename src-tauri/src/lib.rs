@@ -34,6 +34,7 @@ pub static MODEL_DOWNLOAD_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 pub mod engine_logs;
 mod evidence_inspection;
+mod evidence_integrity;
 mod job_admission;
 mod job_creation;
 mod learning_readiness;
@@ -3130,6 +3131,27 @@ fn list_decision_job_candidates(
     let project = routing_project(&state)?;
     routing_feedback::attribution_candidates(&project, &decision_id)
         .map_err(|error| error.to_string())
+}
+
+/// Phase 2A.28 — bounded, read-only audit of the stored evidence. It reports
+/// contradictions and unverified facts; it never repairs, relinks or rewrites.
+#[tauri::command]
+fn check_evidence_integrity(
+    state: State<'_, AppState>,
+) -> Result<evidence_integrity::EvidenceIntegrityReport, String> {
+    let project = routing_project(&state)?;
+    let source =
+        routing_feedback::inspection_source(&project).map_err(|error| error.to_string())?;
+    let duplicates = evidence_integrity::duplicate_job_links(&project)?;
+    Ok(evidence_integrity::audit(
+        &source.records,
+        &source.jobs,
+        &source.job_providers,
+        &duplicates,
+        resource_pressure::now_ms() as i64,
+        source.scan_limit,
+        source.scan_truncated,
+    ))
 }
 
 #[tauri::command]
@@ -7903,6 +7925,7 @@ pub fn run() {
             list_routing_decisions,
             get_learning_readiness,
             inspect_routing_evidence,
+            check_evidence_integrity,
             list_decision_job_candidates,
             get_weight_proposals,
             generate_weight_proposal,

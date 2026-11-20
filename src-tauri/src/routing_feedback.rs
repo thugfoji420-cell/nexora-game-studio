@@ -702,6 +702,13 @@ pub fn link_job(
             "record which candidate was chosen before linking a job".into(),
         ));
     };
+    // Re-check membership at link time: a damaged or externally edited record
+    // must not acquire a job for a choice this decision never offered.
+    if !current.summary.candidates.contains(&selected) {
+        return Err(FeedbackError::Conflict(
+            "the recorded choice is not one of this decision's candidates".into(),
+        ));
+    }
     let job: JobInfo = jobs::get(project, job_id)
         .map_err(|_| FeedbackError::Invalid("job not found with that id".into()))?;
     let job_provider = jobs::stored_job_provider_id(project, job_id);
@@ -720,8 +727,12 @@ pub fn link_job(
     }
     let linked = {
         let db = project.db.lock().unwrap();
+        // `job_id IS NULL` is the same guard `select` uses: a link that lands
+        // between the read above and this write can never be silently replaced
+        // by a second job.
         db.execute(
-            "UPDATE routing_decisions SET job_id=?2, updated_at_ms=?3 WHERE decision_id=?1",
+            "UPDATE routing_decisions SET job_id=?2, updated_at_ms=?3
+             WHERE decision_id=?1 AND job_id IS NULL",
             rusqlite::params![decision_id, job_id, now_ms],
         )
         .map_err(|error| match error {
@@ -732,7 +743,9 @@ pub fn link_job(
         })?
     };
     if linked != 1 {
-        return Err(FeedbackError::NotFound("routing decision".into()));
+        return Err(FeedbackError::Conflict(
+            "decision changed while linking; reload it and inspect the current job".into(),
+        ));
     }
     read(project, decision_id)?.ok_or_else(|| FeedbackError::NotFound("routing decision".into()))
 }
@@ -1556,7 +1569,8 @@ pub const MAX_EVIDENCE_CANDIDATES: usize = 8;
 pub struct EvidenceHealth {
     pub decisions: i64,
     /// Carries a rankable candidate snapshot, a choice from it, a verified
-    /// linked job and a decided succeeded/failed outcome.
+    /// linked job and a decided terminal outcome. A cancelled job is complete
+    /// evidence of cancellation but is not learning-eligible.
     pub complete: i64,
     /// `decisions - complete`. Reported so the UI never has to derive it.
     pub incomplete: i64,
@@ -1825,7 +1839,7 @@ pub fn evidence_health(
         "evidence health buckets must reconcile with the decision count"
     );
     health.notes = vec![
-        "A decision is complete only when it carries at least two stored score components, a choice from that candidate list, a linked job whose provider verifies the choice, and a decided succeeded/failed outcome.".into(),
+        "A decision is complete only when it carries at least two stored score components, a choice from that candidate list, a linked job whose provider verifies the choice, and a decided terminal outcome. A cancelled outcome is complete evidence but is excluded from learning eligibility.".into(),
         "A selected or ranked candidate is never counted as having executed. An unexecuted candidate is never counted as a failure.".into(),
         "Incomplete records are counted by reason and excluded from the metrics that need the missing fact; none is reconstructed or upgraded.".into(),
     ];
@@ -4604,6 +4618,115 @@ mod tests {
         let first = super::report(&project, 4_000).unwrap().health;
         let second = super::report(&project, 9_000).unwrap().health;
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn a_linked_decision_never_accepts_a_second_job() {
+        let (_dir, project) = project();
+        let first = linked_job_in(&project, DECISION, "completed", true, true);
+        let second = image_job(&project);
+        let error = super::link_job(&project, DECISION, &second.job_id, 3_000).unwrap_err();
+        assert!(error.to_string().contains("already linked"), "{error}");
+        assert_eq!(
+            super::read(&project, DECISION).unwrap().unwrap().job_id,
+            Some(first.job_id)
+        );
+    }
+
+    #[test]
+    fn the_integrity_audit_reports_a_child_mismatch_without_writing() {
+        let (_dir, project) = project();
+        let job = linked_job_in(&project, DECISION, "completed", true, true);
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE routing_decisions SET updated_at_ms=9999999999999 WHERE decision_id=?1",
+                    [DECISION],
+                )
+            })
+            .unwrap();
+        let before = super::read(&project, DECISION).unwrap().unwrap();
+        let source = super::inspection_source(&project).unwrap();
+        let duplicates = crate::evidence_integrity::duplicate_job_links(&project).unwrap();
+        assert!(
+            duplicates.is_empty(),
+            "the unique index prevents duplicates"
+        );
+        let report = crate::evidence_integrity::audit(
+            &source.records,
+            &source.jobs,
+            &source.job_providers,
+            &duplicates,
+            9_999_999_999_999,
+            source.scan_limit,
+            source.scan_truncated,
+        );
+        assert!(report.read_only);
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.kind == "job_provider_mismatch")
+        );
+
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET payload_json=json_set(payload_json, '$.providerId', 'cloud.other') WHERE job_id=?1",
+                    [&job.job_id],
+                )
+            })
+            .unwrap();
+        let source = super::inspection_source(&project).unwrap();
+        let report = crate::evidence_integrity::audit(
+            &source.records,
+            &source.jobs,
+            &source.job_providers,
+            &duplicates,
+            9_999_999_999_999,
+            source.scan_limit,
+            source.scan_truncated,
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.kind == "job_provider_mismatch")
+        );
+        let after = super::read(&project, DECISION).unwrap().unwrap();
+        assert_eq!(after.job_id, before.job_id);
+        assert_eq!(after.updated_at_ms, before.updated_at_ms);
+    }
+
+    #[test]
+    fn a_choice_outside_the_candidate_list_cannot_be_linked() {
+        let (_dir, project) = project();
+        record(&project, DECISION, TaskCategory::TextToImage);
+        select_recommended(&project, DECISION);
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE routing_decisions SET selected_provider_id='local.ghost' WHERE decision_id=?1",
+                    [DECISION],
+                )
+            })
+            .unwrap();
+        let job = image_job(&project);
+        let error = super::link_job(&project, DECISION, &job.job_id, 2_500).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not one of this decision's candidates"),
+            "{error}"
+        );
+        assert!(
+            super::read(&project, DECISION)
+                .unwrap()
+                .unwrap()
+                .job_id
+                .is_none(),
+            "a refused link must write nothing"
+        );
     }
 
     #[test]

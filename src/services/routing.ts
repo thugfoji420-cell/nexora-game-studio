@@ -29,6 +29,10 @@ import type {
   AttributionJobCandidate,
   AttributionJobReport,
   EvidenceBucket,
+  EvidenceIntegrityReport,
+  IntegrityCheck,
+  IntegrityCheckStatus,
+  IntegrityFinding,
   EvidenceHealth,
   EvidenceInspectionReport,
   EvidenceLevel,
@@ -393,6 +397,41 @@ export const inspectRoutingEvidence = (input: {
     offset: input.offset ?? 0,
     limit: input.limit ?? 10,
   });
+
+/** Bounded, read-only audit of the stored evidence. Nothing is repaired. */
+export const checkEvidenceIntegrity = (): Promise<EvidenceIntegrityReport> =>
+  invoke<EvidenceIntegrityReport>("check_evidence_integrity");
+
+export const integrityStatusLabel = (status: IntegrityCheckStatus): string => {
+  switch (status) {
+    case "clean":
+      return "No contradiction in the records examined";
+    case "issues":
+      return "Contradiction found";
+    case "unverified":
+      return "No contradiction, but a required fact is unverified";
+    case "not_checked":
+      return "Not checked — nothing in scope";
+  }
+};
+
+export const integrityScopeLine = (report: EvidenceIntegrityReport): string =>
+  `${report.decisionsScanned} decisions audited${
+    report.scanTruncated
+      ? ` · scan bound ${report.scanLimit}, older records were not audited`
+      : " · whole stored history"
+  } · ${report.checksPerformed} of ${report.checks.length} checks examined a record`;
+
+export const integrityOutcomeLine = (report: EvidenceIntegrityReport): string =>
+  `${report.contradictoryRecords} records with contradictions · ${report.unverifiedRecords} with unverified facts`;
+
+export const integrityCheckLine = (check: IntegrityCheck): string =>
+  `${check.examined} examined · ${check.contradictions} contradictory · ${check.unverified} unverified`;
+
+export const integrityFindingLine = (finding: IntegrityFinding): string => {
+  const where = finding.decisionId ? `Decision ${finding.decisionId}` : "Whole history";
+  return `${where} · ${finding.detail} · Next: ${finding.action}`;
+};
 
 /** The real unlinked jobs considered for one decision, with reasons. */
 export const listDecisionJobCandidates = (

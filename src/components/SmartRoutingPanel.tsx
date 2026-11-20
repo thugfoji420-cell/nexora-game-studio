@@ -8,6 +8,12 @@ import {
   candidateStatusLabel,
   candidateTitle,
   calibrationCoverageLine,
+  checkEvidenceIntegrity,
+  integrityCheckLine,
+  integrityFindingLine,
+  integrityOutcomeLine,
+  integrityScopeLine,
+  integrityStatusLabel,
   calibrationExclusions,
   calibrationLevelLine,
   calibrationOrderingLine,
@@ -97,6 +103,7 @@ import { WeightProposalsSection } from "./WeightProposalsSection";
 import type {
   AttributionJobReport,
   EvidenceBucket,
+  EvidenceIntegrityReport,
   EvidenceHealth,
   EvidenceInspectionReport,
   LearningReadiness,
@@ -147,6 +154,9 @@ export function SmartRoutingPanel() {
   const [inspectionNextOffset, setInspectionNextOffset] = useState(0);
   const [inspectionLoading, setInspectionLoading] = useState(false);
   const [inspectionError, setInspectionError] = useState<string | null>(null);
+  const [integrity, setIntegrity] = useState<EvidenceIntegrityReport | null>(null);
+  const [integrityLoading, setIntegrityLoading] = useState(false);
+  const [integrityError, setIntegrityError] = useState<string | null>(null);
   const [jobCandidates, setJobCandidates] = useState<Record<string, AttributionJobReport>>({});
   const [jobCandidateErrors, setJobCandidateErrors] = useState<Record<string, string>>({});
   const [jobCandidateBusy, setJobCandidateBusy] = useState<string | null>(null);
@@ -192,6 +202,20 @@ export function SmartRoutingPanel() {
       cancelled = true;
     };
   }, [recorded?.decisionId, recorded?.selection, recorded?.jobId]);
+
+  // Read-only: this audits stored facts and reports contradictions. It never
+  // repairs a record, and a failure is shown instead of a clean state.
+  const runIntegrity = async () => {
+    setIntegrityLoading(true);
+    setIntegrityError(null);
+    try {
+      setIntegrity(await checkEvidenceIntegrity());
+    } catch (reason) {
+      setIntegrityError(presentRoutingError(reason));
+    } finally {
+      setIntegrityLoading(false);
+    }
+  };
 
   // Read-only: a bucket click only asks the backend for that page. Nothing is
   // linked, repaired or analysed, and a failure is shown rather than emptied.
@@ -657,6 +681,67 @@ export function SmartRoutingPanel() {
           Inspect the real decision behind any Evidence Health count. This view is read-only: it
           links nothing, repairs nothing and runs no analysis.
         </p>
+        {report && (
+          <div>
+            <div className="smart-routing__actions">
+              <button
+                className="btn btn--secondary"
+                type="button"
+                disabled={integrityLoading}
+                onClick={() => void runIntegrity()}
+              >
+                {integrityLoading ? "Auditing evidence…" : "Check integrity"}
+              </button>
+            </div>
+            {integrityError && (
+              <div className="smart-routing__actions">
+                <p className="smart-routing__error">{integrityError}</p>
+                <button
+                  className="btn btn--secondary"
+                  type="button"
+                  disabled={integrityLoading}
+                  onClick={() => void runIntegrity()}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+            {integrity && (
+              <>
+                <p className="smart-routing__line">{integrityScopeLine(integrity)}</p>
+                <p className="smart-routing__line">{integrityOutcomeLine(integrity)}</p>
+                {integrity.checks.map((check) => (
+                  <div className="smart-routing__candidate" key={check.id}>
+                    <strong>{check.label}</strong>
+                    <p className="smart-routing__meta">
+                      {integrityStatusLabel(check.status)} · {integrityCheckLine(check)}
+                    </p>
+                    <p className="smart-routing__meta">{check.detail}</p>
+                  </div>
+                ))}
+                {integrity.findings.map((finding, index) => (
+                  <p
+                    className="smart-routing__line smart-routing__line--unknown"
+                    key={`${finding.kind}-${finding.decisionId ?? "history"}-${index}`}
+                  >
+                    {integrityFindingLine(finding)}
+                  </p>
+                ))}
+                {integrity.findingsTruncated && (
+                  <p className="smart-routing__meta">
+                    Only the first {integrity.findings.length} contradictions are listed; the
+                    counts above cover every scanned record.
+                  </p>
+                )}
+                {integrity.notes.map((note) => (
+                  <p className="smart-routing__meta" key={note}>
+                    {note}
+                  </p>
+                ))}
+              </>
+            )}
+          </div>
+        )}
         {!report ? (
           <p className="smart-routing__line smart-routing__line--unknown">
             Open a project to inspect its routing records.

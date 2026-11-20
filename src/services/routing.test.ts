@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type {
   AttributionJobCandidate,
   EvidenceBucket,
+  EvidenceIntegrityReport,
+  IntegrityCheck,
   EvidenceHealth,
   EvidenceInspectionReport,
   GuideStep,
@@ -14,6 +16,11 @@ import {
   candidateMissingLines,
   candidateScoreLine,
   candidateStatusLabel,
+  integrityCheckLine,
+  integrityFindingLine,
+  integrityOutcomeLine,
+  integrityScopeLine,
+  integrityStatusLabel,
   candidateTitle,
   calibrationCoverageLine,
   calibrationExclusions,
@@ -2005,5 +2012,81 @@ describe("job candidate attribution presentation", () => {
     expect(
       jobCandidateVerdict(candidate({ linkable: false, reason: null })),
     ).toBe("Not linkable: no reason was reported.");
+  });
+});
+
+describe("evidence integrity presentation", () => {
+  const check = (overrides: Partial<IntegrityCheck> = {}): IntegrityCheck => ({
+    id: "candidate_membership",
+    label: "Chosen identity is one of the candidates",
+    status: "clean",
+    examined: 3,
+    contradictions: 0,
+    unverified: 0,
+    detail: "Membership is checked against the stored candidate snapshot.",
+    ...overrides,
+  });
+
+  const report = (overrides: Partial<EvidenceIntegrityReport> = {}): EvidenceIntegrityReport => ({
+    readOnly: true,
+    generatedAtMs: 1_700_000_000_000,
+    decisionsScanned: 3,
+    scanLimit: 2000,
+    scanTruncated: false,
+    checksPerformed: 1,
+    contradictoryRecords: 0,
+    unverifiedRecords: 1,
+    checks: [check()],
+    findings: [],
+    findingsTruncated: false,
+    notes: ["This audit is read-only."],
+    ...overrides,
+  });
+
+  it("never turns a skipped check into a clean state", () => {
+    expect(integrityStatusLabel("not_checked")).toContain("Not checked");
+    expect(integrityStatusLabel("clean")).toContain("No contradiction");
+    expect(integrityStatusLabel("issues")).toBe("Contradiction found");
+    expect(integrityStatusLabel("unverified")).toContain("unverified");
+  });
+
+  it("states the real scope and never implies the whole history when truncated", () => {
+    expect(integrityScopeLine(report())).toBe(
+      "3 decisions audited · whole stored history · 1 of 1 checks examined a record",
+    );
+    const truncated = integrityScopeLine(report({ scanTruncated: true, decisionsScanned: 2000 }));
+    expect(truncated).toContain("older records were not audited");
+    expect(truncated).not.toContain("whole stored history");
+  });
+
+  it("reports examined, contradictory and unverified counts without a percentage", () => {
+    expect(integrityOutcomeLine(report())).toBe("0 records with contradictions · 1 with unverified facts");
+    expect(integrityOutcomeLine(report())).not.toContain("%");
+    expect(integrityCheckLine(check({ contradictions: 1, unverified: 2 }))).toBe(
+      "3 examined · 1 contradictory · 2 unverified",
+    );
+  });
+
+  it("names the decision and the next action for a finding", () => {
+    expect(
+      integrityFindingLine({
+        decisionId: "00000000-0000-0000-0000-000000000001",
+        kind: "choice_outside_candidates",
+        severity: "contradiction",
+        detail: "chosen provider is not in the candidate list",
+        action: "Do not link a job.",
+      }),
+    ).toBe(
+      "Decision 00000000-0000-0000-0000-000000000001 · chosen provider is not in the candidate list · Next: Do not link a job.",
+    );
+    expect(
+      integrityFindingLine({
+        decisionId: null,
+        kind: "duplicate_job_attribution",
+        severity: "contradiction",
+        detail: "job is referenced twice",
+        action: "Inspect directly.",
+      }),
+    ).toContain("Whole history ·");
   });
 });

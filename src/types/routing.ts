@@ -1542,3 +1542,43 @@ export interface AttributionJobReport {
   candidates: AttributionJobCandidate[];
   notes: string[];
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2A.28 — evidence integrity audit
+// ---------------------------------------------------------------------------
+
+export type IntegrityCheckStatus = "clean" | "issues" | "unverified" | "not_checked";
+export type IntegrityFindingSeverity = "contradiction" | "unverified";
+
+export interface IntegrityCheck {
+  id: string;
+  label: string;
+  status: IntegrityCheckStatus;
+  examined: number;
+  contradictions: number;
+  unverified: number;
+  detail: string;
+}
+
+export interface IntegrityFinding {
+  decisionId: string | null;
+  kind: string;
+  severity: IntegrityFindingSeverity;
+  detail: string;
+  action: string;
+}
+
+export interface EvidenceIntegrityReport {
+  readOnly: boolean;
+  generatedAtMs: number;
+  decisionsScanned: number;
+  scanLimit: number;
+  scanTruncated: boolean;
+  checksPerformed: number;
+  contradictoryRecords: number;
+  unverifiedRecords: number;
+  checks: IntegrityCheck[];
+  findings: IntegrityFinding[];
+  findingsTruncated: boolean;
+  notes: string[];
+}
