@@ -12191,6 +12191,11 @@ textarea:focus,
   font-style: italic;
 }
 
+/* Phase 2A.23: keep the proposal block separated from the preference block. */
+.smart-routing__list + .smart-routing__list {
+  margin-top: 18px;
+}
+
 .smart-routing__advisory {
   margin: 0;
   font-size: 12px;

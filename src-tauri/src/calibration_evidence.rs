@@ -811,6 +811,7 @@ mod tests {
                     provider_id: "local.a1111".into(),
                     model_id: Some("sdxl".into()),
                 }],
+                scored: vec![],
                 blocked_count: 0,
                 reasons: vec![],
                 unknowns: vec![],

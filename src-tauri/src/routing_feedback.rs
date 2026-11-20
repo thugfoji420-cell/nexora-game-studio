@@ -200,10 +200,30 @@ pub struct Identity {
 
 /// What the decision was based on, kept with the record so a later reader can
 /// tell a measured decision from an unmeasured one without re-probing.
+/// Phase 2A.23: the exact score components the router used for one candidate.
+///
+/// They were not kept before this phase, which is why an older record has none:
+/// a weight change cannot be evaluated against a ranking whose components were
+/// never stored, and reconstructing them later would be invention.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateScore {
+    pub provider_id: String,
+    pub model_id: Option<String>,
+    pub compatibility: u8,
+    pub availability: u8,
+    pub admission: u8,
+    pub preference: u8,
+    pub total: u16,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionSummary {
     pub candidates: Vec<Identity>,
+    /// Absent on records written before Phase 2A.23.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scored: Vec<CandidateScore>,
     pub blocked_count: u32,
     pub reasons: Vec<String>,
     pub unknowns: Vec<String>,
@@ -263,6 +283,33 @@ fn identity(provider_id: &str, model_id: Option<&str>) -> Identity {
     }
 }
 
+/// The ranked candidates' own score components, in rank order. Bounded: a
+/// candidate beyond the limit is dropped rather than silently changing a
+/// ranking, and a candidate without a score (blocked before ranking) has
+/// nothing to record.
+pub const MAX_SCORED_CANDIDATES: usize = 8;
+
+fn scored_candidates(recommendation: &Recommendation) -> Vec<CandidateScore> {
+    recommendation
+        .recommended
+        .iter()
+        .chain(recommendation.alternatives.iter())
+        .filter_map(|candidate| {
+            let score = candidate.score.as_ref()?;
+            Some(CandidateScore {
+                provider_id: candidate.provider_id.clone(),
+                model_id: candidate.model_id.clone(),
+                compatibility: score.compatibility,
+                availability: score.availability,
+                admission: score.admission,
+                preference: score.preference,
+                total: score.total,
+            })
+        })
+        .take(MAX_SCORED_CANDIDATES)
+        .collect()
+}
+
 /// Build the bounded summary of a recommendation. Reasons and unknowns are
 /// copied from the decision (they never contain prompts) and capped.
 pub fn summarize(recommendation: &Recommendation) -> DecisionSummary {
@@ -278,6 +325,7 @@ pub fn summarize(recommendation: &Recommendation) -> DecisionSummary {
     }
     DecisionSummary {
         candidates,
+        scored: scored_candidates(recommendation),
         blocked_count: recommendation.blocked.len().min(u32::MAX as usize) as u32,
         reasons: recommendation
             .reasons
@@ -3204,6 +3252,7 @@ mod tests {
     /// candidate snapshots were kept.
     fn strip_candidates(project: &ProjectState, decision: &str) {
         let empty = DecisionSummary {
+            scored: Vec::new(),
             candidates: Vec::new(),
             blocked_count: 0,
             reasons: Vec::new(),

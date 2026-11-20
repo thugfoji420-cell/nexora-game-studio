@@ -65,6 +65,7 @@ mod startup_policy;
 mod unity_scripts;
 mod video_generation;
 mod video_validation;
+pub mod weight_proposals;
 mod workspace_files;
 
 use serde::{Deserialize, Serialize};
@@ -2825,6 +2826,153 @@ fn save_routing_preferences(
         "Explicit routing preferences were updated",
     );
     Ok(normalized)
+}
+
+/// Phase 2A.23: where the bounded proposal history lives. It sits beside the
+/// settings file but is deliberately a separate document, so a settings save can
+/// never overwrite a proposal and a proposal can never be read as a setting.
+fn weight_proposal_store_path(state: &AppState) -> std::path::PathBuf {
+    state.settings_path.with_file_name("weight_proposals.json")
+}
+
+/// The bounded evidence read: at most four pages of fifty decisions, newest
+/// first. No query is unbounded and nothing is written.
+fn routing_evidence(
+    state: &State<'_, AppState>,
+) -> Result<Vec<weight_proposals::EvidenceDecision>, String> {
+    let project = routing_project(state)?;
+    let mut records = Vec::new();
+    for page in 0..4u32 {
+        let batch =
+            routing_feedback::list(&project, 50, page * 50).map_err(|error| error.to_string())?;
+        let short = batch.len() < 50;
+        records.extend(batch);
+        if short {
+            break;
+        }
+    }
+    Ok(records
+        .iter()
+        .map(weight_proposals::evidence_from_record)
+        .collect())
+}
+
+/// Read-only: the production baseline, the evidence gate and the proposal
+/// history. It never generates, approves or applies anything.
+#[tauri::command]
+fn get_weight_proposals(
+    state: State<'_, AppState>,
+) -> Result<weight_proposals::ProposalReport, String> {
+    let path = weight_proposal_store_path(&state);
+    let mut store = weight_proposals::load_store(&path);
+    let evidence = routing_evidence(&state).ok();
+    let scan = evidence
+        .as_ref()
+        .map(|decisions| weight_proposals::scan(decisions));
+    if let Some(scan) = &scan
+        && weight_proposals::mark_stale_proposals(&mut store, &scan.digest)
+    {
+        let _ = weight_proposals::save_store(&path, &mut store);
+    }
+    Ok(weight_proposals::report(
+        scan.as_ref(),
+        &store,
+        evidence.is_some(),
+        resource_pressure::now_ms() as i64,
+    ))
+}
+
+/// Produce one bounded proposal, if the evidence gate passes and a weight set
+/// inside the bounds strictly beats the production weights. The result is an
+/// artifact: no production weight is touched by this command.
+#[tauri::command]
+fn generate_weight_proposal(
+    state: State<'_, AppState>,
+) -> Result<weight_proposals::ProposalReport, String> {
+    let evidence = routing_evidence(&state)?;
+    let now_ms = resource_pressure::now_ms() as i64;
+    let scan = weight_proposals::scan(&evidence);
+    let path = weight_proposal_store_path(&state);
+    let mut store = weight_proposals::load_store(&path);
+    weight_proposals::mark_stale_proposals(&mut store, &scan.digest);
+    let outcome = weight_proposals::generate(&evidence, now_ms);
+    let mut report = weight_proposals::report(Some(&scan), &store, true, now_ms);
+    match outcome {
+        weight_proposals::GenerationOutcome::Proposed(proposal) => {
+            weight_proposals::upsert(&mut store, (*proposal).clone());
+            weight_proposals::save_store(&path, &mut store).map_err(|error| error.to_string())?;
+            report.proposals = store.proposals.clone();
+            state.logger.info(
+                "weight_proposal_generated",
+                "A learned weight proposal was evaluated and stored for review",
+            );
+        }
+        weight_proposals::GenerationOutcome::NotProposed {
+            status,
+            gate,
+            reasons,
+        } => {
+            report.evidence_status = status;
+            report.gate = Some(gate);
+            report.evidence_reasons = reasons;
+        }
+    }
+    Ok(report)
+}
+
+/// Approve or reject one proposal. An approval is a note on the artifact: it
+/// changes no weight and activates nothing.
+#[tauri::command]
+fn decide_weight_proposal(
+    proposal_id: String,
+    decision: String,
+    reason: Option<String>,
+    fingerprint: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<weight_proposals::ProposalReport, String> {
+    let action = match decision.as_str() {
+        "approve" => weight_proposals::ProposalAction::Approve,
+        "reject" => weight_proposals::ProposalAction::Reject,
+        other => return Err(format!("decision must be approve or reject, not {other}")),
+    };
+    let path = weight_proposal_store_path(&state);
+    let mut store = weight_proposals::load_store(&path);
+    let now_ms = resource_pressure::now_ms() as i64;
+    let evidence = routing_evidence(&state).ok();
+    let scan = evidence
+        .as_ref()
+        .map(|decisions| weight_proposals::scan(decisions));
+    if let Some(scan) = &scan {
+        weight_proposals::mark_stale_proposals(&mut store, &scan.digest);
+    }
+    let index = store
+        .proposals
+        .iter()
+        .position(|proposal| proposal.proposal_id == proposal_id)
+        .ok_or_else(|| format!("no proposal with id {proposal_id}"))?;
+    {
+        let proposal = &mut store.proposals[index];
+        weight_proposals::transition(
+            proposal,
+            action,
+            now_ms,
+            reason.as_deref(),
+            fingerprint.as_deref(),
+            scan.as_ref().map(|scan| scan.digest.as_str()),
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    weight_proposals::save_store(&path, &mut store).map_err(|error| error.to_string())?;
+    state.logger.info(
+        "weight_proposal_decided",
+        "A learned weight proposal was approved or rejected; production routing is unchanged",
+    );
+    Ok(weight_proposals::report(
+        scan.as_ref(),
+        &store,
+        evidence.is_some(),
+        now_ms,
+    ))
 }
 
 /// Record which candidate the user chose. This is a statement of intent, not
@@ -7575,6 +7723,9 @@ pub fn run() {
             record_routing_feedback,
             get_routing_quality_report,
             list_routing_decisions,
+            get_weight_proposals,
+            generate_weight_proposal,
+            decide_weight_proposal,
             create_unity_delivery,
             update_unity_delivery_status,
             get_unity_delivery,

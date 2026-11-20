@@ -1089,3 +1089,139 @@ export interface RoutingPreferenceEntry {
 export interface RoutingPreferences {
   entries: RoutingPreferenceEntry[];
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2A.23 — learned weight proposals
+// ---------------------------------------------------------------------------
+
+/** The three evidence channels a proposal may touch. `preference` is the user's
+ * own statement and is never proposable. */
+export type WeightDimension = "compatibility" | "availability" | "admission";
+
+/** Exactly the production score vector the router uses. */
+export interface RankingWeights {
+  compatibility: number;
+  availability: number;
+  admission: number;
+  preference: number;
+}
+
+export interface WeightChange {
+  dimension: WeightDimension;
+  from: number;
+  to: number;
+  delta: number;
+}
+
+export type EvidenceStatus = "no_evidence" | "insufficient_evidence" | "ready";
+
+/** What the stored routing records actually contain. Every scanned decision
+ * lands in exactly one bucket. */
+export interface EvidenceScan {
+  decisionsScanned: number;
+  withoutScores: number;
+  singleCandidate: number;
+  withoutExecution: number;
+  unattributable: number;
+  duplicateIdentity: number;
+  oversized: number;
+  evaluable: number;
+  withSuccess: number;
+  withFailure: number;
+  digest: string;
+}
+
+export interface EvidenceGate {
+  status: EvidenceStatus;
+  passed: boolean;
+  available: number;
+  required: number;
+  reasons: string[];
+  rationale: string;
+}
+
+export interface ProposalSideMetrics {
+  top1Succeeded: number;
+  top1Failed: number;
+  top1NeverRan: number;
+  rankDisplacement: number;
+  pairsAgreedWithRecorded: number;
+  pairsDisagreedWithRecorded: number;
+}
+
+export interface ProposalEvaluation {
+  samples: number;
+  baseline: ProposalSideMetrics;
+  proposed: ProposalSideMetrics;
+  top1Changed: number;
+  identicalOrders: number;
+  rankDisplacement: number;
+  top1SucceededDelta: number;
+  top1FailedDelta: number;
+  top1NeverRanDelta: number;
+  agreementWithRecordedPercent: number | null;
+  metricNotes: string[];
+  unavailableMetrics: string[];
+}
+
+export type ProposalStatus =
+  | "pending_approval"
+  | "approved"
+  | "rejected"
+  | "stale";
+
+export interface ProposalEvidence {
+  digest: string;
+  samples: number;
+  withSuccess: number;
+  withFailure: number;
+  required: number;
+  method: string;
+  gateRationale: string;
+}
+
+/**
+ * An evaluated suggestion. Approving one records a decision about an artifact:
+ * it never changes a production weight.
+ */
+export interface WeightProposal {
+  schemaVersion: number;
+  proposalId: string;
+  createdAtMs: number;
+  status: ProposalStatus;
+  baseline: RankingWeights;
+  proposed: RankingWeights;
+  changes: WeightChange[];
+  evidence: ProposalEvidence;
+  evaluation: ProposalEvaluation;
+  rationale: string[];
+  limitations: string[];
+  appliesToProduction: boolean;
+  productionWeightsChanged: boolean;
+  liveInfluence: boolean;
+  notice: string;
+  fingerprint: string;
+  approvedAtMs: number | null;
+  rejectedAtMs: number | null;
+  rejectionReason: string | null;
+}
+
+/** One read: production baseline, what the evidence contains, the history. */
+export interface ProposalReport {
+  schemaVersion: number;
+  generatedAtMs: number;
+  readOnly: boolean;
+  liveInfluence: boolean;
+  productionWeightsChanged: boolean;
+  baseline: RankingWeights;
+  proposableDimensions: WeightDimension[];
+  required: number;
+  projectOpen: boolean;
+  evidenceStatus: EvidenceStatus;
+  evidenceReasons: string[];
+  evidence: EvidenceScan | null;
+  gate: EvidenceGate | null;
+  proposals: WeightProposal[];
+  storeCapacity: number;
+  notice: string;
+}

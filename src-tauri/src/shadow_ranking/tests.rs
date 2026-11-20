@@ -26,6 +26,7 @@ fn other_identity(provider: &str) -> Identity {
 fn summary(candidates: Vec<Identity>) -> DecisionSummary {
     DecisionSummary {
         candidates,
+        scored: Vec::new(),
         blocked_count: 0,
         reasons: vec!["a recorded reason".into()],
         unknowns: Vec::new(),

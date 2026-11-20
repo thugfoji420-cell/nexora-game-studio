@@ -20,6 +20,7 @@ fn identity(provider: &str, model: Option<&str>) -> Identity {
 fn summary(candidates: Vec<Identity>, blocked: u32) -> DecisionSummary {
     DecisionSummary {
         candidates,
+        scored: Vec::new(),
         blocked_count: blocked,
         reasons: vec!["a recorded reason".into()],
         unknowns: Vec::new(),

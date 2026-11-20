@@ -70,6 +70,7 @@ import {
   taskCategoryLabel,
 } from "../services/routing";
 import { RoutingPreferencesSection } from "./RoutingPreferencesSection";
+import { WeightProposalsSection } from "./WeightProposalsSection";
 import type {
   RouteRecommendation,
   RoutingDecision,
@@ -441,6 +442,7 @@ export function SmartRoutingPanel() {
       {error && <p className="smart-routing__error">{error}</p>}
       {recommendationBody}
       <RoutingPreferencesSection />
+      <WeightProposalsSection />
       {report && (
         <div className="smart-routing__list">
           <div className="panel-label">WHAT THE RECORDED EVIDENCE SHOWS</div>
