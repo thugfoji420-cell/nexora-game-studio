@@ -1769,9 +1769,18 @@ pub(crate) fn spawn_dashboard_coding_task(
     goal: String,
     expected_project_id: String,
 ) -> Result<String, String> {
+    use tauri::Manager as _;
     let claim = DashboardRunClaim::try_claim()
         .ok_or("A Dashboard coding run is already active; wait for it or cancel it.")?;
+    let owner = app
+        .state::<crate::AppState>()
+        .current_project
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or("no project open")?;
     let request_id = Uuid::now_v7().to_string();
+    remember_run_project(&request_id, owner);
     let run_id = request_id.clone();
     let request = CodeAgentRequest {
         schema_version: SCHEMA_VERSION,
@@ -1794,6 +1803,57 @@ pub(crate) fn spawn_dashboard_coding_task(
     Ok(run_id)
 }
 
+/// Owns the project a Dashboard coding run was dispatched against.
+///
+/// The entry stores the trusted in-memory project handle captured at dispatch,
+/// never a frontend-supplied path, so status polling keeps reading the run's own
+/// database after the user selects another project. Bounded and newest-wins.
+const MAX_TRACKED_RUN_PROJECTS: usize = 32;
+static RUN_PROJECTS: Mutex<Vec<(String, std::sync::Arc<crate::ProjectState>)>> =
+    Mutex::new(Vec::new());
+
+fn remember_run_project(run_id: &str, project: std::sync::Arc<crate::ProjectState>) {
+    if let Ok(mut tracked) = RUN_PROJECTS.lock() {
+        tracked.retain(|(id, _)| id != run_id);
+        if tracked.len() >= MAX_TRACKED_RUN_PROJECTS {
+            tracked.remove(0);
+        }
+        tracked.push((run_id.to_string(), project));
+    }
+}
+
+fn run_project(run_id: &str) -> Option<std::sync::Arc<crate::ProjectState>> {
+    RUN_PROJECTS.lock().ok().and_then(|tracked| {
+        tracked
+            .iter()
+            .find(|(id, _)| id == run_id)
+            .map(|(_, p)| p.clone())
+    })
+}
+
+/// Which project answers a status query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusSource {
+    /// The project recorded when the run was dispatched.
+    Owning,
+    /// No record (e.g. a run from a previous app session): the current project
+    /// is only used when it actually holds the run row.
+    Current,
+    /// The current project cannot answer: the run id is genuinely unknown here.
+    Unknown,
+}
+
+/// Decide where to look a run up without trusting anything from the frontend.
+///
+/// A recorded owner always wins, which is what makes a project switch harmless.
+pub fn status_source(run_recorded: bool, run_in_current_project: bool) -> StatusSource {
+    match (run_recorded, run_in_current_project) {
+        (true, _) => StatusSource::Owning,
+        (false, true) => StatusSource::Current,
+        (false, false) => StatusSource::Unknown,
+    }
+}
+
 /// Persisted state of one coding run, for Dashboard polling.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1813,10 +1873,72 @@ pub(crate) fn code_agent_run_status(
     run_id: String,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<CodingRunStatus, String> {
-    let guard = state.current_project.lock().unwrap();
-    let project = guard.as_ref().ok_or("no project open")?;
+    let current = {
+        let guard = state.current_project.lock().map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+    let current_row = current
+        .as_ref()
+        .map(|project| read_run_row(project, &run_id));
+    let run_in_current = matches!(current_row, Some(Ok(Some(_))));
+    // A recorded owner wins, so switching projects cannot hide a live run.
+    let source = status_source(run_project(&run_id).is_some(), run_in_current);
+    let row = match source {
+        StatusSource::Owning => {
+            read_run_row(&run_project(&run_id).ok_or("run owner lost")?, &run_id)?
+        }
+        StatusSource::Unknown => None,
+        StatusSource::Current => current_row.ok_or("no project open")??,
+    };
+    let (status, terminal, provider_id, model, summary, error_message, steps_used) = match row {
+        Some((status, provider, model, summary, error, steps)) => {
+            let (label, terminal) = run_status_state(Some(status.as_str()));
+            (
+                label.to_string(),
+                terminal,
+                provider,
+                model,
+                summary,
+                error,
+                steps,
+            )
+        }
+        // Accepted but not yet inserted by the agent: genuinely queued.
+        None if source == StatusSource::Owning => (
+            "queued".to_string(),
+            false,
+            String::new(),
+            String::new(),
+            String::new(),
+            None,
+            0,
+        ),
+        // No record and no evidence this run belongs here: report it as missing
+        // instead of pretending it is queued in whichever project is selected.
+        None => return Err(format!("unknown run id: {run_id}")),
+    };
+    Ok(CodingRunStatus {
+        run_id,
+        status,
+        terminal,
+        provider_id,
+        model,
+        summary,
+        error_message,
+        steps_used,
+    })
+}
+
+/// Read one run row from a specific project's database. `Ok(None)` means no row.
+/// `(status, provider_id, model, summary, error_message, steps_used)`.
+type RunRow = (String, String, String, String, Option<String>, u32);
+
+fn read_run_row(
+    project: &std::sync::Arc<crate::ProjectState>,
+    run_id: &str,
+) -> Result<Option<RunRow>, String> {
     let db = project.db.lock().map_err(|e| e.to_string())?;
-    let row = db.query_row(
+    match db.query_row(
         "SELECT status, provider_id, model, summary, error_message, steps_used FROM code_agent_runs WHERE run_id=?1",
         params![run_id],
         |row| {
@@ -1829,41 +1951,11 @@ pub(crate) fn code_agent_run_status(
                 row.get::<_, u32>(5)?,
             ))
         },
-    );
-    let (status, terminal, provider_id, model, summary, error_message, steps_used) = match row {
-        Ok((status, provider, model, summary, error, steps)) => {
-            let (label, terminal) = run_status_state(Some(status.as_str()));
-            (
-                label.to_string(),
-                terminal,
-                provider,
-                model,
-                summary,
-                error,
-                steps,
-            )
-        }
-        Err(rusqlite::Error::QueryReturnedNoRows) => (
-            "queued".to_string(),
-            false,
-            String::new(),
-            String::new(),
-            String::new(),
-            None,
-            0,
-        ),
-        Err(error) => return Err(error.to_string()),
-    };
-    Ok(CodingRunStatus {
-        run_id,
-        status,
-        terminal,
-        provider_id,
-        model,
-        summary,
-        error_message,
-        steps_used,
-    })
+    ) {
+        Ok(row) => Ok(Some(row)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[tauri::command]
@@ -2063,6 +2155,29 @@ pub(crate) async fn detect_local_runtimes_cmd() -> Result<Vec<DetectedRuntime>, 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_recorded_owner_answers_after_switching_projects() {
+        // Run A was dispatched in project A; the user is now on project B.
+        assert_eq!(status_source(true, false), StatusSource::Owning);
+        assert_eq!(status_source(true, true), StatusSource::Owning);
+    }
+
+    #[test]
+    fn an_unrecorded_run_is_only_read_from_the_current_project_when_it_holds_the_row() {
+        assert_eq!(status_source(false, true), StatusSource::Current);
+        assert_eq!(
+            status_source(false, false),
+            StatusSource::Unknown,
+            "switching away must not fabricate a queued state"
+        );
+    }
+
+    #[test]
+    fn an_unknown_run_id_is_distinct_from_a_queued_owned_run() {
+        assert_eq!(status_source(false, false), StatusSource::Unknown);
+        assert_eq!(status_source(true, false), StatusSource::Owning);
+    }
 
     /// `PENDING_CANCELLATIONS` and `ACTIVE_RUN` are process-global.
     static CANCEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
