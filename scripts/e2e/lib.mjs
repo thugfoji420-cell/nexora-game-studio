@@ -287,6 +287,9 @@ export async function ensureApp() {
       // Private state: no history to match against and no prompts in the
       // developer's thread.
       NEXORA_DATA_DIR: dataDir,
+      // Permits the fixture commands; it never seeds by itself. The harness
+      // invokes seeding explicitly and clears it before teardown.
+      NEXORA_E2E_FIXTURES: "1",
       WEBVIEW2_USER_DATA_FOLDER: webview2,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
     },

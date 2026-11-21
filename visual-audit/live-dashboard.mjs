@@ -1,0 +1,177 @@
+// Live check of the Dashboard as NEXORA's operational control centre.
+//
+// Verifies in the running desktop app: the Dashboard renders, the OPERATIONS
+// card exists, cloud adapter statuses are truthful (never "live"), the job list
+// is either real or explicitly empty, and no console error is produced. It
+// never navigates to the Image Generator workspace: the whole point of the
+// phase is that routine monitoring and controls live on the Dashboard.
+//
+// Private e2e instance (own data dir). No provider request is made and no paid
+// call is issued anywhere.
+import { chromium } from "playwright";
+import fs from "node:fs";
+import path from "node:path";
+import { ensureApp, connectPage } from "../scripts/e2e/lib.mjs";
+
+const out = path.resolve("visual-audit/dashboard");
+fs.mkdirSync(out, { recursive: true });
+const report = { startedAt: new Date().toISOString(), checks: {} };
+const checks = report.checks;
+
+const app = await ensureApp();
+// `connectPage` returns { browser, page }; closing that wrapper object was the
+// previous teardown failure (TypeError after a green report).
+const connection = await connectPage(chromium);
+const browser = connection.browser;
+const page = connection.page;
+const teardownFailures = [];
+try {
+  const consoleErrors = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+
+  let mounted = false;
+  for (const route of ["studio-chat", "dashboard", "home"]) {
+    await page.evaluate((value) => (window.location.hash = value), route);
+    mounted = await page
+      .waitForSelector(".studio-operations", { timeout: 20_000 })
+      .then(() => true)
+      .catch(() => false);
+    if (mounted) {
+      checks.route = route;
+      break;
+    }
+  }
+  checks.dashboardRendered = mounted;
+
+  // The OPERATIONS card is the control centre: jobs, cancellation, adapter
+  // evidence. Its presence is the phase's central UI claim.
+  const operations = page.locator(".studio-operations").first();
+  checks.operationsPresent = (await operations.count()) === 1;
+  checks.operationsText = checks.operationsPresent
+    ? (await operations.innerText()).trim().replace(/\s+/g, " ")
+    : "";
+  checks.showsNoJobsOrRealJobs =
+    /No image jobs yet/.test(checks.operationsText) ||
+    /Queued|Running|Completed|Failed|Cancelled/.test(checks.operationsText);
+  // No invented progress: a percentage must only appear next to a live job.
+  checks.noFakeProgress = !/\b(9[5-9]|100)%\b/.test(checks.operationsText);
+
+  checks.imageAdapters = await page.evaluate(async () => {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke) return "no tauri invoke bridge";
+    try {
+      return await invoke("image_adapter_contract");
+    } catch (error) {
+      return String(error);
+    }
+  });
+  checks.adapterRows = Array.isArray(checks.imageAdapters) ? checks.imageAdapters : [];
+  checks.adapterStatusesHonest =
+    checks.adapterRows.length === 3 &&
+    checks.adapterRows.every(
+      (row) => row.status === "http_transport_tested" || row.status === "configured_not_live_verified",
+    );
+  checks.noAdapterClaimsLive = checks.adapterRows.every(
+    (row) => !/live generation verified/i.test(row.statusLabel ?? ""),
+  );
+
+  // Real backend commands behind the controls, not decoration.
+  checks.jobsReadable = await page.evaluate(async () => {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke) return false;
+    try {
+      const jobs = await invoke("list_jobs");
+      return Array.isArray(jobs);
+    } catch {
+      return false;
+    }
+  });
+
+  // Populated Dashboard: seed the gated fixtures through the real command and
+  // verify the rows come back through the real job query and render in the
+  // OPERATIONS card. Nothing is injected into the DOM.
+  checks.fixturesSeeded = await page.evaluate(async () => {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke) return "no tauri invoke bridge";
+    try {
+      return await invoke("seed_dashboard_fixtures");
+    } catch (error) {
+      return String(error);
+    }
+  });
+  checks.fixtureJobsReadable = await page.evaluate(async () => {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke) return 0;
+    try {
+      const jobs = await invoke("list_jobs");
+      return jobs.filter((job) => String(job.jobId).startsWith("fixture-image-")).length;
+    } catch {
+      return 0;
+    }
+  });
+  // The panel refreshes on a timer; give it one cycle to pick the rows up.
+  await page.waitForTimeout(6_000);
+  const seededText = checks.operationsPresent
+    ? (await operations.innerText()).trim().replace(/\s+/g, " ")
+    : "";
+  checks.fixtureRowsRendered = /fixture:/.test(seededText);
+  checks.fixtureMarkersVisible = (
+    seededText.match(/fixture:/g) ?? []
+  ).length;
+  checks.paidAmbiguityVisible = /may have accepted|IMAGE_SUBMISSION_UNKNOWN/.test(seededText);
+  checks.operationsTextPopulated = seededText.slice(0, 1200);
+
+  checks.fixturesCleared = await page.evaluate(async () => {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke) return "no tauri invoke bridge";
+    try {
+      return await invoke("clear_dashboard_fixtures");
+    } catch (error) {
+      return String(error);
+    }
+  });
+
+  // Staying on the Dashboard is the requirement: no forced navigation.
+  checks.stayedOnDashboard = page.url().includes(checks.route ?? "studio-chat");
+  checks.consoleErrors = consoleErrors;
+  checks.ok =
+    checks.dashboardRendered === true &&
+    checks.operationsPresent === true &&
+    checks.showsNoJobsOrRealJobs === true &&
+    checks.adapterStatusesHonest === true &&
+    checks.noAdapterClaimsLive === true &&
+    checks.jobsReadable === true &&
+    checks.fixturesSeeded === 15 &&
+    checks.fixtureJobsReadable === 15 &&
+    checks.fixtureRowsRendered === true &&
+    checks.fixturesCleared === 15 &&
+    checks.stayedOnDashboard === true &&
+    consoleErrors.length === 0;
+
+  await page.screenshot({ path: path.join(out, "dashboard.png"), fullPage: false });
+} catch (error) {
+  checks.harnessError = String(error);
+} finally {
+  // Teardown is part of the result: a green assertion run with a failed cleanup
+  // is a failed run, and the report says both.
+  try {
+    await browser.close();
+  } catch (error) {
+    teardownFailures.push(`browser.close: ${error}`);
+  }
+  try {
+    // ensureApp exposes stop() (kills only the instance it launched).
+    await app.stop();
+  } catch (error) {
+    teardownFailures.push(`app.stop: ${error}`);
+  }
+  report.teardown = { ok: teardownFailures.length === 0, failures: teardownFailures };
+  report.finishedAt = new Date().toISOString();
+  report.ok = checks.ok === true && teardownFailures.length === 0;
+  fs.writeFileSync(path.join(out, "live-dashboard-report.json"), JSON.stringify(report, null, 2));
+}
+console.log(JSON.stringify(report, null, 2));
+// Exit status follows the report: assertions AND cleanup must both pass.
+process.exitCode = report.ok === true ? 0 : 1;
