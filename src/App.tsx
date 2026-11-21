@@ -8,6 +8,7 @@ import { DiagnosticsPage } from "./pages/DiagnosticsPage";
 import { PlaceholderPage } from "./pages/PlaceholderPage";
 import { SettingsPage } from "./pages/SettingsPage";
 const AssetsPage = lazy(() => import("./pages/AssetsPage").then(m => ({ default: m.AssetsPage })));
+import { ImageApprovalPage } from "./pages/ImageApprovalPage";
 import { JobsPage } from "./pages/JobsPage";
 import { ProvidersPage } from "./pages/ProvidersPage";
 import { StudioChatPage } from "./pages/StudioChatPage";
@@ -112,6 +113,11 @@ const SIDEBAR_PREF_KEY = "nexora.sidebarPrefChosen";
 
 export function App() {
   const [active, setActive] = useState<WorkspaceId>(workspaceFromHash);
+  // The raw route, kept so a sub-route that resolves to the same workspace
+  // still re-renders. #image-approval resolves to "image-generator", so a
+  // hash-only change re-set `active` to an identical value and React bailed
+  // out — leaving "Back to Image Generation" a no-op.
+  const [hashRoute, setHashRoute] = useState(() => window.location.hash.slice(1));
   // Keep visited workspaces mounted while switching routes. This gives each
   // studio an independent session without turning the Dashboard into a
   // parent/container for another studio.
@@ -192,7 +198,10 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const handleHashChange = () => setActive(workspaceFromHash());
+    const handleHashChange = () => {
+      setHashRoute(window.location.hash.slice(1));
+      setActive(workspaceFromHash());
+    };
     window.addEventListener("hashchange", handleHashChange);
     return () => window.removeEventListener("hashchange", handleHashChange);
   }, []);
@@ -237,6 +246,7 @@ export function App() {
 
   const navigate = (workspace: WorkspaceId) => {
     window.location.hash = workspace;
+    setHashRoute(workspace);
     setActive(workspace);
   };
   const updateSettings = async (settings: AppSettings) => {
@@ -457,6 +467,10 @@ export function App() {
         </div>
       );
     }
+    // The 2D approval gate is its own screen. It used to be chosen inside
+    // ImageGeneratorPage from the hash, which made its own "Back" action a
+    // no-op because App never re-rendered.
+    if (workspaceId === "image-generator" && hashRoute === "image-approval") return <ImageApprovalPage />;
     if (workspaceId === "studio-chat") return <StudioChatPage key={projectKey} currentProject={engineProject} onOpenProjectModal={openProjectModal} settings={initial.settings} onClearAvailabilityChange={setCanClearHistory} />;
     if (workspaceId === "projects") return <ProjectsPage currentProject={initial.currentProject} recentProjects={initial.recentProjects} onCreate={handleCreateProject} onOpen={handleOpenProject} onClose={handleCloseProject} onDelete={handleDeleteProject} onRemove={handleRemoveProject} />;
     if (workspaceId === "settings") return <SettingsPage settings={initial.settings} saving={saving} message={saveMessage} onChange={updateSettings} projectAutoSelfEdit={initial.currentProject ? initial.currentProject.manifest.autoSelfEdit !== false : null} onProjectSelfEditToggle={handleProjectSelfEditToggle} />;

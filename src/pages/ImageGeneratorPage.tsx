@@ -27,7 +27,6 @@ import { presentFitReason, presentHealth, getRuntime } from "../services/provide
 import { refreshProviderHealth } from "../services/providers";
 import { approveImageAsset } from "../services/model3dProcessing";
 import { navigateTo, studioRoutes } from "./navigation";
-import { ImageApprovalPage } from "./ImageApprovalPage";
 import { ProjectManagementBar } from "../components/ProjectManagementBar";
 import type {
   ImageCheckpointInfo,
@@ -124,7 +123,9 @@ export interface ImageGeneratorPageProps {
 }
 
 export function ImageGeneratorPage({ currentProject, onOpenProjectModal }: ImageGeneratorPageProps = {}) {
-  if (window.location.hash === "#image-approval") return <ImageApprovalPage />;
+  // The #image-approval sub-route is routed by App, not here: deciding it from
+  // the hash inside this page left the shell unable to re-render when the same
+  // workspace id stayed active.
   return <ImageGenerationWorkspace currentProject={currentProject} onOpenProjectModal={onOpenProjectModal} />;
 }
 

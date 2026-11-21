@@ -263,7 +263,8 @@ export function VideoGeneratorPage({ currentProject, onOpenProjectModal }: Video
   const fitWarnings = compatibility?.status === "compatible_with_warning" ? compatibility.reasonCodes.map(presentFitReason) : [];
   let providerMessage = "Stock Wan 2.1 video generation is disabled by default. Enable and check the provider before generating.";
   const providerReachable = provider?.health.state === "healthy" || provider?.health.state === "degraded" || provider?.health.state === "misconfigured";
-  if (config.enabled && !providerReachable) providerMessage = "ComfyUI is not reachable. Start its local service, then refresh providers.";
+  if (config.enabled && provider?.demandStart === true && !providerReachable) providerMessage = "ComfyUI is installed but idle. Generating starts it automatically — no manual launch needed.";
+  else if (config.enabled && !providerReachable) providerMessage = "ComfyUI is not reachable. Generate once to start it, or set its install path in Providers.";
   else if (config.enabled && provider?.health.state === "misconfigured") providerMessage = "ComfyUI is reachable, but required stock nodes, backend-owned models, or output support are unavailable. See backend detail below.";
   else if (config.enabled && provider?.health.state === "degraded") providerMessage = "ComfyUI is reachable, but its health is degraded. Refresh provider health before generating.";
   else if (config.enabled && providerReachable && provider?.fit.status === "incompatible") providerMessage = "ComfyUI is reachable, but this machine is incompatible with the fixed video profile.";

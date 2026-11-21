@@ -50,7 +50,10 @@ export const isEligibleHunyuanProvider = (provider: ProviderView, mode: HunyuanG
   provider.manifest.enabled
   && provider.manifest.nature === "real"
   && provider.manifest.capabilities.includes(hunyuanCapabilityForMode(mode))
-  && provider.health.state === "healthy"
+  // A healthy server runs now; an installed-but-idle one is started by the job
+  // (the backend kicks Hunyuan3D exactly like A1111 and ComfyUI). `demandStart`
+  // is backend install discovery, so this is never a guess about availability.
+  && (provider.health.state === "healthy" || provider.demandStart === true)
   && (provider.fit.status === "compatible" || provider.fit.status === "compatible_with_warning");
 
 export const recoverLatestHunyuanGenerationJob = (jobs: JobInfo[]): JobInfo | null => {

@@ -133,6 +133,11 @@ describe("Hunyuan generation service", () => {
     ready.health.state = "healthy";
     ready.manifest.capabilities = ["hunyuan.text_to_3d"];
     expect(isEligibleHunyuanProvider(ready, "image_to_3d")).toBe(false);
+    // Installed-but-idle: the job kicks the runtime, so it stays selectable.
+    const idle = provider();
+    idle.health.state = "unavailable";
+    idle.demandStart = true;
+    expect(isEligibleHunyuanProvider(idle, "text_to_3d")).toBe(true);
     ready.manifest.nature = "mock";
     expect(isEligibleHunyuanProvider(ready, "text_to_3d")).toBe(false);
   });

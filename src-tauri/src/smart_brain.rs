@@ -204,11 +204,17 @@ pub fn decide(
             }
         }
     }
+    // The one candidate each launchable family can start, named by the real
+    // provider id the job engine validates against.
     let runnable_provider = candidates
         .iter()
-        .find(|candidate| {
-            matches!(task, TaskKind::Image)
-                && candidate.provider_id == crate::image_generation::PROVIDER_ID
+        .find(|candidate| match task {
+            TaskKind::Image => candidate.provider_id == crate::image_generation::PROVIDER_ID,
+            TaskKind::Video => candidate.provider_id == crate::video_generation::PROVIDER_ID,
+            TaskKind::Model3d => {
+                candidate.provider_id == crate::hunyuan_generation::HUNYUAN_PROVIDER_ID
+            }
+            TaskKind::Coding => false,
         })
         .map(|candidate| candidate.provider_id.clone());
     // Coding runs through the existing code agent, which uses the configured
@@ -223,14 +229,20 @@ pub fn decide(
             .as_ref()
             .is_some_and(|choice| Some(&choice.provider_id) == runnable_provider.as_ref())
     };
-    let execution_path = if matches!(task, TaskKind::Coding) {
-        coding_route_ready.then(|| {
+    let execution_path = match task {
+        TaskKind::Coding => coding_route_ready.then(|| {
             "code agent — reads project files, proposes edits, runs approved commands".to_string()
-        })
-    } else if base_executable {
-        Some("image job — local generation engine".to_string())
-    } else {
-        None
+        }),
+        TaskKind::Image if base_executable => {
+            Some("image job — local generation engine".to_string())
+        }
+        TaskKind::Video if base_executable => {
+            Some("video job — local ComfyUI/Wan engine, started on demand when idle".to_string())
+        }
+        TaskKind::Model3d if base_executable => Some(
+            "3D job — local Hunyuan3D, then Blender cleanup and approval in 3D Studio".to_string(),
+        ),
+        _ => None,
     };
 
     // A refused override makes the task non-executable even when the default
@@ -244,7 +256,15 @@ pub fn decide(
                 TaskKind::Coding => {
                     "no coding model is available right now — connect a cloud key or start a local runtime".into()
                 }
-                _ => "no available provider satisfies this task right now".into(),
+                // Name the engine the user has to set up instead of a generic
+                // "nothing available": each family has exactly one local path.
+                TaskKind::Video => {
+                    "no video engine is available — enable the local ComfyUI engine in the Video Generator".into()
+                }
+                TaskKind::Model3d => {
+                    "no 3D engine is available — install Hunyuan3D or point NEXORA at its folder in Settings".into()
+                }
+                TaskKind::Image => "no available provider satisfies this task right now".into(),
             })
         } else {
             Some(match (task, runnable_provider.as_deref(), selected.as_ref()) {
@@ -1004,5 +1024,83 @@ mod tests {
             "the advisory pick must not refuse the run"
         );
         assert!(decision.unsupported_reason.is_none());
+    }
+
+    fn media_offers(video: bool, model_3d: bool) -> Offers {
+        Offers {
+            online: false,
+            cloud_key: false,
+            local_llm: false,
+            local_image: false,
+            local_video: video,
+            local_3d: model_3d,
+        }
+    }
+
+    #[test]
+    fn video_is_executable_from_the_dashboard_with_a_real_local_engine() {
+        let decision = decide(
+            "generate a short video of rain on glass",
+            &media_offers(true, false),
+            None,
+            None,
+        );
+        assert_eq!(decision.task_kind, "video");
+        assert_eq!(
+            decision.provider_id.as_deref(),
+            Some(crate::video_generation::PROVIDER_ID)
+        );
+        assert!(decision.executable);
+        assert!(
+            decision
+                .execution_path
+                .as_deref()
+                .is_some_and(|path| path.contains("ComfyUI"))
+        );
+    }
+
+    #[test]
+    fn a_3d_asset_is_executable_from_the_dashboard_with_a_real_local_engine() {
+        let decision = decide(
+            "produce a 3D model of a sword",
+            &media_offers(false, true),
+            None,
+            None,
+        );
+        assert_eq!(decision.task_kind, "model3d");
+        assert_eq!(
+            decision.provider_id.as_deref(),
+            Some(crate::hunyuan_generation::HUNYUAN_PROVIDER_ID)
+        );
+        assert!(decision.executable);
+        assert!(
+            decision
+                .execution_path
+                .as_deref()
+                .is_some_and(|path| path.contains("Hunyuan3D"))
+        );
+    }
+
+    #[test]
+    fn a_missing_engine_is_reported_instead_of_advertised() {
+        let video = decide(
+            "generate a short video of rain",
+            &media_offers(false, false),
+            None,
+            None,
+        );
+        assert!(video.selected.is_none());
+        assert!(!video.executable);
+        assert!(video.unsupported_reason.is_some());
+
+        let model = decide(
+            "produce a 3D model of a sword",
+            &media_offers(false, false),
+            None,
+            None,
+        );
+        assert!(model.selected.is_none());
+        assert!(!model.executable);
+        assert!(model.unsupported_reason.is_some());
     }
 }

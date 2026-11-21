@@ -4106,28 +4106,8 @@ fn refresh_provider_health(
             health.push(item);
         }
     }
-    // Refresh local Hunyuan3D
-    // Hunyuan3D's /health endpoint can hang while the model is loading, so try
-    // HTTP first but fall back to a TCP connect (same strategy as the runtime
-    // manager) so a listening service is still detected as ready.
-    let hunyuan_reachable = {
-        let http_ok = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(3))
-            .build()
-            .and_then(|c| c.get("http://127.0.0.1:8081/health").send())
-            .map(|r| r.status().is_success())
-            .unwrap_or(false);
-        if http_ok {
-            true
-        } else {
-            // TCP fallback: if port 8081 answers, the service is up
-            std::net::TcpStream::connect_timeout(
-                &"127.0.0.1:8081".parse::<std::net::SocketAddr>().unwrap(),
-                std::time::Duration::from_secs(3),
-            )
-            .is_ok()
-        }
-    };
+    // Refresh local Hunyuan3D (see `local_hunyuan_reachable`).
+    let hunyuan_reachable = local_hunyuan_reachable();
     let item = registry
         .set_local_hunyuan_state(
             true,
@@ -5063,6 +5043,17 @@ async fn create_video_generation_job(
     input: jobs::CreateVideoGenerationJobInput,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateVideoGenerationJobResult, String> {
+    enqueue_video_generation(&state, input).await
+}
+
+/// Enqueue one video job, starting a cold ComfyUI first.
+///
+/// Shared by the Video Studio and the Dashboard dispatcher so both get the
+/// same cold-start behaviour, admission accounting and error text.
+async fn enqueue_video_generation(
+    state: &State<'_, AppState>,
+    input: jobs::CreateVideoGenerationJobInput,
+) -> Result<jobs::CreateVideoGenerationJobResult, String> {
     let config = state.video_provider_config.lock().unwrap().clone();
     let mut provider_state = video_generation::provider_state(&config);
     if !provider_state.compatible && config.enabled && !provider_state.reachable {
@@ -5071,7 +5062,7 @@ async fn create_video_generation_job(
         // a configuration problem — waiting cannot fix that, so it fails fast.)
         let probe_config = config.clone();
         let ready = wait_for_provider_ready(
-            &state,
+            state,
             "comfyui",
             &move || video_generation::provider_state(&probe_config).compatible,
             ENGINE_READY_MAX_WAIT,
@@ -5094,23 +5085,23 @@ async fn create_video_generation_job(
         .map_err(|error| error.to_string())?;
     if !provider_state.compatible {
         return Err(command_error(
-            &state,
+            state,
             "video_generation_provider_incompatible",
             provider_state
                 .detail
                 .unwrap_or_else(|| "provider is incompatible".into()),
         ));
     }
-    let snapshot = current_hardware_snapshot(&state);
+    let snapshot = current_hardware_snapshot(state);
     let registry = state.provider_registry.lock().unwrap().clone();
-    let project = ensure_project_for_jobs(&state)?;
+    let project = ensure_project_for_jobs(state)?;
     let admission_inputs = job_creation::video_inputs(&input.request);
     let mut created = jobs::create_video_generation(&project, &registry, &snapshot, input)
-        .map_err(|error| command_error(&state, "video_generation_job_create_failed", error))?;
-    record_test_configuration(&state, &project, &created.job.job_id);
+        .map_err(|error| command_error(state, "video_generation_job_create_failed", error))?;
+    record_test_configuration(state, &project, &created.job.job_id);
     let provider_id = jobs::stored_job_provider_id(&project, &created.job.job_id);
     attach_job_admission(
-        &state,
+        state,
         &project,
         &mut created.job,
         &admission_inputs,
@@ -5308,16 +5299,65 @@ async fn create_hunyuan_generation_job(
     input: jobs::CreateHunyuanGenerationJobInput,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateHunyuanGenerationJobResult, String> {
+    enqueue_hunyuan_generation(&state, input).await
+}
+
+/// Enqueue one 3D generation job, starting a cold Hunyuan3D server first.
+///
+/// Hunyuan3D is a demand-started engine. Accepting the job only when the
+/// server happened to be running made the 3D Studio a dead end on a cold
+/// machine and reported it as "no compatible provider configured". This kicks
+/// the runtime and waits for the same probe A1111/ComfyUI use.
+async fn enqueue_hunyuan_generation(
+    state: &State<'_, AppState>,
+    input: jobs::CreateHunyuanGenerationJobInput,
+) -> Result<jobs::CreateHunyuanGenerationJobResult, String> {
+    let mut reachable = local_hunyuan_reachable();
+    if !reachable
+        && installed_demand_engines()
+            .iter()
+            .any(|engine| engine == "hunyuan3d")
+    {
+        reachable = wait_for_provider_ready(
+            state,
+            "hunyuan3d",
+            &move || local_hunyuan_reachable(),
+            ENGINE_READY_MAX_WAIT,
+        )
+        .await;
+    }
+    state
+        .provider_registry
+        .lock()
+        .unwrap()
+        .set_local_hunyuan_state(
+            true,
+            reachable,
+            true,
+            Some(if reachable {
+                "Hunyuan3D server ready".to_string()
+            } else {
+                "Hunyuan3D server unreachable on http://127.0.0.1:8081".to_string()
+            }),
+        )
+        .map_err(|error| error.to_string())?;
+    if !reachable {
+        return Err(command_error(
+            state,
+            "hunyuan_generation_provider_unavailable",
+            "Hunyuan3D is not answering on http://127.0.0.1:8081 and could not be started. Install it or set its path in Settings, then retry.",
+        ));
+    }
     let admission_inputs = job_creation::hunyuan_inputs(&input.request);
-    let snapshot = current_hardware_snapshot(&state);
+    let snapshot = current_hardware_snapshot(state);
     let registry = state.provider_registry.lock().unwrap().clone();
-    let project = ensure_project_for_jobs(&state)?;
+    let project = ensure_project_for_jobs(state)?;
     let mut created = jobs::create_hunyuan_generation(&project, &registry, &snapshot, input)
-        .map_err(|error| command_error(&state, "hunyuan_generation_job_create_failed", error))?;
-    record_test_configuration(&state, &project, &created.job.job_id);
+        .map_err(|error| command_error(state, "hunyuan_generation_job_create_failed", error))?;
+    record_test_configuration(state, &project, &created.job.job_id);
     let provider_id = jobs::stored_job_provider_id(&project, &created.job.job_id);
     attach_job_admission(
-        &state,
+        state,
         &project,
         &mut created.job,
         &admission_inputs,
@@ -5327,9 +5367,12 @@ async fn create_hunyuan_generation_job(
     Ok(created)
 }
 
-/// The offers the planner needs, computed from the same live facts
-/// `resolve_auto_plan` uses so both agree on what is actually available.
-async fn smart_brain_offers(state: &tauri::State<'_, AppState>) -> model_strategy::Offers {
+/// The offers the planner needs: real connectivity, saved configuration and
+/// discovered installs. Shared by `plan_task`, `start_task` and the Autopilot
+/// planner, so no surface can advertise an engine this machine does not have.
+pub(crate) async fn smart_brain_offers(
+    state: &tauri::State<'_, AppState>,
+) -> model_strategy::Offers {
     let online = connectivity::is_online().await;
     let llm = state.llm_config.lock().unwrap().clone();
     let cloud_key = llm.providers.values().any(|entry| {
@@ -5344,13 +5387,29 @@ async fn smart_brain_offers(state: &tauri::State<'_, AppState>) -> model_strateg
         .iter()
         .any(|runtime| runtime.is_reachable);
     let local_image = state.image_provider_config.lock().unwrap().enabled;
+    // Video has no "installed" switch of its own: its saved config is the
+    // user's statement that ComfyUI is theirs to run. Hunyuan3D has no enable
+    // flag at all, so only a real install (or a configured path) counts.
+    let local_video = state.video_provider_config.lock().unwrap().enabled;
+    let hunyuan_configured = state
+        .settings
+        .lock()
+        .unwrap()
+        .hunyuan
+        .root_path
+        .as_deref()
+        .is_some_and(|path| !path.trim().is_empty());
+    let local_3d = hunyuan_configured
+        || installed_demand_engines()
+            .iter()
+            .any(|engine| engine == "hunyuan3d");
     model_strategy::Offers {
         online,
         cloud_key,
         local_llm,
         local_image,
-        local_video: true,
-        local_3d: true,
+        local_video,
+        local_3d,
     }
 }
 
@@ -5455,41 +5514,100 @@ async fn start_task(
         });
     }
     let project = ensure_project_for_jobs(&state)?;
-    // Duplicate protection: the same goal already queued or running is refused
-    // before a second job row exists.
-    let duplicate = {
-        let db = project.db.lock().unwrap();
-        smart_brain::has_active_duplicate(&db, image_generation::IMAGE_JOB_TYPE, &prompt)
-            .unwrap_or(false)
-    };
-    if duplicate {
-        return Err("an identical task is already queued or running".into());
-    }
     let provider = decision
         .provider_id
         .clone()
         .ok_or_else(|| "no provider was selected".to_string())?;
-    let input = jobs::CreateImageGenerationJobInput {
-        provider_id: Some(provider.clone()),
-        request: image_generation::ImageGenerationRequest {
-            schema_version: 1,
-            prompt: prompt.clone(),
-            negative_prompt: None,
-            width: 512,
-            height: 512,
-            seed: None,
-            steps: 20,
-            guidance: 7.0,
-            output_count: 1,
-        },
+    // Duplicate protection for every media family: the same goal already
+    // queued or running is refused before a second job row exists.
+    let job_type = match decision.task_kind.as_str() {
+        "image" => image_generation::IMAGE_JOB_TYPE,
+        "video" => video_generation::VIDEO_JOB_TYPE,
+        "model3d" => hunyuan_generation::HUNYUAN_JOB_TYPE,
+        other => return Err(format!("{other} is not a media task this card can start")),
     };
-    let registry = state.provider_registry.lock().unwrap().clone();
-    let snapshot = current_hardware_snapshot(&state);
-    let created = jobs::create_image_generation(&project, &registry, &snapshot, input)
-        .map_err(|error| error.to_string())?;
+    let duplicate = {
+        let db = project.db.lock().unwrap();
+        smart_brain::has_active_duplicate(&db, job_type, &prompt).unwrap_or(false)
+    };
+    if duplicate {
+        return Err("an identical task is already queued or running".into());
+    }
+    let (job_id, status) = match decision.task_kind.as_str() {
+        "image" => {
+            let registry = state.provider_registry.lock().unwrap().clone();
+            let snapshot = current_hardware_snapshot(&state);
+            let input = jobs::CreateImageGenerationJobInput {
+                provider_id: Some(provider.clone()),
+                request: image_generation::ImageGenerationRequest {
+                    schema_version: 1,
+                    prompt: prompt.clone(),
+                    negative_prompt: None,
+                    width: 512,
+                    height: 512,
+                    seed: None,
+                    steps: 20,
+                    guidance: 7.0,
+                    output_count: 1,
+                },
+            };
+            let created = jobs::create_image_generation(&project, &registry, &snapshot, input)
+                .map_err(|error| error.to_string())?;
+            (created.job.job_id, created.job.status)
+        }
+        "video" => {
+            // The same low-VRAM Wan defaults the Dashboard chat uses, so this
+            // path never asks the GPU for a clip it cannot render.
+            let created = enqueue_video_generation(
+                &state,
+                jobs::CreateVideoGenerationJobInput {
+                    provider_id: Some(provider.clone()),
+                    request: video_generation::VideoGenerationRequest {
+                        schema_version: 1,
+                        mode: video_generation::VideoMode::TextToVideo,
+                        prompt: prompt.clone(),
+                        negative_prompt: None,
+                        width: 320,
+                        height: 192,
+                        frame_count: 9,
+                        fps: 8,
+                        seed: None,
+                        profile: video_generation::PROFILE_ID.to_string(),
+                        source_asset_id: None,
+                    },
+                },
+            )
+            .await?;
+            (created.job.job_id, created.job.status)
+        }
+        _ => {
+            // 3D runs the studio engine, which is what the Blender cleanup and
+            // approval stage consumes.
+            let created = enqueue_hunyuan_generation(
+                &state,
+                jobs::CreateHunyuanGenerationJobInput {
+                    provider_id: Some(provider.clone()),
+                    request: hunyuan_generation::HunyuanGenerationRequest {
+                        schema_version: 1,
+                        mode: hunyuan_generation::HunyuanMode::TextTo3d,
+                        prompt: prompt.clone(),
+                        negative_prompt: None,
+                        source_asset_id: None,
+                        profile: hunyuan_generation::HUNYUAN_PROFILE_ID.to_string(),
+                        quality: "standard".into(),
+                        seed: None,
+                        output_format: "glb".into(),
+                        generate_texture: Some(true),
+                    },
+                },
+            )
+            .await?;
+            (created.job.job_id, created.job.status)
+        }
+    };
     Ok(smart_brain::StartedTask {
-        job_id: created.job.job_id,
-        status: created.job.status,
+        job_id,
+        status,
         task_kind: decision.task_kind,
         provider_id: provider,
         model: decision.model.unwrap_or_default(),
@@ -6678,6 +6796,33 @@ async fn check_runtime_health(
         .check_health(&runtime_id)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Is the local Hunyuan3D server answering on its loopback port?
+///
+/// `/health` can hang while a model loads, so a TCP connect to the fixed port
+/// is the fallback — the same rule `refresh_provider_health` uses. One helper
+/// keeps the job-time kick and the health refresh from ever disagreeing.
+fn local_hunyuan_reachable() -> bool {
+    let http_ok = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .and_then(|client| {
+            client
+                .get(format!("{}/health", hunyuan_generation::HUNYUAN_BASE_URL))
+                .send()
+        })
+        .map(|response| response.status().is_success())
+        .unwrap_or(false);
+    if http_ok {
+        return true;
+    }
+    "127.0.0.1:8081"
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|address| {
+            std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3))
+                .is_ok()
+        })
 }
 
 /// Maximum wait for a cold or restarting generation engine to answer its

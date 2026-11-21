@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getJobDetails, requestJobCancellation } from "../services/jobs";
+import type { JobInfo } from "../types/core";
 
 /** The routing decision the backend actually made. Nothing here is inferred. */
 interface Candidate {
@@ -68,6 +70,7 @@ export function SmartTaskCard() {
   const [busy, setBusy] = useState<"plan" | "run" | null>(null);
   const [error, setError] = useState("");
   const [runStatus, setRunStatus] = useState<CodingRunStatus | null>(null);
+  const [jobInfo, setJobInfo] = useState<JobInfo | null>(null);
   const [cancelling, setCancelling] = useState(false);
 
   const plan = useCallback(async () => {
@@ -101,6 +104,8 @@ export function SmartTaskCard() {
         model: decision.model,
       });
       setStarted(task);
+      setRunStatus(null);
+      setJobInfo(null);
     } catch (runError) {
       setError(String(runError));
     } finally {
@@ -131,18 +136,59 @@ export function SmartTaskCard() {
     };
   }, [started, runStatus?.terminal]);
 
+  // Media jobs (image/video/3D) are durable job rows: poll the real row so the
+  // card reports queued/running/completed and the job's own error instead of
+  // freezing on the status the dispatch returned.
+  useEffect(() => {
+    if (!started || started.taskKind === "coding") return;
+    if (
+      jobInfo &&
+      (jobInfo.status === "completed" ||
+        jobInfo.status === "failed" ||
+        jobInfo.status === "cancelled")
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const next = await getJobDetails(started.jobId);
+        if (!cancelled) setJobInfo(next);
+      } catch (pollError) {
+        if (!cancelled) setError(String(pollError));
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [started, jobInfo]);
+
   const cancel = useCallback(async () => {
     if (!started || cancelling) return;
     setCancelling(true);
     setError("");
     try {
-      await invoke("code_agent_cancel", { requestId: started.jobId });
+      if (started.taskKind === "coding") {
+        await invoke("code_agent_cancel", { requestId: started.jobId });
+      } else {
+        // Image/video/3D runs live in the job queue; cancel them there. The
+        // provider's real answer is reported by the polled row.
+        await requestJobCancellation(started.jobId);
+      }
     } catch (cancelError) {
       setError(String(cancelError));
     } finally {
       setCancelling(false);
     }
   }, [started, cancelling]);
+
+  const mediaTerminal =
+    jobInfo?.status === "completed" ||
+    jobInfo?.status === "failed" ||
+    jobInfo?.status === "cancelled";
 
   return (
     <details className="home-status-card studio-status-card-3d smart-task-card" open>
@@ -250,10 +296,17 @@ export function SmartTaskCard() {
         {started ? (
           <div className="status-row__label" data-task-id={started.jobId}>
             <p>
-              {started.status === "failed" ? "Failed" : "Finished"} {started.taskKind} run{" "}
-              {started.jobId.slice(0, 8)}… ({started.status}) with {started.providerId} /{" "}
-              {started.model}
+              Started {started.taskKind} run {started.jobId.slice(0, 8)}… (
+              {jobInfo?.status ?? started.status})
+              {started.providerId ? ` with ${started.providerId} / ${started.model}` : ""}
             </p>
+            {jobInfo && !runStatus ? (
+              <p data-job-progress={jobInfo.progress}>
+                {jobInfo.status}
+                {jobInfo.status === "running" ? ` · ${jobInfo.progress}%` : ""}
+                {jobInfo.errorCode ? ` · ${jobInfo.errorCode}` : ""}
+              </p>
+            ) : null}
             {runStatus ? (
               <p data-run-status={runStatus.status}>
                 {runStatus.status}
@@ -263,7 +316,7 @@ export function SmartTaskCard() {
                 {runStatus.stepsUsed ? ` · ${runStatus.stepsUsed} step(s)` : ""}
               </p>
             ) : null}
-            {!runStatus?.terminal && started.taskKind === "coding" ? (
+            {(started.taskKind === "coding" ? !runStatus?.terminal : !mediaTerminal) ? (
               <button
                 type="button"
                 className="btn btn--secondary"
@@ -278,6 +331,12 @@ export function SmartTaskCard() {
             ) : null}
             {runStatus?.errorMessage ? (
               <p data-error="true">{runStatus.errorMessage}</p>
+            ) : null}
+            {jobInfo?.errorMessage ? (
+              <p data-error="true">
+                {jobInfo.errorCode ? `${jobInfo.errorCode}: ` : ""}
+                {jobInfo.errorMessage}
+              </p>
             ) : null}
             {started.filesWritten.length > 0 ? (
               <p data-files-written={started.filesWritten.length}>

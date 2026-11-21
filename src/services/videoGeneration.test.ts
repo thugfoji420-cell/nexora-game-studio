@@ -83,6 +83,11 @@ describe("video generation service", () => {
     const misconfigured = provider();
     misconfigured.health.state = "misconfigured";
     expect(isUsableVideoProvider(misconfigured)).toBe(false);
+    // Installed-but-idle ComfyUI is selectable: the job starts it on demand.
+    const idle = provider();
+    idle.health.state = "unavailable";
+    idle.demandStart = true;
+    expect(isUsableVideoProvider(idle)).toBe(true);
   });
 
   it("recovers the latest active video job before terminal history", () => {

@@ -887,7 +887,7 @@ export function HunyuanGeneratorPage({
     && provider.manifest.enabled
     && provider.manifest.nature === "real"
     && (provider.manifest.capabilities.includes("hunyuan.text_to_3d") || provider.manifest.capabilities.includes("hunyuan.image_to_3d"))
-    && provider.health.state === "healthy"
+    && (provider.health.state === "healthy" || provider.demandStart === true)
     && (provider.fit.status === "compatible" || provider.fit.status === "compatible_with_warning")
   );
   const a1111Status = runtimeHealth.automatic1111 ?? (a1111ProviderReady ? "ready" : a1111Runtime?.status ?? "unavailable");

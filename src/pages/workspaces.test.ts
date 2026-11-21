@@ -12,13 +12,27 @@ describe("workspace navigation", () => {
   it("exposes only the user-facing workspaces in the sidebar", () => {
     // Code Studio is no longer a sidebar destination — it is merged into
     // the Dashboard as a docked code workspace.
+    // The generation studios are user-facing: hiding them left Image Gen, Video
+    // Gen and the 3D Studio reachable only by typing a hash URL.
     const visible = workspaces.filter((w) => w.visibleInSidebar);
-    expect(visible.map(({ id }) => id)).toEqual(["studio-chat", "assets", "providers", "settings", "llm-settings", "diagnostics"]);
+    expect(visible.map(({ id }) => id)).toEqual([
+      "studio-chat",
+      "hunyuan-generator",
+      "assets",
+      "providers",
+      "settings",
+      "image-generator",
+      "video-generator",
+      "llm-settings",
+      "diagnostics",
+    ]);
   });
 
-  it("hides developer and legacy workspaces from the sidebar", () => {
+  it("keeps developer and deep-link-only workspaces out of the sidebar", () => {
+    // Code Studio docks in the Dashboard; the generic 3D generator and the
+    // approval stage are reached from the studios, never by browsing.
     const hidden = workspaces.filter((w) => !w.visibleInSidebar);
-    expect(hidden.map(({ id }) => id)).toEqual(["code-studio", "hunyuan-generator", "projects", "jobs", "image-generator", "video-generator", "model3d-generator", "model3d-review"]);
+    expect(hidden.map(({ id }) => id)).toEqual(["code-studio", "projects", "jobs", "model3d-generator", "model3d-review"]);
   });
 
   it("registers Code Studio as merged into the Dashboard", () => {
@@ -95,16 +109,19 @@ describe("workspace navigation", () => {
     expect(workspaces.find(({ id }) => id === "projects")?.description).toContain("Create, open, close");
   });
 
-  it("identifies the stock Wan text-to-video workspace", () => {
-    expect(workspaces.find(({ id }) => id === "video-generator")?.description).toContain("stock ComfyUI Wan 2.1 T2V 1.3B low-VRAM");
+  it("describes the video workspace in user terms, not profile jargon", () => {
+    const description = workspaces.find(({ id }) => id === "video-generator")?.description ?? "";
+    expect(description).toContain("Prompt-to-video");
+    expect(description).toContain("ComfyUI");
+    expect(description).not.toContain("stock ComfyUI Wan 2.1 T2V 1.3B low-VRAM");
   });
 
-  it("keeps the Hunyuan 3D workspace reachable without a sidebar entry", () => {
+  it("gives the 3D Studio a real sidebar entry", () => {
     expect(workspaces.find(({ id }) => id === "hunyuan-generator")).toMatchObject({
       title: "Universal 3D Studio",
       shortLabel: "3D Studio",
       icon: "cube",
-      visibleInSidebar: false,
+      visibleInSidebar: true,
     });
   });
 });

@@ -70,7 +70,9 @@ export const isUsableVideoProvider = (provider: ProviderView): boolean =>
   && provider.manifest.classification === "local"
   && provider.manifest.executionMode === "localHttp"
   && provider.manifest.capabilities.includes("text_to_video")
-  && provider.health.state === "healthy"
+  // A healthy engine runs now; an installed-but-idle ComfyUI is started by the
+  // job's cold-start kick. `demandStart` comes from backend install discovery.
+  && (provider.health.state === "healthy" || provider.demandStart === true)
   && (provider.fit.status === "compatible" || provider.fit.status === "compatible_with_warning");
 
 export const recoverLatestVideoGenerationJob = (jobs: JobInfo[]): JobInfo | null => {

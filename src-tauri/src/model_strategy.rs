@@ -24,8 +24,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::connectivity;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TaskKind {
@@ -154,7 +152,7 @@ pub fn plan(task: TaskKind, offers: &Offers) -> Vec<Choice> {
             if offers.local_3d {
                 choices.push(choice(
                     Source::Local,
-                    "local.hunyuan3d",
+                    crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
                     "hunyuan3d",
                     "Local Hunyuan3D",
                     "hosted 3D free tiers (e.g. Tripo) need an account + client — local setup",
@@ -210,28 +208,11 @@ pub async fn resolve_auto_plan(
     task: TaskKind,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<AutoPlan, String> {
-    let online = connectivity::is_online().await;
+    // One availability fact set for the whole app: the planner here and the
+    // Dashboard card both read what is actually installed/configured, so a
+    // missing engine can never be advertised as available.
+    let offers = crate::smart_brain_offers(&state).await;
     let llm = state.llm_config.lock().unwrap().clone();
-    let cloud_key = llm.providers.values().any(|entry| {
-        entry
-            .api_key
-            .as_deref()
-            .map(|key| !key.trim().is_empty())
-            .unwrap_or(false)
-    });
-    let local_llm = crate::code_agent::detect_local_runtimes()
-        .await
-        .iter()
-        .any(|runtime| runtime.is_reachable);
-    let local_image = state.image_provider_config.lock().unwrap().enabled;
-    let offers = Offers {
-        online,
-        cloud_key,
-        local_llm,
-        local_image,
-        local_video: true,
-        local_3d: true,
-    };
     let catalog = crate::autopilot::load_catalog(&crate::autopilot::catalog_path());
     // Endpoint-scoped: only what the configured Custom endpoint serves is a
     // valid pick here (an OpenRouter `:free` id is nonsense on NVIDIA NIM).
@@ -239,7 +220,7 @@ pub async fn resolve_auto_plan(
     let discovered = crate::autopilot::discovered_for_custom(&catalog, custom_base.as_deref());
     Ok(AutoPlan {
         task: format!("{task:?}").to_ascii_lowercase(),
-        online,
+        online: offers.online,
         choices: plan(task, &offers),
         best_free_coding_model: best_coding_model(&discovered),
     })

@@ -16,6 +16,9 @@ use uuid::Uuid;
 
 pub const HUNYUAN_JOB_TYPE: &str = "hunyuan.generate";
 pub const HUNYUAN_PROFILE_ID: &str = "foundation.hunyuan.v1";
+/// The provider id every 3D job is created and validated against. Named here so
+/// routing, the planner and the job engine cannot drift apart.
+pub const HUNYUAN_PROVIDER_ID: &str = "local.hunyuan";
 
 pub const HUNYUAN_BASE_URL: &str = "http://127.0.0.1:8081";
 
