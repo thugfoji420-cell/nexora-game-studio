@@ -1843,7 +1843,9 @@ fn seed_fixture_image(
     timestamp: i64,
 ) -> Result<String, JobError> {
     use sha2::{Digest, Sha256};
-    let directory = root.join("recovered");
+    // Fixture images are masters too, so the same 3D handoff gate can be
+    // exercised against them without a special case.
+    let directory = root.join("assets").join("masters");
     std::fs::create_dir_all(&directory)?;
     let path = directory.join(format!("fixture-asset-{index:02}.png"));
     let image = image::RgbImage::from_fn(64, 64, |x, y| {
@@ -1995,7 +1997,7 @@ pub fn clear_dashboard_fixtures(project: &ProjectState) -> Result<FixtureSeed, J
     let removed = tx.execute("DELETE FROM jobs WHERE job_id LIKE ?1", [&pattern])?;
     tx.commit()?;
     // Fixture-owned files only, matched by the exact generated name.
-    let directory = project.root.join("recovered");
+    let directory = project.root.join("assets").join("masters");
     for index in 1..=15 {
         let path = directory.join(format!("fixture-asset-{index:02}.png"));
         if path.exists() {
@@ -4960,6 +4962,21 @@ pub fn approve_image_asset(
         ));
     }
 
+    // A rejected image is a final human decision: approving it afterwards would
+    // let a stale UI turn a refusal into a pass, so the gate refuses instead.
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT status FROM asset_approvals WHERE asset_id=?1",
+            [&asset_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if current.as_deref() == Some("rejected") {
+        return Err(JobError::InvalidInput(
+            "this image was rejected; regenerate it instead of approving it".into(),
+        ));
+    }
+
     if let Some(job_id) = generation_job_id {
         let job_type: Option<String> = tx
             .query_row(
@@ -4983,6 +5000,82 @@ pub fn approve_image_asset(
            status='approved', approved_by='user', approved_at_ms=?2,
            approved_job_id=?3, rejection_reason=NULL, updated_at_ms=?5",
         rusqlite::params![asset_id, now, generation_job_id, now, now],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Reject a 2D image at the first pipeline gate.
+///
+/// The decision is written to the same `asset_approvals` audit row approval
+/// uses, so a later handoff query sees exactly one authoritative status. An
+/// already-approved image cannot be flipped here: that would silently undo a
+/// human decision, so the caller is told to regenerate instead. Rejecting an
+/// already-rejected image is idempotent and leaves the original reason intact.
+pub fn reject_image_asset(
+    project: &ProjectState,
+    asset_id: &str,
+    rejection_reason: Option<&str>,
+) -> Result<(), JobError> {
+    let mut db = project
+        .db
+        .lock()
+        .map_err(|_| JobError::Database(rusqlite::Error::ExecuteReturnedResults))?;
+    let tx = db.transaction()?;
+
+    let asset: Option<(String, String)> = tx
+        .query_row(
+            "SELECT asset_id, media_kind FROM assets WHERE asset_id=?1 AND project_id=?2 AND status='ready'",
+            rusqlite::params![asset_id, project.manifest.project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (asset_id, media_kind) = asset.ok_or(JobError::InvalidInput(
+        "image asset not found or not ready".into(),
+    ))?;
+    if media_kind != "image" {
+        return Err(JobError::InvalidInput(
+            "only image assets can be rejected at the image gate".into(),
+        ));
+    }
+
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT status FROM asset_approvals WHERE asset_id=?1",
+            [&asset_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match current.as_deref() {
+        Some("approved") => {
+            return Err(JobError::InvalidInput(
+                "this image is already approved; regenerate it instead of rejecting it".into(),
+            ));
+        }
+        Some("rejected") => {
+            // Safe repeat: keep the first recorded reason.
+            tx.commit()?;
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let now = now_ms();
+    let reason = rejection_reason
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("rejected at the image review gate");
+    tx.execute(
+        "INSERT INTO asset_approvals (asset_id, status, approved_by, rejection_reason, created_at_ms, updated_at_ms)
+         VALUES (?1, 'rejected', 'user', ?2, ?3, ?3)
+         ON CONFLICT(asset_id) DO UPDATE SET
+           status='rejected', approved_by='user', approved_at_ms=NULL,
+           rejection_reason=?2, updated_at_ms=?3",
+        rusqlite::params![asset_id, reason, now],
+    )?;
+    tx.execute(
+        "UPDATE assets SET processing_status='rejected' WHERE asset_id=?1",
+        [&asset_id],
     )?;
     tx.commit()?;
     Ok(())
@@ -10451,9 +10544,9 @@ mod fixture_seed_tests {
         assert_eq!(assets, 3, "each completed fixture owns one image asset");
         assert_eq!(pending, 3, "fixture assets wait for review");
         for path in [
-            project.root.join("recovered/fixture-asset-03.png"),
-            project.root.join("recovered/fixture-asset-04.png"),
-            project.root.join("recovered/fixture-asset-09.png"),
+            project.root.join("assets/masters/fixture-asset-03.png"),
+            project.root.join("assets/masters/fixture-asset-04.png"),
+            project.root.join("assets/masters/fixture-asset-09.png"),
         ] {
             let decoded = image::open(&path).expect("fixture image must decode");
             assert_eq!((decoded.width(), decoded.height()), (64, 64));
@@ -10508,10 +10601,78 @@ mod fixture_seed_tests {
         };
         assert_eq!(leftover_assets, 0, "fixture assets and approvals must go");
         assert!(
-            !project.root.join("recovered/fixture-asset-03.png").exists(),
+            !project
+                .root
+                .join("assets/masters/fixture-asset-03.png")
+                .exists(),
             "fixture images must be deleted with their fixtures"
         );
 
+        set_fixtures_for_test(false);
+    }
+
+    #[test]
+    fn image_rejection_is_persisted_idempotent_and_cannot_undo_approval() {
+        let _serial = serial();
+        set_fixtures_for_test(true);
+        let (_dir, project, _sentinel) = project_with_sentinel();
+        seed_dashboard_fixtures(&project).unwrap();
+
+        let reason = Some("fixture review: composition is wrong");
+        reject_image_asset(&project, "fixture-asset-09", reason).unwrap();
+        let (status, stored_reason, processing): (String, String, String) = {
+            let db = project.db.lock().unwrap();
+            db.query_row(
+                "SELECT a.status, a.rejection_reason, b.processing_status FROM asset_approvals a JOIN assets b ON b.asset_id=a.asset_id WHERE a.asset_id='fixture-asset-09'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(status, "rejected");
+        assert_eq!(stored_reason, "fixture review: composition is wrong");
+        assert_eq!(processing, "rejected");
+
+        // Repeating the rejection is safe and keeps the original reason.
+        reject_image_asset(&project, "fixture-asset-09", Some("a later reason")).unwrap();
+        let after: String = {
+            let db = project.db.lock().unwrap();
+            db.query_row(
+                "SELECT rejection_reason FROM asset_approvals WHERE asset_id='fixture-asset-09'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(after, "fixture review: composition is wrong");
+
+        // An approved image cannot be silently turned into a rejected one.
+        approve_image_asset(&project, "fixture-asset-04", None).unwrap();
+        assert!(reject_image_asset(&project, "fixture-asset-04", None).is_err());
+        let approved: String = {
+            let db = project.db.lock().unwrap();
+            db.query_row(
+                "SELECT status FROM asset_approvals WHERE asset_id='fixture-asset-04'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            approved, "approved",
+            "approval must survive a reject attempt"
+        );
+
+        // A rejected image cannot be approved afterwards either.
+        assert!(
+            approve_image_asset(&project, "fixture-asset-09", None).is_err(),
+            "a rejected image must not become approved"
+        );
+
+        // Unknown and non-image assets are refused, not silently accepted.
+        assert!(reject_image_asset(&project, "fixture-asset-99", None).is_err());
+
+        clear_dashboard_fixtures(&project).unwrap();
         set_fixtures_for_test(false);
     }
 

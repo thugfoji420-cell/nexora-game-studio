@@ -922,6 +922,83 @@ mod tests {
         );
     }
 
+    /// Gate A is enforced at the backend, not by the UI: a generated image only
+    /// reaches 3D through an approved review record. Pending and rejected images
+    /// are refused even when every other eligibility check would pass.
+    #[test]
+    fn generated_image_needs_approval_before_handoff() {
+        let dir = tempdir().unwrap();
+        let project = ProjectState::create(&dir.path().join("project"), "Models").unwrap();
+        let masters = project.root.join("assets").join("masters");
+        fs::create_dir_all(&masters).unwrap();
+        let mut cursor = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4, 4)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        let bytes = cursor.into_inner();
+        let checksum = format!("{:x}", Sha256::digest(&bytes));
+
+        let mut ids = Vec::new();
+        for name in ["pending", "rejected", "approved"] {
+            let id = Uuid::now_v7().to_string();
+            let path = masters.join(format!("{id}.png"));
+            fs::write(&path, &bytes).unwrap();
+            project
+                .with_db(|db| {
+                    db.execute(
+                        "INSERT INTO assets (asset_id,project_id,original_filename,managed_master_path,file_size,checksum,imported_at_ms,status,media_kind,source_type) VALUES (?1,?2,?3,?4,?5,?6,1,'ready','image','generated')",
+                        rusqlite::params![id, project.manifest.project_id, format!("{name}.png"), path.to_string_lossy(), bytes.len(), checksum],
+                    )
+                    .map(|_| ())
+                })
+                .unwrap();
+            if name != "approved" {
+                project
+                    .with_db(|db| {
+                        db.execute(
+                            "INSERT INTO asset_approvals (asset_id,status,created_at_ms,updated_at_ms) VALUES (?1,?2,1,1)",
+                            rusqlite::params![id, name],
+                        )
+                        .map(|_| ())
+                    })
+                    .unwrap();
+            } else {
+                crate::jobs::approve_image_asset(&project, &id, None).unwrap();
+            }
+            ids.push(id);
+        }
+
+        for (index, label) in ["pending", "rejected"].iter().enumerate() {
+            let error = resolve_source(
+                &project,
+                &request(Some(ids[index].clone())).normalize().unwrap(),
+            )
+            .expect_err("an unapproved image must not reach 3D");
+            assert!(
+                error.to_string().contains("sourceAssetId"),
+                "{label} refusal should name the gate: {error}"
+            );
+        }
+        assert!(
+            resolve_source(
+                &project,
+                &request(Some(ids[2].clone())).normalize().unwrap()
+            )
+            .is_ok(),
+            "an approved image with valid master must be eligible"
+        );
+        assert!(
+            resolve_source(
+                &project,
+                &request(Some(Uuid::now_v7().to_string()))
+                    .normalize()
+                    .unwrap()
+            )
+            .is_err(),
+            "a missing asset must be refused"
+        );
+    }
+
     #[test]
     fn oversized_source_dimensions_are_rejected_before_full_decode() {
         let dir = tempdir().unwrap();

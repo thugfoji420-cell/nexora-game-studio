@@ -215,9 +215,9 @@ pub fn recover_remote_output(
 pub fn register_recovered_asset(
     project: &ProjectState,
     job_id: &str,
-    report: &RecoveryReport,
+    report: &mut RecoveryReport,
 ) -> Result<String, ImageError> {
-    let (Some(path), Some(checksum)) = (report.path.as_ref(), report.checksum.as_ref()) else {
+    let (Some(path), Some(checksum)) = (report.path.clone(), report.checksum.clone()) else {
         return Err(ImageError::Malformed(
             "only a validated file can be registered as an asset".into(),
         ));
@@ -227,13 +227,30 @@ pub fn register_recovered_asset(
             "the recovered file is missing, so no asset was registered".into(),
         ));
     }
-    let file_size = std::fs::metadata(path)?.len() as i64;
     let extension = path
         .extension()
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_else(|| "png".into());
     let asset_id = format!("recovered-{job_id}");
     let filename = format!("recovered-{job_id}.{extension}");
+    // The 3D handoff only accepts a master inside `assets/masters`, so the
+    // validated file is moved there instead of staying in `recovered/`. Moving
+    // (not copying) keeps exactly one file per asset.
+    let masters = project.root.join("assets").join("masters");
+    std::fs::create_dir_all(&masters).map_err(ImageError::Io)?;
+    let master_path = masters.join(&filename);
+    if path != master_path {
+        std::fs::rename(&path, &master_path)
+            .or_else(|_| std::fs::copy(&path, &master_path).map(|_| ()))
+            .map_err(ImageError::Io)?;
+        if path.exists() && path != master_path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    // The asset now lives in the masters directory; report the real location so
+    // the provenance record and the command's answer cannot point at a moved file.
+    report.path = Some(master_path.clone());
+    let file_size = std::fs::metadata(&master_path)?.len() as i64;
     let project_id = project.manifest.project_id.clone();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -252,7 +269,7 @@ pub fn register_recovered_asset(
             asset_id,
             project_id,
             filename,
-            path.to_string_lossy(),
+            master_path.to_string_lossy(),
             file_size,
             checksum,
             now,
@@ -525,13 +542,27 @@ mod tests {
 
         // The validated file must become a real asset awaiting approval, through
         // the same tables ordinary assets use.
-        let asset_id =
-            register_recovered_asset(&project, "11111111-1111-4111-8111-111111111111", &report)
-                .expect("registration should succeed");
+        let mut report = report;
+        let asset_id = register_recovered_asset(
+            &project,
+            "11111111-1111-4111-8111-111111111111",
+            &mut report,
+        )
+        .expect("registration should succeed");
+        // The asset now lives in the masters directory the 3D handoff reads.
+        assert!(
+            report
+                .path
+                .as_ref()
+                .is_some_and(|path| path.starts_with(project.root.join("assets").join("masters")))
+        );
         // Repeating recovery must update that one asset, not add another.
-        let again =
-            register_recovered_asset(&project, "11111111-1111-4111-8111-111111111111", &report)
-                .expect("repeat registration should succeed");
+        let again = register_recovered_asset(
+            &project,
+            "11111111-1111-4111-8111-111111111111",
+            &mut report,
+        )
+        .expect("repeat registration should succeed");
         assert_eq!(asset_id, again);
 
         let db = project.db.lock().unwrap();

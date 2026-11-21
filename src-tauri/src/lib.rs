@@ -1578,7 +1578,7 @@ async fn recover_image_job_remote(
                     height: 0,
                 });
             };
-            let report = remote_recovery::recover_remote_output(
+            let mut report = remote_recovery::recover_remote_output(
                 &project,
                 context.adapter,
                 &credential,
@@ -1620,7 +1620,7 @@ async fn recover_image_job_remote(
             // recovered file is registered; a refused recovery creates nothing.
             let asset_id = if report.state == "recovered" {
                 Some(
-                    remote_recovery::register_recovered_asset(&project, &job, &report)
+                    remote_recovery::register_recovered_asset(&project, &job, &mut report)
                         .map_err(|error| error.to_string())?,
                 )
             } else {
@@ -5239,6 +5239,19 @@ fn approve_image_asset(
         .map_err(|error| command_error(&state, "image_asset_approve_failed", error))
 }
 
+/// Reject a 2D image at the first pipeline gate. Uses the same approval audit
+/// row as approval, so a rejected image can never satisfy the 3D handoff gate.
+#[tauri::command]
+fn reject_image_asset(
+    asset_id: String,
+    rejection_reason: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let project = ensure_project_for_jobs(&state)?;
+    jobs::reject_image_asset(&project, &asset_id, rejection_reason.as_deref())
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn reject_model3d_asset(
     asset_id: String,
@@ -8318,6 +8331,7 @@ pub fn run() {
             approve_model3d_asset,
             approve_image_asset,
             reject_model3d_asset,
+            reject_image_asset,
             reprocess_model3d_asset,
             recommend_task_route,
             save_routing_preferences,

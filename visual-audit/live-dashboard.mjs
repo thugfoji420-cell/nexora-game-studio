@@ -354,6 +354,37 @@ try {
       }
     }
   }
+  // Reject: the real decision command, then leave and return so the REJECTED
+  // state shown is read back from the database.
+  if (checks.approvalPageRendered) {
+    const rejectCard = page
+      .locator(".image-approval-list button")
+      .filter({ hasText: "fixture-asset-09" })
+      .first();
+    checks.rejectCardPresent = (await rejectCard.count()) > 0;
+    if (checks.rejectCardPresent) {
+      await rejectCard.click();
+      const rejectButton = page.locator("button", { hasText: "Reject Image" }).first();
+      checks.rejectButtonPresent = (await rejectButton.count()) > 0;
+      if (checks.rejectButtonPresent) {
+        await rejectButton.click();
+        await page.waitForTimeout(2_500);
+        const rejectedText = (await page.locator(".image-approval-page").innerText()).replace(
+          /\s+/g,
+          " ",
+        );
+        checks.rejectNotice = rejectedText.slice(-200);
+        checks.rejectInvoked = /rejected/i.test(rejectedText);
+        await page.evaluate(() => (window.location.hash = "assets"));
+        await page.waitForTimeout(800);
+        await page.evaluate(() => (window.location.hash = "image-approval"));
+        await page.waitForTimeout(1_800);
+        const again = (await page.locator(".image-approval-list").innerText()).replace(/\s+/g, " ");
+        checks.rejectionPersisted = /fixture-asset-09[\s\S]{0,160}REJECTED/.test(again);
+      }
+    }
+  }
+
   await page.evaluate((route) => (window.location.hash = route), checks.route ?? "studio-chat");
   await page.waitForTimeout(500);
 
@@ -395,6 +426,8 @@ try {
     checks.previewDecoded === true &&
     checks.approveInvoked === true &&
     checks.approvalPersisted === true &&
+    checks.rejectInvoked === true &&
+    checks.rejectionPersisted === true &&
     checks.retryHiddenForAmbiguous === true &&
     checks.fixturesCleared === 15 &&
     checks.stayedOnDashboard === true &&

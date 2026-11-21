@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { getAssetPreview, listAssets } from "../services/assets";
-import { approveImageAsset } from "../services/model3dProcessing";
+import { approveImageAsset, rejectImageAsset } from "../services/model3dProcessing";
 import type { AssetInfo } from "../types/core";
 import { navigateTo, studioRoutes } from "./navigation";
 
@@ -49,6 +49,24 @@ export function ImageApprovalPage() {
     }
   };
 
+  // Rejection is a real decision, not a navigation: it is written to the same
+  // review record approval uses, so the 3D gate can refuse this image.
+  const reject = async () => {
+    if (!selected || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await rejectImageAsset(selected.assetId);
+      const rejected = { ...selected, approvalStatus: "rejected" as const };
+      setSelected(rejected);
+      setImages((current) => current.map((asset) => asset.assetId === rejected.assetId ? rejected : asset));
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (loading) return <div className="image-generator-loading">Loading image approval…</div>;
 
   return (
@@ -62,11 +80,11 @@ export function ImageApprovalPage() {
         <div className="image-output-empty"><div className="empty-state__glyph">IMG</div><p>No ready images are available for approval.</p><button className="btn btn--primary" type="button" onClick={() => navigateTo(studioRoutes.imageGeneration)}>Generate a concept image</button></div>
       ) : (
         <div className="image-generator-layout">
-          <aside className="image-generator-panel image-approval-list"><div className="image-panel-heading"><div><div className="panel-label">GENERATION HISTORY</div><h3>Concept images</h3></div></div>{images.map((image) => <button type="button" className={`home-recent-asset-card ${selected?.assetId === image.assetId ? "home-recent-asset-card--selected" : ""}`} key={image.assetId} onClick={() => setSelected(image)}><strong>{image.originalFilename}</strong><small>{image.approvalStatus === "approved" ? "APPROVED" : "READY FOR REVIEW"}</small></button>)}</aside>
+          <aside className="image-generator-panel image-approval-list"><div className="image-panel-heading"><div><div className="panel-label">GENERATION HISTORY</div><h3>Concept images</h3></div></div>{images.map((image) => <button type="button" className={`home-recent-asset-card ${selected?.assetId === image.assetId ? "home-recent-asset-card--selected" : ""}`} key={image.assetId} onClick={() => setSelected(image)}><strong>{image.originalFilename}</strong><small>{image.approvalStatus === "approved" ? "APPROVED" : image.approvalStatus === "rejected" ? "REJECTED" : "READY FOR REVIEW"}</small></button>)}</aside>
           <section className="image-generator-panel image-output-panel">
-            <div className="image-panel-heading"><div><div className="panel-label">REVIEW</div><h3>{selected?.originalFilename}</h3></div><span className={`status-badge status-badge--provider-${selected?.approvalStatus === "approved" ? "good" : "warning"}`}>{selected?.approvalStatus === "approved" ? "Approved" : "Ready for review"}</span></div>
+            <div className="image-panel-heading"><div><div className="panel-label">REVIEW</div><h3>{selected?.originalFilename}</h3></div><span className={`status-badge status-badge--provider-${selected?.approvalStatus === "approved" ? "good" : "warning"}`}>{selected?.approvalStatus === "approved" ? "Approved" : selected?.approvalStatus === "rejected" ? "Rejected" : "Ready for review"}</span></div>
             {preview && <img src={preview} alt="2D concept under review" className="asset-preview-image" />}
-            <div className="checkpoint-actions-row"><button className="btn btn--primary" type="button" disabled={busy || selected?.approvalStatus === "approved"} onClick={() => void approve()}>{busy ? "Approving…" : selected?.approvalStatus === "approved" ? "Image Approved" : "Approve Image for 3D"}</button><button className="btn btn--secondary" type="button" onClick={() => navigateTo(studioRoutes.imageGeneration)}>Reject / Regenerate</button>{selected?.approvalStatus === "approved" && <button className="btn btn--secondary" type="button" onClick={() => { sessionStorage.setItem("nexora_selected_image_asset_id", selected.assetId); sessionStorage.setItem("nexora_initial_prompt", selected.originalFilename.replace(/\.[^.]+$/, "")); navigateTo(studioRoutes.model3dStudio); }}>Continue to 3D Model Studio</button>}</div>
+            <div className="checkpoint-actions-row"><button className="btn btn--primary" type="button" disabled={busy || selected?.approvalStatus === "approved" || selected?.approvalStatus === "rejected"} onClick={() => void approve()}>{busy ? "Approving…" : selected?.approvalStatus === "approved" ? "Image Approved" : "Approve Image for 3D"}</button><button className="btn btn--secondary" type="button" disabled={busy || selected?.approvalStatus === "rejected"} onClick={() => void reject()}>{selected?.approvalStatus === "rejected" ? "Image Rejected" : "Reject Image"}</button><button className="btn btn--secondary" type="button" onClick={() => navigateTo(studioRoutes.imageGeneration)}>Regenerate</button>{selected?.approvalStatus === "approved" && <button className="btn btn--secondary" type="button" onClick={() => { sessionStorage.setItem("nexora_selected_image_asset_id", selected.assetId); sessionStorage.setItem("nexora_initial_prompt", selected.originalFilename.replace(/\.[^.]+$/, "")); navigateTo(studioRoutes.model3dStudio); }}>Continue to 3D Model Studio</button>}</div>
           </section>
         </div>
       )}

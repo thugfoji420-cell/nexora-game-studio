@@ -31,6 +31,9 @@ export const approveModel3dAsset = (input: ApproveModel3dAssetInput): Promise<vo
 export const approveImageAsset = (assetId: string, generationJobId?: string | null): Promise<void> =>
   invoke("approve_image_asset", { assetId, generationJobId: generationJobId ?? null });
 
+export const rejectImageAsset = (assetId: string, rejectionReason?: string | null): Promise<void> =>
+  invoke("reject_image_asset", { assetId, rejectionReason: rejectionReason ?? null });
+
 export const rejectModel3dAsset = (input: RejectModel3dAssetInput): Promise<void> =>
   invoke("reject_model3d_asset", { assetId: input.assetId, processingJobId: input.processingJobId, rejectionReason: input.rejectionReason });
 
