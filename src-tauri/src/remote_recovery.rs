@@ -1072,6 +1072,187 @@ mod tests {
         assert_eq!((assets, approvals), (0, 0));
     }
 
+    fn completed_job(project: &ProjectState, job: &str) {
+        seed_job(project, job, false);
+        project
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE jobs SET status='completed' WHERE job_id=?1", [job])
+            .unwrap();
+    }
+
+    fn counts(project: &ProjectState) -> (i64, i64) {
+        let db = project.db.lock().unwrap();
+        db.query_row(
+            "SELECT (SELECT COUNT(*) FROM assets), (SELECT COUNT(*) FROM asset_approvals)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn cancel_flag(project: &ProjectState, job: &str) -> i64 {
+        project
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT cancellation_requested FROM jobs WHERE job_id=?1",
+                [job],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Both operations run on real threads and meet at the promotion decision.
+    ///
+    /// The winner is not fixed — whichever transaction commits first decides —
+    /// but the outcome must be one coherent state: either the cancel landed
+    /// before promotion and nothing exists, or promotion landed first and a
+    /// pending asset exists. In both cases the cancellation is persisted exactly
+    /// once and the job's completed history is untouched.
+    #[test]
+    fn recovery_and_cancellation_contend_on_two_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(dir.path(), "Recover Cancel Threads").unwrap();
+        let job = "99999999-9999-4999-8999-999999999999";
+        completed_job(&project, job);
+        let png = png_bytes();
+        let port = completed_with_image(&png);
+
+        let start = std::sync::Barrier::new(2);
+        let (recovered_ok, cancelled_ok) = std::thread::scope(|scope| {
+            let recovering = scope.spawn(|| {
+                let mut report = recover_remote_output(
+                    &project,
+                    ImageAdapter::Replicate,
+                    "test-key",
+                    job,
+                    &remote(format!("http://127.0.0.1:{port}/status")),
+                    true,
+                )
+                .unwrap();
+                start.wait();
+                register_recovered_asset(&project, job, &mut report).is_ok()
+            });
+            let cancelling = scope.spawn(|| {
+                start.wait();
+                crate::jobs::request_cancellation(&project, job).is_ok()
+            });
+            (recovering.join().unwrap(), cancelling.join().unwrap())
+        });
+        assert!(cancelled_ok, "the real cancellation path must not fail");
+        assert_eq!(cancel_flag(&project, job), 1, "cancellation must persist");
+
+        let (assets, approvals) = counts(&project);
+        let master = project
+            .root
+            .join("assets/masters")
+            .join(format!("recovered-{job}.png"));
+        if recovered_ok {
+            // Promotion committed first: the asset is real and pending review.
+            assert_eq!(
+                (assets, approvals),
+                (1, 1),
+                "a promoted image has one review row"
+            );
+            assert!(master.exists(), "the promoted master must exist");
+            assert!(
+                recovered_dir(&project).is_empty(),
+                "a promoted image leaves no staged copy"
+            );
+            let decision: String = project
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT status FROM asset_approvals WHERE asset_id=?1",
+                    [job],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(decision, "pending", "recovery never auto-approves");
+        } else {
+            // Cancellation won: nothing was staged or promoted.
+            assert_eq!((assets, approvals), (0, 0), "no asset or review row");
+            assert!(!master.exists(), "no master may exist");
+            assert!(
+                recovered_dir(&project).is_empty(),
+                "no staged file may exist"
+            );
+        }
+
+        let events: i64 = project
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND event_type='cancellation_requested'",
+                [job],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 1, "the cancellation event is recorded exactly once");
+        let status: String = project
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT status FROM jobs WHERE job_id=?1", [job], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, "completed", "cancelling does not rewrite history");
+    }
+
+    /// Deterministic ordering on two threads: the cancel thread commits and
+    /// signals; the promotion thread only starts afterwards and must refuse.
+    #[test]
+    fn a_promotion_thread_started_after_the_cancel_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(dir.path(), "Recover Cancel Ordered").unwrap();
+        let job = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        completed_job(&project, job);
+        let png = png_bytes();
+        let port = completed_with_image(&png);
+
+        let mut report = recover_remote_output(
+            &project,
+            ImageAdapter::Replicate,
+            "test-key",
+            job,
+            &remote(format!("http://127.0.0.1:{port}/status")),
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.state, "recovered");
+
+        let (signal_cancel, wait_for_cancel) = std::sync::mpsc::channel::<()>();
+        let project_ref = &project;
+        let promoted = std::thread::scope(|scope| {
+            let promotion = scope.spawn(move || {
+                wait_for_cancel.recv().unwrap();
+                let mut report = report;
+                register_recovered_asset(project_ref, job, &mut report).is_ok()
+            });
+            crate::jobs::request_cancellation(&project, job).unwrap();
+            signal_cancel.send(()).unwrap();
+            promotion.join().unwrap()
+        });
+        assert!(
+            !promoted,
+            "promotion after a committed cancel must be refused"
+        );
+        assert_eq!(counts(&project), (0, 0));
+        let master = project
+            .root
+            .join("assets/masters")
+            .join(format!("recovered-{job}.png"));
+        assert!(!master.exists(), "no orphan master");
+        assert!(recovered_dir(&project).is_empty(), "no orphan staged file");
+        assert_eq!(cancel_flag(&project, job), 1);
+    }
+
     /// Two registrations of the same recovered job at the same time must still
     /// leave exactly one asset and one approval.
     #[test]
