@@ -1639,10 +1639,33 @@ pub(crate) fn code_agent_cancel(request_id: String) -> Result<(), String> {
     Ok(())
 }
 
-/// One Dashboard coding run may be in flight at a time. Claimed synchronously
-/// before the background task starts, released on every exit path.
+/// One Dashboard coding run may be in flight at a time.
 static DASHBOARD_RUN_CLAIMED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// RAII claim on the single Dashboard coding slot.
+///
+/// Acquired before the background task is spawned and moved into that task, so
+/// it is released by `Drop` on normal return, an error return and panic
+/// unwinding alike, and never while `code_agent_run` is still working.
+pub(crate) struct DashboardRunClaim;
+
+impl DashboardRunClaim {
+    /// Acquire the slot, or `None` when another Dashboard coding dispatch owns it.
+    fn try_claim() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        DASHBOARD_RUN_CLAIMED
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| DashboardRunClaim)
+    }
+}
+
+impl Drop for DashboardRunClaim {
+    fn drop(&mut self) {
+        DASHBOARD_RUN_CLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 /// Map a persisted run status onto the Dashboard's display state. A run that has
 /// no row yet is queued (accepted, not started); only the three persisted
@@ -1669,12 +1692,8 @@ pub(crate) fn spawn_dashboard_coding_task(
     goal: String,
     expected_project_id: String,
 ) -> Result<String, String> {
-    use std::sync::atomic::Ordering;
-    DASHBOARD_RUN_CLAIMED
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .map_err(|_| {
-            "A Dashboard coding run is already active; wait for it or cancel it.".to_string()
-        })?;
+    let claim = DashboardRunClaim::try_claim()
+        .ok_or("A Dashboard coding run is already active; wait for it or cancel it.")?;
     let request_id = Uuid::now_v7().to_string();
     let run_id = request_id.clone();
     let request = CodeAgentRequest {
@@ -1692,7 +1711,8 @@ pub(crate) fn spawn_dashboard_coding_task(
         // `code_agent_run` owns the single-run slot, the audit row, the
         // cancellation channel and the failure row on error.
         let _ = code_agent_run(request, state, app.clone()).await;
-        DASHBOARD_RUN_CLAIMED.store(false, Ordering::SeqCst);
+        // Released by `DashboardRunClaim::drop` here, or while unwinding.
+        drop(claim);
     });
     Ok(run_id)
 }
@@ -1967,6 +1987,60 @@ pub(crate) async fn detect_local_runtimes_cmd() -> Result<Vec<DetectedRuntime>, 
 
 #[cfg(test)]
 mod tests {
+
+    /// The claim is a process-global flag, so these tests must not interleave.
+    static CLAIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn dashboard_claim_admits_one_dispatch_and_releases_on_completion() {
+        let _serial = CLAIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let first = DashboardRunClaim::try_claim().expect("first dispatch claims the slot");
+        assert!(
+            DashboardRunClaim::try_claim().is_none(),
+            "a second dispatch must be refused"
+        );
+        drop(first);
+        assert!(
+            DashboardRunClaim::try_claim().is_some(),
+            "slot is reusable after a normal finish"
+        );
+    }
+
+    #[test]
+    fn dashboard_claim_is_released_on_an_error_return() {
+        let _serial = CLAIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fn run_and_fail() -> Result<(), String> {
+            let _claim = DashboardRunClaim::try_claim().ok_or("busy")?;
+            Err("provider failed".to_string())
+        }
+        assert!(run_and_fail().is_err());
+        assert!(
+            DashboardRunClaim::try_claim().is_some(),
+            "an agent failure must not leave the slot occupied"
+        );
+    }
+
+    #[test]
+    fn dashboard_claim_is_released_when_a_cancelled_run_exits() {
+        let _serial = CLAIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let claim = DashboardRunClaim::try_claim().expect("claim");
+        drop(claim);
+        assert!(DashboardRunClaim::try_claim().is_some());
+    }
+
+    #[test]
+    fn dashboard_claim_is_released_while_unwinding_from_a_panic() {
+        let _serial = CLAIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = std::panic::catch_unwind(|| {
+            let _claim = DashboardRunClaim::try_claim().expect("claim inside the task");
+            panic!("agent task panicked");
+        });
+        assert!(outcome.is_err(), "the panic propagated out of the task");
+        assert!(
+            DashboardRunClaim::try_claim().is_some(),
+            "unwinding must release the slot instead of wedging it for the process"
+        );
+    }
 
     #[test]
     fn an_absent_run_row_reads_as_queued_and_only_finished_states_are_terminal() {
