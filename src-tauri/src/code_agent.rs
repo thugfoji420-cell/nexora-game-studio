@@ -495,6 +495,65 @@ pub fn local_first_llm_config(runtime: DetectedRuntime) -> LlmConfig {
 // Audit persistence
 // -----------------------------------------------------------------------
 
+/// Failure of a dispatched run that died before writing its own audit row.
+///
+/// The schema's CHECK constraint has no `queued` state, so the row cannot exist
+/// before the agent starts; this record is what keeps such a run from polling as
+/// `queued` forever. Bounded, newest-wins, exact id matching only.
+const MAX_DISPATCH_FAILURES: usize = 32;
+static DISPATCH_FAILURES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn remember_dispatch_failure(run_id: &str, error: &str) {
+    if let Ok(mut failures) = DISPATCH_FAILURES.lock() {
+        failures.retain(|(id, _)| id != run_id);
+        if failures.len() >= MAX_DISPATCH_FAILURES {
+            failures.remove(0);
+        }
+        failures.push((run_id.to_string(), error.to_string()));
+    }
+}
+
+fn dispatch_failure(run_id: &str) -> Option<String> {
+    DISPATCH_FAILURES.lock().ok().and_then(|failures| {
+        failures
+            .iter()
+            .find(|(id, _)| id == run_id)
+            .map(|(_, error)| error.clone())
+    })
+}
+
+/// No audit row yet: either the run is genuinely waiting, or its dispatch died.
+fn unstarted_run_status(failure: Option<&str>) -> (String, bool, Option<String>) {
+    match failure {
+        Some(error) => ("failed".to_string(), true, Some(error.to_string())),
+        None => ("queued".to_string(), false, None),
+    }
+}
+
+/// Record a terminal failure for a run that never reached its own audit write.
+///
+/// Only non-terminal rows are touched, so a cancelled or completed run can never
+/// be rewritten by a late failure report.
+fn mark_run_failed_in(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    error: &str,
+) -> Result<usize, String> {
+    conn.execute(
+        "UPDATE code_agent_runs
+            SET status='failed', error_message=?2, finished_at_ms=?3
+          WHERE run_id=?1 AND status IN ('queued','running')",
+        params![run_id, error, chrono::Utc::now().timestamp_millis()],
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn mark_run_failed(project: &ProjectState, run_id: &str, error: &str) {
+    if let Ok(db) = project.db.lock() {
+        let _ = mark_run_failed_in(&db, run_id, error);
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Column-shaped audit writer; parameters mirror the row.
 fn insert_run(
     project: &ProjectState,
@@ -1681,7 +1740,10 @@ fn register_active_run(request_id: &str) -> Result<tokio::sync::watch::Receiver<
 struct ActiveRunGuard(String);
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
-        if let Ok(mut active) = ACTIVE_RUN.lock() {
+        // Only ever clear our own registration, never a newer run's.
+        if let Ok(mut active) = ACTIVE_RUN.lock()
+            && active.as_ref().is_some_and(|(id, _)| id == &self.0)
+        {
             *active = None;
         }
         // Cleanup on success, failure, cancellation, early error and unwind.
@@ -1706,7 +1768,17 @@ pub(crate) fn code_agent_cancel(request_id: String) -> Result<(), String> {
         return Ok(());
     }
     // Not registered yet, or registered under a different id: never touch the
-    // other run, and never lose this request.
+    // other run, and never lose this request — but only for ids this app
+    // actually issued, so a typo cannot consume pending capacity.
+    let active_id = active.as_ref().map(|(id, _)| id.clone());
+    if let Some(error) = cancel_target_error(
+        &request_id,
+        active_id.as_deref(),
+        run_was_issued(&request_id),
+        pending.iter().any(|id| id == &request_id),
+    ) {
+        return Err(error);
+    }
     if pending.len() >= MAX_PENDING_CANCELLATIONS {
         pending.remove(0);
     }
@@ -1750,6 +1822,7 @@ impl Drop for DashboardRunClaim {
 pub fn run_status_state(status: Option<&str>) -> (&'static str, bool) {
     match status {
         None => ("queued", false),
+        Some("queued") => ("queued", false),
         Some("running") => ("running", false),
         Some("succeeded") => ("succeeded", true),
         Some("completed") => ("completed", true),
@@ -1780,7 +1853,8 @@ pub(crate) fn spawn_dashboard_coding_task(
         .clone()
         .ok_or("no project open")?;
     let request_id = Uuid::now_v7().to_string();
-    remember_run_project(&request_id, owner);
+    remember_run_project(&request_id, owner.clone());
+    remember_issued_run(&request_id);
     let run_id = request_id.clone();
     let request = CodeAgentRequest {
         schema_version: SCHEMA_VERSION,
@@ -1791,12 +1865,21 @@ pub(crate) fn spawn_dashboard_coding_task(
         request_id: Some(request_id),
         expected_project_id: Some(expected_project_id),
     };
+    let task_owner = owner;
+    let task_run_id = run_id.clone();
     tauri::async_runtime::spawn(async move {
         use tauri::Manager as _;
         let state = app.state::<crate::AppState>();
         // `code_agent_run` owns the single-run slot, the audit row, the
         // cancellation channel and the failure row on error.
-        let _ = code_agent_run(request, state, app.clone()).await;
+        if let Err(error) = code_agent_run(request, state, app.clone()).await {
+            // Covers every exit that happens before the agent writes its own
+            // row: a dispatched run must never sit at `queued` with no outcome.
+            mark_run_failed(&task_owner, &task_run_id, &error);
+            remember_dispatch_failure(&task_run_id, &error);
+            // The run is over, so a pending Cancel for it can never be consumed.
+            forget_pending_cancel(&task_run_id);
+        }
         // Released by `DashboardRunClaim::drop` here, or while unwinding.
         drop(claim);
     });
@@ -1822,6 +1905,28 @@ fn remember_run_project(run_id: &str, project: std::sync::Arc<crate::ProjectStat
     }
 }
 
+/// Ids whose dispatch was accepted, so `code_agent_cancel` can tell a real
+/// pre-registration cancel from an arbitrary string without touching
+/// `RUN_PROJECTS` (which additionally holds the project handle).
+const MAX_ISSUED_RUNS: usize = 32;
+static ISSUED_RUNS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn remember_issued_run(run_id: &str) {
+    if let Ok(mut issued) = ISSUED_RUNS.lock() {
+        issued.retain(|id| id != run_id);
+        if issued.len() >= MAX_ISSUED_RUNS {
+            issued.remove(0);
+        }
+        issued.push(run_id.to_string());
+    }
+}
+
+fn run_was_issued(run_id: &str) -> bool {
+    ISSUED_RUNS
+        .lock()
+        .is_ok_and(|issued| issued.iter().any(|id| id == run_id))
+}
+
 fn run_project(run_id: &str) -> Option<std::sync::Arc<crate::ProjectState>> {
     RUN_PROJECTS.lock().ok().and_then(|tracked| {
         tracked
@@ -1841,6 +1946,22 @@ pub enum StatusSource {
     Current,
     /// The current project cannot answer: the run id is genuinely unknown here.
     Unknown,
+}
+
+/// Reject a cancellation target this app never issued.
+///
+/// A run is known once it is registered, once its dispatch was recorded, or
+/// once it is already pending — which is exactly the pre-registration window.
+fn cancel_target_error(
+    run_id: &str,
+    active_id: Option<&str>,
+    tracked: bool,
+    already_pending: bool,
+) -> Option<String> {
+    if active_id == Some(run_id) || tracked || already_pending {
+        return None;
+    }
+    Some(format!("unknown run id: {run_id}"))
 }
 
 /// Decide where to look a run up without trusting anything from the frontend.
@@ -1882,11 +2003,10 @@ pub(crate) fn code_agent_run_status(
         .map(|project| read_run_row(project, &run_id));
     let run_in_current = matches!(current_row, Some(Ok(Some(_))));
     // A recorded owner wins, so switching projects cannot hide a live run.
-    let source = status_source(run_project(&run_id).is_some(), run_in_current);
+    let owner = run_project(&run_id);
+    let source = status_source(owner.is_some(), run_in_current);
     let row = match source {
-        StatusSource::Owning => {
-            read_run_row(&run_project(&run_id).ok_or("run owner lost")?, &run_id)?
-        }
+        StatusSource::Owning => read_run_row(&owner.ok_or("run owner lost")?, &run_id)?,
         StatusSource::Unknown => None,
         StatusSource::Current => current_row.ok_or("no project open")??,
     };
@@ -1903,16 +2023,21 @@ pub(crate) fn code_agent_run_status(
                 steps,
             )
         }
-        // Accepted but not yet inserted by the agent: genuinely queued.
-        None if source == StatusSource::Owning => (
-            "queued".to_string(),
-            false,
-            String::new(),
-            String::new(),
-            String::new(),
-            None,
-            0,
-        ),
+        // No row yet: either the dispatch died (terminal failure) or the agent
+        // has not inserted its row yet (genuinely queued).
+        None if source == StatusSource::Owning => {
+            let (label, terminal, failure) =
+                unstarted_run_status(dispatch_failure(&run_id).as_deref());
+            (
+                label,
+                terminal,
+                String::new(),
+                String::new(),
+                String::new(),
+                failure,
+                0,
+            )
+        }
         // No record and no evidence this run belongs here: report it as missing
         // instead of pretending it is queued in whichever project is selected.
         None => return Err(format!("unknown run id: {run_id}")),
@@ -2179,18 +2304,189 @@ mod tests {
         assert_eq!(status_source(true, false), StatusSource::Owning);
     }
 
+    fn audit_db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE code_agent_runs (
+                run_id TEXT PRIMARY KEY,
+                task TEXT NOT NULL DEFAULT '',
+                project_root TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                provider_id TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                is_fallback INTEGER NOT NULL DEFAULT 0,
+                started_at_ms INTEGER,
+                finished_at_ms INTEGER,
+                steps_used INTEGER NOT NULL DEFAULT 0,
+                files_written INTEGER NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL DEFAULT '',
+                error_message TEXT);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn stored(conn: &rusqlite::Connection, run_id: &str) -> (String, bool, Option<String>, bool) {
+        let (status, error, finished): (String, Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT status, error_message, finished_at_ms FROM code_agent_runs WHERE run_id=?1",
+                params![run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let (label, terminal) = run_status_state(Some(status.as_str()));
+        (label.to_string(), terminal, error, finished.is_some())
+    }
+
+    #[test]
+    fn an_unstarted_run_is_queued_only_while_it_can_still_start() {
+        let (label, terminal, error) = unstarted_run_status(None);
+        assert_eq!(label, "queued");
+        assert!(!terminal);
+        assert!(error.is_none());
+
+        let (label, terminal, error) = unstarted_run_status(Some("boom"));
+        assert_eq!(label, "failed");
+        assert!(terminal, "a dead dispatch must be terminal");
+        assert_eq!(error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn an_agent_slot_failure_becomes_a_visible_terminal_failure() {
+        let _serial = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        DISPATCH_FAILURES.lock().unwrap().clear();
+        remember_dispatch_failure(
+            "run-busy",
+            "An agent run is already active; stop it or wait.",
+        );
+        let failure = dispatch_failure("run-busy");
+        let (label, terminal, error) = unstarted_run_status(failure.as_deref());
+        assert_eq!(label, "failed");
+        assert!(terminal);
+        assert_eq!(
+            error.as_deref(),
+            Some("An agent run is already active; stop it or wait.")
+        );
+        DISPATCH_FAILURES.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn a_project_validation_failure_becomes_a_visible_terminal_failure() {
+        let _serial = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        DISPATCH_FAILURES.lock().unwrap().clear();
+        remember_dispatch_failure("run-switched", "the active project changed");
+        let failure = dispatch_failure("run-switched");
+        let (label, terminal, error) = unstarted_run_status(failure.as_deref());
+        assert_eq!(label, "failed");
+        assert!(terminal);
+        assert_eq!(error.as_deref(), Some("the active project changed"));
+        assert!(dispatch_failure("run-other").is_none());
+        DISPATCH_FAILURES.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn a_late_failure_never_overwrites_a_terminal_row() {
+        let conn = audit_db();
+        conn.execute(
+            "INSERT INTO code_agent_runs (run_id, status) VALUES ('run-done', 'queued')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE code_agent_runs SET status='cancelled', finished_at_ms=7 WHERE run_id='run-done'",
+            [],
+        )
+        .unwrap();
+        let touched = mark_run_failed_in(&conn, "run-done", "late failure").unwrap();
+        assert_eq!(touched, 0, "terminal rows are immutable");
+        let (label, terminal, error, _) = stored(&conn, "run-done");
+        assert_eq!(label, "cancelled");
+        assert!(terminal);
+        assert!(error.is_none());
+    }
+
+    #[test]
+    fn a_failed_dispatch_is_readable_through_its_owning_project() {
+        // Two real SQLite project databases: A owns the run, the user is on B.
+        let base = std::env::temp_dir().join(format!("nexora-ab-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&base).unwrap();
+        let a = std::sync::Arc::new(
+            crate::project::ProjectState::create(&base.join("A"), "A").unwrap(),
+        );
+        let b = std::sync::Arc::new(
+            crate::project::ProjectState::create(&base.join("B"), "B").unwrap(),
+        );
+        {
+            let db = a.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO code_agent_runs (run_id, task, project_root, status, provider_id, model, is_fallback, started_at_ms, summary)
+                 VALUES ('run-a', 'add a slope', '', 'running', '', '', 0, 1, '')",
+                [],
+            )
+            .unwrap();
+        }
+        mark_run_failed(
+            &a,
+            "run-a",
+            "An agent run is already active; stop it or wait.",
+        );
+        assert!(
+            read_run_row(&b, "run-a").unwrap().is_none(),
+            "B must not fabricate the run"
+        );
+        assert_eq!(status_source(true, false), StatusSource::Owning);
+        let row = read_run_row(&a, "run-a")
+            .unwrap()
+            .expect("the terminal failure must stay readable from its owner");
+        assert_eq!(row.0, "failed");
+        assert_eq!(
+            row.4.as_deref(),
+            Some("An agent run is already active; stop it or wait.")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unknown_cancellation_ids_are_rejected() {
+        let error = cancel_target_error("run-unknown", None, false, false)
+            .expect("an id this app never issued must be refused");
+        assert!(error.contains("unknown run id: run-unknown"));
+        assert!(cancel_target_error("run-known", None, true, false).is_none());
+        assert!(cancel_target_error("run-live", Some("run-live"), false, false).is_none());
+        assert!(cancel_target_error("run-pending", None, false, true).is_none());
+        assert!(
+            cancel_target_error("run-other", Some("run-active"), false, false).is_some(),
+            "an unrelated active run must not make another id valid"
+        );
+    }
+
+    #[test]
+    fn an_unstarted_failure_releases_only_its_own_pending_cancellation() {
+        let _serial = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        forget_pending_cancel("run-early");
+        forget_pending_cancel("run-other");
+        remember_pending_cancel("run-early");
+        remember_pending_cancel("run-other");
+        // The early-failure path cleans only the run that died.
+        forget_pending_cancel("run-early");
+        assert!(!take_pending_cancel("run-early"));
+        assert!(take_pending_cancel("run-other"));
+    }
+
     /// `PENDING_CANCELLATIONS` and `ACTIVE_RUN` are process-global.
     static CANCEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn reset_cancel_state() {
         *ACTIVE_RUN.lock().unwrap() = None;
         PENDING_CANCELLATIONS.lock().unwrap().clear();
+        ISSUED_RUNS.lock().unwrap().clear();
     }
 
     #[test]
     fn a_cancel_before_registration_is_honoured_when_the_run_starts() {
         let _serial = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_cancel_state();
+        remember_issued_run("run-a");
         code_agent_cancel("run-a".into()).expect("cancel before registration");
         assert!(
             PENDING_CANCELLATIONS
@@ -2212,6 +2508,7 @@ mod tests {
         let _serial = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_cancel_state();
         let active_a = register_active_run("run-a").expect("register a");
+        remember_issued_run("run-b");
         code_agent_cancel("run-b".into()).expect("cancel b");
         assert!(!*active_a.borrow(), "run a must not be cancelled");
         assert!(
@@ -2243,6 +2540,7 @@ mod tests {
     fn repeated_cancellation_does_not_leak_and_terminal_cleanup_removes_entries() {
         let _serial = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_cancel_state();
+        remember_issued_run("run-a");
         code_agent_cancel("run-a".into()).expect("first");
         code_agent_cancel("run-a".into()).expect("repeat");
         assert_eq!(
