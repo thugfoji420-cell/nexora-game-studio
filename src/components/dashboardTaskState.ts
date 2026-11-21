@@ -186,3 +186,37 @@ export function overrideRefusal(
   if (decision.overrideApplied) return null;
   return `Your chosen model (${selected.label} · ${selected.model}) is not available for this request. Choose Automatic or another available model.`;
 }
+
+/** A1111 names differ by a ` [hash]` display suffix and file extension. */
+const checkpointStem = (value: string | null | undefined): string =>
+  (value ?? "")
+    .trim()
+    .toLowerCase()
+    .split(" [")[0]
+    .replace(/\.(safetensors|ckpt|pt)$/, "");
+
+/** True when two checkpoint names refer to the same provider model. */
+export const sameCheckpoint = (
+  left: string | null | undefined,
+  right: string | null | undefined,
+): boolean => {
+  const stem = checkpointStem(left);
+  return Boolean(stem) && stem === checkpointStem(right);
+};
+
+/**
+ * The checkpoint shown before Create. A previous choice wins when it is still
+ * installed; otherwise the saved default; otherwise the first installed model.
+ * Never invents a name: an empty list answers "" and the UI blocks Create.
+ */
+export const pickImageCheckpoint = (
+  available: string[],
+  configured?: string | null,
+  previous?: string | null,
+): string => {
+  if (previous && available.some((name) => sameCheckpoint(name, previous))) {
+    return previous;
+  }
+  const configuredName = available.find((name) => sameCheckpoint(name, configured));
+  return configuredName ?? available[0] ?? "";
+};

@@ -1400,6 +1400,29 @@ pub fn stored_job_provider_id(project: &ProjectState, job_id: &str) -> Option<St
         .map(str::to_owned)
 }
 
+/// The checkpoint pinned in an image job's own payload. Resource admission
+/// and display use this, never the current provider setting: a job must be
+/// estimated and attributed with the model it will actually run, even if the
+/// setting changed after creation.
+pub fn stored_image_checkpoint(project: &ProjectState, job_id: &str) -> Option<String> {
+    validate_job_id(job_id).ok()?;
+    let db = project.db.lock().unwrap();
+    let payload: String = db
+        .query_row(
+            "SELECT payload_json FROM jobs WHERE job_id=?1 AND job_type='image.generate'",
+            [job_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()??;
+    let payload: image_generation::ImageJobPayload = serde_json::from_str(&payload).ok()?;
+    payload
+        .request
+        .checkpoint
+        .map(|checkpoint| checkpoint.trim().to_string())
+        .filter(|checkpoint| !checkpoint.is_empty())
+}
+
 pub fn request_cancellation(project: &ProjectState, job_id: &str) -> Result<JobInfo, JobError> {
     validate_job_id(job_id)?;
     let mut db = project.db.lock().unwrap();
@@ -6766,6 +6789,49 @@ mod tests {
         )
         .unwrap()
         .job
+    }
+
+    #[test]
+    fn admission_and_display_read_the_checkpoint_pinned_in_the_job() {
+        let (_dir, project) = project();
+        let mut registry = ProviderRegistry::phase6(true).unwrap();
+        registry
+            .set_local_a1111_state(true, crate::providers::HealthState::Healthy, None)
+            .unwrap();
+        let created = create_image_generation(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            CreateImageGenerationJobInput {
+                request: ImageGenerationRequest {
+                    schema_version: 1,
+                    prompt: "pinned checkpoint fixture".into(),
+                    negative_prompt: None,
+                    width: 256,
+                    height: 256,
+                    seed: Some(7),
+                    steps: 10,
+                    guidance: 7.0,
+                    output_count: 1,
+                    checkpoint: Some("v1-5-pruned-emaonly.safetensors".into()),
+                    intent: image_generation::ImageIntent::ConceptArt,
+                },
+                provider_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            stored_image_checkpoint(&project, &created.job.job_id).as_deref(),
+            Some("v1-5-pruned-emaonly.safetensors"),
+            "resource admission must use the job's own pinned model"
+        );
+        // No pinned model means identity is unknown; a provider setting from
+        // later must never be attributed to this job.
+        let without_model = image_job(&project);
+        assert_eq!(
+            stored_image_checkpoint(&project, &without_model.job_id),
+            None
+        );
     }
 
     #[test]

@@ -864,30 +864,12 @@ pub fn execute_http(
     if !config.enabled {
         return Err(ImageError::Unavailable("provider is disabled".into()));
     }
-    #[cfg(not(test))]
-    {
-        // A long-running A1111 instance can wedge: the API answers but every
-        // txt2img returns 500 (observed on 4GB GPUs sharing VRAM with
-        // Hunyuan3D). Probe with a tiny generation first; on failure, wait
-        // and probe once more before the real request so a transient wedge
-        // clears without failing the job (the job-level retry then only
-        // handles genuine failures).
-        let probe = serde_json::json!({
-            "prompt": "health probe", "width": 64, "height": 64, "steps": 1,
-            "seed": 0, "batch_size": 1, "n_iter": 1, "send_images": false, "save_images": false
-        });
-        let probe_client = client(config)?;
-        for attempt in 0..2 {
-            let endpoint = endpoint(config, "/sdapi/v1/txt2img")?;
-            match probe_client.post(endpoint).json(&probe).send() {
-                Ok(response) if response.status().is_success() => break,
-                _ if attempt == 0 => {
-                    std::thread::sleep(Duration::from_secs(8));
-                }
-                _ => {}
-            }
-        }
-    }
+    // No health probe runs here. A previous version submitted a 64×64 one-step
+    // txt2img before every generation to detect a wedged engine; that was real,
+    // hidden GPU inference and an unauthorized attempt. Generation now makes
+    // exactly one provider request: the authorized one. Whether the engine can
+    // actually render is proven by that request succeeding, never by a probe.
+    // Reachability/model availability are checked over GET endpoints only.
     // The job's own pinned checkpoint is the selection of record. The saved
     // provider setting is only a default applied (and validated) when the job
     // was created, so editing it later cannot redirect a queued job.
@@ -2245,6 +2227,30 @@ mod tests {
     fn http_fixture_sequence(responses: Vec<Vec<u8>>) -> (String, MockHttpServer) {
         let server = MockHttpServer::serve(responses);
         (server.base_url().to_string(), server)
+    }
+
+    #[test]
+    fn health_check_is_read_only_and_never_starts_a_generation() {
+        // The health check proves SERVICE RESPONDS and API IS HEALTHY only.
+        // It must never submit txt2img (a real GPU render), and this server
+        // accepts exactly one exchange, so any extra request would fail here.
+        let (base_url, captured) = http_fixture(response(
+            "HTTP/1.1 200 OK",
+            &[("Content-Type", "application/json")],
+            b"{}",
+        ));
+        let config = ImageProviderConfig {
+            enabled: true,
+            base_url,
+            ..ImageProviderConfig::default()
+        };
+        health_for(&config, PROVIDER_ID).expect("a reachable API is health");
+        let request = captured.next_request();
+        assert!(request.head().starts_with("GET /sdapi/v1/options HTTP/1.1"));
+        assert!(!request.head().contains("txt2img"));
+        assert!(request.body().is_empty(), "a health check sends no prompt");
+        // Inference health is not proven by this answer; only a real
+        // generation can establish it.
     }
 
     #[test]
@@ -3722,6 +3728,10 @@ mod tests {
         assert_eq!(json["batch_size"], 1);
         assert_eq!(json["seed"], 7);
         assert_eq!(json["save_images"], false);
+        // The server serves exactly one exchange: a hidden probe before or
+        // after the real request would have needed another connection and
+        // failed this call. The prompt proves this request is the real one.
+        assert_eq!(json["prompt"], "fixture");
 
         let (base_url, _captured) = http_fixture(response(
             "HTTP/1.1 302 Found",

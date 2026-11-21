@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getJobDetails, requestJobCancellation } from "../services/jobs";
-import { getImageGenerationResult } from "../services/imageGeneration";
-import type { ImageModelMetadata } from "../types/imageGeneration";
+import {
+  getImageGenerationResult,
+  getImageProviderConfig,
+  listImageCheckpoints,
+} from "../services/imageGeneration";
+import type { ImageCheckpointInfo, ImageModelMetadata } from "../types/imageGeneration";
 import { getVideoGenerationResult } from "../services/videoGeneration";
 import {
   createHunyuanGenerationJob,
@@ -23,6 +27,7 @@ import {
   TASK_STORAGE_KEY,
   overrideRefusal,
   parsePersistedTask,
+  pickImageCheckpoint,
   planMatchesGoal,
   type ModelChoice,
   type RoutingDecision,
@@ -53,6 +58,9 @@ interface DiscoveredModels {
 }
 
 type TaskKind = "image" | "model3d" | "video" | "coding" | "text";
+
+const IMAGE_CHECKPOINT_STORAGE_KEY = "nexora.dashboard.image-checkpoint.v1";
+const LOCAL_IMAGE_PROVIDER = "local.a1111";
 
 const TASK_LABELS: Record<TaskKind, string> = {
   image: "Concept image",
@@ -133,6 +141,16 @@ export function SmartTaskCard() {
   const [catalogBusy, setCatalogBusy] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [modelQuery, setModelQuery] = useState("");
+  const [imageCheckpoint, setImageCheckpoint] = useState<string>(() => {
+    try {
+      return localStorage.getItem(IMAGE_CHECKPOINT_STORAGE_KEY) ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [checkpoints, setCheckpoints] = useState<ImageCheckpointInfo[]>([]);
+  const [checkpointsBusy, setCheckpointsBusy] = useState(false);
+  const [checkpointsError, setCheckpointsError] = useState("");
   const catalogRequest = useRef(0);
 
   const refreshModels = useCallback(async () => {
@@ -161,6 +179,52 @@ export function SmartTaskCard() {
   useEffect(() => {
     void refreshModels();
   }, [refreshModels]);
+
+  // The checkpoint list is the engine's own installed model list — never a
+  // fabricated catalog. Only asked for when the plan actually runs a local
+  // image job, so opening the Dashboard does not poke the engine otherwise.
+  const localImagePlan =
+    decision?.taskKind === "image" && decision.providerId === LOCAL_IMAGE_PROVIDER;
+  useEffect(() => {
+    if (!localImagePlan) return;
+    let cancelled = false;
+    setCheckpointsBusy(true);
+    setCheckpointsError("");
+    Promise.all([getImageProviderConfig(), listImageCheckpoints()])
+      .then(([config, available]) => {
+        if (cancelled) return;
+        setCheckpoints(available);
+        const names = available.map((entry) => entry.name);
+        setImageCheckpoint((previous) =>
+          pickImageCheckpoint(names, config.localCheckpoint, previous),
+        );
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setCheckpoints([]);
+        setCheckpointsError(
+          "Could not read the installed checkpoints. Start Automatic1111 and refresh before creating.",
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setCheckpointsBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [localImagePlan]);
+
+  useEffect(() => {
+    try {
+      if (imageCheckpoint) {
+        localStorage.setItem(IMAGE_CHECKPOINT_STORAGE_KEY, imageCheckpoint);
+      } else {
+        localStorage.removeItem(IMAGE_CHECKPOINT_STORAGE_KEY);
+      }
+    } catch {
+      // Selection continuity is a convenience; the job still pins what it uses.
+    }
+  }, [imageCheckpoint]);
 
   useEffect(() => {
     listProviders()
@@ -243,6 +307,7 @@ export function SmartTaskCard() {
         goal: decision.goal,
         providerId: decision.providerId,
         model: decision.selectionIsAdvisory ? null : decision.model,
+        imageCheckpoint: localImagePlan ? imageCheckpoint || null : null,
       });
       setStarted(task);
       setRunStatus(null);
@@ -257,7 +322,7 @@ export function SmartTaskCard() {
     } finally {
       setBusy(null);
     }
-  }, [decision, goal, busy]);
+  }, [decision, goal, busy, localImagePlan, imageCheckpoint]);
 
   // Poll the persisted coding run until it reports a terminal state.
   useEffect(() => {
@@ -508,6 +573,7 @@ export function SmartTaskCard() {
           : decision?.selectionIsAdvisory
             ? null
             : decision?.model ?? started?.model ?? selected?.model ?? null,
+        imageCheckpoint: codingRun ? null : imageCheckpoint || null,
       });
       setStarted(task);
       setRunStatus(null);
@@ -522,7 +588,7 @@ export function SmartTaskCard() {
     } finally {
       setBusy(null);
     }
-  }, [busy, started, decision, goal, selected]);
+  }, [busy, started, decision, goal, selected, imageCheckpoint]);
 
   const newTask = () => {
     setGoal("");
@@ -885,6 +951,38 @@ export function SmartTaskCard() {
         )}
       </div>
 
+      {localImagePlan ? (
+        <label className="command-center__field command-center__checkpoint">
+          <span className="command-center__label">Model / checkpoint</span>
+          <select
+            value={imageCheckpoint}
+            disabled={checkpointsBusy || checkpoints.length === 0}
+            onChange={(event) => setImageCheckpoint(event.currentTarget.value)}
+            aria-label="Image generation checkpoint"
+          >
+            {checkpoints.length === 0 ? (
+              <option value="">
+                {checkpointsBusy ? "Reading installed models…" : "Model not confirmed"}
+              </option>
+            ) : (
+              checkpoints.map((entry) => (
+                <option key={entry.name} value={entry.name}>
+                  {entry.name}
+                  {entry.fewStep ? " · few-step" : entry.sd1Family ? " · SD1.5" : ""}
+                </option>
+              ))
+            )}
+          </select>
+          <span className="command-center__hint">
+            {checkpointsError
+              ? checkpointsError
+              : checkpointsBusy
+                ? "Reading the checkpoint list from Automatic1111…"
+                : `${checkpoints.length} installed checkpoint${checkpoints.length === 1 ? "" : "s"} — this exact model is pinned into the job.`}
+          </span>
+        </label>
+      ) : null}
+
       <div className="command-center__actions">
         <button
           type="button"
@@ -897,7 +995,14 @@ export function SmartTaskCard() {
         <button
           type="button"
           className="btn btn--primary"
-          disabled={busy !== null || !decision?.executable || planStale || running}
+          disabled={
+            busy !== null ||
+            !decision?.executable ||
+            planStale ||
+            running ||
+            (localImagePlan &&
+              (checkpointsBusy || Boolean(checkpointsError) || !imageCheckpoint))
+          }
           onClick={() => void run()}
           title={
             planStale
@@ -928,9 +1033,11 @@ export function SmartTaskCard() {
           <div className="command-center__model">
             <span className="command-center__model-label">Selected:</span>
             <strong>
-              {decision.model
-                ? `${providerName(decision.providerId)} · ${decision.model}`
-                : providerName(decision.providerId)}
+              {localImagePlan
+                ? `${providerName(decision.providerId)} · ${imageCheckpoint || "model not confirmed"}`
+                : decision.model
+                  ? `${providerName(decision.providerId)} · ${decision.model}`
+                  : providerName(decision.providerId)}
             </strong>
             {decision.selectionIsAdvisory && (
               <span className="command-center__hint">
@@ -938,6 +1045,13 @@ export function SmartTaskCard() {
               </span>
             )}
           </div>
+          {localImagePlan ? (
+            <p className="command-center__hint">
+              {checkpointsError
+                ? "Model availability is unknown — fix the engine before Create."
+                : "The checkpoint above is pinned into the job and validated before it is created."}
+            </p>
+          ) : null}
           {decision.candidates.length > 1 && (
             <div className="command-center__candidates" role="group" aria-label="Available models">
               <span className="command-center__model-label">Available:</span>

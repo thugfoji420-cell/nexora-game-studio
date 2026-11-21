@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   overrideRefusal,
   parsePersistedTask,
+  pickImageCheckpoint,
   planMatchesGoal,
   type ModelChoice,
   type RoutingDecision,
@@ -115,5 +116,34 @@ describe("overrideRefusal", () => {
     expect(overrideRefusal({ ...decision, overrideApplied: true }, choice)).toBeNull();
     expect(overrideRefusal(decision, null)).toBeNull();
     expect(overrideRefusal(null, choice)).toBeNull();
+  });
+});
+
+describe("pickImageCheckpoint", () => {
+  const available = [
+    "v1-5-pruned-emaonly.safetensors",
+    "Juggernaut-XI-byRunDiffusion-Lightning.safetensors",
+  ];
+
+  it("keeps a still-installed previous selection", () => {
+    expect(pickImageCheckpoint(available, null, "Juggernaut-XI-byRunDiffusion-Lightning")).toBe(
+      "Juggernaut-XI-byRunDiffusion-Lightning",
+    );
+  });
+
+  it("falls back to the configured default when the previous one is gone", () => {
+    expect(pickImageCheckpoint(available, "v1-5-pruned-emaonly.safetensors", "removed-model")).toBe(
+      "v1-5-pruned-emaonly.safetensors",
+    );
+  });
+
+  it("matches titles with hash suffixes and extensions", () => {
+    expect(
+      pickImageCheckpoint(available, "v1-5-pruned-emaonly.safetensors [6ce0161689]", null),
+    ).toBe("v1-5-pruned-emaonly.safetensors");
+  });
+
+  it("never invents a model when the engine lists none", () => {
+    expect(pickImageCheckpoint([], "v1-5-pruned-emaonly.safetensors", null)).toBe("");
   });
 });

@@ -3969,11 +3969,28 @@ async fn attach_job_admission(
         return;
     };
     let facts = admission_facts(state).await;
-    // The model identity is whatever the provider genuinely pins for this
-    // request. No provider label, task name or filename stands in for it.
+    // The model identity is what THIS job pins, read from its persisted
+    // payload — never the current provider setting. The setting can change
+    // after creation, and estimating a different model's footprint would be
+    // both a stale estimate and a false attribution. No provider label, task
+    // name or filename stands in for it.
     let (checkpoint, gemini_model) = {
-        let config = state.image_provider_config.lock().unwrap();
-        (config.local_checkpoint.clone(), config.gemini_model.clone())
+        let pinned = if provider_id == image_generation::PROVIDER_ID {
+            jobs::stored_image_checkpoint(project, &job.job_id)
+        } else {
+            None
+        };
+        let gemini_model = state
+            .image_provider_config
+            .lock()
+            .unwrap()
+            .gemini_model
+            .clone();
+        // Local jobs with no pinned checkpoint genuinely have no model
+        // identity yet (the engine will use whatever it has loaded). A saved
+        // setting is never borrowed for that: it could name a different model
+        // than the job runs and would make the estimate a false attribution.
+        (pinned, gemini_model)
     };
     let model_id =
         job_creation::model_identity(&provider_id, checkpoint.as_deref(), gemini_model.as_deref());
@@ -4282,7 +4299,14 @@ fn refresh_provider_health(
                 } else {
                     providers::HealthState::Unavailable
                 },
-                result.err().map(|error| error.to_string()),
+                Some(
+                    result
+                        .err()
+                        .map(|error| error.to_string())
+                        .unwrap_or_else(|| {
+                            "API reachable — inference is proven only by a real generation".into()
+                        }),
+                ),
             )
             .map_err(|error| command_error(&state, "provider_health_refresh_failed", error))?;
         health.retain(|value| value.provider_id != image_generation::PROVIDER_ID);
@@ -4699,7 +4723,15 @@ async fn create_image_generation_job(
             } else {
                 providers::HealthState::Unavailable
             },
-            health.as_ref().err().map(ToString::to_string),
+            Some(
+                health
+                    .as_ref()
+                    .err()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        "API reachable — inference is proven only by a real generation".into()
+                    }),
+            ),
         )
         .map_err(|error| error.to_string())?;
     // Nothing was chosen and the local engine cannot run the job: the
@@ -5771,6 +5803,10 @@ async fn start_task(
     goal: String,
     provider_id: Option<String>,
     model: Option<String>,
+    // The checkpoint the user picked in the Dashboard (an installed A1111
+    // model name). Explicit selection; the saved setting is only the default
+    // when this is absent. Validated before the job is created.
+    image_checkpoint: Option<String>,
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<smart_brain::StartedTask, String> {
@@ -5864,7 +5900,15 @@ async fn start_task(
                 } else {
                     providers::HealthState::Unavailable
                 },
-                probe.as_ref().err().map(|error| error.to_string()),
+                Some(
+                    probe
+                        .as_ref()
+                        .err()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| {
+                            "API reachable — inference is proven only by a real generation".into()
+                        }),
+                ),
             )
             .map_err(|error| error.to_string())?;
         if let Err(error) = probe {
@@ -5885,7 +5929,7 @@ async fn start_task(
             // one. Dashboard image tasks are general concept art, not 3D sources.
             let checkpoint = if provider == image_generation::PROVIDER_ID {
                 let config = state.image_provider_config.lock().unwrap().clone();
-                image_generation::resolve_checkpoint(&config, None)
+                image_generation::resolve_checkpoint(&config, image_checkpoint.as_deref())
                     .map_err(|error| error.to_string())?
             } else {
                 None
@@ -7261,7 +7305,9 @@ async fn initialize_runtimes(
     // bare connection error; an absent install still reads as unavailable.
     let installed = RuntimeManager::discover_a1111().is_some();
     let detail = match (&health, installed) {
-        (Ok(()), _) => None,
+        (Ok(()), _) => {
+            Some("API reachable — inference is proven only by a real generation".to_string())
+        }
         (Err(error), true) => Some(format!(
             "Engine installed but idle — starts on the first image job ({error})"
         )),
