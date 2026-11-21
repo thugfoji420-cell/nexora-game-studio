@@ -16,8 +16,17 @@ import {
   discoverUnityProject,
   detectEngineTargets,
   validateUnityProject,
-  deployModel3dToUnity,
 } from "../services/model3dProcessing";
+import {
+  DELIVERY_ENGINES,
+  deliverAssetToEngine,
+  detectEngineProject,
+  presentDeliveryStatus,
+  verifyEngineDelivery,
+  type DeliveryEngine,
+  type EngineDeliveryResult,
+  type EngineProjectEvidence,
+} from "../services/engineDelivery";
 import { formatCapability, listProviders, presentFit, presentHealth } from "../services/providers";
 import { Model3dViewer } from "../components/Model3dViewer";
 import { AssetReadinessReport } from "../components/AssetReadinessReport";
@@ -32,10 +41,41 @@ import {
   type Model3dProcessingResult,
   type ProcessingReport,
   type ProviderView,
-  type UnityDeploymentDto,
 } from "../types/core";
 
 const POLL_INTERVAL_MS = 1000;
+
+/** Remember the last engine and project folder the user chose (paths only). */
+const DELIVERY_TARGETS_KEY = "nexora.deliveryTargets";
+
+type SavedDeliveryTargets = {
+  engine?: DeliveryEngine;
+  paths?: Partial<Record<DeliveryEngine, string>>;
+};
+
+const readSavedDeliveryTargets = (): SavedDeliveryTargets => {
+  try {
+    const raw = localStorage.getItem(DELIVERY_TARGETS_KEY);
+    return raw ? (JSON.parse(raw) as SavedDeliveryTargets) : {};
+  } catch {
+    return {};
+  }
+};
+
+const rememberDeliveryTarget = (engine: DeliveryEngine, path: string) => {
+  const saved = readSavedDeliveryTargets();
+  try {
+    localStorage.setItem(
+      DELIVERY_TARGETS_KEY,
+      JSON.stringify({
+        engine,
+        paths: { ...saved.paths, [engine]: path },
+      } satisfies SavedDeliveryTargets),
+    );
+  } catch {
+    // Storage can be unavailable; remembering a path is a convenience only.
+  }
+};
 
 export function Model3dReviewPage() {
   const [providers, setProviders] = useState<ProviderView[]>([]);
@@ -53,8 +93,16 @@ export function Model3dReviewPage() {
   const [unityCategory, setUnityCategory] = useState<string>("Vehicle");
   const [unityValidation, setUnityValidation] = useState<{ isValid: boolean; unityVersion: string | null; errorMessage?: string | null } | null>(null);
   const [deploying, setDeploying] = useState(false);
-  const [deploymentResult, setDeploymentResult] = useState<UnityDeploymentDto | null>(null);
+  const [deploymentResult, setDeploymentResult] = useState<EngineDeliveryResult | null>(null);
   const [deploymentSuccess, setDeploymentSuccess] = useState(false);
+  const [deliveryEngine, setDeliveryEngine] = useState<DeliveryEngine>("unity");
+  const [engineEvidence, setEngineEvidence] = useState<EngineProjectEvidence | null>(null);
+  const [engineDetecting, setEngineDetecting] = useState(false);
+  const [engineError, setEngineError] = useState("");
+  const [engineDestination, setEngineDestination] = useState("");
+  const [replaceExisting, setReplaceExisting] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [verificationMessage, setVerificationMessage] = useState("");
   const [engineTargets, setEngineTargets] = useState<EngineTargetInfo[]>([]);
 
   const activeJobIds = useRef<Set<string>>(new Set());
@@ -183,61 +231,131 @@ export function Model3dReviewPage() {
     return () => { mounted = false; };
   }, [selectedJobId]);
 
+  useEffect(() => {
+    const saved = readSavedDeliveryTargets();
+    if (saved.engine && DELIVERY_ENGINES.some((option) => option.id === saved.engine)) {
+      setDeliveryEngine(saved.engine);
+    }
+    const savedPath = saved.paths?.[saved.engine ?? "unity"];
+    if (savedPath) setUnityProjectRoot(savedPath);
+  }, []);
+
   const handleRefresh = async () => {
     setRefreshing(true);
     await loadWorkspaceData();
   };
 
-  const handleValidateUnityPath = async (path: string) => {
-    setUnityProjectRoot(path);
-    if (!path.trim()) {
-      setUnityValidation(null);
-      return;
-    }
-    try {
-      const val = await validateUnityProject(path);
-      setUnityValidation(val);
-    } catch (e) {
-      setUnityValidation({ isValid: false, unityVersion: null, errorMessage: String(e) });
+  const engineOption =
+    DELIVERY_ENGINES.find((option) => option.id === deliveryEngine) ?? DELIVERY_ENGINES[0];
+
+  const handleSelectEngine = (next: DeliveryEngine) => {
+    setDeliveryEngine(next);
+    setEngineEvidence(null);
+    setEngineError("");
+    setDeploymentResult(null);
+    setDeploymentSuccess(false);
+    setVerificationMessage("");
+    const saved = readSavedDeliveryTargets();
+    const savedPath = saved.paths?.[next];
+    if (savedPath) {
+      setUnityProjectRoot(savedPath);
+      rememberDeliveryTarget(next, savedPath);
+    } else {
+      rememberDeliveryTarget(next, unityProjectRoot.trim());
     }
   };
 
-  const handleDeployToUnity = async () => {
-    const approved = jobResult?.assetIds[0] && assets.find((asset) => asset.assetId === jobResult.assetIds[0])?.approvalStatus === "approved";
-    if (!jobResult || jobResult.assetIds.length === 0 || !approved) {
-      setError("Approve the cleaned 3D asset before deploying it to an engine.");
+  const handleDetectEngine = async () => {
+    const path = unityProjectRoot.trim();
+    if (!path) {
+      setEngineError("Enter the project folder to check.");
+      return;
+    }
+    if (deliveryEngine === "generic") {
+      // No engine marker exists for a plain export; the folder itself is the target.
+      setEngineEvidence({
+        engine: "generic",
+        label: "Generic export",
+        root: path,
+        assetRoot: path,
+        evidence: ["No engine validation needed — the approved file is copied into this folder"],
+      });
+      rememberDeliveryTarget(deliveryEngine, path);
+      return;
+    }
+    setEngineDetecting(true);
+    setEngineError("");
+    setEngineEvidence(null);
+    try {
+      const evidence = await detectEngineProject(path);
+      setEngineEvidence(evidence);
+      if (evidence.engine === deliveryEngine) {
+        rememberDeliveryTarget(deliveryEngine, path);
+      }
+      if (evidence.engine !== deliveryEngine) {
+        setEngineError(
+          `That folder is a ${evidence.label} project — choose ${evidence.label} to deliver into it.`,
+        );
+      }
+    } catch (detectError) {
+      setEngineError(detectError instanceof Error ? detectError.message : String(detectError));
+    } finally {
+      setEngineDetecting(false);
+    }
+  };
+
+  const handleDeliverToEngine = async () => {
+    const assetId = jobResult?.assetIds[0];
+    const approved = Boolean(
+      assetId && assets.find((asset) => asset.assetId === assetId)?.approvalStatus === "approved",
+    );
+    if (!assetId || !approved) {
+      setError("Approve the cleaned 3D asset before delivering it to an engine.");
+      return;
+    }
+    if (!unityProjectRoot.trim()) {
+      setError("Enter the engine project folder first.");
       return;
     }
     setDeploying(true);
     setError("");
     setDeploymentSuccess(false);
+    setVerificationMessage("");
     try {
-      // Fall back to auto-discovery when the target field was never
-      // populated; the backend also discovers when given an empty target.
-      let projectRoot = unityProjectRoot.trim();
-      if (!projectRoot) {
-        const discovered = await discoverUnityProject().catch(() => null);
-        if (!discovered) {
-          throw new Error("No Unity project directory set. Enter the target project path.");
-        }
-        projectRoot = discovered;
-        setUnityProjectRoot(discovered);
-      }
-      const val = await validateUnityProject(projectRoot);
-      setUnityValidation(val);
-      if (!val.isValid) {
-        throw new Error(val.errorMessage || "Invalid Unity project path");
-      }
-      const assetId = jobResult.assetIds[0];
-      const result = await deployModel3dToUnity(assetId, projectRoot, unityCategory);
+      const result = await deliverAssetToEngine({
+        assetId,
+        engine: deliveryEngine,
+        projectRoot: unityProjectRoot.trim(),
+        destination: engineDestination.trim() || undefined,
+        replaceExisting,
+        category: deliveryEngine === "unity" ? unityCategory : undefined,
+      });
       setDeploymentResult(result);
       setDeploymentSuccess(true);
-      const nextAssets = await listAssets();
-      setAssets(nextAssets);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      rememberDeliveryTarget(deliveryEngine, unityProjectRoot.trim());
+    } catch (deliveryError) {
+      setEngineError(deliveryError instanceof Error ? deliveryError.message : String(deliveryError));
     } finally {
       setDeploying(false);
+    }
+  };
+
+  const handleVerifyDelivery = async () => {
+    if (!deploymentResult) return;
+    setVerifying(true);
+    try {
+      const verification = await verifyEngineDelivery(deploymentResult.deliveryId);
+      setVerificationMessage(
+        `${presentDeliveryStatus(verification.status)} — ${verification.message}`,
+      );
+      const nextAssets = await listAssets();
+      setAssets(nextAssets);
+    } catch (verifyError) {
+      setVerificationMessage(
+        verifyError instanceof Error ? verifyError.message : String(verifyError),
+      );
+    } finally {
+      setVerifying(false);
     }
   };
 
@@ -467,107 +585,221 @@ export function Model3dReviewPage() {
                   </div>
                 </section>
 
-                {/* Unity Deployment Section */}
+                {/* Engine delivery: approved asset -> detected project */}
                 <section className="review-panel review-panel--unity-deploy">
-                  <h4>🚀 Engine Deployment</h4>
-                  <p>Deployment is available only after final 3D approval. Unity project delivery is supported here; other targets remain unavailable until detected and supported.</p>
-                  <div className="engine-grid" aria-label="Available engine targets">
-                    {engineTargets.map((target) => (
-                      <div className={`engine-card ${target.detected ? "engine-card--ready" : "engine-card--attention"}`} key={target.targetId}>
-                        <div className="engine-card__header">
-                          <div className="engine-card__icon">{target.targetId === "unity" ? "🎮" : target.targetId === "unreal" ? "🛠️" : target.targetId === "godot" ? "🌱" : "🔧"}</div>
-                          <div className="engine-card__info"><h4>{target.displayName}</h4><p>{target.detected ? (target.projectRoot || target.executablePath || "Detected") : "Not detected"}</p></div>
+                  <h4>🚀 Deliver to your engine</h4>
+                  <p>
+                    Available only after final 3D approval. NEXORA checks the project folder before
+                    writing anything, never overwrites a different file unless you allow it, and keeps
+                    reporting files written as “import pending” until the engine itself confirms the import.
+                  </p>
+                  {engineTargets.length > 0 && (
+                    <div className="engine-grid" aria-label="Engines detected on this machine">
+                      {engineTargets.map((target) => (
+                        <div
+                          className={`engine-card ${target.detected ? "engine-card--ready" : "engine-card--attention"}`}
+                          key={target.targetId}
+                        >
+                          <div className="engine-card__header">
+                            <div className="engine-card__icon">{target.targetId === "unity" ? "🎮" : target.targetId === "unreal" ? "🛠️" : target.targetId === "godot" ? "🌱" : "🔧"}</div>
+                            <div className="engine-card__info">
+                              <h4>{target.displayName}</h4>
+                              <p>{target.detected ? (target.projectRoot || target.executablePath || "Installed") : "Not detected"}</p>
+                            </div>
+                          </div>
+                          <div className="engine-card__status">
+                            {target.detected ? "Detected on this machine" : "Not installed / not found"}
+                          </div>
                         </div>
-                        <div className="engine-card__status">{target.detected && target.deploymentSupported ? "Detected / Ready" : target.detected ? "Detected / Adapter unavailable" : "Unavailable"}</div>
-                      </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="engine-grid" aria-label="Delivery targets">
+                    {DELIVERY_ENGINES.map((option) => (
+                      <button
+                        type="button"
+                        key={option.id}
+                        onClick={() => handleSelectEngine(option.id)}
+                        className={`engine-card ${deliveryEngine === option.id ? "engine-card--ready" : "engine-card--attention"}`}
+                      >
+                        <div className="engine-card__header">
+                          <div className="engine-card__icon">{option.icon}</div>
+                          <div className="engine-card__info">
+                            <h4>{option.label}</h4>
+                            <p>{option.hint}</p>
+                          </div>
+                        </div>
+                        <div className="engine-card__status">
+                          {deliveryEngine === option.id ? "✓ Selected" : "Select"}
+                        </div>
+                      </button>
                     ))}
                   </div>
-                  <div className="image-provider-state" role="note">Export formats: <strong>GLB</strong> · FBX · OBJ. Only validated targets are shown as deployable.</div>
-                  
+
                   <div className="unity-config-form">
-                    <label className="form-field-label">Unity Project Root Directory:</label>
+                    <label className="form-field-label">{engineOption.label} project folder:</label>
                     <div className="unity-path-input-group">
                       <input
                         type="text"
                         className="studio-input"
                         value={unityProjectRoot}
-                        onChange={(e) => handleValidateUnityPath(e.target.value)}
-                        placeholder="e.g. C:\Users\Mak Tech\development\Games\Neon Velocity 2100"
+                        onChange={(e) => {
+                          setUnityProjectRoot(e.target.value);
+                          setEngineEvidence(null);
+                          setEngineError("");
+                        }}
+                        placeholder={engineOption.placeholder}
                       />
                       <button
                         className="btn btn--secondary btn--sm"
                         type="button"
-                        onClick={async () => {
-                          const disc = await discoverUnityProject();
-                          if (disc) handleValidateUnityPath(disc);
-                        }}
+                        onClick={handleDetectEngine}
+                        disabled={engineDetecting}
                       >
-                        🔍 Auto-Detect
+                        {engineDetecting ? "Checking..." : "🔍 Detect project"}
                       </button>
                     </div>
 
-                    {unityValidation && (
-                      <div className={`unity-validation-tag ${unityValidation.isValid ? "unity-validation--valid" : "unity-validation--invalid"}`}>
-                        {unityValidation.isValid
-                          ? `✅ Valid Unity Project (${unityValidation.unityVersion || "Version detected"})`
-                          : `⚠️ Unity Project Check Failed: ${unityValidation.errorMessage || "Missing Assets/ or ProjectSettings/"}`}
+                    {engineEvidence && (
+                      <div
+                        className={`unity-validation-tag ${engineEvidence.engine === deliveryEngine ? "unity-validation--valid" : "unity-validation--invalid"}`}
+                      >
+                        {engineEvidence.engine === deliveryEngine
+                          ? `✅ ${engineEvidence.label} project confirmed`
+                          : `⚠️ That folder is a ${engineEvidence.label} project`}
+                        <ul className="delivery-evidence">
+                          {engineEvidence.evidence.map((line) => (
+                            <li key={line}>{line}</li>
+                          ))}
+                        </ul>
                       </div>
                     )}
 
-                    <div className="unity-category-picker">
-                      <label className="form-field-label">Asset Category / Unity Subfolder:</label>
-                      <select
-                        value={unityCategory}
-                        onChange={(e) => setUnityCategory(e.target.value)}
-                        className="studio-select"
+                    {unityValidation && deliveryEngine === "unity" && !engineEvidence && (
+                      <div
+                        className={`unity-validation-tag ${unityValidation.isValid ? "unity-validation--valid" : "unity-validation--invalid"}`}
                       >
-                        <option value="Vehicle">🚗 Vehicle (Assets/Nexora/Vehicles/)</option>
-                        <option value="Character">👤 Character (Assets/Nexora/Characters/)</option>
-                        <option value="Environment">🌍 Environment (Assets/Nexora/Environment/)</option>
-                        <option value="Prop">📦 Prop (Assets/Nexora/Props/)</option>
-                        <option value="Weapon">🔫 Weapon (Assets/Nexora/Weapons/)</option>
-                        <option value="Building">🏢 Building (Assets/Nexora/Buildings/)</option>
-                        <option value="Vegetation">🌲 Vegetation (Assets/Nexora/Vegetation/)</option>
-                        <option value="Furniture">🪑 Furniture (Assets/Nexora/Furniture/)</option>
-                        <option value="Equipment">🔧 Equipment (Assets/Nexora/Equipment/)</option>
-                        <option value="Material">🎨 Material (Assets/Nexora/Materials/)</option>
-                      </select>
-                    </div>
+                        {unityValidation.isValid
+                          ? `✅ Valid Unity project (${unityValidation.unityVersion || "version detected"})`
+                          : `⚠️ ${unityValidation.errorMessage || "Missing Assets/ or ProjectSettings/"}`}
+                      </div>
+                    )}
+
+                    {engineError && (
+                      <div className="unity-validation-tag unity-validation--invalid">⚠️ {engineError}</div>
+                    )}
+
+                    <label className="form-field-label">Destination folder inside the project (optional):</label>
+                    <input
+                      type="text"
+                      className="studio-input"
+                      value={engineDestination}
+                      onChange={(e) => setEngineDestination(e.target.value)}
+                      placeholder={engineOption.defaultDestination}
+                    />
+
+                    {deliveryEngine === "unity" && (
+                      <div className="unity-category-picker">
+                        <label className="form-field-label">Asset category / Unity subfolder:</label>
+                        <select
+                          value={unityCategory}
+                          onChange={(e) => setUnityCategory(e.target.value)}
+                          className="studio-select"
+                        >
+                          <option value="Vehicle">🚗 Vehicle (Assets/Nexora/Vehicles/)</option>
+                          <option value="Character">👤 Character (Assets/Nexora/Characters/)</option>
+                          <option value="Environment">🌍 Environment (Assets/Nexora/Environment/)</option>
+                          <option value="Prop">📦 Prop (Assets/Nexora/Props/)</option>
+                          <option value="Weapon">🔫 Weapon (Assets/Nexora/Weapons/)</option>
+                          <option value="Building">🏢 Building (Assets/Nexora/Buildings/)</option>
+                          <option value="Vegetation">🌲 Vegetation (Assets/Nexora/Vegetation/)</option>
+                          <option value="Furniture">🪑 Furniture (Assets/Nexora/Furniture/)</option>
+                          <option value="Equipment">🔧 Equipment (Assets/Nexora/Equipment/)</option>
+                          <option value="Material">🎨 Material (Assets/Nexora/Materials/)</option>
+                        </select>
+                      </div>
+                    )}
+
+                    <label className="delivery-replace-toggle">
+                      <input
+                        type="checkbox"
+                        checked={replaceExisting}
+                        onChange={(e) => setReplaceExisting(e.target.checked)}
+                      />
+                      Replace a different existing file (a timestamped .bak is kept)
+                    </label>
 
                     <button
                       className="btn btn--primary btn--large unity-deploy-btn"
                       type="button"
                       disabled={deploying || !selectedAssetApproved || jobResult.assetIds.length === 0}
-                      onClick={handleDeployToUnity}
+                      onClick={handleDeliverToEngine}
                     >
-                      {deploying ? "📦 Deploying..." : selectedAssetApproved ? "🚀 Deploy Approved Asset" : "🔒 Approve Asset to Deploy"}
+                      {deploying ? "📦 Writing into project..." : selectedAssetApproved ? "🚀 Deliver approved asset" : "🔒 Approve asset to deliver"}
                     </button>
 
                     {deploymentSuccess && deploymentResult && (
                       <div className="deployment-success-card">
-                        <div className="deploy-success-badge">✅ DEPLOYMENT VERIFIED</div>
+                        <div className="deploy-success-badge">
+                          {deploymentResult.importConfirmed
+                            ? "✅ IMPORT CONFIRMED BY THE ENGINE"
+                            : "📦 FILES WRITTEN — IMPORT PENDING"}
+                        </div>
                         <dl className="deploy-dl">
                           <div>
-                            <dt>Deployed Asset:</dt>
-                            <dd><code>{deploymentResult.deployedPath}</code></dd>
+                            <dt>Engine:</dt>
+                            <dd>{deploymentResult.engineLabel}</dd>
                           </div>
                           <div>
-                            <dt>Unity Meta File:</dt>
-                            <dd><code>{deploymentResult.metaPath}</code></dd>
+                            <dt>Project:</dt>
+                            <dd><code>{deploymentResult.projectRoot}</code></dd>
                           </div>
                           <div>
-                            <dt>File Size:</dt>
-                            <dd>{formatFileSize(deploymentResult.fileSize)} ({deploymentResult.bytesWritten} bytes written)</dd>
+                            <dt>Asset file:</dt>
+                            <dd><code>{deploymentResult.targetPath}</code></dd>
                           </div>
                           <div>
-                            <dt>SHA-256 Checksum:</dt>
-                            <dd><code>{deploymentResult.checksum.slice(0, 16)}...</code></dd>
+                            <dt>Format:</dt>
+                            <dd>
+                              {deploymentResult.targetFormat}
+                              {deploymentResult.conversion ? ` — ${deploymentResult.conversion}` : ""}
+                            </dd>
                           </div>
                           <div>
-                            <dt>Destination Folder:</dt>
-                            <dd><code>{deploymentResult.destinationFolder}</code></dd>
+                            <dt>Written:</dt>
+                            <dd>
+                              {deploymentResult.bytesWritten > 0
+                                ? formatFileSize(deploymentResult.bytesWritten)
+                                : "no new bytes (identical file already present)"}
+                            </dd>
                           </div>
+                          <div>
+                            <dt>Status:</dt>
+                            <dd>{presentDeliveryStatus(deploymentResult.status)}</dd>
+                          </div>
+                          <div>
+                            <dt>Result:</dt>
+                            <dd>{deploymentResult.message}</dd>
+                          </div>
+                          {deploymentResult.backupPath && (
+                            <div>
+                              <dt>Previous file kept:</dt>
+                              <dd><code>{deploymentResult.backupPath}</code></dd>
+                            </div>
+                          )}
                         </dl>
+                        <button
+                          className="btn btn--secondary btn--sm"
+                          type="button"
+                          onClick={handleVerifyDelivery}
+                          disabled={verifying}
+                        >
+                          {verifying ? "Checking..." : "🔄 Check import status"}
+                        </button>
+                        {verificationMessage && (
+                          <p className="image-provider-state" role="status">{verificationMessage}</p>
+                        )}
                       </div>
                     )}
                   </div>
@@ -577,7 +809,7 @@ export function Model3dReviewPage() {
                   <h4>Asset Readiness Report</h4>
                   <AssetReadinessReport 
                     jobResult={jobResult} 
-                    onDeploy={handleDeployToUnity} 
+                    onDeploy={handleDeliverToEngine} 
                   />
                   <details className="raw-report-details">
                     <summary>Raw Processing Report (Text)</summary>

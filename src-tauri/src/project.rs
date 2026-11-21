@@ -589,6 +589,31 @@ impl ProjectState {
             migration?;
         }
 
+        // Migration 25: engine-agnostic delivery history. `unity_deliveries`
+        // gains the engine, the concrete file written, the conversion note and
+        // the engine-confirmation note, so one history serves every adapter.
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 25 {
+            // The columns may already exist when an older schema_version was
+            // restored on top of a migrated database; ALTER TABLE has no
+            // IF NOT EXISTS, so apply only when the first column is absent.
+            let has_engine: i64 = db.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('unity_deliveries') WHERE name='engine'",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_engine == 0 {
+                db.execute_batch(include_str!("../migrations/025_engine_delivery.sql"))?;
+            } else {
+                db.execute(
+                    "INSERT INTO schema_version (version, applied_at_ms) VALUES (25, strftime('%s','now') * 1000)",
+                    [],
+                )?;
+            }
+        }
+
         Ok(())
     }
 
@@ -1414,7 +1439,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (assets, jobs, events, version, source.as_str()),
-            (1, 0, 0, 24, "imported")
+            (1, 0, 0, 25, "imported")
         );
     }
 
@@ -1447,7 +1472,7 @@ mod tests {
             db.query_row("SELECT COUNT(*) FROM job_events WHERE job_id='job-1'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved, (1, 1, 1, 24));
+        assert_eq!(preserved, (1, 1, 1, 25));
         project.with_db(|db| {
             db.execute("INSERT INTO jobs (job_id, job_type, status, payload_json, created_at_ms, updated_at_ms, max_attempts) VALUES ('job-2', 'provider.diagnostic', 'queued', '{}', 3, 3, 1)", [])?;
             Ok(())
@@ -1486,7 +1511,7 @@ mod tests {
             db.query_row("SELECT media_width FROM assets WHERE asset_id='image-asset'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 24));
+        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 25));
     }
 
     #[test]
@@ -1848,11 +1873,11 @@ mod tests {
     }
 
     #[test]
-    fn fresh_database_reaches_migration_24_and_stays_there() {
+    fn fresh_database_reaches_migration_25_and_stays_there() {
         let dir = tempdir().unwrap();
         let root = dir.path().join("FreshMigration");
         let project = ProjectState::create(&root, "Fresh").unwrap();
-        assert_eq!(schema_version_on_disk(&root), 24);
+        assert_eq!(schema_version_on_disk(&root), 25);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
         assert!(table_on_disk(&root, "routing_decisions"));
@@ -1864,7 +1889,7 @@ mod tests {
         let rows: i64 = reopened
             .with_db(|db| {
                 db.query_row(
-                    "SELECT COUNT(*) FROM schema_version WHERE version=24",
+                    "SELECT COUNT(*) FROM schema_version WHERE version=25",
                     [],
                     |row| row.get(0),
                 )
@@ -1895,7 +1920,7 @@ mod tests {
         assert!(!table_on_disk(&root, "job_configurations"));
 
         let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 24);
+        assert_eq!(schema_version_on_disk(&root), 25);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
         // Populated history survives the upgrade untouched.
@@ -1963,7 +1988,7 @@ mod tests {
             db.execute_batch("DROP TABLE job_configurations;").unwrap();
         }
         let recovered = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 24);
+        assert_eq!(schema_version_on_disk(&root), 25);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
         let jobs: i64 = recovered
@@ -1987,7 +2012,7 @@ mod tests {
         {
             let db = rusqlite::Connection::open(root.join(DATABASE_FILENAME)).unwrap();
             db.execute_batch(
-                "DROP TABLE routing_decisions; DELETE FROM schema_version WHERE version=24;",
+                "DROP TABLE routing_decisions; DELETE FROM schema_version WHERE version>=24;",
             )
             .unwrap();
         }
@@ -1995,7 +2020,7 @@ mod tests {
         assert!(!table_on_disk(&root, "routing_decisions"));
 
         let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 24);
+        assert_eq!(schema_version_on_disk(&root), 25);
         assert!(table_on_disk(&root, "routing_decisions"));
         let (jobs, decisions, admissions): (i64, i64, i64) = reopened
             .with_db(|db| {
@@ -2043,7 +2068,7 @@ mod tests {
         assert!(!table_on_disk(&root, "job_resource_admissions"));
 
         let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 24);
+        assert_eq!(schema_version_on_disk(&root), 25);
         assert!(table_on_disk(&root, "job_resource_admissions"));
         let (jobs, admissions): (i64, i64) = reopened
             .with_db(|db| {

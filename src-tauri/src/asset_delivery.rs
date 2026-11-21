@@ -1310,7 +1310,7 @@ pub fn resolve_unique_destination_path(
 /// so Unity's native FBX importer brings the model in with colors/graphics
 /// even without a glTF importer package. Returns None (deployment continues
 /// with GLB only) whenever Blender or the conversion is unavailable.
-fn convert_glb_to_fbx_for_unity(master_path: &Path) -> Option<PathBuf> {
+pub(crate) fn convert_glb_to_fbx_for_unity(master_path: &Path) -> Option<PathBuf> {
     let output_path = master_path.with_extension("fbx");
     let fallback = || output_path.exists().then_some(output_path.clone());
 

@@ -68,8 +68,15 @@ const formatDestination = (delivery: Pick<AssetDeliveryInfo, "projectRoot" | "de
 
 /** Where the files of one delivery went, target engine first. */
 export const describeDeliveryDestination = (
-  delivery: Pick<AssetDeliveryInfo, "target" | "projectRoot" | "destinationFolder">,
-): string => `${delivery.target}: ${formatDestination(delivery)}`;
+  delivery: Pick<AssetDeliveryInfo, "target" | "projectRoot" | "destinationFolder"> & {
+    targetFormat?: string | null;
+  },
+): string => {
+  const destination = `${delivery.target}: ${formatDestination(delivery)}`;
+  return delivery.targetFormat
+    ? `${destination} · ${delivery.targetFormat.toUpperCase()}`
+    : destination;
+};
 
 /** The latest delivery of an asset, in one line for the detail summary. */
 export const summarizeLatestDelivery = (

@@ -128,13 +128,18 @@ export const getAssetThumbnail = (assetId: string): Promise<string> =>
 /** One recorded delivery of an asset to a game engine project. */
 export interface AssetDeliveryInfo {
   deliveryId: string;
+  /** Which engine adapter wrote this delivery: unity, unreal, godot, blender, generic. */
+  engine: string;
+  /** Registered target name, or the engine label when no target is registered. */
   target: string;
   projectRoot: string;
   destinationFolder: string;
+  targetFormat: string | null;
   revision: number;
   status: string;
   importedAssetPath: string | null;
   prefabPath: string | null;
+  verificationNote: string | null;
   errorMessage: string | null;
   updatedAtMs: number;
 }

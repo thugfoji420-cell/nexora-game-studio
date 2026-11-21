@@ -12944,3 +12944,24 @@ textarea:focus,
     max-height: none;
   }
 }
+
+/* Engine delivery: detection evidence and replace opt-in */
+.delivery-evidence {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 0.8rem;
+  color: rgba(226, 236, 255, 0.72);
+}
+
+.delivery-evidence li {
+  margin: 2px 0;
+}
+
+.delivery-replace-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+  font-size: 0.82rem;
+  color: rgba(226, 236, 255, 0.72);
+}

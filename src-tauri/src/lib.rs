@@ -20,6 +20,7 @@ mod connectivity;
 pub mod cost_evidence;
 mod diagnostics;
 mod ecosystem;
+mod engine_delivery;
 mod engine_state;
 mod engine_timeline;
 mod gpu_guard;
@@ -2496,19 +2497,23 @@ fn get_asset_thumbnail(asset_id: String, state: State<'_, AppState>) -> Result<S
 
 /// One recorded delivery of an asset, in the shape the library shows.
 ///
-/// The record is engine-agnostic (`target`, `project_root`, `revision`, `status`);
-/// only Unity writes rows today, so that is the only target ever named.
+/// The record is engine-agnostic: `engine` says which adapter wrote it, `target`
+/// is the human label of the registered target (or the engine), and `status`
+/// stays `ready_for_import` until that engine leaves import evidence.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetDeliveryInfo {
     pub delivery_id: String,
+    pub engine: String,
     pub target: String,
     pub project_root: String,
     pub destination_folder: String,
+    pub target_format: Option<String>,
     pub revision: u32,
     pub status: String,
     pub imported_asset_path: Option<String>,
     pub prefab_path: Option<String>,
+    pub verification_note: Option<String>,
     pub error_message: Option<String>,
     pub updated_at_ms: u64,
 }
@@ -2527,13 +2532,16 @@ fn list_asset_deliveries(
         .prepare(
             r#"
             SELECT unity_deliveries.delivery_id,
-                   COALESCE(unity_project_targets.display_name, 'Unity'),
+                   COALESCE(unity_deliveries.engine, 'unity'),
+                   unity_project_targets.display_name,
                    unity_deliveries.unity_project_root,
                    unity_deliveries.unity_destination_folder,
+                   unity_deliveries.target_format,
                    unity_deliveries.delivery_revision,
                    unity_deliveries.status,
                    unity_deliveries.imported_asset_path,
                    unity_deliveries.prefab_path,
+                   unity_deliveries.verification_note,
                    unity_deliveries.error_message,
                    unity_deliveries.updated_at_ms
             FROM unity_deliveries
@@ -2547,17 +2555,26 @@ fn list_asset_deliveries(
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(rusqlite::params![asset_id], |row| {
+            let engine: String = row.get(1)?;
+            let registered_name: Option<String> = row.get(2)?;
             Ok(AssetDeliveryInfo {
                 delivery_id: row.get(0)?,
-                target: row.get(1)?,
-                project_root: row.get(2)?,
-                destination_folder: row.get(3)?,
-                revision: row.get::<_, i64>(4)? as u32,
-                status: row.get(5)?,
-                imported_asset_path: row.get(6)?,
-                prefab_path: row.get(7)?,
-                error_message: row.get(8)?,
-                updated_at_ms: row.get::<_, i64>(9)? as u64,
+                target: registered_name.unwrap_or_else(|| {
+                    engine_delivery::parse_engine(&engine)
+                        .map(|parsed| parsed.label().to_string())
+                        .unwrap_or_else(|_| engine.clone())
+                }),
+                engine,
+                project_root: row.get(3)?,
+                destination_folder: row.get(4)?,
+                target_format: row.get(5)?,
+                revision: row.get::<_, i64>(6)? as u32,
+                status: row.get(7)?,
+                imported_asset_path: row.get(8)?,
+                prefab_path: row.get(9)?,
+                verification_note: row.get(10)?,
+                error_message: row.get(11)?,
+                updated_at_ms: row.get::<_, i64>(12)? as u64,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -7352,8 +7369,38 @@ fn deploy_model3d_to_unity(
         ),
     );
 
+    // A real deployment now leaves a real delivery row: the Asset Library
+    // history used to stay empty because nothing recorded this copy.
+    let history = engine_delivery::DeliveryOutcome {
+        engine: engine_delivery::Engine::Unity,
+        project_root: deployment.unity_project_root.to_string_lossy().into_owned(),
+        destination_folder: deployment.destination_folder.to_string_lossy().into_owned(),
+        target_path: deployment.deployed_path.to_string_lossy().into_owned(),
+        target_format: "glb".into(),
+        conversion: Some("GLB + .meta + prefab; FBX twin when Blender is available".into()),
+        status: "ready_for_import".into(),
+        message: format!(
+            "Unity files written to {}; open Unity to import them",
+            deployment.destination_folder.display()
+        ),
+        bytes_written: deployment.bytes_written,
+        replaced_existing: false,
+        backup_path: None,
+        import_confirmed: false,
+    };
+    let recorded_delivery_id = engine_delivery::record_delivery(
+        project,
+        &asset_id,
+        engine_delivery::Engine::Unity,
+        &history,
+    )
+    .unwrap_or_else(|error| {
+        state.logger.warn("unity_delivery_history_failed", &error);
+        deployment.delivery_id.clone()
+    });
+
     Ok(UnityDeploymentDto {
-        delivery_id: deployment.delivery_id,
+        delivery_id: recorded_delivery_id,
         asset_id: deployment.asset_id,
         target_id: deployment.target_id,
         unity_project_root: deployment.unity_project_root.to_string_lossy().into_owned(),
@@ -7364,6 +7411,243 @@ fn deploy_model3d_to_unity(
         bytes_written: deployment.bytes_written,
         checksum: deployment.checksum,
         category: format!("{:?}", cat),
+    })
+}
+
+/// Pick the Unity subfolder category for a delivery, falling back to the
+/// asset's own filename when the caller did not choose one.
+fn parse_delivery_category(
+    project: &project::ProjectState,
+    asset_id: &str,
+    category: Option<&str>,
+) -> asset_delivery::AssetCategory {
+    use asset_delivery::AssetCategory;
+    match category
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("vehicle") => AssetCategory::Vehicle,
+        Some("character") => AssetCategory::Character,
+        Some("environment") => AssetCategory::Environment,
+        Some("prop") => AssetCategory::Prop,
+        Some("weapon") => AssetCategory::Weapon,
+        Some("building") => AssetCategory::Building,
+        Some("vegetation") => AssetCategory::Vegetation,
+        Some("furniture") => AssetCategory::Furniture,
+        Some("equipment") => AssetCategory::Equipment,
+        Some("material") => AssetCategory::Material,
+        Some("texture") => AssetCategory::Texture,
+        _ => {
+            let classified = project.db.lock().ok().and_then(|db| {
+                db.query_row(
+                    "SELECT original_filename, media_kind FROM assets WHERE asset_id=?1",
+                    [asset_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .ok()
+            });
+            match classified {
+                Some((filename, kind)) => AssetCategory::classify(&filename, &kind),
+                None => AssetCategory::Prop,
+            }
+        }
+    }
+}
+
+/// Detect the engine project at `path` and return the markers that proved it.
+///
+/// The user sees this evidence before anything is written, so "detected" always
+/// has a reason behind it.
+#[tauri::command]
+fn detect_engine_project(path: String) -> Result<engine_delivery::EngineProjectEvidence, String> {
+    engine_delivery::detect_engine_project(std::path::Path::new(path.trim()))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeliverAssetToEngineInput {
+    asset_id: String,
+    engine: String,
+    project_root: String,
+    destination: Option<String>,
+    replace_existing: Option<bool>,
+    category: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineDeliveryResult {
+    delivery_id: String,
+    engine: String,
+    engine_label: String,
+    #[serde(flatten)]
+    outcome: engine_delivery::DeliveryOutcome,
+}
+
+/// Deliver one approved 3D asset into a detected engine project.
+///
+/// Unity keeps its existing prefab/meta deployer; every other engine goes
+/// through the shared adapter. Both enforce the final approval gate.
+#[tauri::command]
+fn deliver_asset_to_engine(
+    input: DeliverAssetToEngineInput,
+    state: State<'_, AppState>,
+) -> Result<EngineDeliveryResult, String> {
+    let guard = state.current_project.lock().unwrap();
+    let project = guard.as_ref().ok_or("no project open")?;
+    let engine = engine_delivery::parse_engine(&input.engine)?;
+    if input.project_root.trim().is_empty() {
+        return Err("choose the engine project folder first".into());
+    }
+    let project_root = PathBuf::from(input.project_root.trim());
+
+    if engine == engine_delivery::Engine::Unity {
+        let category = parse_delivery_category(project, &input.asset_id, input.category.as_deref());
+        let deployment = asset_delivery::deploy_model3d_to_unity(
+            project,
+            &input.asset_id,
+            "",
+            project_root.to_string_lossy().as_ref(),
+            category,
+        )
+        .map_err(|error| command_error(&state, "unity_deploy_failed", error))?;
+
+        let outcome = engine_delivery::DeliveryOutcome {
+            engine,
+            project_root: deployment.unity_project_root.to_string_lossy().into_owned(),
+            destination_folder: deployment.destination_folder.to_string_lossy().into_owned(),
+            target_path: deployment.deployed_path.to_string_lossy().into_owned(),
+            target_format: "glb".into(),
+            conversion: Some("GLB + .meta + prefab; FBX twin when Blender is available".into()),
+            status: "ready_for_import".into(),
+            message: format!(
+                "Unity files written to {}; open Unity to import them",
+                deployment.destination_folder.display()
+            ),
+            bytes_written: deployment.bytes_written,
+            replaced_existing: false,
+            backup_path: None,
+            import_confirmed: false,
+        };
+        let delivery_id =
+            engine_delivery::record_delivery(project, &input.asset_id, engine, &outcome)?;
+        return Ok(EngineDeliveryResult {
+            delivery_id,
+            engine: engine_delivery::engine_slug(engine).into(),
+            engine_label: engine.label().into(),
+            outcome,
+        });
+    }
+
+    let approved = engine_delivery::approved_model_for_delivery(project, &input.asset_id)?;
+    let mut fbx_twin =
+        engine_delivery::fbx_twin_for(project, &approved.approved_job_id, &approved.master);
+    if engine == engine_delivery::Engine::Unreal && fbx_twin.is_none() {
+        // Unreal has no native glTF importer: convert with Blender first. When
+        // Blender is unavailable this stays None and delivery refuses honestly.
+        fbx_twin = asset_delivery::convert_glb_to_fbx_for_unity(&approved.master);
+    }
+
+    let outcome = engine_delivery::deliver(&engine_delivery::DeliveryRequest {
+        engine,
+        project_root: &project_root,
+        destination: input.destination.as_deref(),
+        master: &approved.master,
+        filename: &approved.filename,
+        checksum: &approved.checksum,
+        fbx_twin: fbx_twin.as_deref(),
+        replace_existing: input.replace_existing.unwrap_or(false),
+    })?;
+    let delivery_id = engine_delivery::record_delivery(project, &input.asset_id, engine, &outcome)?;
+
+    state.logger.info(
+        "engine_delivery_written",
+        &format!(
+            "{} ({}) -> {}",
+            input.asset_id,
+            engine_delivery::engine_slug(engine),
+            outcome.target_path
+        ),
+    );
+
+    Ok(EngineDeliveryResult {
+        delivery_id,
+        engine: engine_delivery::engine_slug(engine).into(),
+        engine_label: engine.label().into(),
+        outcome,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineDeliveryVerification {
+    delivery_id: String,
+    engine: String,
+    status: String,
+    import_confirmed: bool,
+    target_path: Option<String>,
+    message: String,
+}
+
+/// Re-check one delivery for engine-side import evidence.
+///
+/// Only the engine's own artifact counts: Unity's `.meta`, Godot's `.import` or
+/// Unreal's `.uasset`. A delivery is upgraded to `delivered` only on that proof.
+#[tauri::command]
+fn verify_engine_delivery(
+    delivery_id: String,
+    state: State<'_, AppState>,
+) -> Result<EngineDeliveryVerification, String> {
+    let guard = state.current_project.lock().unwrap();
+    let project = guard.as_ref().ok_or("no project open")?;
+    let db = project.db.lock().map_err(|error| error.to_string())?;
+    let (engine_slug, target_path, status): (String, Option<String>, String) = db
+        .query_row(
+            "SELECT COALESCE(engine, 'unity'), target_path, status FROM unity_deliveries WHERE delivery_id=?1",
+            [&delivery_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| "delivery not found".to_string())?;
+    let engine = engine_delivery::parse_engine(&engine_slug)?;
+    let import_confirmed = target_path
+        .as_deref()
+        .map(|path| engine_delivery::import_confirmed(engine, std::path::Path::new(path)))
+        .unwrap_or(false);
+
+    let mut next_status = status;
+    if import_confirmed && next_status != "delivered" {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or(0);
+        let note = format!(
+            "{} import confirmed by the engine's own files",
+            engine.label()
+        );
+        db.execute(
+            "UPDATE unity_deliveries SET status='delivered', completed_at_ms=?2, updated_at_ms=?2, verification_note=?3 WHERE delivery_id=?1",
+            rusqlite::params![delivery_id, now, note],
+        )
+        .map_err(|error| error.to_string())?;
+        next_status = "delivered".into();
+    }
+
+    let message = if import_confirmed {
+        format!("{} confirmed the import", engine.label())
+    } else {
+        format!(
+            "No import evidence yet — open {} and import the file, then check again",
+            engine.label()
+        )
+    };
+
+    Ok(EngineDeliveryVerification {
+        delivery_id,
+        engine: engine_slug,
+        status: next_status,
+        import_confirmed,
+        target_path,
+        message,
     })
 }
 
@@ -8930,6 +9214,9 @@ pub fn run() {
             install_unity_package,
             create_unity_prefab,
             validate_unity_import,
+            detect_engine_project,
+            deliver_asset_to_engine,
+            verify_engine_delivery,
             create_hunyuan_generation_job,
             get_hunyuan_generation_result,
             agent_interpret_prompt,
