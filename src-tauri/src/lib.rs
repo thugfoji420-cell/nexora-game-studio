@@ -1441,6 +1441,33 @@ fn get_job_details(job_id: String, state: State<'_, AppState>) -> Result<jobs::J
         .map_err(|error| command_error(&state, "job_details_failed", error))
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteCancellationView {
+    state: String,
+    label: String,
+}
+
+/// Ask the provider to stop a running cloud image job. Separate from the local
+/// cancel so the UI can show that the local stop happened even when the remote
+/// request cannot be confirmed (or cannot be cancelled at all).
+#[tauri::command]
+async fn cancel_image_job_remote(
+    job_id: String,
+    state: State<'_, AppState>,
+) -> Result<RemoteCancellationView, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    let job = job_id.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || jobs::cancel_remote(&project, &job))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| command_error(&state, "job_remote_cancellation_failed", error))?;
+    Ok(RemoteCancellationView {
+        state: report.state.to_string(),
+        label: report.label,
+    })
+}
+
 #[tauri::command]
 fn request_job_cancellation(
     job_id: String,
@@ -8018,6 +8045,7 @@ pub fn run() {
             list_jobs,
             get_job_details,
             request_job_cancellation,
+            cancel_image_job_remote,
             retry_job,
             delete_job,
             get_hardware_snapshot,

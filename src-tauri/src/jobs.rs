@@ -1447,6 +1447,93 @@ pub fn request_cancellation(project: &ProjectState, job_id: &str) -> Result<JobI
     get(project, job_id)
 }
 
+/// What a remote cancellation attempt achieved, for the command result.
+pub struct RemoteCancellation {
+    pub state: &'static str,
+    pub label: String,
+}
+
+/// Ask the provider to stop a running cloud image job.
+///
+/// This is deliberately separate from the local cancel: stopping the worker
+/// says nothing about the remote work, and only the provider's own answer may
+/// be reported as a remote cancellation. A job that is no longer running, or a
+/// provider with no cancellation route, reports that truthfully instead of
+/// pretending the request stopped.
+pub fn cancel_remote(project: &ProjectState, job_id: &str) -> Result<RemoteCancellation, JobError> {
+    use crate::image_adapters::{CancelOutcome, ImageAdapter};
+    validate_job_id(job_id)?;
+    let (status, payload_json, attempts) = {
+        let db = project.db.lock().unwrap();
+        db.query_row(
+            "SELECT status, payload_json, attempt_count FROM jobs WHERE job_id=?1",
+            [job_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u32>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| JobError::NotFound(job_id.into()))?
+    };
+    if status != "running" {
+        return Ok(RemoteCancellation {
+            state: "not_running",
+            label: "the job is no longer running, so there is nothing remote to cancel".into(),
+        });
+    }
+    let adapter: Option<ImageAdapter> =
+        serde_json::from_str::<image_generation::ImageJobPayload>(&payload_json)
+            .ok()
+            .and_then(|payload| crate::image_adapters::from_provider_id(&payload.provider_id));
+    let Some(adapter) = adapter else {
+        return Ok(RemoteCancellation {
+            state: "cancel_unsupported",
+            label: "this job has no remote provider to cancel".into(),
+        });
+    };
+    // No registry entry means the submission was never observed (job predates
+    // this build, or the app restarted): the outcome is unknown, not cancelled.
+    let outcome = match (
+        image_generation::remote_job_for(job_id),
+        adapter.credential(),
+    ) {
+        (Some(remote), Some(credential)) => {
+            crate::image_adapters::cancel(adapter, &remote, &credential)
+                .unwrap_or(CancelOutcome::Unknown)
+        }
+        _ => CancelOutcome::Unknown,
+    };
+    let state = match outcome {
+        CancelOutcome::Requested => "cancel_requested",
+        CancelOutcome::Confirmed => "cancel_confirmed",
+        CancelOutcome::Unsupported => "cancel_unsupported",
+        CancelOutcome::AlreadyCompleted => "already_completed",
+        CancelOutcome::Failed => "cancel_failed",
+        CancelOutcome::Unknown => "remote_status_unknown",
+    };
+    let label = outcome.label().to_string();
+    {
+        let mut db = project.db.lock().unwrap();
+        let tx = db.transaction()?;
+        event(
+            &tx,
+            job_id,
+            "cancellation_result",
+            Some("running"),
+            Some("running"),
+            Some(&format!("{state}: {label}")),
+            attempts,
+            now_ms(),
+        )?;
+        tx.commit()?;
+    }
+    Ok(RemoteCancellation { state, label })
+}
+
 pub fn retry(project: &ProjectState, job_id: &str) -> Result<JobInfo, JobError> {
     validate_job_id(job_id)?;
     let mut db = project.db.lock().unwrap();
@@ -2064,6 +2151,9 @@ fn run_claimed_body(
         // fail the generation, but a systematic failure has to be visible.
         let mut progress_write_error: Option<String> = None;
         let (sender, receiver) = mpsc::sync_channel(1);
+        // Published to the adapter thread so a submission is registered against
+        // this job the moment the provider returns its request id.
+        let job_id_for_remote = job.job_id.clone();
         thread::spawn(move || {
             // Auto provider fallback: a 429 (rate limit) on one chain leg
             // runs the next manifest-declared provider inside the same
@@ -2080,7 +2170,10 @@ fn run_claimed_body(
                 Some(heal) => chain.with_engine_healer(heal),
                 None => chain,
             };
-            let _ = sender.send(chain.execute(&config));
+            let _ = sender.send(crate::image_generation::with_job_context(
+                &job_id_for_remote,
+                || chain.execute(&config),
+            ));
         });
         let response = loop {
             match receiver.recv_timeout(Duration::from_millis(50)) {
@@ -3048,6 +3141,9 @@ fn finish_image_cancelled(
     job: &ClaimedJob,
     message: &str,
 ) -> Result<(), JobError> {
+    // A cancelled job keeps nothing to cancel or reconcile later, so its live
+    // submission record is dropped (the persisted event remains the history).
+    crate::image_generation::forget_remote_job(&job.job_id);
     let mut db = project.db.lock().unwrap();
     let tx = db.transaction()?;
     transition(

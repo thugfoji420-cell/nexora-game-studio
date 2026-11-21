@@ -30,6 +30,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::image_generation::{ImageError, ImageGenerationRequest};
@@ -951,6 +952,9 @@ pub fn execute_at(
         _ => {
             let submitted = send(&client, &plan)?;
             let submission = adapter.parse_submission(credential, &submitted)?;
+            // Publish the remote identity before polling so a cancel arriving
+            // mid-run can reach the provider instead of only stopping locally.
+            crate::image_generation::observe_remote_submission(adapter, &submission);
             let poll = submission.poll.ok_or_else(|| {
                 ImageError::Malformed(format!(
                     "{} did not return an status URL",
@@ -1225,6 +1229,219 @@ fn base64_encode(bytes: &[u8]) -> String {
         });
     }
     out
+}
+
+// ── Remote job identity and cancellation ────────────────────────────────────
+
+/// One remote generation's identity, as persisted with the job.
+///
+/// Deliberately credential-free: authentication is re-read from the
+/// environment when a cancellation or reconciliation call is made, so this
+/// record can live in the project database without carrying a secret.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteJob {
+    pub provider_id: String,
+    pub remote_id: String,
+    pub status_url: Option<String>,
+    pub result_url: Option<String>,
+    pub cancel_url: Option<String>,
+    pub submitted_at_ms: i64,
+    pub cancellable: bool,
+}
+
+/// What a cancellation attempt actually achieved. Only `Confirmed` means the
+/// provider acknowledged that the work stopped; `Requested` means it accepted
+/// a signal we cannot yet prove took effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelOutcome {
+    Requested,
+    Confirmed,
+    Unsupported,
+    AlreadyCompleted,
+    Failed,
+    Unknown,
+}
+
+impl CancelOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Requested => "cancellation requested by the provider — not yet confirmed",
+            Self::Confirmed => "cancelled remotely (provider confirmed)",
+            Self::Unsupported => "this provider has no cancellation endpoint for image jobs",
+            Self::AlreadyCompleted => "the remote job finished before cancellation arrived",
+            Self::Failed => "remote cancellation was refused",
+            Self::Unknown => "remote status unknown — reconcile before retrying",
+        }
+    }
+
+    /// The provider reached a state we can record as final for cancellation.
+    pub fn terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Confirmed | Self::Unsupported | Self::AlreadyCompleted
+        )
+    }
+}
+
+impl RemoteJob {
+    /// Build the persisted record from a submission, keeping only URLs that
+    /// belong to the adapter's own provider (never an arbitrary provider URL).
+    pub fn from_submission(adapter: ImageAdapter, submission: &Submission) -> Self {
+        let keep = |url: &String| allowed_remote_url(adapter, url, false).then(|| url.clone());
+        let cancel_url = submission.cancel.as_ref().and_then(|plan| keep(&plan.url));
+        Self {
+            provider_id: adapter.provider_id().to_string(),
+            remote_id: submission.request_id.clone(),
+            status_url: submission.poll.as_ref().and_then(|plan| keep(&plan.url)),
+            result_url: submission.result.as_ref().and_then(|plan| keep(&plan.url)),
+            cancellable: cancel_url.is_some(),
+            cancel_url,
+            submitted_at_ms: remote_now_ms(),
+        }
+    }
+}
+
+fn remote_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// SSRF guard for provider-supplied URLs: only the provider's own host, over
+/// HTTPS, with no embedded credentials. `allow_http` exists solely so the
+/// transport tests can point at a loopback server.
+pub fn allowed_remote_url(adapter: ImageAdapter, url: &str, allow_http: bool) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let scheme_ok = parsed.scheme() == "https" || (allow_http && parsed.scheme() == "http");
+    if !scheme_ok || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    // Transport tests point at a loopback server; production never does.
+    if allow_http {
+        return true;
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    match adapter {
+        ImageAdapter::Fal => host == "queue.fal.run",
+        ImageAdapter::Replicate => host == "api.replicate.com" && parsed.path().starts_with("/v1/"),
+        // OpenAI's image endpoint has no cancellation route to call.
+        ImageAdapter::OpenAi => false,
+    }
+}
+
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Ask the provider to stop a generation. No credential is ever sent to a URL
+/// that failed [`allowed_remote_url`].
+pub fn cancel(
+    adapter: ImageAdapter,
+    remote: &RemoteJob,
+    credential: &str,
+) -> Result<CancelOutcome, ImageError> {
+    cancel_at(adapter, remote, credential, false)
+}
+
+pub fn cancel_at(
+    adapter: ImageAdapter,
+    remote: &RemoteJob,
+    credential: &str,
+    allow_http: bool,
+) -> Result<CancelOutcome, ImageError> {
+    // OpenAI Images exposes no cancellation endpoint; saying so is the truthful
+    // answer, and the request may still complete and be billed.
+    if adapter == ImageAdapter::OpenAi {
+        return Ok(CancelOutcome::Unsupported);
+    }
+    let Some(url) = remote
+        .cancel_url
+        .as_deref()
+        .filter(|url| allowed_remote_url(adapter, url, allow_http))
+    else {
+        return Ok(CancelOutcome::Unsupported);
+    };
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(CANCEL_TIMEOUT)
+        .build()
+        .map_err(|error| ImageError::Http(error.to_string()))?;
+    let method = match adapter {
+        ImageAdapter::Fal => reqwest::Method::PUT,
+        _ => reqwest::Method::POST,
+    };
+    let auth = match adapter {
+        ImageAdapter::Fal => format!("Key {}", credential.trim()),
+        _ => format!("Bearer {}", credential.trim()),
+    };
+    let mut response = client
+        .request(method, url)
+        .header("authorization", &auth)
+        .send()
+        .map_err(|error| {
+            // A lost cancellation response is not a failure to record as
+            // success; the caller records Unknown and asks for reconciliation.
+            if error.is_timeout() {
+                ImageError::Timeout
+            } else {
+                ImageError::Unavailable("cancellation request could not be delivered".into())
+            }
+        })?;
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let status = response.status();
+    let mut bytes = Vec::new();
+    response
+        .by_ref()
+        .take(1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ImageError::Http(error.to_string()))?;
+    if status.as_u16() == 404 {
+        // Unknown request id or another account's job: cancellation did not
+        // happen, and it must not be reported as if it had.
+        return Ok(CancelOutcome::Failed);
+    }
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let stated = value
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    // fal documents ALREADY_COMPLETED as a 400 with a status body, so the body
+    // is consulted before the generic error classification below.
+    if stated == "ALREADY_COMPLETED" {
+        return Ok(CancelOutcome::AlreadyCompleted);
+    }
+    if stated == "NOT_FOUND" {
+        return Ok(CancelOutcome::Failed);
+    }
+    if !status.is_success() {
+        return Err(redact_error(
+            classify_api_error(
+                "image provider",
+                status.as_u16(),
+                &bytes,
+                retry_after.as_deref(),
+            ),
+            Some(credential.trim()),
+        ));
+    }
+    Ok(match stated.as_str() {
+        // fal: 200 means it was in the queue and was removed.
+        // Replicate: the prediction comes back with status "canceled".
+        "OK" | "CANCELED" | "CANCELLED" => CancelOutcome::Confirmed,
+        "CANCELLATION_REQUESTED" => CancelOutcome::Requested,
+        "ALREADY_COMPLETED" => CancelOutcome::AlreadyCompleted,
+        "NOT_FOUND" => CancelOutcome::Failed,
+        _ => CancelOutcome::Requested,
+    })
 }
 
 #[cfg(test)]
@@ -1854,6 +2071,129 @@ mod transport_tests {
             ),
             "unexpected error: {error}"
         );
+    }
+
+    fn remote_job(cancel_url: String) -> RemoteJob {
+        RemoteJob {
+            provider_id: FAL_PROVIDER_ID.into(),
+            remote_id: "req-1".into(),
+            status_url: None,
+            result_url: None,
+            cancel_url: Some(cancel_url),
+            submitted_at_ms: 0,
+            cancellable: true,
+        }
+    }
+
+    #[test]
+    fn cancellation_maps_each_documented_provider_answer() {
+        let (base, _) = spawn_mock(|_base| {
+            vec![
+                response(200, json!({ "status": "OK" }).to_string()),
+                response(
+                    202,
+                    json!({ "status": "CANCELLATION_REQUESTED" }).to_string(),
+                ),
+                response(400, json!({ "status": "ALREADY_COMPLETED" }).to_string()),
+                response(404, json!({ "status": "NOT_FOUND" }).to_string()),
+            ]
+        });
+        let job = remote_job(format!("{base}/cancel"));
+        assert_eq!(
+            cancel_at(ImageAdapter::Fal, &job, "fal-key", true).unwrap(),
+            CancelOutcome::Confirmed
+        );
+        assert_eq!(
+            cancel_at(ImageAdapter::Fal, &job, "fal-key", true).unwrap(),
+            CancelOutcome::Requested
+        );
+        assert_eq!(
+            cancel_at(ImageAdapter::Fal, &job, "fal-key", true).unwrap(),
+            CancelOutcome::AlreadyCompleted
+        );
+        assert_eq!(
+            cancel_at(ImageAdapter::Fal, &job, "fal-key", true).unwrap(),
+            CancelOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn cancellation_never_trusts_a_foreign_url_and_openai_reports_unsupported() {
+        // No server is started: a call would fail, so a returned Unsupported
+        // proves the guard refused before any network use.
+        let hostile = remote_job("https://attacker.test/steal".into());
+        assert_eq!(
+            cancel(ImageAdapter::Fal, &hostile, "fal-key").unwrap(),
+            CancelOutcome::Unsupported
+        );
+        assert!(!allowed_remote_url(
+            ImageAdapter::Fal,
+            "http://queue.fal.run/x",
+            false
+        ));
+        assert!(allowed_remote_url(
+            ImageAdapter::Fal,
+            "https://queue.fal.run/fal-ai/flux/requests/1/cancel",
+            false
+        ));
+        assert!(!allowed_remote_url(
+            ImageAdapter::Replicate,
+            "https://api.replicate.com/attacker",
+            false
+        ));
+        assert!(allowed_remote_url(
+            ImageAdapter::Replicate,
+            "https://api.replicate.com/v1/predictions/abc/cancel",
+            false
+        ));
+        assert!(!allowed_remote_url(
+            ImageAdapter::Fal,
+            "https://user:pass@queue.fal.run/x",
+            false
+        ));
+
+        let openai = RemoteJob {
+            provider_id: OPENAI_PROVIDER_ID.into(),
+            ..remote_job("https://api.openai.com/v1/images/x".into())
+        };
+        assert_eq!(
+            cancel(ImageAdapter::OpenAi, &openai, "sk-test").unwrap(),
+            CancelOutcome::Unsupported
+        );
+    }
+
+    #[test]
+    fn a_submission_record_keeps_only_provider_owned_urls_and_no_credential() {
+        let submitted = json!({
+            "request_id": "req-9",
+            "status_url": "https://queue.fal.run/fal-ai/flux/requests/req-9/status",
+            "response_url": "https://queue.fal.run/fal-ai/flux/requests/req-9",
+            "cancel_url": "https://queue.fal.run/fal-ai/flux/requests/req-9/cancel"
+        });
+        let submission = ImageAdapter::Fal
+            .parse_submission("fal-secret-key", submitted.to_string().as_bytes())
+            .expect("parses");
+        let record = RemoteJob::from_submission(ImageAdapter::Fal, &submission);
+        assert_eq!(record.remote_id, "req-9");
+        assert!(record.cancellable);
+        let persisted = serde_json::to_string(&record).unwrap();
+        assert!(!persisted.contains("fal-secret-key"));
+        assert!(persisted.contains("cancelUrl"));
+
+        // A provider that returns a foreign cancel URL gets it dropped.
+        let hostile = json!({
+            "request_id": "req-10",
+            "status_url": "https://evil.test/status",
+            "response_url": "https://evil.test/result",
+            "cancel_url": "https://evil.test/cancel"
+        });
+        let submission = ImageAdapter::Fal
+            .parse_submission("k", hostile.to_string().as_bytes())
+            .expect("parses");
+        let record = RemoteJob::from_submission(ImageAdapter::Fal, &submission);
+        assert!(record.status_url.is_none());
+        assert!(record.cancel_url.is_none());
+        assert!(!record.cancellable);
     }
 
     #[test]

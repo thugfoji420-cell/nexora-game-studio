@@ -33,6 +33,63 @@ pub const CLOUD_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 /// An image job may take a while on the free tier; 300 s is the config cap.
 pub const CLOUD_TIMEOUT_SECONDS: u64 = 300;
 
+// ── Live remote submission registry ─────────────────────────────────────────
+//
+// A queue adapter learns its request id (and its provider's cancel URL) only
+// after submitting. The worker records it here so an in-flight cancellation can
+// reach the provider instead of only stopping the local job. Entries hold no
+// credential and are dropped when the job finishes; a restart therefore cannot
+// cancel a job that was already running (that needs persisted reattachment).
+thread_local! {
+    static CURRENT_REMOTE_JOB: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn remote_jobs()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, crate::image_adapters::RemoteJob>> {
+    static REMOTE_JOBS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, crate::image_adapters::RemoteJob>>,
+    > = std::sync::OnceLock::new();
+    REMOTE_JOBS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Run `body` with the current job id published to the adapter layer.
+pub fn with_job_context<T>(job_id: &str, body: impl FnOnce() -> T) -> T {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CURRENT_REMOTE_JOB.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    CURRENT_REMOTE_JOB.with(|slot| *slot.borrow_mut() = Some(job_id.to_string()));
+    let _restore = Restore;
+    body()
+}
+
+/// Called by the adapter as soon as a submission is accepted.
+pub(crate) fn observe_remote_submission(
+    adapter: crate::image_adapters::ImageAdapter,
+    submission: &crate::image_adapters::Submission,
+) {
+    let Some(job_id) = CURRENT_REMOTE_JOB.with(|slot| slot.borrow().clone()) else {
+        return;
+    };
+    let record = crate::image_adapters::RemoteJob::from_submission(adapter, submission);
+    if let Ok(mut jobs) = remote_jobs().lock() {
+        jobs.insert(job_id, record);
+    }
+}
+
+pub fn remote_job_for(job_id: &str) -> Option<crate::image_adapters::RemoteJob> {
+    remote_jobs().lock().ok()?.get(job_id).cloned()
+}
+
+pub fn forget_remote_job(job_id: &str) {
+    if let Ok(mut jobs) = remote_jobs().lock() {
+        jobs.remove(job_id);
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GeminiModelsResponse {

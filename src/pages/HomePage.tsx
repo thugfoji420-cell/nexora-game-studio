@@ -1,3 +1,10 @@
+// DEPRECATED — NOT ROUTED.
+//
+// The Dashboard is `StudioChatPage` (workspace id "studio-chat"); App.tsx
+// renders it for the Dashboard route and nothing imports this file. It is kept
+// only as historical UI. Put dashboard features in StudioChatPage (or a
+// component it renders, e.g. StudioOperationsPanel) — `homePage.routing.test.ts`
+// fails if this page is ever wired again by accident.
 import { useState, useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type { AppInfo } from "../types/core";

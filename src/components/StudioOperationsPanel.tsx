@@ -64,9 +64,13 @@ export function StudioOperationsPanel() {
     setBusy(jobId);
     try {
       await requestJobCancellation(jobId);
-      setNotice(
-        "Cancellation requested. It is confirmed remotely only when the provider provides a cancel endpoint.",
+      // Local stop and remote cancellation are different facts. The backend
+      // reports what the provider actually answered, including "unsupported".
+      const remote = await invoke<{ state: string; label: string }>(
+        "cancel_image_job_remote",
+        { jobId },
       );
+      setNotice(`Local job stopped. Remote: ${remote.label}`);
     } catch (error) {
       setNotice(String(error));
     } finally {
