@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { StudioOperationsPanel } from "../components/StudioOperationsPanel";
 import {
   chatImageProvider,
   cloudSwitchPrompt,
@@ -4282,6 +4283,7 @@ ${graphicsReport}`,
 
   return (
     <div className="studio-chat">
+      <StudioOperationsPanel />
       {browserPreview && <div className="studio-chat__notice" role="status">Design preview · Desktop tools and saved history are unavailable in this browser.</div>}
       {uiError && <div className="studio-chat__notice studio-chat__notice--error" role="alert">{uiError}</div>}
       <div className="studio-chat__log-wrap">

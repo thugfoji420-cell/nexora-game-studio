@@ -22,8 +22,9 @@
 //!   fetched only through the injected closure in [`resolve_output`], which is
 //!   also tested with a fake fetcher.
 //! - Nothing in this module reports a provider as callable. Registry status
-//!   comes from the capability registry; these adapters are `mock_tested`
-//!   until a credentialed live generation proves otherwise.
+//!   comes from the capability registry; these adapters stay at
+//!   `http_transport_tested` until a credentialed live generation proves
+//!   otherwise.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -103,13 +104,13 @@ impl AdapterCapabilities {
     }
 }
 
-/// Where an adapter stands. `MockTested` is the honest ceiling for an adapter
-/// that has never produced a real, billed image in this app.
+/// Where an adapter stands. `TransportTested` is the honest ceiling for an
+/// adapter that has never produced a real, billed image in this app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdapterStatus {
     /// Implemented against the official schema and covered by mocked tests,
     /// but never exercised live (no credential, or paid calls not authorized).
-    MockTested,
+    TransportTested,
     /// A credential is present, but no live generation has been recorded yet.
     ConfiguredNotLiveVerified,
 }
@@ -117,7 +118,9 @@ pub enum AdapterStatus {
 impl AdapterStatus {
     pub fn label(self) -> &'static str {
         match self {
-            Self::MockTested => "implemented / mock-tested — live generation not verified",
+            Self::TransportTested => {
+                "implemented / HTTP transport + mock execution tested — live generation not verified"
+            }
             Self::ConfiguredNotLiveVerified => {
                 "credential configured — live generation not verified"
             }

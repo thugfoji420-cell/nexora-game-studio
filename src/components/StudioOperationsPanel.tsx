@@ -1,0 +1,196 @@
+import { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  canCancelJob,
+  canRetryJob,
+  formatJobProgress,
+  listJobs,
+  presentJobFailure,
+  renderJobStatus,
+  requestJobCancellation,
+  retryJob,
+} from "../services/jobs";
+import type { JobInfo } from "../types/core";
+
+/** One implemented cloud image adapter, as reported by the backend contract. */
+interface AdapterContract {
+  providerId: string;
+  displayName: string;
+  model: string;
+  credentialEnv: string;
+  credentialConfigured: boolean;
+  status: string;
+  statusLabel: string;
+  cost: string;
+}
+
+/**
+ * The Dashboard's operational control centre.
+ *
+ * Everything here is read from the backend and every control calls a real
+ * command: image jobs with their true state, cancellation and (only when the
+ * backend says it is safe) retry, plus the implemented cloud adapters and the
+ * evidence behind their status. Nothing renders a placeholder result, a
+ * fabricated percentage or a "Ready" badge for a provider that has never
+ * produced an image.
+ */
+export function StudioOperationsPanel() {
+  const [jobs, setJobs] = useState<JobInfo[]>([]);
+  const [adapters, setAdapters] = useState<AdapterContract[]>([]);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      const next = await listJobs();
+      setJobs(next.filter((job) => job.jobType === "image.generate"));
+    } catch {
+      // A failed read must never blank the panel into invented state.
+    }
+    try {
+      setAdapters(await invoke<AdapterContract[]>("image_adapter_contract"));
+    } catch {
+      // Older builds may not expose the contract.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    const interval = window.setInterval(() => void refresh(), 5000);
+    return () => window.clearInterval(interval);
+  }, [refresh]);
+
+  const cancel = async (jobId: string) => {
+    setBusy(jobId);
+    try {
+      await requestJobCancellation(jobId);
+      setNotice(
+        "Cancellation requested. It is confirmed remotely only when the provider provides a cancel endpoint.",
+      );
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(null);
+      await refresh();
+    }
+  };
+
+  const retry = async (jobId: string) => {
+    setBusy(jobId);
+    try {
+      await retryJob(jobId);
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(null);
+      await refresh();
+    }
+  };
+
+  return (
+    <details className="home-status-card studio-status-card-3d studio-operations" open>
+      <summary className="home-status-card__header">
+        <span className="home-status-card__title">OPERATIONS</span>
+        <span className="status-row__value">
+          <button
+            type="button"
+            className="btn btn--secondary"
+            onClick={(event) => {
+              event.preventDefault();
+              void refresh();
+            }}
+          >
+            Refresh
+          </button>
+        </span>
+      </summary>
+      <div className="home-status-card__body">
+        {jobs.length === 0 ? (
+          <p className="status-row__label">
+            No image jobs yet. Start one from the prompt box; results appear here without
+            leaving the Dashboard.
+          </p>
+        ) : (
+          jobs.slice(0, 4).map((job) => {
+            const ambiguous = job.errorCode === "IMAGE_SUBMISSION_UNKNOWN";
+            const failure = presentJobFailure(job) ?? job.errorMessage;
+            return (
+              <div className="status-row" key={job.jobId} style={{ alignItems: "flex-start" }}>
+                <span
+                  className="status-row__label"
+                  style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}
+                >
+                  <span>
+                    <span className="status-indicator">
+                      <span
+                        className={`status-indicator__dot ${
+                          job.status === "failed"
+                            ? "status-indicator--idle"
+                            : "status-indicator--ready"
+                        }`}
+                      />
+                      {renderJobStatus(job.status)}
+                      {job.status === "running" ? ` · ${formatJobProgress(job.progress)}` : ""}
+                    </span>
+                  </span>
+                  {ambiguous ? (
+                    <small style={{ opacity: 0.85 }}>
+                      Submission unknown — the paid provider may have billed this request. It was
+                      not resubmitted; reconcile it in the provider dashboard before retrying.
+                    </small>
+                  ) : failure ? (
+                    <small style={{ opacity: 0.85 }}>{failure}</small>
+                  ) : null}
+                </span>
+                <span className="status-row__value" style={{ gap: 6 }}>
+                  {canCancelJob(job) && (
+                    <button
+                      type="button"
+                      className="btn btn--secondary"
+                      disabled={busy === job.jobId}
+                      onClick={() => void cancel(job.jobId)}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                  {canRetryJob(job) && !ambiguous && (
+                    <button
+                      type="button"
+                      className="btn btn--secondary"
+                      disabled={busy === job.jobId}
+                      onClick={() => void retry(job.jobId)}
+                    >
+                      Retry
+                    </button>
+                  )}
+                </span>
+              </div>
+            );
+          })
+        )}
+        {adapters.map((adapter) => (
+          <div className="status-row" key={adapter.providerId}>
+            <span className="status-row__label" title={adapter.model}>
+              {adapter.displayName}
+            </span>
+            <span className="status-row__value">
+              <span
+                className={`badge ${adapter.credentialConfigured ? "badge--warning" : "badge--neutral"}`}
+                title={`${adapter.model} · ${adapter.credentialEnv}`}
+              >
+                {adapter.credentialConfigured
+                  ? "Configured, not live-verified"
+                  : "Transport tested, not live-verified"}
+              </span>
+            </span>
+          </div>
+        ))}
+        <p className="status-row__label" style={{ opacity: 0.75 }}>
+          Paid providers run only with their own credential and cloud consent. Advanced controls
+          stay in their workspaces; monitoring and job control live here.
+        </p>
+        {notice ? <p className="status-row__label">{notice}</p> : null}
+      </div>
+    </details>
+  );
+}

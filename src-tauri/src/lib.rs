@@ -4125,7 +4125,7 @@ fn image_adapter_contract() -> Vec<ImageAdapterView> {
             let status = if credential_configured {
                 image_adapters::AdapterStatus::ConfiguredNotLiveVerified
             } else {
-                image_adapters::AdapterStatus::MockTested
+                image_adapters::AdapterStatus::TransportTested
             };
             ImageAdapterView {
                 provider_id: adapter.provider_id(),
@@ -4134,7 +4134,7 @@ fn image_adapter_contract() -> Vec<ImageAdapterView> {
                 credential_env: adapter.credential_env(),
                 credential_configured,
                 status: match status {
-                    image_adapters::AdapterStatus::MockTested => "mock_tested",
+                    image_adapters::AdapterStatus::TransportTested => "http_transport_tested",
                     image_adapters::AdapterStatus::ConfiguredNotLiveVerified => {
                         "configured_not_live_verified"
                     }

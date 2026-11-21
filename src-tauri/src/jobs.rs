@@ -3389,6 +3389,10 @@ fn finish_image_error(
     // provider that was merely busy.
     let park = quota_wait(error);
     let message = error.to_string();
+    // Paid cloud adapters are submitted at most once: an ambiguous failure may
+    // already have produced and billed an image, so the attempt budget below is
+    // never allowed to buy a second one.
+    let paid_remote = paid_remote_provider(&job.job_type, &job.payload_json);
     let refused = match error {
         image_generation::ImageError::FailoverExhausted { failures, .. } => {
             refused_providers(&job.job_type, &job.payload_json, failures)
@@ -3431,7 +3435,12 @@ fn finish_image_error(
             &message,
             &refused,
         )?;
-    } else if error.retryable() && job.attempt_count < job.max_attempts {
+    } else if image_retry_allowed(
+        paid_remote,
+        error.retryable(),
+        job.attempt_count,
+        job.max_attempts,
+    ) {
         // A cropped generation must not repeat: the seed is baked into the
         // stored payload, so re-queueing unchanged would reproduce the exact
         // same framing. Crop rejections get a fresh seed AND an escalated CFG
@@ -3478,10 +3487,23 @@ fn finish_image_error(
     } else {
         // Quota never reaches here: a refusal is always a park, and the park is
         // the only place that ends a quota wait (as `IMAGE_QUOTA_EXPIRED`).
-        let code = if error.retryable() {
+        // A paid remote failure that could have reached the provider after it
+        // accepted the request is *ambiguous*, not failed: the image may exist
+        // and be billed. It is recorded as unknown and never re-queued.
+        let ambiguous = paid_remote && submission_is_ambiguous(error);
+        let code = if ambiguous {
+            "IMAGE_SUBMISSION_UNKNOWN"
+        } else if error.retryable() && !paid_remote {
             "IMAGE_RETRY_EXHAUSTED"
         } else {
             "IMAGE_PERMANENT"
+        };
+        let message = if ambiguous {
+            format!(
+                "{message} — the provider may have accepted and billed this request; it was NOT resubmitted. Check the provider dashboard before retrying manually."
+            )
+        } else {
+            message
         };
         transition(
             &tx,
@@ -3490,12 +3512,53 @@ fn finish_image_error(
             "failed",
             "failed",
             Some(&message),
-            Some((code, &message, error.retryable())),
+            Some((code, &message, false)),
             None,
         )?;
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Whether a paid cloud-adapter payload is the one being completed.
+///
+/// Read from the persisted payload so every failure path (worker crash, restart
+/// recovery, composition gate) sees the same answer as dispatch does.
+fn paid_remote_provider(job_type: &str, payload_json: &str) -> bool {
+    job_type == IMAGE_GENERATION_JOB_TYPE
+        && serde_json::from_str::<image_generation::ImageJobPayload>(payload_json)
+            .map(|payload| crate::image_adapters::is_adapter_provider(&payload.provider_id))
+            .unwrap_or(false)
+}
+
+/// Whether this error could hide an accepted-and-billed paid request.
+///
+/// Definite refusals (bad credential, rejected payload, quota) prove the
+/// provider produced nothing. A timeout, connection failure, 5xx, malformed or
+/// unreadable response cannot, so it must never be retried automatically.
+fn submission_is_ambiguous(error: &image_generation::ImageError) -> bool {
+    use image_generation::ImageError;
+    matches!(
+        error,
+        ImageError::Timeout
+            | ImageError::Server(_)
+            | ImageError::Http(_)
+            | ImageError::Malformed(_)
+            | ImageError::Unavailable(_)
+            | ImageError::FailoverExhausted { .. }
+    )
+}
+
+/// Attempts may only be spent again on work that cannot double-charge. A paid
+/// remote submission is submitted at most once per job, whatever the retry
+/// budget says.
+fn image_retry_allowed(
+    paid_remote: bool,
+    retryable: bool,
+    attempt_count: u32,
+    max_attempts: u32,
+) -> bool {
+    !paid_remote && retryable && attempt_count < max_attempts
 }
 
 fn finish_video_registration_error(
@@ -9309,5 +9372,98 @@ mod vram_preflight_tests {
         assert!(raw.len() <= crate::job_admission::MAX_RECORD_BYTES);
         // Stored evidence never carries a measured-usage claim.
         assert!(!raw.contains("measuredUsage"));
+    }
+
+    fn image_payload_json(provider_id: &str) -> String {
+        serde_json::json!({
+            "providerId": provider_id,
+            "providerVersion": "1.0.0",
+            "providerLicense": {
+                "status": "known",
+                "name": null,
+                "modelLicense": null,
+                "commercialUseAllowed": null,
+                "sourceReference": null
+            },
+            "request": {
+                "schemaVersion": 1,
+                "prompt": "a stone arch",
+                "negativePrompt": null,
+                "width": 512,
+                "height": 512,
+                "seed": 7,
+                "steps": 20,
+                "guidance": 6.5,
+                "outputCount": 1
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn paid_remote_payloads_are_recognised_from_the_persisted_job() {
+        for provider_id in ["cloud.openai", "cloud.fal", "cloud.replicate"] {
+            assert!(
+                paid_remote_provider(IMAGE_GENERATION_JOB_TYPE, &image_payload_json(provider_id)),
+                "{provider_id} must read as a paid remote job"
+            );
+        }
+        // Local and Gemini paths keep their existing retry semantics.
+        assert!(!paid_remote_provider(
+            IMAGE_GENERATION_JOB_TYPE,
+            &image_payload_json(image_generation::PROVIDER_ID)
+        ));
+        assert!(!paid_remote_provider(
+            IMAGE_GENERATION_JOB_TYPE,
+            &image_payload_json(image_generation::CLOUD_PROVIDER_ID)
+        ));
+        // A different job type never inherits the paid rule.
+        assert!(!paid_remote_provider(
+            "video.generate",
+            &image_payload_json("cloud.fal")
+        ));
+        assert!(!paid_remote_provider(IMAGE_GENERATION_JOB_TYPE, "not json"));
+    }
+
+    #[test]
+    fn a_paid_submission_is_never_retried_even_with_attempts_left() {
+        // The inherited five-attempt budget must not buy a second billed image.
+        assert!(!image_retry_allowed(true, true, 1, 5));
+        assert!(!image_retry_allowed(true, true, 0, 5));
+        // Local retry behaviour is preserved exactly.
+        assert!(image_retry_allowed(false, true, 1, 5));
+        assert!(!image_retry_allowed(false, true, 5, 5));
+        assert!(!image_retry_allowed(false, false, 1, 5));
+    }
+
+    #[test]
+    fn ambiguous_paid_failures_are_distinguished_from_definite_refusals() {
+        use image_generation::ImageError;
+        // These can hide an accepted, billed request, so they are never retried.
+        for error in [
+            ImageError::Timeout,
+            ImageError::Server(503),
+            ImageError::Http("response lost".into()),
+            ImageError::Malformed("unreadable".into()),
+            ImageError::Unavailable("connection reset".into()),
+        ] {
+            assert!(submission_is_ambiguous(&error), "{error}");
+        }
+        // These prove the provider produced nothing.
+        for error in [
+            ImageError::InvalidConfig("no key".into()),
+            ImageError::InvalidRequest("bad request".into()),
+            ImageError::CloudRejected {
+                status: 422,
+                message: "bad size".into(),
+            },
+            ImageError::QuotaExhausted {
+                retry_after_seconds: Some(5),
+                message: "quota".into(),
+            },
+            ImageError::CroppedComposition,
+        ] {
+            assert!(!submission_is_ambiguous(&error), "{error}");
+        }
     }
 }
