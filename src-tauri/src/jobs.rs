@@ -1440,6 +1440,27 @@ pub fn request_cancellation(project: &ProjectState, job_id: &str) -> Result<JobI
                 timestamp,
             )?;
         }
+        // A completed cloud job can still be rejected by the user while its
+        // output is being recovered. The status stays `completed` (the provider
+        // really did finish), but the cancellation flag stops the recovered
+        // image from being promoted.
+        "completed" => {
+            let timestamp = now_ms();
+            tx.execute(
+                "UPDATE jobs SET cancellation_requested=1, updated_at_ms=?1 WHERE job_id=?2 AND status='completed'",
+                params![timestamp, job_id],
+            )?;
+            event(
+                &tx,
+                job_id,
+                "cancellation_requested",
+                Some("completed"),
+                Some("completed"),
+                None,
+                attempts,
+                timestamp,
+            )?;
+        }
         _ => {}
     }
     tx.commit()?;

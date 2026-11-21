@@ -946,6 +946,132 @@ mod tests {
         assert_eq!((assets, approvals), (0, 0), "no half-written asset");
     }
 
+    /// Recovery downloaded the image, the user cancelled through the real
+    /// command, and only then did promotion run. Cancelling a completed job must
+    /// therefore be recorded and must stop the asset from appearing.
+    #[test]
+    fn a_cancel_after_download_blocks_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(dir.path(), "Recover Cancel Race").unwrap();
+        let job = "77777777-7777-4777-8777-777777777777";
+        seed_job(&project, job, false);
+        // The provider really finished this job.
+        project
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE jobs SET status='completed' WHERE job_id=?1", [job])
+            .unwrap();
+        let png = png_bytes();
+        let port = completed_with_image(&png);
+
+        let mut report = recover_remote_output(
+            &project,
+            ImageAdapter::Replicate,
+            "test-key",
+            job,
+            &remote(format!("http://127.0.0.1:{port}/status")),
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.state, "recovered");
+        assert!(report.path.as_ref().is_some_and(|path| path.exists()));
+
+        // Real cancellation path, exactly as the Dashboard calls it.
+        crate::jobs::request_cancellation(&project, job).unwrap();
+        let cancelled: i64 = project
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT cancellation_requested FROM jobs WHERE job_id=?1",
+                [job],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cancelled, 1, "cancellation must be persisted");
+        let events: i64 = project
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND event_type='cancellation_requested'",
+                [job],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 1, "cancellation is recorded as its own event");
+
+        // Promotion runs after the cancel and must refuse.
+        assert!(register_recovered_asset(&project, job, &mut report).is_err());
+        assert!(
+            recovered_dir(&project).is_empty(),
+            "no staged file may survive the refused promotion"
+        );
+        let master = project
+            .root
+            .join("assets/masters")
+            .join(format!("recovered-{job}.png"));
+        assert!(
+            !master.exists(),
+            "no master may survive the refused promotion"
+        );
+        let db = project.db.lock().unwrap();
+        let (assets, approvals): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM assets), (SELECT COUNT(*) FROM asset_approvals)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((assets, approvals), (0, 0), "no asset or review row");
+        let after: String = db
+            .query_row("SELECT status FROM jobs WHERE job_id=?1", [job], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(after, "completed", "cancelling does not rewrite history");
+    }
+
+    /// Two registration attempts racing after a cancel: both are refused, so a
+    /// duplicate recovery cannot sneak an asset in behind the first refusal.
+    #[test]
+    fn a_duplicate_promotion_after_cancel_is_also_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(dir.path(), "Recover Cancel Twice").unwrap();
+        let job = "88888888-8888-4888-8888-888888888888";
+        seed_job(&project, job, false);
+        project
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE jobs SET status='completed' WHERE job_id=?1", [job])
+            .unwrap();
+        let png = png_bytes();
+        let port = completed_with_image(&png);
+        let mut report = recover_remote_output(
+            &project,
+            ImageAdapter::Replicate,
+            "test-key",
+            job,
+            &remote(format!("http://127.0.0.1:{port}/status")),
+            true,
+        )
+        .unwrap();
+        crate::jobs::request_cancellation(&project, job).unwrap();
+        assert!(register_recovered_asset(&project, job, &mut report).is_err());
+        assert!(register_recovered_asset(&project, job, &mut report).is_err());
+        let db = project.db.lock().unwrap();
+        let (assets, approvals): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM assets), (SELECT COUNT(*) FROM asset_approvals)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((assets, approvals), (0, 0));
+    }
+
     /// Two registrations of the same recovered job at the same time must still
     /// leave exactly one asset and one approval.
     #[test]
