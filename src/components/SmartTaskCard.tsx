@@ -118,6 +118,9 @@ export function SmartTaskCard() {
   const [approvedIds, setApprovedIds] = useState<string[]>(initialTask?.approvedIds ?? []);
   const [rejectedIds, setRejectedIds] = useState<string[]>(initialTask?.rejectedIds ?? []);
   const [escalating, setEscalating] = useState(false);
+  const [cancelNote, setCancelNote] = useState("");
+  const [resultLoaded, setResultLoaded] = useState(false);
+  const [resultCount, setResultCount] = useState(0);
   const [providerNames, setProviderNames] = useState<Record<string, string>>({});
   const [catalog, setCatalog] = useState<DiscoveredModels | null>(null);
   const [catalogError, setCatalogError] = useState("");
@@ -240,6 +243,9 @@ export function SmartTaskCard() {
       setJobInfo(null);
       setResultAssetIds([]);
       setApprovedIds([]);
+      setCancelNote("");
+      setResultLoaded(false);
+      setResultCount(0);
     } catch (runError) {
       setError(String(runError));
     } finally {
@@ -319,10 +325,13 @@ export function SmartTaskCard() {
         if (cancelled) return;
         const rejected = new Set(rejectedIds);
         setResultAssetIds(result.assetIds.filter((id) => !rejected.has(id)));
+        setResultCount(result.assetIds.length);
+        setResultLoaded(true);
       })
       .catch(() => {
         if (cancelled) return;
         setResultAssetIds([]);
+        setResultLoaded(true);
         setError("This run finished, but its result could not be loaded. Open the Asset Library to check it.");
       });
     return () => {
@@ -334,6 +343,7 @@ export function SmartTaskCard() {
     if (!started || cancelling) return;
     setCancelling(true);
     setError("");
+    setCancelNote("");
     try {
       if (started.taskKind === "coding") {
         await invoke("code_agent_cancel", { requestId: started.jobId });
@@ -342,9 +352,24 @@ export function SmartTaskCard() {
       }
     } catch (cancelError) {
       setError(String(cancelError));
-    } finally {
-      setCancelling(false);
     }
+    // A cloud image job also has a paid request running at the provider.
+    // Stopping only locally would leave that request (and its cost) alive, so
+    // ask the provider to stop it and report what it actually answered.
+    if (started.taskKind === "image" && started.providerId === "cloud.gemini") {
+      try {
+        const report = await invoke<{ state: string; label: string }>(
+          "cancel_image_job_remote",
+          { jobId: started.jobId },
+        );
+        setCancelNote(report.label);
+      } catch (remoteError) {
+        setCancelNote(
+          `The local cancel was recorded, but the cloud request could not be stopped: ${String(remoteError)}`,
+        );
+      }
+    }
+    setCancelling(false);
   }, [started, cancelling]);
 
   const approveResult = useCallback(
@@ -428,6 +453,9 @@ export function SmartTaskCard() {
         });
         setJobInfo(created.job);
         setResultAssetIds([]);
+        setResultLoaded(false);
+        setResultCount(0);
+        setCancelNote("");
         // The image plan no longer describes the running task.
         setDecision(null);
       } catch (escalateError) {
@@ -465,6 +493,9 @@ export function SmartTaskCard() {
       setJobInfo(null);
       setResultAssetIds([]);
       setApprovedIds([]);
+      setCancelNote("");
+      setResultLoaded(false);
+      setResultCount(0);
     } catch (retryError) {
       setError(String(retryError));
     } finally {
@@ -482,6 +513,9 @@ export function SmartTaskCard() {
     setApprovedIds([]);
     setRejectedIds([]);
     setError("");
+    setCancelNote("");
+    setResultLoaded(false);
+    setResultCount(0);
     setBusy(null);
     setModelsOpen(false);
     try {
@@ -650,6 +684,19 @@ export function SmartTaskCard() {
                 ? "→"
                 : "○";
 
+  // The image→3D handoff bypasses the planner, so it needs its own availability
+  // gate: without a configured Hunyuan3D this would try to start a
+  // GPU-heavy engine the machine does not have. Unknown catalog = let the
+  // backend answer honestly rather than blocking a configured setup.
+  const threeDAvailable = catalog
+    ? (catalog.groups
+        .find((group) => group.taskKind === "model3d")
+        ?.candidates.some((candidate) => candidate.providerId === "local.hunyuan") ?? false)
+    : true;
+  // "No output" means the run recorded no result at all — not the user
+  // rejecting the only variant they were shown.
+  const noOutput =
+    jobStatus === "completed" && resultLoaded && resultCount === 0 && resultAssetIds.length === 0;
   const catalogTotal = catalog?.groups.reduce((total, group) => total + group.candidates.length, 0) ?? 0;
   const query = modelQuery.trim().toLowerCase();
   const visibleGroups = (catalog?.groups ?? [])
@@ -963,6 +1010,9 @@ export function SmartTaskCard() {
           {runStatus?.errorMessage ? (
             <p className="command-center__error" data-error="true">{runStatus.errorMessage}</p>
           ) : null}
+          {cancelNote ? (
+            <p className="command-center__hint" role="status">{cancelNote}</p>
+          ) : null}
           {(runStatus?.summary || started.summary) && (
             <p className="command-center__summary">{runStatus?.summary || started.summary}</p>
           )}
@@ -975,7 +1025,12 @@ export function SmartTaskCard() {
                 {cancelling ? "Cancelling…" : "Cancel"}
               </button>
             )}
-            {(jobFailed || jobCancelled || (started.taskKind === "coding" && runStatus?.status === "failed")) && (
+            {noOutput && (
+              <p className="command-center__blocked" role="status">
+                This run finished, but no output was saved. Retry to run it again, or open the Jobs panel to see the attempt.
+              </p>
+            )}
+            {(jobFailed || jobCancelled || noOutput || (started.taskKind === "coding" && runStatus?.status === "failed")) && (
               <button type="button" className="btn btn--primary btn--sm" disabled={busy !== null} onClick={() => void retry()}>
                 {busy === "retry" ? "Retrying…" : "Retry"}
               </button>
@@ -1009,12 +1064,25 @@ export function SmartTaskCard() {
                         <button
                           type="button"
                           className="btn btn--secondary btn--sm"
-                          disabled={escalating}
-                          title="Runs a real image-to-3D job from this approved concept"
+                          disabled={escalating || !threeDAvailable}
+                          title={
+                            threeDAvailable
+                              ? "Runs a real image-to-3D job from this approved concept"
+                              : "Hunyuan3D is not set up on this computer, so the 3D step cannot run yet"
+                          }
                           onClick={() => void escalateTo3d(assetId)}
                         >
                           {escalating ? "Starting 3D…" : "Generate 3D"}
                         </button>
+                        {!threeDAvailable && (
+                          <button
+                            type="button"
+                            className="btn btn--sm"
+                            onClick={() => navigateTo(studioRoutes.model3dStudio)}
+                          >
+                            Set up 3D
+                          </button>
+                        )}
                       </>
                     ) : (
                       <>
