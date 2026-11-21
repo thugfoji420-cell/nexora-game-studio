@@ -276,6 +276,40 @@ pub fn register_recovered_asset(
     Ok(asset_id)
 }
 
+/// True only for addresses that are publicly routable. Rejects loopback,
+/// private, link-local, multicast, unspecified, reserved and IPv4-mapped IPv6
+/// forms, so a redirect or DNS answer cannot aim the download at the machine.
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.octets()[0] == 0
+                || v4.octets()[0] >= 240)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            let segments = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // unique-local fc00::/7
+                || (segments[0] & 0xfe00) == 0xfc00
+                // link-local fe80::/10
+                || (segments[0] & 0xffc0) == 0xfe80
+                // documentation 2001:db8::/32
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8))
+        }
+    }
+}
+
 fn extension(format: image::ImageFormat) -> Result<&'static str, ImageError> {
     match format {
         image::ImageFormat::Png => Ok("png"),
@@ -307,6 +341,33 @@ fn fetch_status_body_at(
 fn download_image(adapter: ImageAdapter, url: &str, allow_http: bool) -> Result<Vec<u8>, String> {
     if !allowed_remote_url(adapter, url, allow_http) {
         return Err("the provider image URL is not an approved provider address".into());
+    }
+    // A hostname allowlist alone is not enough: an allowlisted name can resolve
+    // to loopback or a private range. Every resolved address must be publicly
+    // routable before a single byte is requested. `allow_http` is the loopback
+    // transport used by tests, so the check is skipped only there.
+    if !allow_http {
+        let host = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_string))
+            .ok_or_else(|| "the provider image URL has no host".to_string())?;
+        let port = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.port_or_known_default())
+            .unwrap_or(443);
+        let addresses: Vec<std::net::IpAddr> =
+            std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
+                .map_err(|_| "the provider host could not be resolved".to_string())?
+                .map(|address| address.ip())
+                .collect();
+        if addresses.is_empty() {
+            return Err("the provider host resolved to no address".into());
+        }
+        if let Some(unsafe_address) = addresses.iter().find(|ip| !is_public_ip(**ip)) {
+            return Err(format!(
+                "the provider image host resolves to a non-public address ({unsafe_address})"
+            ));
+        }
     }
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
@@ -605,6 +666,35 @@ mod tests {
             .map(|entries| entries.count())
             .unwrap_or(0);
         assert_eq!(count, 0, "a rejected image must not be staged");
+    }
+
+    #[test]
+    fn only_public_destinations_are_accepted() {
+        use std::net::IpAddr;
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.4.2",
+            "192.168.1.10",
+            "169.254.1.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                !is_public_ip(blocked.parse::<IpAddr>().unwrap()),
+                "{blocked} must not be treated as public"
+            );
+        }
+        for allowed in ["8.8.8.8", "1.1.1.1", "2606:4700::1111"] {
+            assert!(
+                is_public_ip(allowed.parse::<IpAddr>().unwrap()),
+                "{allowed} should be allowed"
+            );
+        }
     }
 
     #[test]

@@ -104,6 +104,29 @@ export function StudioOperationsPanel() {
     }
   };
 
+  // Recovery downloads an existing remote result and registers it as a real
+  // asset awaiting approval. It never submits a generation.
+  const recover = async (jobId: string) => {
+    setBusy(jobId);
+    try {
+      const result = await invoke<{
+        state: string;
+        label: string;
+        assetId?: string | null;
+      }>("recover_image_job_remote", { jobId });
+      setNotice(
+        result.assetId
+          ? `Recovered image as asset ${result.assetId}: ${result.label}`
+          : `Recovery: ${result.label}`,
+      );
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(null);
+      await refresh();
+    }
+  };
+
   const retry = async (jobId: string) => {
     setBusy(jobId);
     try {
@@ -202,6 +225,17 @@ export function StudioOperationsPanel() {
                       onClick={() => void cancel(job.jobId)}
                     >
                       Cancel
+                    </button>
+                  )}
+                  {job.status === "completed" && (
+                    <button
+                      type="button"
+                      className="btn btn--secondary"
+                      title="Download this completed cloud result and register it as an asset"
+                      disabled={busy === job.jobId}
+                      onClick={() => void recover(job.jobId)}
+                    >
+                      Recover image
                     </button>
                   )}
                   {(job.status === "running" || job.status === "failed") && (

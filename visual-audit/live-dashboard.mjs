@@ -214,6 +214,24 @@ try {
   checks.cancelNotice = cancelFlat.slice(-320);
   checks.cancelInvoked = /Local job stopped\. Remote:/.test(cancelFlat);
 
+  // Recover on a completed row: real command, real result (the fixture's
+  // provider is not configured here, so the truthful answer is that it cannot
+  // fetch — the point is that the click reaches the command and reports it).
+  const completedRow = page
+    .locator(".studio-operations [data-job-id]")
+    .filter({ hasText: "Completed" })
+    .first();
+  checks.recoverButtonPresent =
+    (await completedRow.locator("button", { hasText: "Recover image" }).count()) > 0;
+  let recoverText = "";
+  if (checks.recoverButtonPresent) {
+    await completedRow.locator("button", { hasText: "Recover image" }).click();
+    await page.waitForTimeout(4_000);
+    recoverText = (await operations.textContent()).replace(/\s+/g, " ");
+  }
+  checks.recoverNotice = recoverText.slice(-260);
+  checks.recoverInvoked = /Recovery:|Recovered image as asset/i.test(recoverText);
+
   // Retry is offered only on an explicitly retryable fixture.
   const retryableRow = page
     .locator(".studio-operations .status-row")
@@ -258,6 +276,8 @@ try {
     checks.reconcileInvoked === true &&
     checks.cancelInvoked === true &&
     checks.retryButtonOnRetryable === true &&
+    checks.recoverButtonPresent === true &&
+    checks.recoverInvoked === true &&
     checks.retryHiddenForAmbiguous === true &&
     checks.fixturesCleared === 15 &&
     checks.stayedOnDashboard === true &&
