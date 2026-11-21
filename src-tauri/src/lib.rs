@@ -47,6 +47,7 @@ mod job_creation;
 mod learning_readiness;
 pub mod llm;
 mod maintenance;
+mod material_texture;
 mod model3d_generation;
 mod model3d_import;
 mod model3d_processing;
@@ -5491,6 +5492,87 @@ fn get_model3d_processing_result(
 }
 
 #[tauri::command]
+fn inspect_material_source(
+    asset_id: String,
+    state: State<'_, AppState>,
+) -> Result<material_texture::MaterialSourceInspection, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    material_texture::inspect_source(&project, &asset_id)
+        .map_err(|error| command_error(&state, error.code(), error))
+}
+
+#[tauri::command]
+fn material_texture_capabilities(
+    resolution: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<material_texture::MaterialCapabilityReport, String> {
+    let registry = state.provider_registry.lock().unwrap().clone();
+    let snapshot = current_hardware_snapshot(&state);
+    Ok(material_texture::capability_report(
+        &registry,
+        &snapshot,
+        resolution.unwrap_or(1024),
+    ))
+}
+
+#[tauri::command]
+fn create_material_texture_job(
+    input: jobs::CreateMaterialTextureJobInput,
+    state: State<'_, AppState>,
+) -> Result<jobs::CreateMaterialTextureJobResult, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    jobs::create_material_texture(&project, input)
+        .map_err(|error| command_error(&state, "material_texture_job_create_failed", error))
+}
+
+#[tauri::command]
+fn get_material_texture_result(
+    job_id: String,
+    state: State<'_, AppState>,
+) -> Result<material_texture::MaterialTextureResult, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    material_texture::get_result(&project, &job_id)
+        .map_err(|error| command_error(&state, error.code(), error))
+}
+
+#[tauri::command]
+fn list_material_texture_jobs(
+    state: State<'_, AppState>,
+) -> Result<Vec<material_texture::MaterialTextureJobSummary>, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    material_texture::list_jobs(&project)
+        .map_err(|error| command_error(&state, error.code(), error))
+}
+
+#[tauri::command]
+fn approve_textured_asset(
+    asset_id: String,
+    job_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let project = ensure_project_for_jobs(&state)?;
+    material_texture::approve_textured_asset(&project, &asset_id, &job_id)
+        .map_err(|error| command_error(&state, error.code(), error))
+}
+
+#[tauri::command]
+fn reject_textured_asset(
+    asset_id: String,
+    job_id: String,
+    rejection_reason: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let project = ensure_project_for_jobs(&state)?;
+    material_texture::reject_textured_asset(
+        &project,
+        &asset_id,
+        &job_id,
+        rejection_reason.as_deref(),
+    )
+    .map_err(|error| command_error(&state, error.code(), error))
+}
+
+#[tauri::command]
 fn approve_model3d_asset(
     asset_id: String,
     processing_job_id: String,
@@ -9347,6 +9429,13 @@ pub fn run() {
             get_model3d_generation_result,
             create_model3d_processing_job,
             get_model3d_processing_result,
+            inspect_material_source,
+            material_texture_capabilities,
+            create_material_texture_job,
+            get_material_texture_result,
+            list_material_texture_jobs,
+            approve_textured_asset,
+            reject_textured_asset,
             approve_model3d_asset,
             approve_image_asset,
             reject_model3d_asset,

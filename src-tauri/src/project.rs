@@ -614,6 +614,49 @@ impl ProjectState {
             }
         }
 
+        // Migration 26: material & texture jobs. One row per texturing run,
+        // naming the source model, the texture image and the separate output
+        // asset, so the source can never be overwritten by its own texture.
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 26 {
+            let exists: i64 = db.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='material_texture_jobs'",
+                [],
+                |row| row.get(0),
+            )?;
+            if exists == 0 {
+                db.execute_batch(include_str!("../migrations/026_material_texture.sql"))?;
+            } else {
+                db.execute(
+                    "INSERT INTO schema_version (version, applied_at_ms) VALUES (26, strftime('%s','now') * 1000)",
+                    [],
+                )?;
+            }
+        }
+
+        // Migration 27: the jobs CHECK constraint gains the material texture
+        // type, so the queue can hold a texturing job instead of refusing it.
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 27 {
+            let has_type: i64 = db.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='jobs' AND sql LIKE '%material.texture%'",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_type == 0 {
+                db.execute_batch(include_str!("../migrations/027_material_texture_jobs.sql"))?;
+            } else {
+                db.execute(
+                    "INSERT INTO schema_version (version, applied_at_ms) VALUES (27, strftime('%s','now') * 1000)",
+                    [],
+                )?;
+            }
+        }
+
         Ok(())
     }
 

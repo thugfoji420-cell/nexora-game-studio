@@ -17,6 +17,7 @@ const VideoGeneratorPage = lazy(() => import("./pages/VideoGeneratorPage").then(
 const Model3dGeneratorPage = lazy(() => import("./pages/Model3dGeneratorPage").then(m => ({ default: m.Model3dGeneratorPage })));
 const Model3dReviewPage = lazy(() => import("./pages/Model3dReviewPage").then(m => ({ default: m.Model3dReviewPage })));
 const HunyuanGeneratorPage = lazy(() => import("./pages/HunyuanGeneratorPage").then(m => ({ default: m.HunyuanGeneratorPage })));
+const MaterialStudioPage = lazy(() => import("./pages/MaterialStudioPage").then(m => ({ default: m.MaterialStudioPage })));
 import LlmSettingsPage from "./pages/LlmSettingsPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { resolveWorkspaceId, workspaces, type WorkspaceId } from "./pages/workspaces";
@@ -452,6 +453,7 @@ export function App() {
     if (workspaceId === "model3d-generator") return <Model3dGeneratorPage key={projectKey} currentProject={engineProject} onOpenProjectModal={openProjectModal} />;
     if (workspaceId === "model3d-review") return <Model3dReviewPage key={projectKey} />;
     if (workspaceId === "hunyuan-generator") return <HunyuanGeneratorPage key={projectKey} currentProject={engineProject} onOpenProjectModal={openProjectModal} />;
+    if (workspaceId === "material-studio") return <MaterialStudioPage key={projectKey} />;
     if (workspaceId === "llm-settings") return <LlmSettingsPage />;
   };
 

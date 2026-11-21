@@ -540,6 +540,169 @@ pub fn run_model3d_processing(
     )
 }
 
+#[derive(Clone, Debug)]
+pub struct MaterialApplyOutcome {
+    pub report: serde_json::Value,
+    pub report_path: PathBuf,
+    pub log_path: PathBuf,
+    pub output_glb: PathBuf,
+}
+
+/// Locate the material-application script (bundled beside the mesh processor).
+pub fn resolve_material_script_path(
+    configured: Option<&Path>,
+) -> Result<PathBuf, BlenderAdapterError> {
+    if let Some(path) = configured
+        && path.is_absolute()
+        && path.exists()
+    {
+        return Ok(path.to_path_buf());
+    }
+    let candidates = [
+        PathBuf::from("src-tauri/blender/nexora_material_apply.py"),
+        PathBuf::from("blender/nexora_material_apply.py"),
+        PathBuf::from("../src-tauri/blender/nexora_material_apply.py"),
+        PathBuf::from("../blender/nexora_material_apply.py"),
+        PathBuf::from("../../src-tauri/blender/nexora_material_apply.py"),
+        PathBuf::from("../../blender/nexora_material_apply.py"),
+    ];
+    if let Ok(current) = std::env::current_dir() {
+        for candidate in &candidates {
+            let full = current.join(candidate);
+            if full.exists() {
+                return Ok(full);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        for candidate in &candidates {
+            let full = parent.join(candidate);
+            if full.exists() {
+                return Ok(full);
+            }
+        }
+        let resource = parent
+            .join("resources")
+            .join("blender")
+            .join("nexora_material_apply.py");
+        if resource.exists() {
+            return Ok(resource);
+        }
+    }
+    for candidate in &candidates {
+        if candidate.exists() {
+            return Ok(candidate.clone());
+        }
+    }
+    Err(BlenderAdapterError::NotFound(
+        "nexora_material_apply.py was not found beside the application".into(),
+    ))
+}
+
+/// Apply one texture image to a model as a glTF-compatible PBR material.
+///
+/// Nothing is written over the source GLB: the pass reads it and writes a new
+/// file under the job directory, which the material pipeline registers as its
+/// own asset.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_material_texture(
+    project: &ProjectState,
+    job_id: &str,
+    source_path: &Path,
+    texture_path: &Path,
+    style: &str,
+    resolution: u32,
+    roughness: f32,
+    metallic: f32,
+    uv_mode: &str,
+) -> Result<MaterialApplyOutcome, BlenderAdapterError> {
+    let job_id = Uuid::parse_str(job_id)
+        .map_err(|_| BlenderAdapterError::ValidationFailed("invalid job UUID".into()))?;
+    let job_dir = project
+        .root
+        .join(".nexora")
+        .join("jobs")
+        .join(job_id.to_string())
+        .join("material_texture");
+    fs::create_dir_all(&job_dir)?;
+    let output_glb = job_dir.join("textured_master.glb");
+    let report_path = job_dir.join("material_report.json");
+    let log_path = job_dir.join("material_apply.log");
+
+    let config = BlenderProcessingConfig::default();
+    let blender = resolve_blender_executable(Some(&config.blender_executable))?;
+    let script = resolve_material_script_path(None)?;
+
+    let mut cmd = Command::new(&blender);
+    cmd.arg("--background")
+        .arg("--python")
+        .arg(&script)
+        .arg("--")
+        .arg("--input")
+        .arg(source_path)
+        .arg("--texture")
+        .arg(texture_path)
+        .arg("--output")
+        .arg(&output_glb)
+        .arg("--resolution")
+        .arg(resolution.to_string())
+        .arg("--style")
+        .arg(style)
+        .arg("--roughness")
+        .arg(format!("{roughness:.3}"))
+        .arg("--metallic")
+        .arg(format!("{metallic:.3}"))
+        .arg("--uv-mode")
+        .arg(uv_mode)
+        .arg("--report")
+        .arg(&report_path)
+        .arg("--log")
+        .arg(&log_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let deadline = std::time::Duration::from_secs(config.timeout_seconds);
+    let mut child = cmd.spawn()?;
+    let stdout_reader = child.stdout.take().map(spawn_pipe_reader);
+    let stderr_reader = child.stderr.take().map(spawn_pipe_reader);
+    let exit_status = wait_for_child(&mut child, deadline)?;
+    let _stdout = join_pipe_reader(stdout_reader);
+    let stderr = String::from_utf8_lossy(&join_pipe_reader(stderr_reader)).to_string();
+
+    let report_text = fs::read_to_string(&report_path).unwrap_or_default();
+    let report: serde_json::Value = serde_json::from_str(&report_text).unwrap_or_default();
+    if !exit_status.success() || report["status"].as_str() != Some("COMPLETED") {
+        let detail = report["errors"]
+            .as_array()
+            .and_then(|errors| errors.first())
+            .and_then(|value| value.as_str())
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| stderr.trim().to_string());
+        return Err(BlenderAdapterError::ExecutionFailed(if detail.is_empty() {
+            format!("Blender material pass failed with {exit_status:?}")
+        } else {
+            detail
+        }));
+    }
+    if !output_glb.exists() || fs::metadata(&output_glb)?.len() == 0 {
+        return Err(BlenderAdapterError::ValidationFailed(
+            "the material pass reported success but produced no GLB".into(),
+        ));
+    }
+    Ok(MaterialApplyOutcome {
+        report,
+        report_path,
+        log_path,
+        output_glb,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

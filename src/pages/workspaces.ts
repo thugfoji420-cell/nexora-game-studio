@@ -10,6 +10,7 @@ export const workspaceIds = [
   "model3d-generator",
   "hunyuan-generator",
   "model3d-review",
+  "material-studio",
   "llm-settings",
   "settings",
   "diagnostics",
@@ -30,6 +31,8 @@ export const workspaceAliases: Record<string, WorkspaceId> = {
   "blender-cleanup": "model3d-review",
   "3d-approval": "model3d-review",
   "engine-deployment": "model3d-review",
+  "material-texture": "material-studio",
+  "texture-studio": "material-studio",
 };
 
 export interface WorkspaceDefinition {
@@ -58,6 +61,7 @@ export const workspaces: WorkspaceDefinition[] = [
   { id: "video-generator", title: "Video Generation", shortLabel: "Video Gen", icon: "film", description: "Prompt-to-video workspace for the local ComfyUI engine: provider state, motion controls, previews and history.", section: "create", visibleInSidebar: true },
   { id: "model3d-generator", title: "3D Generator", shortLabel: "3D Gen", icon: "box", description: "Create managed GLB assets through an explicitly compatible 3D generation provider.", section: "create", visibleInSidebar: false },
   { id: "model3d-review", title: "3D Approval & Deployment", shortLabel: "3D Review", icon: "check-circle", description: "Review Blender-cleaned 3D assets, approve the final artifact, and deploy to a validated target.", section: "create", visibleInSidebar: false },
+  { id: "material-studio", title: "Material & Texture", shortLabel: "Materials", icon: "palette", description: "Texture any existing 3D model: UV inspection, texture application in Blender, review, and a separate approved output that never overwrites the source.", section: "create", visibleInSidebar: true },
   { id: "llm-settings", title: "AI Settings", shortLabel: "AI Settings", icon: "settings", description: "The app's own AI brain — connect Gemini, Nvidia NIM, or any OpenAI-compatible endpoint (LM Studio, Ollama, vLLM) with your API key.", section: "system", visibleInSidebar: true },
   { id: "diagnostics", title: "Diagnostics", shortLabel: "Diagnostics", icon: "activity", description: "Surface chat-failure and engine-recovery logs from the local application log and export them in one click.", section: "system", visibleInSidebar: true },
 ];

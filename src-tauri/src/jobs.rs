@@ -6,6 +6,7 @@ use crate::{
     },
     image_generation::{self, ImageGenerationRequest, ImageJobPayload},
     job_admission::{self, JobAdmissionRecord, JobOutcome},
+    material_texture::{self, MaterialTextureJobPayload},
     model3d_generation::{self, Model3dGenerationRequest, Model3dJobPayload},
     project::ProjectState,
     providers::{
@@ -37,6 +38,7 @@ pub const IMAGE_GENERATION_JOB_TYPE: &str = image_generation::IMAGE_JOB_TYPE;
 pub const VIDEO_GENERATION_JOB_TYPE: &str = video_generation::VIDEO_JOB_TYPE;
 pub const MODEL3D_GENERATION_JOB_TYPE: &str = model3d_generation::MODEL3D_JOB_TYPE;
 pub const MODEL3D_PROCESSING_JOB_TYPE: &str = "model3d.processing";
+pub const MATERIAL_TEXTURE_JOB_TYPE: &str = material_texture::MATERIAL_TEXTURE_JOB_TYPE;
 const PROVIDER_PROTOCOL_VERSION: u32 = 1;
 const MIN_DURATION_MS: u64 = 10;
 const MAX_DURATION_MS: u64 = 60_000;
@@ -140,6 +142,7 @@ enum JobPayload {
     Video(VideoJobPayload),
     Model3d(Model3dJobPayload),
     Model3dProcessing(Model3dProcessingJobPayload),
+    MaterialTexture(MaterialTextureJobPayload),
     Hunyuan(HunyuanJobPayload),
 }
 
@@ -152,6 +155,7 @@ impl JobPayload {
             Self::Video(payload) => Some(&payload.provider_id),
             Self::Model3d(payload) => Some(&payload.provider_id),
             Self::Model3dProcessing(payload) => Some(&payload.provider_id),
+            Self::MaterialTexture(payload) => payload.texture_provider_id.as_deref(),
             Self::Hunyuan(payload) => Some(&payload.provider_id),
             Self::Delay(_) | Self::Provider(_) => None,
         }
@@ -165,6 +169,7 @@ impl JobPayload {
             | Self::Video(_)
             | Self::Model3d(_)
             | Self::Model3dProcessing(_)
+            | Self::MaterialTexture(_)
             | Self::Hunyuan(_) => 0,
         }
     }
@@ -950,6 +955,78 @@ pub fn create_model3d_processing(
     }
 
     Ok(CreateModel3dProcessingJobResult { job, compatibility })
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateMaterialTextureJobInput {
+    pub request: material_texture::MaterialTextureRequest,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateMaterialTextureJobResult {
+    pub job: JobInfo,
+    pub uv: material_texture::UvInspection,
+}
+
+/// Queue a texture application for an existing model. The model is inspected
+/// *before* a job exists so an unusable source fails immediately and visibly,
+/// and the source row is only ever read.
+pub fn create_material_texture(
+    project: &ProjectState,
+    input: CreateMaterialTextureJobInput,
+) -> Result<CreateMaterialTextureJobResult, JobError> {
+    material_texture::validate_request(&input.request)
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    if input.request.texture_asset_id.is_none() {
+        return Err(JobError::InvalidInput(
+            "a texture image is required: generate one in the Image workspace (a text-to-image model is not UV-aware) and apply it here; no provider in this build can turn a prompt straight into a mapped texture".into(),
+        ));
+    }
+    let inspection = material_texture::inspect_source(project, &input.request.source_asset_id)
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    let payload = MaterialTextureJobPayload {
+        request: input.request,
+        texture_provider_id: None,
+    };
+    let job = insert_job(
+        project,
+        MATERIAL_TEXTURE_JOB_TYPE,
+        serde_json::to_string(&payload)?,
+        2,
+    )?;
+    let now = now_ms();
+    {
+        let db = project.db.lock().unwrap();
+        let _ = db.execute(
+            "INSERT INTO material_texture_jobs (job_id, source_asset_id, texture_asset_id, mode, \
+                    prompt, style, resolution, quality, requested_maps_json, uv_report_json, \
+                    uv_method, processing_stage, created_at_ms, updated_at_ms) \
+             VALUES (?1,?2,?3,'texture_apply',?4,?5,?6,?7,?8,?9,?10,'queued',?11,?11)",
+            rusqlite::params![
+                job.job_id,
+                payload.request.source_asset_id,
+                payload.request.texture_asset_id,
+                payload.request.prompt,
+                payload.request.style,
+                payload.request.resolution as i64,
+                payload.request.quality,
+                serde_json::to_string(&payload.request.maps).ok(),
+                serde_json::to_string(&inspection.uv).ok(),
+                if inspection.uv.has_usable_uvs {
+                    "existing"
+                } else {
+                    "smart_uv_project"
+                },
+                now,
+            ],
+        );
+    }
+    Ok(CreateMaterialTextureJobResult {
+        job,
+        uv: inspection.uv,
+    })
 }
 
 /// Persist the outcome of a Blender processing run into model3d_processing_jobs and
@@ -3938,6 +4015,52 @@ fn run_claimed_body(
                 }
             }
         }
+        JobPayload::MaterialTexture(payload) => {
+            update_image_progress(&mut db, &job, owner, 5, "starting material job")?;
+            drop(db);
+
+            let result = material_texture::execute(project, &job.job_id, &payload);
+            // Record the failure on the material row before taking the database
+            // lock the queue transition needs (the recorder locks it itself).
+            if let Err(error) = &result {
+                material_texture::record_failure(project, &job.job_id, error);
+            }
+
+            let mut db = project.db.lock().unwrap();
+            match result {
+                Ok(()) => {
+                    let tx = db.transaction()?;
+                    transition(
+                        &tx,
+                        &job.job_id,
+                        "running",
+                        "completed",
+                        "completed",
+                        None,
+                        None,
+                        Some(100),
+                    )?;
+                    tx.commit()?;
+                    Ok(true)
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    let tx = db.transaction()?;
+                    transition(
+                        &tx,
+                        &job.job_id,
+                        "running",
+                        "failed",
+                        "failed",
+                        Some(&message),
+                        Some((error.code(), &message, error.retryable())),
+                        None,
+                    )?;
+                    tx.commit()?;
+                    Ok(true)
+                }
+            }
+        }
         JobPayload::Hunyuan(payload) => {
             update_image_progress(&mut db, &job, owner, 5, "starting hunyuan generation")?;
             drop(db);
@@ -5580,6 +5703,13 @@ fn parse_payload(
             let payload: Model3dProcessingJobPayload = serde_json::from_str(payload_json)
                 .map_err(|_| "invalid model3d processing payload".to_string())?;
             Ok(JobPayload::Model3dProcessing(payload))
+        }
+        MATERIAL_TEXTURE_JOB_TYPE => {
+            let payload: MaterialTextureJobPayload = serde_json::from_str(payload_json)
+                .map_err(|_| "invalid material texture payload".to_string())?;
+            material_texture::validate_request(&payload.request)
+                .map_err(|_| "invalid material texture payload".to_string())?;
+            Ok(JobPayload::MaterialTexture(payload))
         }
         hunyuan_generation::HUNYUAN_JOB_TYPE => {
             let payload: HunyuanJobPayload = serde_json::from_str(payload_json)
