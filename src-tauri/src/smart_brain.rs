@@ -53,6 +53,63 @@ pub fn classify(goal: &str) -> TaskKind {
         .collect();
     let has = |needles: &[&str]| words.iter().any(|word| needles.contains(&word.as_str()));
 
+    // Software intent wins over a medium word: "fix the image cache" is work on
+    // code, not a request to generate an image. These are engineering actions
+    // and artefacts — no medium noun alone can outrank them.
+    const CODE_INTENT: &[&str] = &[
+        "fix",
+        "fixes",
+        "fixed",
+        "debug",
+        "debugging",
+        "refactor",
+        "refactoring",
+        "implement",
+        "patch",
+        "bug",
+        "bugfix",
+        "crash",
+        "crashing",
+        "compile",
+        "compiler",
+        "lint",
+        "typo",
+        "regression",
+        "api",
+        "endpoint",
+        "function",
+        "method",
+        "class",
+        "module",
+        "component",
+        "handler",
+        "middleware",
+        "script",
+        "sdk",
+        "dependency",
+        "repository",
+        "commit",
+        "schema",
+        "query",
+        "database",
+        "sql",
+        "parser",
+        "parsing",
+        "loader",
+        "importer",
+        "pipeline",
+        "cache",
+        "playback",
+        "streaming",
+        "runtime",
+        "codebase",
+        "stacktrace",
+        "unit",
+    ];
+    if has(CODE_INTENT) {
+        return TaskKind::Coding;
+    }
+
     // Precedence: the more specific medium wins ("render a video" is video).
     if has(&["3d", "glb", "mesh", "hunyuan3d"]) {
         return TaskKind::Model3d;
@@ -206,9 +263,22 @@ pub struct StartedTask {
     pub goal: String,
 }
 
-/// The prompt encoded in a job row's payload, for the duplicate check.
+/// Does this job payload carry exactly this prompt?
+///
+/// Parsed rather than substring-matched: "Car model" must not match "Car model
+/// 2", and `%`, `_` or punctuation are compared as literal text. Both the
+/// image payload shape (`request.prompt`) and a bare `prompt` field are read, so
+/// the check follows the payload the worker actually stored.
 fn payload_has_prompt(payload_json: &str, prompt: &str) -> bool {
-    payload_json.contains(prompt)
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload_json) else {
+        return false;
+    };
+    let stored = value
+        .get("request")
+        .and_then(|request| request.get("prompt"))
+        .or_else(|| value.get("prompt"))
+        .and_then(|prompt| prompt.as_str());
+    stored == Some(prompt)
 }
 
 /// True when the same prompt already has a queued or running job of this type.
@@ -419,7 +489,12 @@ mod tests {
     }
 
     fn insert_job(db: &rusqlite::Connection, id: &str, status: &str, prompt: &str) {
-        let payload = format!("{{\"prompt\":\"{prompt}\"}}");
+        let payload = serde_json::json!({
+            "providerId": "local.a1111",
+            "providerVersion": "1",
+            "request": { "schemaVersion": 1, "prompt": prompt }
+        })
+        .to_string();
         db.execute(
             "INSERT INTO jobs (job_id, job_type, status, payload_json, payload_version, created_at_ms, updated_at_ms, max_attempts) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5, 5)",
             rusqlite::params![id, crate::image_generation::IMAGE_JOB_TYPE, status, payload, 1_i64],
@@ -508,5 +583,94 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn explicit_code_intent_outranks_media_words() {
+        for goal in [
+            "Fix the image cache.",
+            "Debug the image loader.",
+            "Update the rendering pipeline.",
+            "Fix video playback.",
+            "Implement texture streaming.",
+            "Refactor the model importer.",
+            "Fix GLB file parsing.",
+        ] {
+            assert_eq!(classify(goal), TaskKind::Coding, "{goal} must be coding");
+        }
+    }
+
+    #[test]
+    fn generation_prompts_without_code_intent_stay_generation() {
+        assert_eq!(classify("Generate an image of a car."), TaskKind::Image);
+        assert_eq!(classify("Create a video of a forest."), TaskKind::Video);
+        assert_eq!(
+            classify("Generate a 3D model of a chair."),
+            TaskKind::Model3d
+        );
+    }
+
+    #[test]
+    fn an_exact_prompt_is_a_duplicate_but_a_longer_one_is_not() {
+        let db = jobs_db();
+        insert_job(&db, "job-car", "queued", "Car model");
+        assert!(
+            has_active_duplicate(&db, crate::image_generation::IMAGE_JOB_TYPE, "Car model")
+                .unwrap()
+        );
+        assert!(
+            !has_active_duplicate(&db, crate::image_generation::IMAGE_JOB_TYPE, "Car model 2")
+                .unwrap(),
+            "a longer prompt must not match a shorter one"
+        );
+        assert!(
+            !has_active_duplicate(&db, crate::image_generation::IMAGE_JOB_TYPE, "Car").unwrap(),
+            "a prefix must not match the stored prompt"
+        );
+    }
+
+    #[test]
+    fn wildcards_and_punctuation_are_compared_as_literal_text() {
+        for prompt in [
+            "100% sunset",
+            "snake_case scene",
+            "O'Neil's tower!",
+            "a_b c%d",
+        ] {
+            let db = jobs_db();
+            insert_job(&db, "job-special", "queued", prompt);
+            assert!(
+                has_active_duplicate(&db, crate::image_generation::IMAGE_JOB_TYPE, prompt).unwrap(),
+                "{prompt} must match itself"
+            );
+            let variant = prompt.replace('_', "x").replace('%', "y");
+            if variant != prompt {
+                assert!(
+                    !has_active_duplicate(&db, crate::image_generation::IMAGE_JOB_TYPE, &variant)
+                        .unwrap(),
+                    "{prompt} must not match a wildcard-style variant"
+                );
+            }
+        }
+        // A `%` in the submitted prompt is not a wildcard for a stored one.
+        let db = jobs_db();
+        insert_job(&db, "job-pct", "queued", "100 sunsets");
+        assert!(
+            !has_active_duplicate(&db, crate::image_generation::IMAGE_JOB_TYPE, "100%").unwrap()
+        );
+    }
+
+    #[test]
+    fn a_payload_without_a_readable_prompt_never_blocks() {
+        let db = jobs_db();
+        db.execute(
+            "INSERT INTO jobs (job_id, job_type, status, payload_json, payload_version, created_at_ms, updated_at_ms, max_attempts) VALUES ('job-bad', ?1, 'queued', 'not json', 1, 1, 1, 5)",
+            rusqlite::params![crate::image_generation::IMAGE_JOB_TYPE],
+        )
+        .unwrap();
+        assert!(
+            !has_active_duplicate(&db, crate::image_generation::IMAGE_JOB_TYPE, "Car model")
+                .unwrap()
+        );
     }
 }
