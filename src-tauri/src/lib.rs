@@ -1678,9 +1678,26 @@ fn request_job_cancellation(
         .map_err(|error| command_error(&state, "job_cancellation_failed", error))
 }
 
+/// Retry a failed job.
+///
+/// A 3D generation is retried by starting a NEW job, never by re-queueing the
+/// failed one: its single GPU attempt is a fact about that job, and the new
+/// request re-clears the source approval gate, the duplicate-source gate and
+/// resource admission before it can run. Every other job type keeps the bounded
+/// in-place requeue.
 #[tauri::command]
-fn retry_job(job_id: String, state: State<'_, AppState>) -> Result<jobs::JobInfo, String> {
+async fn retry_job(job_id: String, state: State<'_, AppState>) -> Result<jobs::JobInfo, String> {
     let project = ensure_project_for_jobs(&state)?;
+    let job = jobs::get(&project, &job_id)
+        .map_err(|error| command_error(&state, "job_retry_failed", error))?;
+    if job.job_type == crate::hunyuan_generation::HUNYUAN_JOB_TYPE {
+        let input = jobs::hunyuan_retry_input(&project, &job_id)
+            .map_err(|error| command_error(&state, "job_retry_failed", error))?;
+        let created = enqueue_hunyuan_generation(&state, input).await?;
+        jobs::record_retry_lineage(&project, &created.job.job_id, &job_id)
+            .map_err(|error| command_error(&state, "job_retry_failed", error))?;
+        return Ok(created.job);
+    }
     jobs::retry(&project, &job_id).map_err(|error| command_error(&state, "job_retry_failed", error))
 }
 

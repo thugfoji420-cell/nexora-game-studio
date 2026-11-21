@@ -23,7 +23,9 @@ import {
   presentJobServiceError,
   renderJobStatus,
   requestJobCancellation,
+  retryHint,
   retryJob,
+  retryLabel,
 } from "../services/jobs";
 import type { DiagnosticFailureMode, JobInfo } from "../types/core";
 
@@ -194,7 +196,7 @@ export function JobsPage() {
                   const pending = pendingJobId === job.jobId;
                   return (
                     <tr key={job.jobId}>
-                      <td><strong>{job.jobType === "model3d.generate" ? "3D Generation" : job.jobType}</strong> <code title={job.jobId}>{job.jobId}</code>{failure && <span className="job-failure">{failure}</span>}{waitReason && <span className="job-wait-reason" title={waitReason}>{waitReason}</span>}<span className={`job-routing job-routing--${routing.tone}`} title={routing.title}>{routing.label}</span></td>
+                      <td><strong>{job.jobType === "model3d.generate" ? "3D Generation" : job.jobType === "hunyuan.generate" ? "3D Generation (Hunyuan3D)" : job.jobType}</strong> <code title={job.jobId}>{job.jobId}</code>{failure && <span className="job-failure">{failure}</span>}{waitReason && <span className="job-wait-reason" title={waitReason}>{waitReason}</span>}<span className={`job-routing job-routing--${routing.tone}`} title={routing.title}>{routing.label}</span></td>
                       <td><span className={`status-badge status-badge--job-${job.status}`}>{job.cancellationRequested && job.status === "running" ? "Cancelling" : renderJobStatus(job.status)}</span>{wait && <span className="job-wait">{wait}</span>}</td>
                       <td><div className="job-progress"><span style={{ width: formatJobProgress(job.progress) }} /><small>{formatJobProgress(job.progress)}</small></div></td>
                       <td>{job.attemptCount} / {job.maxAttempts}</td>
@@ -244,7 +246,7 @@ export function JobsPage() {
                         )}
                       </td>
                       <td className="job-timestamps"><span>Created {formatTimestamp(job.createdAtMs)}</span><span>Updated {formatTimestamp(job.updatedAtMs)}</span></td>
-                      <td className="job-actions">{canCancelJob(job) && <button className="btn btn--secondary" type="button" disabled={pending} onClick={() => void handleAction(job, "cancel")}>Cancel</button>}{canRetryJob(job) && <button className="btn btn--secondary" type="button" disabled={pending} onClick={() => void handleAction(job, "retry")}>Retry</button>}{canDeleteJob(job) && <button className="btn btn--secondary" type="button" disabled={pending} onClick={() => void handleDelete(job)}>Delete</button>}</td>
+                      <td className="job-actions">{canCancelJob(job) && <button className="btn btn--secondary" type="button" disabled={pending} onClick={() => void handleAction(job, "cancel")}>Cancel</button>}{canRetryJob(job) && <button className="btn btn--secondary" type="button" disabled={pending} title={retryHint(job)} onClick={() => void handleAction(job, "retry")}>{retryLabel(job)}</button>}{canDeleteJob(job) && <button className="btn btn--secondary" type="button" disabled={pending} onClick={() => void handleDelete(job)}>Delete</button>}</td>
                     </tr>
                   );
                 })}

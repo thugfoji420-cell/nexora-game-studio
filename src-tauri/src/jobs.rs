@@ -2446,29 +2446,24 @@ pub fn retry(project: &ProjectState, job_id: &str) -> Result<JobInfo, JobError> 
     validate_job_id(job_id)?;
     let mut db = project.db.lock().unwrap();
     let tx = db.transaction()?;
-    let (status, retryable, cancelled, max_attempts, job_type, attempt_count): (
-        String,
-        bool,
-        bool,
-        u32,
-        String,
-        u32,
-    ) = tx
+    let (status, retryable, cancelled, max_attempts, job_type): (String, bool, bool, u32, String) = tx
         .query_row(
-            "SELECT status, retryable, cancellation_requested, max_attempts, job_type, attempt_count FROM jobs WHERE job_id=?1",
+            "SELECT status, retryable, cancellation_requested, max_attempts, job_type FROM jobs WHERE job_id=?1",
             [job_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()?
         .ok_or_else(|| JobError::NotFound(job_id.into()))?;
     if status != "failed" || !retryable || cancelled || max_attempts >= MAX_ATTEMPTS {
         return Err(JobError::RetryNotAllowed);
     }
-    // A 3D job's attempt budget is a promise about GPU runs. The retry that lease
-    // recovery performs is a resume (it reuses the server uid or adopts the
-    // staged mesh), so once the single attempt is spent only a fresh request can
-    // honestly buy another generation.
-    if job_type == HUNYUAN_JOB_TYPE && attempt_count >= max_attempts {
+    // Retrying a 3D generation is never a re-queue. Its attempt budget is a
+    // promise about GPU runs, and a requeued job could only resume a run that
+    // already happened — so a spent request with nothing left to resume has no
+    // honest retry here. The caller starts a NEW job instead
+    // ([`hunyuan_retry_input`] + the create path), which re-clears the approval,
+    // duplicate and admission gates and carries its own one-attempt budget.
+    if job_type == HUNYUAN_JOB_TYPE {
         return Err(JobError::HunyuanAttemptsExhausted { max: max_attempts });
     }
     // No gate to clear: only a `queued` row carries `not_before_ms` (a park),
@@ -2493,6 +2488,78 @@ pub fn retry(project: &ProjectState, job_id: &str) -> Result<JobInfo, JobError> 
     tx.commit()?;
     drop(db);
     get(project, job_id)
+}
+
+/// The request a failed 3D job's Retry starts: the same approved source image
+/// and generation settings, as a NEW job with its own one-attempt budget.
+///
+/// Only a `failed` job may be retried. A queued or running one may still produce
+/// its own asset (a second request now would be the duplicate the source gate
+/// refuses), and a cancelled one was stopped on purpose, so neither is turned
+/// into a fresh GPU run by a Retry click. The returned input carries only what
+/// the user asked for — approval, the duplicate-source gate and resource
+/// admission are re-cleared by the creation path, never inherited.
+pub fn hunyuan_retry_input(
+    project: &ProjectState,
+    job_id: &str,
+) -> Result<CreateHunyuanGenerationJobInput, JobError> {
+    validate_job_id(job_id)?;
+    let (job_type, status, payload_json): (String, String, String) = {
+        let db = project.db.lock().unwrap();
+        db.query_row(
+            "SELECT job_type, status, payload_json FROM jobs WHERE job_id=?1",
+            [job_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| JobError::NotFound(job_id.into()))?
+    };
+    if job_type != HUNYUAN_JOB_TYPE {
+        return Err(JobError::RetryNotAllowed);
+    }
+    match status.as_str() {
+        "failed" => {}
+        "queued" | "running" => return Err(JobError::ActiveJob(job_id.into())),
+        _ => return Err(JobError::RetryNotAllowed),
+    }
+    let payload: HunyuanJobPayload = serde_json::from_str(&payload_json)?;
+    Ok(CreateHunyuanGenerationJobInput {
+        request: payload.request,
+        provider_id: Some(payload.provider_id),
+    })
+}
+
+/// Record on the new job which failed request it continues.
+///
+/// The previous row is left exactly as it was: its status, attempt count and
+/// budget are the history of the run that failed, and a retry may not rewrite
+/// them into looking like it continued that job.
+pub fn record_retry_lineage(
+    project: &ProjectState,
+    new_job_id: &str,
+    previous_job_id: &str,
+) -> Result<(), JobError> {
+    let mut db = project.db.lock().unwrap();
+    let tx = db.transaction()?;
+    let attempts: u32 = tx.query_row(
+        "SELECT attempt_count FROM jobs WHERE job_id=?1",
+        [new_job_id],
+        |row| row.get(0),
+    )?;
+    event(
+        &tx,
+        new_job_id,
+        "generation_retry",
+        Some("queued"),
+        Some("queued"),
+        Some(&format!(
+            "new generation request continuing failed job {previous_job_id}; that job keeps its spent attempt"
+        )),
+        attempts,
+        now_ms(),
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// The one claim gate, shared by the claim, the stall watcher and the idle
@@ -3922,14 +3989,19 @@ fn run_claimed_body(
                 }
                 Err(e) => {
                     let tx = db.transaction()?;
+                    let message = e.to_string();
                     transition(
                         &tx,
                         &job.job_id,
                         "running",
                         "failed",
                         "failed",
-                        Some(&e.to_string()),
-                        Some(("HUNYUAN_ADAPTER_ERROR", &e.to_string(), false)),
+                        Some(&message),
+                        Some((
+                            "HUNYUAN_ADAPTER_ERROR",
+                            &message,
+                            hunyuan_generation::failure_is_retryable(&e),
+                        )),
                         None,
                     )?;
                     tx.commit()?;
@@ -4947,8 +5019,18 @@ fn recover_with(project: &ProjectState, lease_cutoff: Option<i64>) -> Result<usi
         // is not thrown away with the row. Every other payload still has its
         // work dir cleared, because a stale artifact there must never be
         // mistaken for the retry's own output.
-        let requeue =
-            !cancellation && attempts < max_attempts && interruption_is_resumable(&payload);
+        // A generation that already reached the server may spend further worker
+        // attempts resuming it even when its single GPU budget is spent: polling
+        // the surviving uid or adopting the staged mesh buys no inference, while
+        // retiring the row throws away work that already ran. The attempt marker
+        // on disk is what makes this safe — with it there, the body can only
+        // resume or adopt, never submit a second time.
+        let resumable_without_budget = matches!(payload, Ok(JobPayload::Hunyuan(_)))
+            && hunyuan_generation::submission_recorded(&project.root, &job_id)
+            && attempts < max_attempts.saturating_add(hunyuan_generation::HUNYUAN_RESUME_ATTEMPTS);
+        let requeue = !cancellation
+            && (attempts < max_attempts || resumable_without_budget)
+            && interruption_is_resumable(&payload);
         let keeps_staging = requeue && keeps_3d_staging(&payload);
         if !keeps_staging {
             cleanup_uncommitted(&project.root, &job_id)?;
@@ -6388,6 +6470,313 @@ mod tests {
         assert!(exhausted.retryable);
         assert_eq!(exhausted.error_code.as_deref(), Some("JOB_INTERRUPTED"));
         assert!(!staged.path.exists());
+    }
+
+    // ---- 3D retry: a new request, never a second inference -----------------
+
+    fn hunyuan_request(
+        source: Option<String>,
+    ) -> crate::hunyuan_generation::HunyuanGenerationRequest {
+        crate::hunyuan_generation::HunyuanGenerationRequest {
+            schema_version: 1,
+            mode: if source.is_some() {
+                HunyuanMode::ImageTo3d
+            } else {
+                HunyuanMode::TextTo3d
+            },
+            prompt: "wooden crate".into(),
+            negative_prompt: None,
+            source_asset_id: source,
+            profile: crate::hunyuan_generation::HUNYUAN_PROFILE_ID.into(),
+            quality: "draft".into(),
+            seed: None,
+            output_format: "glb".into(),
+            generate_texture: Some(false),
+        }
+    }
+
+    fn failed_hunyuan_job(project: &ProjectState, request: HunyuanGenerationRequest) -> String {
+        let payload = HunyuanJobPayload {
+            provider_id: "local.hunyuan".into(),
+            provider_version: "1.0.0".into(),
+            model_identifier: Some(crate::hunyuan_generation::HUNYUAN_MODEL_IDENTIFIER.into()),
+            request,
+        };
+        let job = insert_job(
+            project,
+            HUNYUAN_JOB_TYPE,
+            serde_json::to_string(&payload).unwrap(),
+            1,
+        )
+        .unwrap();
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET status='failed', attempt_count=1, retryable=1, error_code='HUNYUAN_ADAPTER_ERROR', error_message='server went away', completed_at_ms=2 WHERE job_id=?1",
+                    [&job.job_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        job.job_id
+    }
+
+    /// A managed generated image in the project, approved or not.
+    fn source_image(project: &ProjectState, approved: bool) -> String {
+        let id = Uuid::now_v7().to_string();
+        let masters = project.root.join("assets").join("masters");
+        fs::create_dir_all(&masters).unwrap();
+        let path = masters.join(format!("{id}.png"));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        let bytes = cursor.into_inner();
+        fs::write(&path, &bytes).unwrap();
+        let checksum = format!("{:x}", Sha256::digest(&bytes));
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO assets (asset_id,project_id,original_filename,managed_master_path,file_size,checksum,imported_at_ms,status,media_kind,source_type) VALUES (?1,?2,'source.png',?3,?4,?5,1,'ready','image','generated')",
+                    params![id, project.manifest.project_id, path.to_string_lossy(), bytes.len() as u64, checksum],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        if approved {
+            approve_image_asset(project, &id, None).unwrap();
+        }
+        id
+    }
+
+    /// Retrying a 3D job is a NEW request: new id, its own one-attempt budget,
+    /// and the failed row left exactly as it was.
+    #[test]
+    fn a_3d_retry_starts_a_new_generation_with_a_fresh_budget() {
+        let (_dir, project) = project();
+        let failed_id = failed_hunyuan_job(&project, hunyuan_request(None));
+        let registry = ProviderRegistry::phase8(true, true).unwrap();
+        let input = hunyuan_retry_input(&project, &failed_id).unwrap();
+        // The original request travels with the retry, unchanged.
+        assert_eq!(input.request.prompt, "wooden crate");
+        assert_eq!(input.request.quality, "draft");
+        assert_eq!(input.provider_id.as_deref(), Some("local.hunyuan"));
+        let created =
+            create_hunyuan_generation(&project, &registry, &HardwareSnapshot::unknown(), input)
+                .unwrap();
+        assert_ne!(created.job.job_id, failed_id);
+        assert_eq!(created.job.status, "queued");
+        assert_eq!(created.job.max_attempts, 1, "its own one-attempt budget");
+        assert_eq!(
+            created.job.attempt_count, 0,
+            "the spent attempt stays behind"
+        );
+        record_retry_lineage(&project, &created.job.job_id, &failed_id).unwrap();
+
+        let old = get(&project, &failed_id).unwrap();
+        assert_eq!(old.status, "failed", "the old row is history");
+        assert_eq!(old.attempt_count, 1);
+        assert_eq!(old.max_attempts, 1);
+        assert_eq!(old.error_code.as_deref(), Some("HUNYUAN_ADAPTER_ERROR"));
+
+        let lineage: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND event_type='generation_retry'",
+                    [&created.job.job_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            lineage, 1,
+            "the new job must say which request it continues"
+        );
+    }
+
+    /// A retry is not a gate reset: an unapproved source is refused exactly as
+    /// it is for a fresh Create, and no job is queued.
+    #[test]
+    fn a_3d_retry_cannot_bypass_the_source_approval_gate() {
+        let (_dir, project) = project();
+        let source = source_image(&project, false);
+        let failed_id = failed_hunyuan_job(&project, hunyuan_request(Some(source)));
+        let input = hunyuan_retry_input(&project, &failed_id).unwrap();
+        let error = create_hunyuan_generation(
+            &project,
+            &ProviderRegistry::phase8(true, true).unwrap(),
+            &HardwareSnapshot::unknown(),
+            input,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, JobError::InvalidInput(_)),
+            "unexpected retry outcome: {error}"
+        );
+        assert_eq!(
+            list(&project)
+                .unwrap()
+                .iter()
+                .filter(|job| job.job_type == HUNYUAN_JOB_TYPE)
+                .count(),
+            1,
+            "a refused retry must not queue a job"
+        );
+    }
+
+    /// A double click cannot buy two GPU runs for the same approved image: the
+    /// same in-transaction duplicate guard a fresh Create uses refuses the
+    /// second request.
+    #[test]
+    fn a_3d_retry_cannot_queue_a_duplicate_for_the_same_source() {
+        let (_dir, project) = project();
+        let source = source_image(&project, true);
+        let failed_id = failed_hunyuan_job(&project, hunyuan_request(Some(source)));
+        let registry = ProviderRegistry::phase8(true, true).unwrap();
+        let first = create_hunyuan_generation(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            hunyuan_retry_input(&project, &failed_id).unwrap(),
+        )
+        .unwrap();
+        let second = create_hunyuan_generation(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            hunyuan_retry_input(&project, &failed_id).unwrap(),
+        );
+        assert!(
+            matches!(second, Err(JobError::ActiveJob(_))),
+            "unexpected second outcome: {second:?}"
+        );
+        assert_eq!(first.job.status, "queued");
+        assert_eq!(
+            list(&project)
+                .unwrap()
+                .iter()
+                .filter(|job| job.job_type == HUNYUAN_JOB_TYPE)
+                .count(),
+            2,
+            "the failed request plus exactly one new generation"
+        );
+    }
+
+    #[test]
+    fn an_active_or_cancelled_3d_job_is_not_retryable() {
+        let (_dir, project) = project();
+        let failed_id = failed_hunyuan_job(&project, hunyuan_request(None));
+        for (status, active) in [
+            ("running", true),
+            ("queued", true),
+            ("cancelled", false),
+            ("completed", false),
+        ] {
+            project
+                .with_db(|db| {
+                    db.execute(
+                        "UPDATE jobs SET status=?1 WHERE job_id=?2",
+                        params![status, &failed_id],
+                    )
+                    .map(|_| ())
+                })
+                .unwrap();
+            let outcome = hunyuan_retry_input(&project, &failed_id);
+            if active {
+                assert!(
+                    matches!(outcome, Err(JobError::ActiveJob(_))),
+                    "{status} must be reported as active: {outcome:?}"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, Err(JobError::RetryNotAllowed)),
+                    "{status} must not be retryable: {outcome:?}"
+                );
+            }
+        }
+    }
+
+    /// A submitted 3D generation keeps resuming after its only GPU attempt is
+    /// spent: the next worker attempt can poll the uid or adopt the mesh, but
+    /// the attempt marker means it can never submit again.
+    #[test]
+    fn a_submitted_hunyuan_generation_resumes_after_its_budget_is_spent() {
+        let (_dir, project) = project();
+        let payload = HunyuanJobPayload {
+            provider_id: "local.hunyuan".into(),
+            provider_version: "1.0.0".into(),
+            model_identifier: None,
+            request: hunyuan_request(None),
+        };
+        let job = insert_job(
+            &project,
+            HUNYUAN_JOB_TYPE,
+            serde_json::to_string(&payload).unwrap(),
+            1,
+        )
+        .unwrap();
+        let mut db = project.db.lock().unwrap();
+        claim(&project, &mut db, "gpu-owner").unwrap().unwrap();
+        drop(db);
+        let staging = crate::hunyuan_generation::job_staging_dir(&project.root, &job.job_id);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(
+            staging.join("attempt.json"),
+            r#"{"uid":"server-uid","submittedAtMs":1}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            recover_expired_at(&project, now_ms() + LEASE_TTL_MS + 1).unwrap(),
+            1
+        );
+        let resumed = get(&project, &job.job_id).unwrap();
+        assert_eq!(
+            resumed.status, "queued",
+            "a spent budget must not retire a submitted run"
+        );
+        assert_eq!(resumed.attempt_count, 1);
+        assert!(
+            staging.join("attempt.json").exists(),
+            "the submission proof must survive recovery"
+        );
+    }
+
+    /// Without a submission there is nothing to resume, so a spent budget really
+    /// is the end of the request — and the row says Retry is available.
+    #[test]
+    fn an_unsubmitted_hunyuan_generation_is_retired_when_its_budget_is_spent() {
+        let (_dir, project) = project();
+        let payload = HunyuanJobPayload {
+            provider_id: "local.hunyuan".into(),
+            provider_version: "1.0.0".into(),
+            model_identifier: None,
+            request: hunyuan_request(None),
+        };
+        let job = insert_job(
+            &project,
+            HUNYUAN_JOB_TYPE,
+            serde_json::to_string(&payload).unwrap(),
+            1,
+        )
+        .unwrap();
+        let mut db = project.db.lock().unwrap();
+        claim(&project, &mut db, "gpu-owner").unwrap().unwrap();
+        drop(db);
+
+        assert_eq!(
+            recover_expired_at(&project, now_ms() + LEASE_TTL_MS + 1).unwrap(),
+            1
+        );
+        let retired = get(&project, &job.job_id).unwrap();
+        assert_eq!(retired.status, "failed");
+        assert_eq!(retired.error_code.as_deref(), Some("JOB_INTERRUPTED"));
+        assert!(retired.retryable, "a new generation is still possible");
+        assert_eq!(
+            hunyuan_generation::submission_recorded(&project.root, &job.job_id),
+            false,
+            "nothing was submitted, so nothing was resumed"
+        );
     }
 
     #[test]

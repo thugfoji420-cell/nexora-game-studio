@@ -87,8 +87,26 @@ export const jobWaitReason = (job: JobWaitState): string | null => {
 export const canCancelJob = (job: JobInfo): boolean =>
   (job.status === "queued" || job.status === "running") && !job.cancellationRequested;
 
+/** A 3D generation job. One job buys one GPU inference. */
+export const isHunyuanJob = (job: JobInfo): boolean => job.jobType === "hunyuan.generate";
+
+/** Retry wording: a 3D retry starts a NEW job, so the label says so. */
+export const retryLabel = (job: JobInfo): string =>
+  isHunyuanJob(job) ? "Retry (new generation)" : "Retry";
+
+/** What Retry will actually do, so a GPU run is never started by surprise. */
+export const retryHint = (job: JobInfo): string =>
+  isHunyuanJob(job)
+    ? "Starts a NEW 3D generation job with the same approved image and settings. It runs the GPU again; this failed job keeps its spent attempt."
+    : "Queue this failed job again.";
+
 export const canRetryJob = (job: JobInfo): boolean =>
-  job.status === "failed" && job.retryable && !job.cancellationRequested && job.maxAttempts < 5;
+  job.status === "failed"
+  && job.retryable
+  && !job.cancellationRequested
+  // A 3D retry is a new request, so the same-job attempt cap does not apply to
+  // it; every other job type is re-queued and keeps its bounded budget.
+  && (isHunyuanJob(job) || job.maxAttempts < 5);
 
 export const canDeleteJob = (job: JobInfo): boolean =>
   job.status === "completed" || job.status === "failed" || job.status === "cancelled";

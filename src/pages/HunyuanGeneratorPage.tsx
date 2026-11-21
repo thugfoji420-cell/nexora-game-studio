@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { formatFileSize, listAssets, pickAssetFile, importAsset, getAssetPreview } from "../services/assets";
-import { formatJobProgress, getJobDetails, listJobs, renderJobStatus, requestJobCancellation } from "../services/jobs";
+import { formatJobProgress, getJobDetails, listJobs, renderJobStatus, requestJobCancellation, retryJob } from "../services/jobs";
 import { JobWait } from "../components/JobWait";
 import {
   completedHunyuanAssetIds,
@@ -971,6 +971,34 @@ export function HunyuanGeneratorPage({
     }
   };
 
+  // Only a finished 3D failure can be retried: a running or cancelled one may
+  // still finish or was stopped on purpose.
+  const retryable3dJob = job && job.jobType === "hunyuan.generate" && job.status === "failed" && !job.cancellationRequested
+    ? job
+    : null;
+  const [retrying3d, setRetrying3d] = useState(false);
+
+  // Retry is a NEW generation, not a re-queue: the backend refuses to requeue a
+  // job whose one GPU attempt is spent, and re-clears the source approval gate
+  // before the new job can run. `retrying3d` blocks a second click from queueing
+  // a duplicate while the first request is in flight.
+  const handleRetry3d = async () => {
+    if (!retryable3dJob || retrying3d) return;
+    setRetrying3d(true);
+    setError("");
+    try {
+      const nextJob = await retryJob(retryable3dJob.jobId);
+      activeJobId.current = nextJob.jobId;
+      setJob(nextJob);
+      setJobs((current) => [nextJob, ...current.filter((item) => item.jobId !== nextJob.jobId)]);
+      setFactoryStep("threed_generating");
+    } catch (err) {
+      setError(presentHunyuanGenerationError(err));
+    } finally {
+      setRetrying3d(false);
+    }
+  };
+
   const a1111Runtime = runtimes.find(r => r.config?.runtimeId === "automatic1111" || r.config?.runtimeId === "a1111");
   const hunyuanRuntime = runtimes.find(r => r.config?.runtimeId === "hunyuan3d" || r.config?.runtimeId === "hunyuan");
   const blenderRuntime = runtimes.find(r => r.config?.runtimeId === "blender");
@@ -1305,7 +1333,22 @@ export function HunyuanGeneratorPage({
         </div>
       </div>
 
-      {error && <div className="error-banner" role="alert" ref={errorBannerRef}>{error}</div>}
+      {error && (
+        <div className="error-banner" role="alert" ref={errorBannerRef}>
+          <span>{error}</span>
+          {retryable3dJob && (
+            <button
+              className="btn btn--secondary"
+              type="button"
+              disabled={retrying3d}
+              title="Starts a NEW 3D generation job with the same approved image and settings. It runs the GPU again; the failed job keeps its spent attempt."
+              onClick={() => void handleRetry3d()}
+            >
+              {retrying3d ? "Starting…" : "🔁 Retry 3D generation (new job)"}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Real-time Pipeline Visualizer */}
       <div className="factory-pipeline-tracker" aria-label="Pipeline Stages">

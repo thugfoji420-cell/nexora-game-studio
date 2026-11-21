@@ -20,8 +20,11 @@ import {
   presentJobFailure,
   presentJobServiceError,
   renderJobStatus,
+  isHunyuanJob,
   requestJobCancellation,
+  retryHint,
   retryJob,
+  retryLabel,
 } from "./jobs";
 
 const job = (overrides: Partial<JobInfo> = {}): JobInfo => ({
@@ -133,6 +136,35 @@ describe("jobs service", () => {
     expect(canRetryJob(job({ status: "failed", retryable: false }))).toBe(false);
     expect(canRetryJob(job({ status: "failed", retryable: true, maxAttempts: 5 }))).toBe(false);
     expect(canRetryJob(job({ status: "running", retryable: true }))).toBe(false);
+  });
+
+  it("retries a failed 3D generation as a new job, not a spent re-queue", () => {
+    const failed3d = job({
+      jobType: "hunyuan.generate",
+      status: "failed",
+      retryable: true,
+      maxAttempts: 1,
+      attemptCount: 1,
+    });
+    // The one-attempt budget is spent, but a 3D retry is a NEW request, so it
+    // stays available and says what it will do.
+    expect(isHunyuanJob(failed3d)).toBe(true);
+    expect(canRetryJob(failed3d)).toBe(true);
+    expect(retryLabel(failed3d)).toBe("Retry (new generation)");
+    expect(retryHint(failed3d)).toContain("runs the GPU again");
+    expect(retryHint(failed3d)).toContain("keeps its spent attempt");
+
+    // An uncertain outcome — still running, cancelled, or not classified as a
+    // retryable failure — never offers it.
+    expect(canRetryJob({ ...failed3d, status: "running" })).toBe(false);
+    expect(canRetryJob({ ...failed3d, cancellationRequested: true })).toBe(false);
+    expect(canRetryJob({ ...failed3d, retryable: false })).toBe(false);
+
+    // Other job types keep their bounded in-place requeue.
+    const diagnostic = job({ status: "failed", retryable: true, maxAttempts: 4 });
+    expect(canRetryJob(diagnostic)).toBe(true);
+    expect(retryLabel(diagnostic)).toBe("Retry");
+    expect(retryHint(diagnostic)).toBe("Queue this failed job again.");
   });
 
   it("names the reset time a parked job is waiting for", () => {

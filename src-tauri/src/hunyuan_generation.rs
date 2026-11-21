@@ -95,13 +95,32 @@ const PENDING_UID: &str = "pending.json";
 /// "resume or adopt" from "start generation two".
 const ATTEMPT_MARKER: &str = "attempt.json";
 
-/// The `Hunyuan3D` checkpoint the managed runtime is configured to serve.
+/// What the server reported about the pipeline that produced a mesh.
 ///
-/// The server's `/health` reports device and VRAM but not which model it loaded,
-/// so provenance records this declared pipeline identity instead of pretending a
-/// value was observed. `generation_settings_json` carries `modelIdentitySource`
-/// so a reader can tell a declared model from a verified one.
+/// Written by the attempt that saw the completed status, before the bytes are
+/// committed, so an attempt that adopts a staged mesh records the identity of
+/// the run that actually made it instead of asking again later (and getting
+/// whatever the server happens to have loaded by then).
+const SERVER_IDENTITY: &str = "server_identity.json";
+
+/// The model the managed runtime is configured to serve, and the checkpoint
+/// subfolder inside it.
+///
+/// These are the *declared* identity: what NEXORA asks for and what its
+/// pipeline configuration names. Whether the server that ran actually loaded
+/// that checkpoint is a separate fact, taken from the server's own report of the
+/// pipeline it built (see [`ServerModelIdentity`] and
+/// [`model_identity_verdict`]). Provenance records both, so a declared model can
+/// never be read as an observed one.
 pub const HUNYUAN_MODEL_IDENTIFIER: &str = "tencent/Hunyuan3D-2mini";
+pub const HUNYUAN_MODEL_SUBFOLDER: &str = "hunyuan3d-dit-v2-mini-turbo";
+
+/// Worker attempts a submitted generation may still spend resuming it.
+///
+/// They buy no inference — the attempt marker already forbids a second `/send` —
+/// they only poll the surviving server uid or adopt the staged mesh, so this
+/// bounds a crash loop without ever costing another GPU run.
+pub const HUNYUAN_RESUME_ATTEMPTS: u32 = 3;
 
 /// Why an attempt of a 3D job refused to submit: one job buys one generation.
 pub const ONE_ATTEMPT_POLICY: &str = "one job buys one generation";
@@ -336,12 +355,7 @@ pub fn run_hunyuan_generation(
     }
 
     // Create job output directory
-    let job_output_dir = project
-        .root
-        .join(".nexora")
-        .join("jobs")
-        .join(job_id)
-        .join("hunyuan_generation");
+    let job_output_dir = job_staging_dir(&project.root, job_id);
     fs::create_dir_all(&job_output_dir)?;
 
     // Resume or adopt before spending anything: an interrupted attempt may
@@ -410,7 +424,12 @@ pub fn run_hunyuan_generation(
             |row| row.get(0),
         )
         .unwrap_or(0);
-    let allow_fresh_submission = attempt_number <= 1;
+    // Two facts must both say "no inference has been asked for": this body is the
+    // job's first claim, and no attempt marker exists. The marker is only ever
+    // written after `/send` returned a uid, so it is the durable proof; the claim
+    // number guards the narrow window where a worker died between the server
+    // accepting the submit and the marker reaching disk.
+    let allow_fresh_submission = attempt_number <= 1 && !submission_recorded(&project.root, job_id);
     let uid = start_or_resume(
         &client,
         &base_url,
@@ -511,6 +530,11 @@ pub fn run_hunyuan_generation(
                 .as_str()
                 .ok_or_else(|| HunyuanError::InvalidRequest("No model in response".into()))?;
             let model_bytes = BASE64_STANDARD.decode(model_b64)?;
+            // The status payload that carried the mesh also carries what the
+            // server says produced it. Record it before the commit: the bytes
+            // outlive the response, and provenance must not depend on asking a
+            // later process what its pipeline happens to hold.
+            record_server_identity(&job_output_dir, status_json.get("model"));
             asset_ids.push(commit_generated_model(
                 project,
                 job_id,
@@ -558,6 +582,11 @@ fn commit_generated_model(
     let staged_temporary = job_output_dir.join("output.glb.tmp");
     fs::write(&staged_temporary, model_bytes)?;
     fs::rename(&staged_temporary, &staged)?;
+    // Absent for a server that does not report its pipeline (and for any run
+    // whose status payload predates this evidence); the verdict then says
+    // `unverified` rather than guessing.
+    let identity = read_server_identity(job_output_dir);
+    let identity_verdict = model_identity_verdict(identity.as_ref());
     // Once a master exists neither the staged copy nor the server pointer has
     // anything left to say — whether this attempt committed or lost the race.
     let clear_staging = || {
@@ -631,7 +660,19 @@ fn commit_generated_model(
                         "generateTexture": payload.request.generate_texture.unwrap_or(true),
                         "outputFormat": payload.request.output_format,
                         "modelIdentifier": payload.model_identifier,
-                        "modelIdentitySource": "pipeline-configuration",
+                        // Declared identity (pipeline configuration) and the
+                        // identity the running server reported are different
+                        // claims. `verification` is `verified` only when the
+                        // server named the loaded pipeline it built and it
+                        // matches the declared model.
+                        "modelIdentitySource": if identity.is_some() {
+                            "server-reported-runtime"
+                        } else {
+                            "pipeline-configuration"
+                        },
+                        "modelIdentityVerification": identity_verdict,
+                        "declaredModelSubfolder": HUNYUAN_MODEL_SUBFOLDER,
+                        "serverReportedIdentity": identity.clone(),
                         "validationLevel": "structural"
                     }).to_string(),
                     job_id,
@@ -838,6 +879,145 @@ fn write_attempt_marker(job_output_dir: &Path, uid: &str) -> Result<(), HunyuanE
     fs::write(&temporary, marker)?;
     fs::rename(&temporary, job_output_dir.join(ATTEMPT_MARKER))?;
     Ok(())
+}
+
+/// Where one 3D job stages its work: the server uid, the attempt marker, the
+/// staged mesh and the identity the server reported for it.
+pub fn job_staging_dir(project_root: &Path, job_id: &str) -> PathBuf {
+    project_root
+        .join(".nexora")
+        .join("jobs")
+        .join(job_id)
+        .join("hunyuan_generation")
+}
+
+/// Whether this job has already asked the server for a generation.
+///
+/// Outlives [`PENDING_UID`]: [`live_server_job`] deletes that pointer once the
+/// server has forgotten the uid, and recovery must still be able to tell
+/// "resume or adopt what already ran" from "start generation two".
+pub fn submission_recorded(project_root: &Path, job_id: &str) -> bool {
+    job_staging_dir(project_root, job_id)
+        .join(ATTEMPT_MARKER)
+        .is_file()
+}
+
+/// Provenance verdict for a model identity. `verified` is written only from a
+/// loaded pipeline's own report that matches the declared model.
+pub const MODEL_IDENTITY_VERIFIED: &str = "verified";
+pub const MODEL_IDENTITY_MISMATCH: &str = "mismatch";
+pub const MODEL_IDENTITY_UNVERIFIED: &str = "unverified";
+
+/// What the running Hunyuan server reported about the checkpoint it loaded.
+///
+/// The field names are the server's own camelCase payload. Every field is
+/// optional so a server that does not implement this report (an older install)
+/// degrades to `unverified` instead of being read as a confirmation.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerModelIdentity {
+    pub model_path: Option<String>,
+    pub subfolder: Option<String>,
+    pub shape_pipeline_loaded: Option<bool>,
+    pub identity_source: Option<String>,
+    pub device: Option<String>,
+    pub texture_enabled: Option<bool>,
+    pub load_error: Option<String>,
+    pub checkpoint_file: Option<String>,
+    pub checkpoint_bytes: Option<u64>,
+    pub config_sha256: Option<String>,
+    pub cache_revision: Option<String>,
+    pub api_version: Option<u32>,
+    pub probe_error: Option<String>,
+}
+
+/// Compare the declared model with the checkpoint the server says it loaded.
+///
+/// Three answers, because "the server did not say" is not the same fact as "the
+/// server said something else":
+///
+/// * `verified` — a pipeline was loaded and the server named the model and
+///   subfolder NEXORA asked for;
+/// * `mismatch` — a pipeline was loaded and it is a different checkpoint;
+/// * `unverified` — no report, nothing loaded yet, or the load failed. Never
+///   upgraded to `verified` by assumption.
+pub fn model_identity_verdict(identity: Option<&ServerModelIdentity>) -> &'static str {
+    let Some(identity) = identity else {
+        return MODEL_IDENTITY_UNVERIFIED;
+    };
+    if identity.shape_pipeline_loaded != Some(true)
+        || identity.load_error.is_some()
+        || identity.probe_error.is_some()
+    {
+        return MODEL_IDENTITY_UNVERIFIED;
+    }
+    let (Some(model_path), Some(subfolder)) = (
+        identity.model_path.as_deref(),
+        identity.subfolder.as_deref(),
+    ) else {
+        // Loaded, but it would not name itself: nothing to compare.
+        return MODEL_IDENTITY_UNVERIFIED;
+    };
+    if same_identity_part(model_path, HUNYUAN_MODEL_IDENTIFIER)
+        && same_identity_part(subfolder, HUNYUAN_MODEL_SUBFOLDER)
+    {
+        MODEL_IDENTITY_VERIFIED
+    } else {
+        MODEL_IDENTITY_MISMATCH
+    }
+}
+
+/// Case- and separator-insensitive comparison of one half of a model identity.
+fn same_identity_part(reported: &str, declared: &str) -> bool {
+    reported
+        .trim()
+        .trim_end_matches(['/', '\\'])
+        .eq_ignore_ascii_case(declared)
+}
+
+/// Keep the identity the server reported for the run that produced these bytes.
+///
+/// A recorded `verified` identity is never downgraded: a later resume may see a
+/// status payload without the report (or a pipeline that has since been
+/// offloaded), and that says nothing about the run already described.
+fn record_server_identity(job_output_dir: &Path, reported: Option<&serde_json::Value>) {
+    let Some(value) = reported.filter(|value| value.is_object()) else {
+        return;
+    };
+    let Ok(identity) = serde_json::from_value::<ServerModelIdentity>(value.clone()) else {
+        return;
+    };
+    if identity.model_path.is_none() && identity.shape_pipeline_loaded.is_none() {
+        return;
+    }
+    if model_identity_verdict(Some(&identity)) != MODEL_IDENTITY_VERIFIED {
+        let existing = read_server_identity(job_output_dir);
+        if model_identity_verdict(existing.as_ref()) == MODEL_IDENTITY_VERIFIED {
+            return;
+        }
+    }
+    let Ok(bytes) = serde_json::to_vec(&identity) else {
+        return;
+    };
+    let temporary = job_output_dir.join("server_identity.json.tmp");
+    if fs::write(&temporary, bytes).is_ok() {
+        let _ = fs::rename(&temporary, job_output_dir.join(SERVER_IDENTITY));
+    }
+}
+
+fn read_server_identity(job_output_dir: &Path) -> Option<ServerModelIdentity> {
+    let bytes = fs::read(job_output_dir.join(SERVER_IDENTITY)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Whether a failed run is worth a new, explicit generation request.
+///
+/// A request-level refusal (unapproved source, a cancelled job, the one-attempt
+/// rule) would fail identically a second time, so it is not offered as
+/// retryable. Anything else — an unreachable server, a CUDA OOM, a mesh the
+/// server sent back malformed — is a failure of that run, not of the request.
+pub fn failure_is_retryable(error: &HunyuanError) -> bool {
+    !matches!(error, HunyuanError::InvalidRequest(_))
 }
 
 #[derive(Debug, Error)]
@@ -1713,5 +1893,268 @@ mod tests {
             "a finished generation must drop its server pointer"
         );
         server.join();
+    }
+
+    // ---- model identity: declared vs reported vs loaded -------------------
+
+    fn text_payload() -> HunyuanJobPayload {
+        HunyuanJobPayload {
+            provider_id: HUNYUAN_PROVIDER_ID.into(),
+            provider_version: "1.0.0".into(),
+            model_identifier: Some(HUNYUAN_MODEL_IDENTIFIER.into()),
+            request: request(None).normalize().unwrap(),
+        }
+    }
+
+    /// A job in the state its first claim leaves it: one attempt, no marker. The
+    /// next `/send` is the only inference it will ever be allowed to make.
+    fn fresh_submit_job(
+        root: &Path,
+        payload: &HunyuanJobPayload,
+    ) -> (ProjectState, String, PathBuf) {
+        let project = ProjectState::create(&root.join("project"), "Models").unwrap();
+        let job_id = Uuid::now_v7().to_string();
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts,attempt_count,owner_token) VALUES (?1,'hunyuan.generate','running',?2,1,1,1,1,1,'worker')",
+                    rusqlite::params![&job_id, &serde_json::to_string(payload).unwrap()],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        let staging = job_staging_dir(&project.root, &job_id);
+        (project, job_id, staging)
+    }
+
+    fn settings_json(project: &ProjectState, asset_id: &str) -> serde_json::Value {
+        let raw: String = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT generation_settings_json FROM asset_provenance WHERE asset_id=?1",
+                    [asset_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    /// Submit once, answer `completed` carrying the given `model` report, and
+    /// hand back the committed asset's settings.
+    fn run_with_reported_model(
+        dir: &Path,
+        model_report: &str,
+    ) -> (ProjectState, String, serde_json::Value, PathBuf) {
+        let payload = text_payload();
+        let (project, job_id, staging) = fresh_submit_job(dir, &payload);
+        let model = BASE64_STANDARD.encode(crate::model3d_generation::fixture_output());
+        let report = model_report.to_string();
+        let server = test_support::MockHttpServer::serve_with(2, move |index, request| {
+            if index == 0 {
+                assert_eq!(request.request_line(), "POST /send HTTP/1.1");
+                test_support::ok_response(br#"{"uid":"server-uid-9"}"#)
+            } else {
+                assert_eq!(request.request_line(), "GET /status/server-uid-9 HTTP/1.1");
+                test_support::ok_response(
+                    format!(
+                        r#"{{"status":"completed","model_base64":"{model}","model":{report}}}"#
+                    )
+                    .as_bytes(),
+                )
+            }
+        });
+        let _endpoint = TestEndpoint::at(server.base_url());
+        let result = run_hunyuan_generation(&project, &job_id, "worker", &payload).unwrap();
+        let settings = settings_json(&project, &result.asset_ids[0]);
+        server.join();
+        (project, job_id, settings, staging)
+    }
+
+    #[test]
+    fn a_completed_run_records_the_identity_the_server_reports() {
+        let dir = tempdir().unwrap();
+        let (project, _job_id, settings, staging) = run_with_reported_model(
+            dir.path(),
+            r#"{"apiVersion":2,"modelPath":"tencent/Hunyuan3D-2mini","subfolder":"hunyuan3d-dit-v2-mini-turbo","shapePipelineLoaded":true,"identitySource":"runtime-loaded-pipeline","device":"cuda","textureEnabled":false,"checkpointFile":"model.fp16.safetensors","checkpointBytes":1234567890,"configSha256":"abc123def456","cacheRevision":"d34db33f"}"#,
+        );
+        assert_eq!(settings["modelIdentityVerification"], "verified");
+        assert_eq!(settings["modelIdentitySource"], "server-reported-runtime");
+        // Declared identity stays named as the declared value, never replaced
+        // by what the server happened to say.
+        assert_eq!(settings["modelIdentifier"], HUNYUAN_MODEL_IDENTIFIER);
+        assert_eq!(settings["declaredModelSubfolder"], HUNYUAN_MODEL_SUBFOLDER);
+        assert_eq!(
+            settings["serverReportedIdentity"]["checkpointFile"],
+            "model.fp16.safetensors"
+        );
+        assert_eq!(
+            settings["serverReportedIdentity"]["checkpointBytes"],
+            1_234_567_890u64
+        );
+        assert_eq!(
+            settings["serverReportedIdentity"]["cacheRevision"],
+            "d34db33f"
+        );
+        assert!(
+            staging.join(ATTEMPT_MARKER).exists(),
+            "the submission proof outlives the run"
+        );
+        assert!(
+            submission_recorded(&project.root, &_job_id),
+            "provenance belongs to a job that can prove it submitted"
+        );
+    }
+
+    #[test]
+    fn a_different_loaded_model_is_a_mismatch_not_a_verification() {
+        let dir = tempdir().unwrap();
+        let (_project, _job_id, settings, _staging) = run_with_reported_model(
+            dir.path(),
+            r#"{"apiVersion":2,"modelPath":"tencent/Hunyuan3D-2","subfolder":"hunyuan3d-dit-v2-0","shapePipelineLoaded":true,"identitySource":"runtime-loaded-pipeline"}"#,
+        );
+        assert_eq!(settings["modelIdentityVerification"], "mismatch");
+        assert_eq!(
+            settings["serverReportedIdentity"]["modelPath"],
+            "tencent/Hunyuan3D-2"
+        );
+    }
+
+    /// A server that reports nothing (an older install) is not evidence, and a
+    /// completed run without the report must still commit its mesh.
+    #[test]
+    fn a_run_without_a_model_report_is_unverified_but_still_commits() {
+        let dir = tempdir().unwrap();
+        let (_project, _job_id, settings, _staging) = run_with_reported_model(dir.path(), "null");
+        assert_eq!(settings["modelIdentityVerification"], "unverified");
+        assert_eq!(settings["modelIdentitySource"], "pipeline-configuration");
+        assert_eq!(settings["serverReportedIdentity"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn identity_verdicts_are_explicit_about_what_was_observed() {
+        assert_eq!(model_identity_verdict(None), MODEL_IDENTITY_UNVERIFIED);
+        // A health payload with no identity at all parses to all-unknown, and
+        // unknown is never verified.
+        let parsed: ServerModelIdentity =
+            serde_json::from_str(r#"{"status":"ok","device":"cuda"}"#).unwrap();
+        assert_eq!(
+            model_identity_verdict(Some(&parsed)),
+            MODEL_IDENTITY_UNVERIFIED
+        );
+        let pristine = ServerModelIdentity {
+            model_path: Some(HUNYUAN_MODEL_IDENTIFIER.into()),
+            subfolder: Some(HUNYUAN_MODEL_SUBFOLDER.into()),
+            ..Default::default()
+        };
+        // Configured but not loaded yet: nothing was observed.
+        assert_eq!(
+            model_identity_verdict(Some(&ServerModelIdentity {
+                shape_pipeline_loaded: Some(false),
+                ..pristine.clone()
+            })),
+            MODEL_IDENTITY_UNVERIFIED
+        );
+        // Loaded, but the load failed.
+        assert_eq!(
+            model_identity_verdict(Some(&ServerModelIdentity {
+                shape_pipeline_loaded: Some(true),
+                load_error: Some("CUDA out of memory".into()),
+                ..pristine.clone()
+            })),
+            MODEL_IDENTITY_UNVERIFIED
+        );
+        // Loaded but it will not name itself.
+        assert_eq!(
+            model_identity_verdict(Some(&ServerModelIdentity {
+                shape_pipeline_loaded: Some(true),
+                ..Default::default()
+            })),
+            MODEL_IDENTITY_UNVERIFIED
+        );
+        // Separator and case noise is the same model.
+        assert_eq!(
+            model_identity_verdict(Some(&ServerModelIdentity {
+                shape_pipeline_loaded: Some(true),
+                model_path: Some(" tencent/hunyuan3d-2mini/ ".into()),
+                subfolder: Some(HUNYUAN_MODEL_SUBFOLDER.to_uppercase()),
+                ..Default::default()
+            })),
+            MODEL_IDENTITY_VERIFIED
+        );
+        // A different checkpoint is a mismatch, not "unverified": the server
+        // did answer, and the answer was no.
+        assert_eq!(
+            model_identity_verdict(Some(&ServerModelIdentity {
+                shape_pipeline_loaded: Some(true),
+                model_path: Some("tencent/Hunyuan3D-2".into()),
+                subfolder: Some("hunyuan3d-dit-v2-0".into()),
+                ..Default::default()
+            })),
+            MODEL_IDENTITY_MISMATCH
+        );
+        assert_eq!(
+            model_identity_verdict(Some(&ServerModelIdentity {
+                shape_pipeline_loaded: Some(true),
+                model_path: Some(HUNYUAN_MODEL_IDENTIFIER.into()),
+                subfolder: Some("hunyuan3d-dit-v2-0".into()),
+                ..Default::default()
+            })),
+            MODEL_IDENTITY_MISMATCH
+        );
+    }
+
+    /// The staged mesh is adopted without touching the GPU, and the identity
+    /// recorded by the run that produced it is the one written to provenance.
+    #[test]
+    fn an_adopted_staged_mesh_keeps_the_identity_that_made_it() {
+        let dir = tempdir().unwrap();
+        let payload = text_payload();
+        let (project, job_id, staging) = fresh_submit_job(dir.path(), &payload);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(
+            staging.join(STAGED_MODEL),
+            crate::model3d_generation::fixture_output(),
+        )
+        .unwrap();
+        record_server_identity(
+            &staging,
+            Some(&serde_json::json!({
+                "modelPath": HUNYUAN_MODEL_IDENTIFIER,
+                "subfolder": HUNYUAN_MODEL_SUBFOLDER,
+                "shapePipelineLoaded": true,
+                "identitySource": "runtime-loaded-pipeline",
+                "checkpointFile": "model.fp16.safetensors",
+                "configSha256": "deadbeefcafe"
+            })),
+        );
+        // No server runs here: completing proves adoption, not regeneration.
+        let result = run_hunyuan_generation(&project, &job_id, "worker", &payload).unwrap();
+        let settings = settings_json(&project, &result.asset_ids[0]);
+        assert_eq!(settings["modelIdentityVerification"], "verified");
+        assert_eq!(
+            settings["serverReportedIdentity"]["configSha256"],
+            "deadbeefcafe"
+        );
+        // A later report that says less may not erase a verified identity.
+        record_server_identity(&staging, Some(&serde_json::json!({"device": "cuda"})));
+        let kept = read_server_identity(&staging).expect("a verified identity is never dropped");
+        assert_eq!(kept.config_sha256.as_deref(), Some("deadbeefcafe"));
+    }
+
+    /// The marker alone is enough to forbid a submit: a worker that claims the
+    /// job again on attempt one cannot buy a second inference.
+    #[test]
+    fn an_existing_attempt_marker_blocks_the_first_claim_from_submitting() {
+        let dir = tempdir().unwrap();
+        let payload = text_payload();
+        let (project, job_id, staging) = fresh_submit_job(dir.path(), &payload);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join(ATTEMPT_MARKER), r#"{"uid":"already-bought"}"#).unwrap();
+        let error = run_hunyuan_generation(&project, &job_id, "worker", &payload).unwrap_err();
+        assert!(
+            error.to_string().contains(ONE_ATTEMPT_POLICY),
+            "expected the one-attempt refusal, got: {error}"
+        );
     }
 }
