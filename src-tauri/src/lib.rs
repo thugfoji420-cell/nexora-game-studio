@@ -5708,6 +5708,46 @@ async fn plan_task(
     )
 }
 
+/// The models the planner can genuinely offer right now, per task family.
+///
+/// Read-only: this walks the same offers and `model_strategy::plan` that
+/// `plan_task` uses, so the Dashboard can never advertise a model that routing
+/// would refuse. It performs no network calls of its own and starts nothing.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskModelGroup {
+    task_kind: String,
+    candidates: Vec<model_strategy::Choice>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveredModels {
+    online: bool,
+    groups: Vec<TaskModelGroup>,
+}
+
+#[tauri::command]
+async fn available_models(state: tauri::State<'_, AppState>) -> Result<DiscoveredModels, String> {
+    let offers = smart_brain_offers(&state).await;
+    let groups = [
+        model_strategy::TaskKind::Image,
+        model_strategy::TaskKind::Model3d,
+        model_strategy::TaskKind::Video,
+        model_strategy::TaskKind::Coding,
+    ]
+    .into_iter()
+    .map(|kind| TaskModelGroup {
+        task_kind: smart_brain::kind_name(kind),
+        candidates: model_strategy::plan(kind, &offers),
+    })
+    .collect();
+    Ok(DiscoveredModels {
+        online: offers.online,
+        groups,
+    })
+}
+
 /// Start the routed task through the real job engine.
 ///
 /// Only a task family with a genuine job path is accepted; anything else returns
@@ -9221,6 +9261,7 @@ pub fn run() {
             get_hunyuan_generation_result,
             agent_interpret_prompt,
             plan_task,
+            available_models,
             start_task,
             code_agent::code_agent_run,
             code_agent::code_agent_cancel,

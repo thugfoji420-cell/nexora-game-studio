@@ -140,7 +140,7 @@ pub fn classify(goal: &str) -> TaskKind {
     TaskKind::Coding
 }
 
-fn kind_name(task: TaskKind) -> String {
+pub(crate) fn kind_name(task: TaskKind) -> String {
     format!("{task:?}").to_ascii_lowercase()
 }
 

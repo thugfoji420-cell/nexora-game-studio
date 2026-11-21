@@ -7,46 +7,27 @@ import {
   createHunyuanGenerationJob,
   getHunyuanGenerationResult,
 } from "../services/hunyuanGeneration";
+import { approveImageAsset, rejectImageAsset } from "../services/model3dProcessing";
+import { listProviders } from "../services/providers";
 import {
   HUNYUAN_GENERATION_PROFILE_ID,
   HUNYUAN_GENERATION_QUALITIES,
   HUNYUAN_OUTPUT_FORMAT,
 } from "../types/core";
-import { approveImageAsset, rejectImageAsset } from "../services/model3dProcessing";
-import { listProviders } from "../services/providers";
 import { AssetThumbnail } from "./AssetThumbnail";
 import { AssetVideoPreview } from "./AssetVideoPreview";
 import { Model3dViewer } from "./Model3dViewer";
 import { navigateTo, studioRoutes } from "../pages/navigation";
+import {
+  TASK_STORAGE_KEY,
+  overrideRefusal,
+  parsePersistedTask,
+  planMatchesGoal,
+  type ModelChoice,
+  type RoutingDecision,
+  type StartedTask,
+} from "./dashboardTaskState";
 import type { JobInfo } from "../types/core";
-
-/** The routing decision the backend actually made. Nothing here is inferred. */
-interface Candidate {
-  source: "online" | "local";
-  providerId: string;
-  model: string;
-  label: string;
-  reason: string;
-}
-
-interface RoutingDecision {
-  goal: string;
-  taskKind: string;
-  candidates: Candidate[];
-  selected: Candidate | null;
-  providerId: string | null;
-  model: string | null;
-  evidence: string[];
-  routingReason: string;
-  requiresConfirmation: boolean;
-  executable: boolean;
-  executableProvider: string | null;
-  executionPath: string | null;
-  selectionIsAdvisory: boolean;
-  executionRoute: string | null;
-  unsupportedReason: string | null;
-  overrideApplied: boolean;
-}
 
 interface CodingRunStatus {
   runId: string;
@@ -59,20 +40,17 @@ interface CodingRunStatus {
   stepsUsed: number;
 }
 
-interface StartedTask {
-  jobId: string;
-  status: string;
+/** One task family's genuinely available models, straight from the planner. */
+interface DiscoveredGroup {
   taskKind: string;
-  providerId: string;
-  model: string;
-  goal: string;
-  summary: string | null;
-  filesWritten: string[];
-  stepsUsed: number | null;
-  errorMessage: string | null;
+  candidates: ModelChoice[];
 }
 
-/** What the user asked for, kept only so the card can describe it. */
+interface DiscoveredModels {
+  online: boolean;
+  groups: DiscoveredGroup[];
+}
+
 type TaskKind = "image" | "model3d" | "video" | "coding" | "text";
 
 const TASK_LABELS: Record<TaskKind, string> = {
@@ -83,6 +61,13 @@ const TASK_LABELS: Record<TaskKind, string> = {
   text: "Answer",
 };
 
+const GROUP_LABELS: Record<string, string> = {
+  image: "Image creation",
+  model3d: "3D models",
+  video: "Video",
+  coding: "Coding",
+};
+
 const EXAMPLE_GOALS = [
   "A realistic medieval wooden treasure chest with iron fittings",
   "A low-poly pine tree for a mobile survival game",
@@ -90,27 +75,15 @@ const EXAMPLE_GOALS = [
   "A futuristic racing car concept, realistic proportions",
 ];
 
-const STORAGE_KEY = "nexora.dashboard.task.v1";
-
-type PersistedTask = {
-  goal: string;
-  providerOverride: string;
-  started: StartedTask | null;
-  resultAssetIds: string[];
-};
-
-const readPersistedTask = (): PersistedTask | null => {
+const readStoredTask = (): string | null => {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as PersistedTask;
-    return typeof parsed?.goal === "string" ? parsed : null;
+    return localStorage.getItem(TASK_STORAGE_KEY);
   } catch {
     return null;
   }
 };
 
-type StepState = "done" | "active" | "waiting" | "next" | "locked" | "failed";
+type StepState = "done" | "active" | "waiting" | "next" | "locked" | "failed" | "cancelled";
 
 interface WorkflowStep {
   label: string;
@@ -124,27 +97,61 @@ interface WorkflowStep {
  * The goal goes to the existing Smart Brain (`plan_task`) for task
  * understanding and routing, then `start_task` runs the real job path. Every
  * stage shown here is derived from the backend's own answer — no invented
- * progress, no model that the planner did not offer.
+ * progress, no model that the planner did not offer. The plan, the chosen
+ * model, the durable run id and the approvals are persisted, so a reload
+ * restores the same task instead of re-planning, re-routing or re-running it.
  */
 export function SmartTaskCard() {
-  const persisted = useRef<PersistedTask | null>(readPersistedTask());
-  const [goal, setGoal] = useState(persisted.current?.goal ?? "");
-  const [providerOverride, setProviderOverride] = useState(
-    persisted.current?.providerOverride ?? "",
-  );
-  const [decision, setDecision] = useState<RoutingDecision | null>(null);
-  const [started, setStarted] = useState<StartedTask | null>(persisted.current?.started ?? null);
+  // Read once, before the first paint: a restored plan must be on screen from
+  // the start, and must never trigger a fresh planning call.
+  const [initialTask] = useState(() => parsePersistedTask(readStoredTask()));
+  const [goal, setGoal] = useState(initialTask?.goal ?? "");
+  const [selected, setSelected] = useState<ModelChoice | null>(initialTask?.selected ?? null);
+  const [decision, setDecision] = useState<RoutingDecision | null>(initialTask?.decision ?? null);
+  const [started, setStarted] = useState<StartedTask | null>(initialTask?.started ?? null);
   const [busy, setBusy] = useState<"plan" | "run" | "approve" | "reject" | "retry" | null>(null);
   const [error, setError] = useState("");
   const [runStatus, setRunStatus] = useState<CodingRunStatus | null>(null);
   const [jobInfo, setJobInfo] = useState<JobInfo | null>(null);
   const [cancelling, setCancelling] = useState(false);
-  const [resultAssetIds, setResultAssetIds] = useState<string[]>(
-    persisted.current?.resultAssetIds ?? [],
-  );
-  const [approvedIds, setApprovedIds] = useState<string[]>([]);
+  const [resultAssetIds, setResultAssetIds] = useState<string[]>(initialTask?.resultAssetIds ?? []);
+  const [approvedIds, setApprovedIds] = useState<string[]>(initialTask?.approvedIds ?? []);
+  const [rejectedIds, setRejectedIds] = useState<string[]>(initialTask?.rejectedIds ?? []);
   const [escalating, setEscalating] = useState(false);
   const [providerNames, setProviderNames] = useState<Record<string, string>>({});
+  const [catalog, setCatalog] = useState<DiscoveredModels | null>(null);
+  const [catalogError, setCatalogError] = useState("");
+  const [catalogBusy, setCatalogBusy] = useState(false);
+  const [modelsOpen, setModelsOpen] = useState(false);
+  const [modelQuery, setModelQuery] = useState("");
+  const catalogRequest = useRef(0);
+
+  const refreshModels = useCallback(async () => {
+    const request = ++catalogRequest.current;
+    setCatalogBusy(true);
+    setCatalogError("");
+    try {
+      const next = await invoke<DiscoveredModels>("available_models");
+      if (catalogRequest.current !== request) return;
+      setCatalog({
+        online: next.online === true,
+        groups: (next.groups ?? []).map((group) => ({
+          taskKind: group.taskKind,
+          candidates: Array.isArray(group.candidates) ? group.candidates : [],
+        })),
+      });
+    } catch {
+      if (catalogRequest.current !== request) return;
+      setCatalog(null);
+      setCatalogError("Could not read the model list just now.");
+    } finally {
+      if (catalogRequest.current === request) setCatalogBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshModels();
+  }, [refreshModels]);
 
   useEffect(() => {
     listProviders()
@@ -161,23 +168,28 @@ export function SmartTaskCard() {
       .catch(() => setProviderNames({}));
   }, []);
 
-  // Keep the current task across workspace switches and reloads: the job rows
-  // are already durable, so the card restores the same run instead of starting
-  // a duplicate.
+  // The plan, model choice, durable run and approval state survive reloads and
+  // workspace switches. A reload therefore never re-plans or re-runs anything.
   useEffect(() => {
-    const next: PersistedTask = {
+    const next = {
       goal,
-      providerOverride,
+      selected,
+      decision,
       started,
       resultAssetIds,
+      approvedIds,
+      rejectedIds,
     };
     try {
-      if (goal.trim() || started) localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      else localStorage.removeItem(STORAGE_KEY);
+      if (goal.trim() || started || decision) {
+        localStorage.setItem(TASK_STORAGE_KEY, JSON.stringify(next));
+      } else {
+        localStorage.removeItem(TASK_STORAGE_KEY);
+      }
     } catch {
       // Storage can be unavailable; continuity is a convenience, not state.
     }
-  }, [goal, providerOverride, started, resultAssetIds]);
+  }, [goal, selected, decision, started, resultAssetIds, approvedIds, rejectedIds]);
 
   const providerName = useCallback(
     (providerId: string | null | undefined) =>
@@ -186,37 +198,42 @@ export function SmartTaskCard() {
   );
 
   const plan = useCallback(
-    async (override: string | null = providerOverride.trim() || null) => {
+    async (choice: ModelChoice | null) => {
       if (!goal.trim() || busy) return;
       setBusy("plan");
       setError("");
+      setModelsOpen(false);
       try {
         const next = await invoke<RoutingDecision>("plan_task", {
           goal: goal.trim(),
-          providerId: override,
-          model: null,
+          providerId: choice?.providerId ?? null,
+          model: choice?.model ?? null,
         });
         setDecision(next);
-        setProviderOverride(override ?? "");
+        setSelected(choice);
       } catch (planError) {
-        setDecision(null);
+        // A failed re-plan keeps the previous plan rather than pretending the
+        // task is unplanned; the error explains what happened.
         setError(String(planError));
       } finally {
         setBusy(null);
       }
     },
-    [goal, providerOverride, busy],
+    [goal, busy],
   );
 
+  const planStale = Boolean(decision) && !planMatchesGoal(decision, goal);
+  const refusal = overrideRefusal(decision, selected);
+
   const run = useCallback(async () => {
-    if (busy) return;
+    if (busy || !decision || !planMatchesGoal(decision, goal)) return;
     setBusy("run");
     setError("");
     try {
       const task = await invoke<StartedTask>("start_task", {
-        goal: (decision?.goal ?? goal).trim(),
-        providerId: decision?.providerId ?? (providerOverride.trim() || null),
-        model: decision?.model ?? null,
+        goal: decision.goal,
+        providerId: decision.providerId,
+        model: decision.selectionIsAdvisory ? null : decision.model,
       });
       setStarted(task);
       setRunStatus(null);
@@ -228,7 +245,7 @@ export function SmartTaskCard() {
     } finally {
       setBusy(null);
     }
-  }, [decision, goal, providerOverride, busy]);
+  }, [decision, goal, busy]);
 
   // Poll the persisted coding run until it reports a terminal state.
   useEffect(() => {
@@ -241,7 +258,7 @@ export function SmartTaskCard() {
         });
         if (!cancelled) setRunStatus(next);
       } catch (pollError) {
-        if (!cancelled) setError(String(pollError));
+        if (!cancelled) setError(`Could not read this coding run's status: ${String(pollError)}`);
       }
     };
     void poll();
@@ -269,7 +286,7 @@ export function SmartTaskCard() {
         const next = await getJobDetails(started.jobId);
         if (!cancelled) setJobInfo(next);
       } catch (pollError) {
-        if (!cancelled) setError(String(pollError));
+        if (!cancelled) setError(`Could not read this job's status: ${String(pollError)}`);
       }
     };
     void poll();
@@ -282,7 +299,7 @@ export function SmartTaskCard() {
     // interval on every read and turn the two-second poll into a busy loop.
   }, [started, jobInfo?.status]);
 
-  // Load the ids the job itself recorded, so the card shows the real output.
+  // Load the ids the job itself recorded, minus anything the user rejected.
   useEffect(() => {
     if (!started || started.taskKind === "coding") return;
     if (jobInfo?.status !== "completed") return;
@@ -299,15 +316,19 @@ export function SmartTaskCard() {
     };
     loadResult()
       .then((result) => {
-        if (!cancelled) setResultAssetIds(result.assetIds);
+        if (cancelled) return;
+        const rejected = new Set(rejectedIds);
+        setResultAssetIds(result.assetIds.filter((id) => !rejected.has(id)));
       })
       .catch(() => {
-        if (!cancelled) setResultAssetIds([]);
+        if (cancelled) return;
+        setResultAssetIds([]);
+        setError("This run finished, but its result could not be loaded. Open the Asset Library to check it.");
       });
     return () => {
       cancelled = true;
     };
-  }, [started, jobInfo?.status]);
+  }, [started, jobInfo?.status, rejectedIds]);
 
   const cancel = useCallback(async () => {
     if (!started || cancelling) return;
@@ -328,19 +349,12 @@ export function SmartTaskCard() {
 
   const approveResult = useCallback(
     async (assetId: string) => {
-      if (busy) return;
+      if (busy || !started || started.taskKind !== "image") return;
       setBusy("approve");
       setError("");
       try {
-        if (started?.taskKind === "image") {
-          await approveImageAsset(assetId, started.jobId);
-        } else {
-          setError(
-            "3D models are approved in 3D Review after the Blender pass; open it from the result below.",
-          );
-          return;
-        }
-        setApprovedIds((current) => [...current, assetId]);
+        await approveImageAsset(assetId, started.jobId);
+        setApprovedIds((current) => (current.includes(assetId) ? current : [...current, assetId]));
       } catch (approveError) {
         setError(String(approveError));
       } finally {
@@ -357,7 +371,9 @@ export function SmartTaskCard() {
       setError("");
       try {
         await rejectImageAsset(assetId, "Rejected from the Dashboard");
+        setRejectedIds((current) => (current.includes(assetId) ? current : [...current, assetId]));
         setResultAssetIds((current) => current.filter((id) => id !== assetId));
+        setApprovedIds((current) => current.filter((id) => id !== assetId));
       } catch (rejectError) {
         setError(String(rejectError));
       } finally {
@@ -380,7 +396,9 @@ export function SmartTaskCard() {
       try {
         await approveImageAsset(assetId, started.jobId);
         setApprovedIds((current) => (current.includes(assetId) ? current : [...current, assetId]));
-        const prompt = (started.goal || goal).slice(0, 2000).trim() || "Game-ready 3D model from the approved concept";
+        const prompt =
+          (started.goal || goal).slice(0, 2000).trim() ||
+          "Game-ready 3D model from the approved concept";
         const created = await createHunyuanGenerationJob({
           request: {
             schemaVersion: 1,
@@ -427,10 +445,20 @@ export function SmartTaskCard() {
     setError("");
     try {
       const previousGoal = started?.goal ?? decision?.goal ?? goal;
+      // Retry the task that actually ran: the plan describes it, and a run
+      // started outside a plan (an approved image → 3D handoff) names its own
+      // provider. Coding always lets the agent use its configured chain.
+      const codingRun = started?.taskKind === "coding";
       const task = await invoke<StartedTask>("start_task", {
         goal: previousGoal.trim(),
-        providerId: decision?.providerId ?? (providerOverride.trim() || null),
-        model: decision?.model ?? null,
+        providerId: codingRun
+          ? null
+          : decision?.providerId ?? started?.providerId ?? selected?.providerId ?? null,
+        model: codingRun
+          ? null
+          : decision?.selectionIsAdvisory
+            ? null
+            : decision?.model ?? started?.model ?? selected?.model ?? null,
       });
       setStarted(task);
       setRunStatus(null);
@@ -442,7 +470,7 @@ export function SmartTaskCard() {
     } finally {
       setBusy(null);
     }
-  }, [busy, started, decision, providerOverride, goal]);
+  }, [busy, started, decision, goal, selected]);
 
   const newTask = () => {
     setGoal("");
@@ -452,12 +480,25 @@ export function SmartTaskCard() {
     setRunStatus(null);
     setResultAssetIds([]);
     setApprovedIds([]);
+    setRejectedIds([]);
     setError("");
     setBusy(null);
+    setModelsOpen(false);
     try {
-      localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(TASK_STORAGE_KEY);
     } catch {
       // ignore
+    }
+  };
+
+  const chooseModel = (choice: ModelChoice | null) => {
+    setSelected(choice);
+    if (decision) {
+      // Re-plan immediately so an unsuitable choice is refused in the open,
+      // never silently swapped for another model at execution time.
+      void plan(choice);
+    } else {
+      setModelsOpen(false);
     }
   };
 
@@ -469,13 +510,27 @@ export function SmartTaskCard() {
     return "text";
   })();
 
-  const mediaTerminal =
-    jobInfo?.status === "completed" ||
-    jobInfo?.status === "failed" ||
-    jobInfo?.status === "cancelled";
-  const jobFailed = jobInfo?.status === "failed" || started?.status === "failed";
-  const running = busy === "run" || (started !== null && !mediaTerminal && started.taskKind !== "coding" && !jobFailed);
+  const jobStatus = jobInfo?.status;
+  const jobFailed = jobStatus === "failed" || started?.status === "failed";
+  const jobCancelled =
+    jobStatus === "cancelled" || started?.status === "cancelled" || runStatus?.status === "cancelled";
+  const mediaTerminal = jobStatus === "completed" || jobFailed || jobCancelled;
+  // A started run blocks Create until it really ends: for coding that means a
+  // terminal run status, for media a terminal job row. This is also what keeps
+  // a reload from starting a second job while the first one is still alive.
+  const running =
+    busy === "run" ||
+    (started !== null &&
+      (started.taskKind === "coding" ? !runStatus?.terminal : !mediaTerminal));
   const approvedCount = resultAssetIds.filter((id) => approvedIds.includes(id)).length;
+
+  const stageState = (completed: boolean): StepState => {
+    if (!started) return decision?.executable ? "next" : "locked";
+    if (jobFailed) return "failed";
+    if (jobCancelled) return "cancelled";
+    if (completed) return "done";
+    return "active";
+  };
 
   const steps = useMemo<WorkflowStep[]>(() => {
     if (!goal.trim() && !started && !decision) return [];
@@ -489,7 +544,17 @@ export function SmartTaskCard() {
         understanding,
         {
           label: "Agent works on the project",
-          state: !started ? "next" : terminal ? (runStatus?.status === "failed" ? "failed" : "done") : "active",
+          state: !started
+            ? decision?.executable
+              ? "next"
+              : "locked"
+            : terminal
+              ? runStatus?.status === "failed"
+                ? "failed"
+                : runStatus?.status === "cancelled"
+                  ? "cancelled"
+                  : "done"
+              : "active",
           hint: runStatus?.status ?? started?.status,
         },
         {
@@ -504,24 +569,24 @@ export function SmartTaskCard() {
         understanding,
         {
           label: "Generate clip",
-          state: !started ? (decision?.executable ? "next" : "locked") : jobFailed ? "failed" : mediaTerminal ? "done" : "active",
-          hint: jobInfo?.status,
+          state: stageState(jobStatus === "completed"),
+          hint: jobStatus,
         },
         {
           label: "Saved to Asset Library",
-          state: jobInfo?.status === "completed" ? "done" : "locked",
+          state: jobStatus === "completed" ? "done" : "locked",
         },
       ];
     }
 
     if (taskKind === "image") {
-      const needsApproval = jobInfo?.status === "completed" && approvedCount === 0;
+      const needsApproval = jobStatus === "completed" && approvedCount === 0;
       return [
         understanding,
         {
           label: "Generate concept",
-          state: !started ? (decision?.executable ? "next" : "locked") : jobFailed ? "failed" : mediaTerminal ? "done" : "active",
-          hint: jobInfo?.status,
+          state: stageState(jobStatus === "completed"),
+          hint: jobStatus,
         },
         {
           label: "Your approval",
@@ -539,12 +604,12 @@ export function SmartTaskCard() {
         understanding,
         {
           label: "Generate 3D model",
-          state: !started ? (decision?.executable ? "next" : "locked") : jobFailed ? "failed" : mediaTerminal ? "done" : "active",
-          hint: jobInfo?.status,
+          state: stageState(jobStatus === "completed"),
+          hint: jobStatus,
         },
         {
           label: "Blender cleanup",
-          state: jobInfo?.status === "completed" ? "next" : "locked",
+          state: jobStatus === "completed" ? "next" : "locked",
           hint: "runs in 3D Review",
         },
         {
@@ -564,14 +629,41 @@ export function SmartTaskCard() {
     taskKind,
     runStatus?.status,
     runStatus?.terminal,
-    jobInfo?.status,
+    jobStatus,
     jobFailed,
-    mediaTerminal,
+    jobCancelled,
     approvedCount,
   ]);
 
   const stepMarker = (state: StepState): string =>
-    state === "done" ? "✓" : state === "active" ? "●" : state === "waiting" ? "!" : state === "failed" ? "✕" : state === "next" ? "→" : "○";
+    state === "done"
+      ? "✓"
+      : state === "active"
+        ? "●"
+        : state === "waiting"
+          ? "!"
+          : state === "failed"
+            ? "✕"
+            : state === "cancelled"
+              ? "■"
+              : state === "next"
+                ? "→"
+                : "○";
+
+  const catalogTotal = catalog?.groups.reduce((total, group) => total + group.candidates.length, 0) ?? 0;
+  const query = modelQuery.trim().toLowerCase();
+  const visibleGroups = (catalog?.groups ?? [])
+    .map((group) => ({
+      ...group,
+      candidates: query
+        ? group.candidates.filter((candidate) =>
+            `${candidate.label} ${candidate.model} ${candidate.providerId}`
+              .toLowerCase()
+              .includes(query),
+          )
+        : group.candidates,
+    }))
+    .filter((group) => !query || group.candidates.length > 0);
 
   return (
     <section className="command-center" data-task-kind={taskKind}>
@@ -596,7 +688,7 @@ export function SmartTaskCard() {
           onKeyDown={(event) => {
             if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
               event.preventDefault();
-              void plan();
+              void plan(selected);
             }
           }}
           rows={3}
@@ -616,21 +708,136 @@ export function SmartTaskCard() {
         ))}
       </div>
 
+      <div className="command-center__models">
+        <button
+          type="button"
+          className="command-center__models-toggle"
+          aria-expanded={modelsOpen}
+          onClick={() => setModelsOpen((open) => !open)}
+        >
+          <span className="command-center__label">Model</span>
+          <strong>
+            {selected ? `${selected.label} · ${selected.model}` : "Automatic — Smart Brain chooses"}
+          </strong>
+          <span className="command-center__hint">
+            {catalogBusy
+              ? "reading available models…"
+              : catalog
+                ? `${catalogTotal} available`
+                : "unavailable"}
+          </span>
+          <span aria-hidden="true">{modelsOpen ? "▴" : "▾"}</span>
+        </button>
+
+        {modelsOpen && (
+          <div className="command-center__models-panel">
+            <p className="command-center__hint">
+              Automatic lets Smart Brain pick the most suitable available model for each request.
+              Picking a model uses the planner's own override — NEXORA will tell you if that model
+              cannot do this task instead of choosing another one for you.
+            </p>
+            <button
+              type="button"
+              className={`command-center__model-row${selected ? "" : " command-center__model-row--active"}`}
+              aria-pressed={!selected}
+              onClick={() => chooseModel(null)}
+            >
+              <span className="command-center__source command-center__source--auto">AUTO</span>
+              <strong>Automatic</strong>
+              <small>Smart Brain selects per request</small>
+            </button>
+
+            {catalogTotal > 8 && (
+              <input
+                className="command-center__search"
+                value={modelQuery}
+                onChange={(event) => setModelQuery(event.target.value)}
+                placeholder="Search models"
+                aria-label="Search available models"
+              />
+            )}
+
+            {catalogError ? (
+              <p className="command-center__error" role="status">{catalogError}</p>
+            ) : null}
+
+            {visibleGroups.map((group) => (
+              <div className="command-center__model-group" key={group.taskKind}>
+                <h4>{GROUP_LABELS[group.taskKind] ?? group.taskKind}</h4>
+                {group.candidates.length === 0 ? (
+                  <p className="command-center__hint">
+                    {query
+                      ? "No match in this group."
+                      : "No model for this task is available right now. Set one up in Providers."}
+                  </p>
+                ) : (
+                  group.candidates.map((candidate) => {
+                    const active =
+                      selected?.providerId === candidate.providerId &&
+                      selected.model === candidate.model;
+                    return (
+                      <button
+                        type="button"
+                        key={`${group.taskKind}:${candidate.providerId}:${candidate.model}`}
+                        className={`command-center__model-row${active ? " command-center__model-row--active" : ""}`}
+                        aria-pressed={active}
+                        title={candidate.reason}
+                        onClick={() => chooseModel(candidate)}
+                      >
+                        <span className={`command-center__source command-center__source--${candidate.source}`}>
+                          {candidate.source === "local" ? "LOCAL" : "CLOUD"}
+                        </span>
+                        <strong>{candidate.label}</strong>
+                        <small>{candidate.model}</small>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            ))}
+
+            <div className="command-center__models-footer">
+              <button
+                type="button"
+                className="btn btn--sm"
+                disabled={catalogBusy}
+                onClick={() => void refreshModels()}
+              >
+                {catalogBusy ? "Refreshing…" : "Refresh"}
+              </button>
+              <button
+                type="button"
+                className="btn btn--sm"
+                onClick={() => navigateTo(studioRoutes.providers)}
+              >
+                Open Providers
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
       <div className="command-center__actions">
         <button
           type="button"
           className="btn btn--secondary"
           disabled={busy !== null || !goal.trim()}
-          onClick={() => void plan()}
+          onClick={() => void plan(selected)}
         >
-          {busy === "plan" ? "Understanding…" : "Understand request"}
+          {busy === "plan" ? "Understanding…" : decision ? "Re-plan" : "Understand request"}
         </button>
         <button
           type="button"
           className="btn btn--primary"
-          disabled={busy !== null || !decision?.executable || running}
+          disabled={busy !== null || !decision?.executable || planStale || running}
           onClick={() => void run()}
-          title={decision && !decision.executable ? decision.unsupportedReason ?? "This request cannot be run yet" : undefined}
+          title={
+            planStale
+              ? "The goal changed — re-plan before creating"
+              : decision && !decision.executable
+                ? decision.unsupportedReason ?? "This request cannot be run yet"
+                : undefined
+          }
         >
           {busy === "run" ? "Starting…" : running ? "Running…" : "Create"}
         </button>
@@ -641,16 +848,26 @@ export function SmartTaskCard() {
         )}
       </div>
 
+      {planStale ? (
+        <p className="command-center__hint" role="status">
+          Your request changed. Re-plan so the workflow and model match what you are asking for.
+        </p>
+      ) : null}
+
       {decision ? (
         <div className="command-center__plan">
           <p className="command-center__reason">{decision.routingReason}</p>
           <div className="command-center__model">
             <span className="command-center__model-label">Selected:</span>
             <strong>
-              {decision.model ? `${providerName(decision.providerId)} · ${decision.model}` : providerName(decision.providerId)}
+              {decision.model
+                ? `${providerName(decision.providerId)} · ${decision.model}`
+                : providerName(decision.providerId)}
             </strong>
             {decision.selectionIsAdvisory && (
-              <span className="command-center__hint">recommendation — the coding agent picks its own model</span>
+              <span className="command-center__hint">
+                recommendation — the coding agent picks its own model
+              </span>
             )}
           </div>
           {decision.candidates.length > 1 && (
@@ -666,11 +883,7 @@ export function SmartTaskCard() {
                     className={`command-center__candidate${active ? " command-center__candidate--active" : ""}`}
                     title={candidate.reason}
                     disabled={busy !== null}
-                    onClick={() => {
-                      setDecision(null);
-                      setProviderOverride(candidate.providerId);
-                      void plan(candidate.providerId);
-                    }}
+                    onClick={() => chooseModel(candidate)}
                   >
                     <span className={`command-center__source command-center__source--${candidate.source}`}>
                       {candidate.source === "local" ? "LOCAL" : "CLOUD"}
@@ -684,17 +897,21 @@ export function SmartTaskCard() {
                   type="button"
                   className="command-center__candidate"
                   disabled={busy !== null}
-                  onClick={() => {
-                    setDecision(null);
-                    setProviderOverride("");
-                    void plan(null);
-                  }}
+                  onClick={() => chooseModel(null)}
                 >
                   Automatic
                 </button>
               )}
             </div>
           )}
+          {refusal ? (
+            <p className="command-center__blocked" role="status">
+              {refusal}{" "}
+              <button type="button" className="btn btn--sm" onClick={() => chooseModel(null)}>
+                Use Automatic
+              </button>
+            </p>
+          ) : null}
           {decision.unsupportedReason && (
             <p className="command-center__blocked">Cannot run: {decision.unsupportedReason}</p>
           )}
@@ -758,7 +975,7 @@ export function SmartTaskCard() {
                 {cancelling ? "Cancelling…" : "Cancel"}
               </button>
             )}
-            {jobFailed && (
+            {(jobFailed || jobCancelled || (started.taskKind === "coding" && runStatus?.status === "failed")) && (
               <button type="button" className="btn btn--primary btn--sm" disabled={busy !== null} onClick={() => void retry()}>
                 {busy === "retry" ? "Retrying…" : "Retry"}
               </button>
@@ -838,7 +1055,7 @@ export function SmartTaskCard() {
               <button type="button" className="btn btn--secondary btn--sm" onClick={() => navigateTo(studioRoutes.assets)}>
                 Asset Library
               </button>
-              <button type="button" className="btn btn--secondary btn--sm" disabled={busy !== null} onClick={() => void retry()}>
+              <button type="button" className="btn btn--secondary btn--sm" disabled={busy !== null || planStale} onClick={() => void retry()} title={planStale ? "Re-plan first so the new goal is not run with the old plan" : undefined}>
                 Create another
               </button>
             </div>
