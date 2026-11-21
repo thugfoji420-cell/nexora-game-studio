@@ -1512,6 +1512,23 @@ pub fn persisted_remote_job(
     Some(remote)
 }
 
+/// Retention for remote status polls.
+///
+/// Only redundant `remote_status` rows are pruned — never `remote_submission`
+/// (the identity reconciliation depends on), never cancellation or terminal
+/// events (the evidence of what happened). The newest `keep_per_job` checks stay
+/// so the Dashboard can still show a recent history.
+pub fn prune_remote_status_events(project: &ProjectState, keep_per_job: usize) -> usize {
+    let db = project.db.lock().unwrap();
+    db.execute(
+        "DELETE FROM job_events WHERE id IN (SELECT id FROM (\
+           SELECT id, ROW_NUMBER() OVER (PARTITION BY job_id ORDER BY created_at_ms DESC, id DESC) AS rn\
+           FROM job_events WHERE event_type='remote_status') WHERE rn > ?1)",
+        [keep_per_job as i64],
+    )
+    .unwrap_or(0)
+}
+
 /// Bounded restart recovery: reconcile at most a handful of jobs that were
 /// still running when the app stopped and whose remote identity was persisted.
 ///
@@ -1533,6 +1550,9 @@ pub fn recover_stale_remote_jobs(project: &ProjectState) -> Vec<(String, &'stati
             .map(|rows| rows.filter_map(Result::ok).collect())
             .unwrap_or_default()
     };
+    // Bounded retention: drop only redundant status polls, keeping the newest
+    // checks per job alongside the identity and terminal evidence.
+    prune_remote_status_events(project, 20);
     candidates
         .into_iter()
         .filter_map(|job_id| {
@@ -1556,6 +1576,14 @@ pub struct RemoteReconcile {
 /// neither bill nor duplicate a paid image.
 pub fn reconcile_remote(project: &ProjectState, job_id: &str) -> Result<RemoteReconcile, JobError> {
     validate_job_id(job_id)?;
+    // One query at a time per job: a second Reconcile click must not start a
+    // duplicate status request.
+    let Some(_guard) = crate::job_guard::try_acquire(job_id) else {
+        return Ok(RemoteReconcile {
+            state: "operation_in_progress",
+            label: "another operation on this job is already running".into(),
+        });
+    };
     let (payload_json, attempts, status) = {
         let db = project.db.lock().unwrap();
         db.query_row(
@@ -1670,6 +1698,14 @@ pub fn cancel_remote(project: &ProjectState, job_id: &str) -> Result<RemoteCance
     };
     // No registry entry means the submission was never observed (job predates
     // this build, or the app restarted): the outcome is unknown, not cancelled.
+    // Serialize with reconciliation and promotion for this job, so a duplicate
+    // cancel cannot be issued while one is in flight.
+    let Some(_guard) = crate::job_guard::try_acquire(job_id) else {
+        return Ok(RemoteCancellation {
+            state: "operation_in_progress",
+            label: "another operation on this job is already running".into(),
+        });
+    };
     let remote =
         image_generation::remote_job_for(job_id).or_else(|| persisted_remote_job(project, job_id));
     let outcome = match (remote, adapter.credential()) {
@@ -2545,29 +2581,35 @@ fn run_claimed_body(
         });
         match result {
             Ok((ran_with, result)) => {
-                if !project.execution_enabled() || image_cancelled(project, &job.job_id, owner)? {
-                    image_generation::purge_staging(project, &job.job_id);
-                    if project.execution_enabled() {
-                        finish_image_cancelled(
-                            project,
-                            &job,
-                            "output discarded after cancellation",
-                        )?;
+                // Hold this job's guard across the final cancellation re-check
+                // and the promotion, so a cancel confirmed in between can never
+                // be overwritten by a completed output.
+                let promotion = {
+                    let _guard = crate::job_guard::acquire(&job.job_id);
+                    if !project.execution_enabled() || image_cancelled(project, &job.job_id, owner)?
+                    {
+                        image_generation::purge_staging(project, &job.job_id);
+                        if project.execution_enabled() {
+                            finish_image_cancelled(
+                                project,
+                                &job,
+                                "output discarded after cancellation",
+                            )?;
+                        }
+                        return Ok(true);
                     }
-                    return Ok(true);
-                }
-                update_image_progress_for_project(
-                    project,
-                    &job,
-                    owner,
-                    90,
-                    "promoting validated output",
-                )?;
-                // Provenance records the provider that actually generated
-                // the output — the offline fallback's payload after a
-                // failover, not the chain's primary.
-                let promotion =
-                    image_generation::promote(project, &job.job_id, owner, &ran_with, &result);
+                    update_image_progress_for_project(
+                        project,
+                        &job,
+                        owner,
+                        90,
+                        "promoting validated output",
+                    )?;
+                    // Provenance records the provider that actually generated
+                    // the output — the offline fallback's payload after a
+                    // failover, not the chain's primary.
+                    image_generation::promote(project, &job.job_id, owner, &ran_with, &result)
+                };
                 image_generation::purge_staging(project, &job.job_id);
                 if let Err(error) = promotion {
                     finish_image_registration_error(project, &job, &error)?;

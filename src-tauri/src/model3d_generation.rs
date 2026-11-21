@@ -353,6 +353,10 @@ pub enum Model3dError {
     #[error("invalid model3d request: {0}")]
     InvalidRequest(String),
     #[error("model3d generation unavailable: {0}")]
+    // Pre-existing, currently unconstructed variant (present at 8fb037b too).
+    // Kept rather than deleted so the 3D error surface does not change as a
+    // side effect of an image-jobs phase.
+    #[allow(dead_code)]
     Unavailable(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
