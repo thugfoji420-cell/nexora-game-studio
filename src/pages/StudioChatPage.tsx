@@ -1025,10 +1025,11 @@ const QUICK_PROMPTS = [
 ];
 
 const AGENT_EXAMPLE_PROMPTS = [
-  "Make a neon sports car, AAA quality — full game",
-  "Just one image: cyberpunk bike",
-  "Just a video: sunset drive along the coast",
-  "Direct 3D model: rugged sci-fi crate",
+  "Create a realistic medieval wooden treasure chest",
+  "One image: a low-poly pine tree for a mobile game",
+  "An enemy creature concept for a horror game",
+  "Direct 3D model: a game-ready stone axe",
+  "Just a video: a misty forest at dawn",
 ];
 
 const MIDJOURNEY_EXAMPLE_PROMPTS = [

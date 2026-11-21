@@ -1,9 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getJobDetails, requestJobCancellation } from "../services/jobs";
 import { getImageGenerationResult } from "../services/imageGeneration";
 import { getVideoGenerationResult } from "../services/videoGeneration";
-import { getHunyuanGenerationResult } from "../services/hunyuanGeneration";
+import {
+  createHunyuanGenerationJob,
+  getHunyuanGenerationResult,
+} from "../services/hunyuanGeneration";
+import {
+  HUNYUAN_GENERATION_PROFILE_ID,
+  HUNYUAN_GENERATION_QUALITIES,
+  HUNYUAN_OUTPUT_FORMAT,
+} from "../types/core";
+import { approveImageAsset, rejectImageAsset } from "../services/model3dProcessing";
+import { listProviders } from "../services/providers";
 import { AssetThumbnail } from "./AssetThumbnail";
 import { AssetVideoPreview } from "./AssetVideoPreview";
 import { Model3dViewer } from "./Model3dViewer";
@@ -62,68 +72,165 @@ interface StartedTask {
   errorMessage: string | null;
 }
 
+/** What the user asked for, kept only so the card can describe it. */
+type TaskKind = "image" | "model3d" | "video" | "coding" | "text";
+
+const TASK_LABELS: Record<TaskKind, string> = {
+  image: "Concept image",
+  model3d: "3D model",
+  video: "Video clip",
+  coding: "Code change",
+  text: "Answer",
+};
+
+const EXAMPLE_GOALS = [
+  "A realistic medieval wooden treasure chest with iron fittings",
+  "A low-poly pine tree for a mobile survival game",
+  "An enemy creature concept for a horror game",
+  "A futuristic racing car concept, realistic proportions",
+];
+
+const STORAGE_KEY = "nexora.dashboard.task.v1";
+
+type PersistedTask = {
+  goal: string;
+  providerOverride: string;
+  started: StartedTask | null;
+  resultAssetIds: string[];
+};
+
+const readPersistedTask = (): PersistedTask | null => {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistedTask;
+    return typeof parsed?.goal === "string" ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
+type StepState = "done" | "active" | "waiting" | "next" | "locked" | "failed";
+
+interface WorkflowStep {
+  label: string;
+  state: StepState;
+  hint?: string;
+}
+
 /**
- * Dashboard entry point for AI work.
+ * Dashboard command centre.
  *
- * Plan asks the backend to route the goal; Run starts it through the job engine
- * only when the decision says a real execution path exists. A task the engine
- * cannot run shows the reason instead of a button that pretends to work.
+ * The goal goes to the existing Smart Brain (`plan_task`) for task
+ * understanding and routing, then `start_task` runs the real job path. Every
+ * stage shown here is derived from the backend's own answer — no invented
+ * progress, no model that the planner did not offer.
  */
 export function SmartTaskCard() {
-  const [goal, setGoal] = useState("");
-  const [provider, setProvider] = useState("");
+  const persisted = useRef<PersistedTask | null>(readPersistedTask());
+  const [goal, setGoal] = useState(persisted.current?.goal ?? "");
+  const [providerOverride, setProviderOverride] = useState(
+    persisted.current?.providerOverride ?? "",
+  );
   const [decision, setDecision] = useState<RoutingDecision | null>(null);
-  const [started, setStarted] = useState<StartedTask | null>(null);
-  const [busy, setBusy] = useState<"plan" | "run" | null>(null);
+  const [started, setStarted] = useState<StartedTask | null>(persisted.current?.started ?? null);
+  const [busy, setBusy] = useState<"plan" | "run" | "approve" | "reject" | "retry" | null>(null);
   const [error, setError] = useState("");
   const [runStatus, setRunStatus] = useState<CodingRunStatus | null>(null);
   const [jobInfo, setJobInfo] = useState<JobInfo | null>(null);
   const [cancelling, setCancelling] = useState(false);
-  const [resultAssetIds, setResultAssetIds] = useState<string[]>([]);
+  const [resultAssetIds, setResultAssetIds] = useState<string[]>(
+    persisted.current?.resultAssetIds ?? [],
+  );
+  const [approvedIds, setApprovedIds] = useState<string[]>([]);
+  const [escalating, setEscalating] = useState(false);
+  const [providerNames, setProviderNames] = useState<Record<string, string>>({});
 
-  const plan = useCallback(async () => {
-    if (!goal.trim() || busy) return;
-    setBusy("plan");
-    setError("");
-    setStarted(null);
+  useEffect(() => {
+    listProviders()
+      .then((providers) =>
+        setProviderNames(
+          Object.fromEntries(
+            providers.map((provider) => [
+              provider.manifest.providerId,
+              provider.manifest.displayName,
+            ]),
+          ),
+        ),
+      )
+      .catch(() => setProviderNames({}));
+  }, []);
+
+  // Keep the current task across workspace switches and reloads: the job rows
+  // are already durable, so the card restores the same run instead of starting
+  // a duplicate.
+  useEffect(() => {
+    const next: PersistedTask = {
+      goal,
+      providerOverride,
+      started,
+      resultAssetIds,
+    };
     try {
-      const next = await invoke<RoutingDecision>("plan_task", {
-        goal: goal.trim(),
-        providerId: provider.trim() || null,
-        model: null,
-      });
-      setDecision(next);
-    } catch (planError) {
-      setDecision(null);
-      setError(String(planError));
-    } finally {
-      setBusy(null);
+      if (goal.trim() || started) localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      else localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // Storage can be unavailable; continuity is a convenience, not state.
     }
-  }, [goal, provider, busy]);
+  }, [goal, providerOverride, started, resultAssetIds]);
+
+  const providerName = useCallback(
+    (providerId: string | null | undefined) =>
+      providerId ? providerNames[providerId] ?? providerId : "Smart Brain",
+    [providerNames],
+  );
+
+  const plan = useCallback(
+    async (override: string | null = providerOverride.trim() || null) => {
+      if (!goal.trim() || busy) return;
+      setBusy("plan");
+      setError("");
+      try {
+        const next = await invoke<RoutingDecision>("plan_task", {
+          goal: goal.trim(),
+          providerId: override,
+          model: null,
+        });
+        setDecision(next);
+        setProviderOverride(override ?? "");
+      } catch (planError) {
+        setDecision(null);
+        setError(String(planError));
+      } finally {
+        setBusy(null);
+      }
+    },
+    [goal, providerOverride, busy],
+  );
 
   const run = useCallback(async () => {
-    if (!decision?.executable || busy) return;
+    if (busy) return;
     setBusy("run");
     setError("");
     try {
       const task = await invoke<StartedTask>("start_task", {
-        goal: decision.goal,
-        providerId: decision.providerId,
-        model: decision.model,
+        goal: (decision?.goal ?? goal).trim(),
+        providerId: decision?.providerId ?? (providerOverride.trim() || null),
+        model: decision?.model ?? null,
       });
       setStarted(task);
       setRunStatus(null);
       setJobInfo(null);
       setResultAssetIds([]);
+      setApprovedIds([]);
     } catch (runError) {
       setError(String(runError));
     } finally {
       setBusy(null);
     }
-  }, [decision, busy]);
+  }, [decision, goal, providerOverride, busy]);
 
-  // Poll the persisted run row; stop at a terminal state or unmount. The card
-  // shows the agent's own status, never a client-invented progress value.
+  // Poll the persisted coding run until it reports a terminal state.
   useEffect(() => {
     if (!started || started.taskKind !== "coding" || runStatus?.terminal) return;
     let cancelled = false;
@@ -145,9 +252,7 @@ export function SmartTaskCard() {
     };
   }, [started, runStatus?.terminal]);
 
-  // Media jobs (image/video/3D) are durable job rows: poll the real row so the
-  // card reports queued/running/completed and the job's own error instead of
-  // freezing on the status the dispatch returned.
+  // Media jobs are durable rows: read the real status the backend persisted.
   useEffect(() => {
     if (!started || started.taskKind === "coding") return;
     if (
@@ -173,11 +278,11 @@ export function SmartTaskCard() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [started, jobInfo]);
+    // Depend on the status only: depending on the whole row would restart the
+    // interval on every read and turn the two-second poll into a busy loop.
+  }, [started, jobInfo?.status]);
 
-  // A finished media job keeps its outputs as asset rows. Load the ids the job
-  // itself recorded so the card can show the real result and where to take it
-  // next, instead of stopping at "completed".
+  // Load the ids the job itself recorded, so the card shows the real output.
   useEffect(() => {
     if (!started || started.taskKind === "coding") return;
     if (jobInfo?.status !== "completed") return;
@@ -188,8 +293,6 @@ export function SmartTaskCard() {
           return getImageGenerationResult(started.jobId);
         case "video":
           return getVideoGenerationResult(started.jobId);
-        // The Dashboard's 3D path starts the Hunyuan studio engine, so the
-        // result is the one that engine records (not the older model3d.generate).
         default:
           return getHunyuanGenerationResult(started.jobId);
       }
@@ -214,8 +317,6 @@ export function SmartTaskCard() {
       if (started.taskKind === "coding") {
         await invoke("code_agent_cancel", { requestId: started.jobId });
       } else {
-        // Image/video/3D runs live in the job queue; cancel them there. The
-        // provider's real answer is reported by the polled row.
         await requestJobCancellation(started.jobId);
       }
     } catch (cancelError) {
@@ -225,227 +326,529 @@ export function SmartTaskCard() {
     }
   }, [started, cancelling]);
 
+  const approveResult = useCallback(
+    async (assetId: string) => {
+      if (busy) return;
+      setBusy("approve");
+      setError("");
+      try {
+        if (started?.taskKind === "image") {
+          await approveImageAsset(assetId, started.jobId);
+        } else {
+          setError(
+            "3D models are approved in 3D Review after the Blender pass; open it from the result below.",
+          );
+          return;
+        }
+        setApprovedIds((current) => [...current, assetId]);
+      } catch (approveError) {
+        setError(String(approveError));
+      } finally {
+        setBusy(null);
+      }
+    },
+    [started, busy],
+  );
+
+  const rejectResult = useCallback(
+    async (assetId: string) => {
+      if (busy) return;
+      setBusy("reject");
+      setError("");
+      try {
+        await rejectImageAsset(assetId, "Rejected from the Dashboard");
+        setResultAssetIds((current) => current.filter((id) => id !== assetId));
+      } catch (rejectError) {
+        setError(String(rejectError));
+      } finally {
+        setBusy(null);
+      }
+    },
+    [busy],
+  );
+
+  /**
+   * Approved concept → real image-to-3D job. The approval is written first, so
+   * this can never start from an unapproved asset. The draft profile keeps the
+   * first pass short; quality can be raised in 3D Studio.
+   */
+  const escalateTo3d = useCallback(
+    async (assetId: string) => {
+      if (!started || escalating) return;
+      setEscalating(true);
+      setError("");
+      try {
+        await approveImageAsset(assetId, started.jobId);
+        setApprovedIds((current) => (current.includes(assetId) ? current : [...current, assetId]));
+        const prompt = (started.goal || goal).slice(0, 2000).trim() || "Game-ready 3D model from the approved concept";
+        const created = await createHunyuanGenerationJob({
+          request: {
+            schemaVersion: 1,
+            mode: "image_to_3d",
+            prompt,
+            negativePrompt: null,
+            sourceAssetId: assetId,
+            profile: HUNYUAN_GENERATION_PROFILE_ID,
+            quality: HUNYUAN_GENERATION_QUALITIES[0],
+            seed: null,
+            outputFormat: HUNYUAN_OUTPUT_FORMAT,
+            generateTexture: true,
+          },
+          providerId: "local.hunyuan",
+        });
+        setStarted({
+          jobId: created.job.jobId,
+          status: created.job.status,
+          taskKind: "model3d",
+          providerId: "local.hunyuan",
+          model: "hunyuan3d",
+          goal: prompt,
+          summary: "Image-to-3D from your approved concept",
+          filesWritten: [],
+          stepsUsed: null,
+          errorMessage: null,
+        });
+        setJobInfo(created.job);
+        setResultAssetIds([]);
+        // The image plan no longer describes the running task.
+        setDecision(null);
+      } catch (escalateError) {
+        setError(String(escalateError));
+      } finally {
+        setEscalating(false);
+      }
+    },
+    [started, escalating, goal],
+  );
+
+  const retry = useCallback(async () => {
+    if (busy) return;
+    setBusy("retry");
+    setError("");
+    try {
+      const previousGoal = started?.goal ?? decision?.goal ?? goal;
+      const task = await invoke<StartedTask>("start_task", {
+        goal: previousGoal.trim(),
+        providerId: decision?.providerId ?? (providerOverride.trim() || null),
+        model: decision?.model ?? null,
+      });
+      setStarted(task);
+      setRunStatus(null);
+      setJobInfo(null);
+      setResultAssetIds([]);
+      setApprovedIds([]);
+    } catch (retryError) {
+      setError(String(retryError));
+    } finally {
+      setBusy(null);
+    }
+  }, [busy, started, decision, providerOverride, goal]);
+
+  const newTask = () => {
+    setGoal("");
+    setDecision(null);
+    setStarted(null);
+    setJobInfo(null);
+    setRunStatus(null);
+    setResultAssetIds([]);
+    setApprovedIds([]);
+    setError("");
+    setBusy(null);
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  };
+
+  const taskKind: TaskKind = ((): TaskKind => {
+    const kind = started?.taskKind ?? decision?.taskKind ?? "";
+    if (kind === "image" || kind === "model3d" || kind === "video" || kind === "coding") {
+      return kind;
+    }
+    return "text";
+  })();
+
   const mediaTerminal =
     jobInfo?.status === "completed" ||
     jobInfo?.status === "failed" ||
     jobInfo?.status === "cancelled";
+  const jobFailed = jobInfo?.status === "failed" || started?.status === "failed";
+  const running = busy === "run" || (started !== null && !mediaTerminal && started.taskKind !== "coding" && !jobFailed);
+  const approvedCount = resultAssetIds.filter((id) => approvedIds.includes(id)).length;
+
+  const steps = useMemo<WorkflowStep[]>(() => {
+    if (!goal.trim() && !started && !decision) return [];
+    const understanding: WorkflowStep = decision || started
+      ? { label: "Understanding", state: "done", hint: TASK_LABELS[taskKind] }
+      : { label: "Understanding", state: busy === "plan" ? "active" : "next" };
+
+    if (taskKind === "coding") {
+      const terminal = Boolean(runStatus?.terminal);
+      return [
+        understanding,
+        {
+          label: "Agent works on the project",
+          state: !started ? "next" : terminal ? (runStatus?.status === "failed" ? "failed" : "done") : "active",
+          hint: runStatus?.status ?? started?.status,
+        },
+        {
+          label: "Review changed files",
+          state: !started ? "locked" : terminal ? "waiting" : "locked",
+        },
+      ];
+    }
+
+    if (taskKind === "video") {
+      return [
+        understanding,
+        {
+          label: "Generate clip",
+          state: !started ? (decision?.executable ? "next" : "locked") : jobFailed ? "failed" : mediaTerminal ? "done" : "active",
+          hint: jobInfo?.status,
+        },
+        {
+          label: "Saved to Asset Library",
+          state: jobInfo?.status === "completed" ? "done" : "locked",
+        },
+      ];
+    }
+
+    if (taskKind === "image") {
+      const needsApproval = jobInfo?.status === "completed" && approvedCount === 0;
+      return [
+        understanding,
+        {
+          label: "Generate concept",
+          state: !started ? (decision?.executable ? "next" : "locked") : jobFailed ? "failed" : mediaTerminal ? "done" : "active",
+          hint: jobInfo?.status,
+        },
+        {
+          label: "Your approval",
+          state: needsApproval ? "waiting" : approvedCount > 0 ? "done" : "locked",
+        },
+        {
+          label: "Use in 3D or the game",
+          state: approvedCount > 0 ? "next" : "locked",
+        },
+      ];
+    }
+
+    if (taskKind === "model3d") {
+      return [
+        understanding,
+        {
+          label: "Generate 3D model",
+          state: !started ? (decision?.executable ? "next" : "locked") : jobFailed ? "failed" : mediaTerminal ? "done" : "active",
+          hint: jobInfo?.status,
+        },
+        {
+          label: "Blender cleanup",
+          state: jobInfo?.status === "completed" ? "next" : "locked",
+          hint: "runs in 3D Review",
+        },
+        {
+          label: "Final approval & engine delivery",
+          state: "locked",
+          hint: "in 3D Review",
+        },
+      ];
+    }
+
+    return [understanding, { label: "Answer", state: decision ? "done" : "next" }];
+  }, [
+    goal,
+    started,
+    decision,
+    busy,
+    taskKind,
+    runStatus?.status,
+    runStatus?.terminal,
+    jobInfo?.status,
+    jobFailed,
+    mediaTerminal,
+    approvedCount,
+  ]);
+
+  const stepMarker = (state: StepState): string =>
+    state === "done" ? "✓" : state === "active" ? "●" : state === "waiting" ? "!" : state === "failed" ? "✕" : state === "next" ? "→" : "○";
 
   return (
-    <details className="home-status-card studio-status-card-3d smart-task-card" open>
-      <summary className="home-status-card__header">
-        <span className="home-status-card__title">NEW AI TASK</span>
-        <span className="status-row__value">{decision ? decision.taskKind : "idle"}</span>
-      </summary>
-      <div className="home-status-card__body">
-        <label className="status-row__label" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
-          <span>Goal</span>
-          <textarea
-            value={goal}
-            onChange={(event) => setGoal(event.target.value)}
-            rows={2}
-            placeholder="Describe what you want, e.g. a concept image of a ruined cathedral"
-            style={{ width: "100%" }}
-          />
-        </label>
-        <label className="status-row__label" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
-          <span>Provider override (optional)</span>
-          <input
-            value={provider}
-            onChange={(event) => setProvider(event.target.value)}
-            placeholder="e.g. local.a1111"
-            style={{ width: "100%" }}
-          />
-        </label>
-        <div className="status-row__value" style={{ gap: 6 }}>
-          <button
-            type="button"
-            className="btn btn--secondary"
-            disabled={busy !== null || !goal.trim()}
-            onClick={() => void plan()}
-          >
-            {busy === "plan" ? "Planning…" : "Plan"}
-          </button>
-          <button
-            type="button"
-            className="btn btn--primary"
-            disabled={busy !== null || !decision?.executable}
-            onClick={() => void run()}
-          >
-            {busy === "run" ? "Running…" : "Run"}
-          </button>
+    <section className="command-center" data-task-kind={taskKind}>
+      <header className="command-center__head">
+        <div>
+          <span className="panel-label">SMART BRAIN COMMAND CENTER</span>
+          <h3>Describe what you want to create</h3>
+          <p className="command-center__hint">
+            Smart Brain picks the workflow, provider and model. Talk it through in the chat below when you want a conversation instead.
+          </p>
         </div>
+        <span className="command-center__kind">
+          {decision || started ? TASK_LABELS[taskKind] : "waiting for a goal"}
+        </span>
+      </header>
 
-        {decision ? (
-          <div className="smart-task-decision">
-            <p className="status-row__label">
-              <strong>{decision.routingReason}</strong>
-            </p>
-            {decision.selectionIsAdvisory ? (
-              <p className="status-row__label" data-advisory="true">
-                Recommended only — the model that runs is whichever route the coding agent uses.
-              </p>
-            ) : null}
-            {decision.executionRoute ? (
-              <p className="status-row__label" data-execution-route="true">
-                Execution route: {decision.executionRoute}
-              </p>
-            ) : null}
-            {decision.executionPath ? (
-              <p className="status-row__label" data-execution-path="true">
-                Run uses: {decision.executionPath}
-              </p>
-            ) : null}
-            <small>
-              {decision.candidates.length} available candidate(s)
-              {decision.overrideApplied ? " · override applied" : ""}
-            </small>
-            <ul style={{ margin: "6px 0 6px 18px" }}>
-              {decision.candidates.map((candidate) => (
-                <li key={`${candidate.providerId}:${candidate.model}`}>
-                  <code>
-                    {candidate.providerId} / {candidate.model}
-                  </code>{" "}
-                  — {candidate.label}: {candidate.reason}
-                </li>
-              ))}
-            </ul>
-            {decision.unsupportedReason ? (
-              <p className="status-row__label" data-unsupported="true">
-                Cannot run: {decision.unsupportedReason}
-              </p>
-            ) : null}
-            {!decision.executable &&
-            decision.executableProvider &&
-            decision.executableProvider !== decision.providerId ? (
-              <button
-                type="button"
-                className="btn btn--secondary"
-                disabled={busy !== null}
-                onClick={() => {
-                  setProvider(decision.executableProvider ?? "");
-                  setDecision(null);
-                  setError("");
-                }}
-              >
-                Use {decision.executableProvider}
-              </button>
-            ) : null}
-          </div>
-        ) : null}
+      <label className="command-center__field">
+        <span className="command-center__label">Your request</span>
+        <textarea
+          value={goal}
+          onChange={(event) => setGoal(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+              event.preventDefault();
+              void plan();
+            }
+          }}
+          rows={3}
+          placeholder="e.g. a weathered medieval treasure chest, a low-poly tree for a mobile game, an enemy creature for a horror game, a realistic racing car concept…"
+        />
+      </label>
+      <div className="command-center__examples">
+        {EXAMPLE_GOALS.map((example) => (
+          <button
+            type="button"
+            key={example}
+            className="command-center__example"
+            onClick={() => setGoal(example)}
+          >
+            {example}
+          </button>
+        ))}
+      </div>
 
-        {started ? (
-          <div className="status-row__label" data-task-id={started.jobId}>
-            <p>
-              Started {started.taskKind} run {started.jobId.slice(0, 8)}… (
-              {jobInfo?.status ?? started.status})
-              {started.providerId ? ` with ${started.providerId} / ${started.model}` : ""}
-            </p>
-            {jobInfo && !runStatus ? (
-              <p data-job-progress={jobInfo.progress}>
-                {jobInfo.status}
-                {jobInfo.status === "running" ? ` · ${jobInfo.progress}%` : ""}
-                {jobInfo.errorCode ? ` · ${jobInfo.errorCode}` : ""}
-              </p>
-            ) : null}
-            {runStatus ? (
-              <p data-run-status={runStatus.status}>
-                {runStatus.status}
-                {runStatus.providerId
-                  ? ` with ${runStatus.providerId} / ${runStatus.model}`
-                  : ""}
-                {runStatus.stepsUsed ? ` · ${runStatus.stepsUsed} step(s)` : ""}
-              </p>
-            ) : null}
-            {(started.taskKind === "coding" ? !runStatus?.terminal : !mediaTerminal) ? (
-              <button
-                type="button"
-                className="btn btn--secondary"
-                disabled={cancelling}
-                onClick={() => void cancel()}
-              >
-                {cancelling ? "Cancelling…" : "Cancel run"}
-              </button>
-            ) : null}
-            {(runStatus?.summary || started.summary) ? (
-              <p data-summary="true">{runStatus?.summary || started.summary}</p>
-            ) : null}
-            {runStatus?.errorMessage ? (
-              <p data-error="true">{runStatus.errorMessage}</p>
-            ) : null}
-            {jobInfo?.errorMessage ? (
-              <p data-error="true">
-                {jobInfo.errorCode ? `${jobInfo.errorCode}: ` : ""}
-                {jobInfo.errorMessage}
-              </p>
-            ) : null}
-            {started.filesWritten.length > 0 ? (
-              <p data-files-written={started.filesWritten.length}>
-                Files written: {started.filesWritten.join(", ")}
-              </p>
-            ) : null}
-            {started.stepsUsed !== null ? <p>{started.stepsUsed} step(s) used.</p> : null}
-            {started.errorMessage ? (
-              <p data-error="true">{started.errorMessage}</p>
-            ) : null}
+      <div className="command-center__actions">
+        <button
+          type="button"
+          className="btn btn--secondary"
+          disabled={busy !== null || !goal.trim()}
+          onClick={() => void plan()}
+        >
+          {busy === "plan" ? "Understanding…" : "Understand request"}
+        </button>
+        <button
+          type="button"
+          className="btn btn--primary"
+          disabled={busy !== null || !decision?.executable || running}
+          onClick={() => void run()}
+          title={decision && !decision.executable ? decision.unsupportedReason ?? "This request cannot be run yet" : undefined}
+        >
+          {busy === "run" ? "Starting…" : running ? "Running…" : "Create"}
+        </button>
+        {(started || decision || goal) && (
+          <button type="button" className="btn btn--sm" onClick={newTask} disabled={busy !== null}>
+            New task
+          </button>
+        )}
+      </div>
+
+      {decision ? (
+        <div className="command-center__plan">
+          <p className="command-center__reason">{decision.routingReason}</p>
+          <div className="command-center__model">
+            <span className="command-center__model-label">Selected:</span>
+            <strong>
+              {decision.model ? `${providerName(decision.providerId)} · ${decision.model}` : providerName(decision.providerId)}
+            </strong>
+            {decision.selectionIsAdvisory && (
+              <span className="command-center__hint">recommendation — the coding agent picks its own model</span>
+            )}
           </div>
-        ) : null}
-        {resultAssetIds.length > 0 ? (
-          <div className="smart-task-result" data-task-result={resultAssetIds.length}>
-            <div className="smart-task-result__grid">
-              {resultAssetIds.slice(0, 4).map((assetId) => (
-                <div className="smart-task-result__preview" key={assetId}>
-                  {started?.taskKind === "video" ? (
-                    <AssetVideoPreview key={assetId} assetId={assetId} />
-                  ) : started?.taskKind === "model3d" ? (
-                    <Model3dViewer key={assetId} assetId={assetId} presetView="perspective" />
-                  ) : (
-                    <AssetThumbnail
-                      assetId={assetId}
-                      mediaKind="image"
-                      alt="Generated image"
-                      glyph="IMG"
-                    />
-                  )}
-                </div>
-              ))}
-            </div>
-            <p className="smart-task-result__note">
-              {started?.taskKind === "image"
-                ? "Approve this image in Image Approval before it can feed the 3D pipeline."
-                : started?.taskKind === "model3d"
-                  ? "Send this mesh to 3D Review for Blender cleanup and approval."
-                  : "The clip is saved in the Asset Library with this run's details."}
-            </p>
-            <div className="smart-task-result__actions">
-              <button
-                type="button"
-                className="btn btn--secondary"
-                onClick={() => navigateTo(studioRoutes.assets)}
-              >
-                Open Asset Library
-              </button>
-              {started?.taskKind === "image" ? (
+          {decision.candidates.length > 1 && (
+            <div className="command-center__candidates" role="group" aria-label="Available models">
+              <span className="command-center__model-label">Available:</span>
+              {decision.candidates.map((candidate) => {
+                const active =
+                  candidate.providerId === decision.providerId && candidate.model === decision.model;
+                return (
+                  <button
+                    type="button"
+                    key={`${candidate.providerId}:${candidate.model}`}
+                    className={`command-center__candidate${active ? " command-center__candidate--active" : ""}`}
+                    title={candidate.reason}
+                    disabled={busy !== null}
+                    onClick={() => {
+                      setDecision(null);
+                      setProviderOverride(candidate.providerId);
+                      void plan(candidate.providerId);
+                    }}
+                  >
+                    <span className={`command-center__source command-center__source--${candidate.source}`}>
+                      {candidate.source === "local" ? "LOCAL" : "CLOUD"}
+                    </span>
+                    {providerName(candidate.providerId)} · {candidate.model}
+                  </button>
+                );
+              })}
+              {decision.overrideApplied && (
                 <button
                   type="button"
-                  className="btn btn--secondary"
-                  onClick={() => navigateTo(studioRoutes.imageGeneration)}
+                  className="command-center__candidate"
+                  disabled={busy !== null}
+                  onClick={() => {
+                    setDecision(null);
+                    setProviderOverride("");
+                    void plan(null);
+                  }}
                 >
+                  Automatic
+                </button>
+              )}
+            </div>
+          )}
+          {decision.unsupportedReason && (
+            <p className="command-center__blocked">Cannot run: {decision.unsupportedReason}</p>
+          )}
+          {decision.candidates.some((candidate) => candidate.source === "online") && (
+            <p className="command-center__hint">
+              Local engines run on this computer; cloud models use your own configured provider account.
+            </p>
+          )}
+          {decision.executionPath && (
+            <p className="command-center__hint">Runs: {decision.executionPath}</p>
+          )}
+        </div>
+      ) : null}
+
+      {steps.length > 0 && (
+        <ol className="command-center__steps" aria-label="Workflow">
+          {steps.map((step) => (
+            <li
+              key={step.label}
+              className={`command-center__step command-center__step--${step.state}`}
+              data-step-state={step.state}
+            >
+              <span className="command-center__step-marker">{stepMarker(step.state)}</span>
+              <span className="command-center__step-label">{step.label}</span>
+              {step.hint ? <small>{step.hint}</small> : null}
+            </li>
+          ))}
+        </ol>
+      )}
+
+      {started ? (
+        <div className="command-center__run" data-task-id={started.jobId}>
+          <div className="command-center__run-head">
+            <strong>{TASK_LABELS[taskKind]} run</strong>
+            <span className="command-center__hint">{started.jobId.slice(0, 8)}…</span>
+          </div>
+          <p className="command-center__hint">
+            {jobInfo?.status ?? runStatus?.status ?? started.status}
+            {jobInfo?.status === "running" ? ` · ${jobInfo.progress}%` : ""}
+            {jobInfo?.errorCode ? ` · ${jobInfo.errorCode}` : ""}
+            {runStatus?.stepsUsed ? ` · ${runStatus.stepsUsed} step(s)` : ""}
+          </p>
+          {jobInfo?.errorMessage ? (
+            <p className="command-center__error" data-error="true">
+              {jobInfo.errorCode ? `${jobInfo.errorCode}: ` : ""}
+              {jobInfo.errorMessage}
+            </p>
+          ) : null}
+          {runStatus?.errorMessage ? (
+            <p className="command-center__error" data-error="true">{runStatus.errorMessage}</p>
+          ) : null}
+          {(runStatus?.summary || started.summary) && (
+            <p className="command-center__summary">{runStatus?.summary || started.summary}</p>
+          )}
+          {started.filesWritten.length > 0 && (
+            <p className="command-center__hint">Files written: {started.filesWritten.join(", ")}</p>
+          )}
+          <div className="command-center__run-actions">
+            {(started.taskKind === "coding" ? !runStatus?.terminal : !mediaTerminal) && (
+              <button type="button" className="btn btn--secondary btn--sm" disabled={cancelling} onClick={() => void cancel()}>
+                {cancelling ? "Cancelling…" : "Cancel"}
+              </button>
+            )}
+            {jobFailed && (
+              <button type="button" className="btn btn--primary btn--sm" disabled={busy !== null} onClick={() => void retry()}>
+                {busy === "retry" ? "Retrying…" : "Retry"}
+              </button>
+            )}
+            {started.taskKind === "coding" && runStatus?.terminal && (
+              <button type="button" className="btn btn--secondary btn--sm" onClick={() => navigateTo(studioRoutes.dashboard)}>
+                Review the result above
+              </button>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {resultAssetIds.length > 0 ? (
+        <div className="command-center__results" data-task-result={resultAssetIds.length}>
+          <div className="command-center__result-grid">
+            {resultAssetIds.slice(0, 4).map((assetId) => (
+              <div className="command-center__result" key={assetId}>
+                {started?.taskKind === "video" ? (
+                  <AssetVideoPreview assetId={assetId} />
+                ) : started?.taskKind === "model3d" ? (
+                  <Model3dViewer assetId={assetId} presetView="perspective" />
+                ) : (
+                  <AssetThumbnail assetId={assetId} mediaKind="image" alt="Generated image" glyph="IMG" />
+                )}
+                {started?.taskKind === "image" && (
+                  <div className="command-center__result-actions">
+                    {approvedIds.includes(assetId) ? (
+                      <>
+                        <span className="command-center__approved">Approved ✓</span>
+                        <button
+                          type="button"
+                          className="btn btn--secondary btn--sm"
+                          disabled={escalating}
+                          title="Runs a real image-to-3D job from this approved concept"
+                          onClick={() => void escalateTo3d(assetId)}
+                        >
+                          {escalating ? "Starting 3D…" : "Generate 3D"}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button type="button" className="btn btn--primary btn--sm" disabled={busy !== null} onClick={() => void approveResult(assetId)}>
+                          {busy === "approve" ? "Approving…" : "Approve"}
+                        </button>
+                        <button type="button" className="btn btn--secondary btn--sm" disabled={busy !== null} onClick={() => void rejectResult(assetId)}>
+                          {busy === "reject" ? "Rejecting…" : "Reject"}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+          <div className="command-center__next">
+            <span className="command-center__hint">
+              {started?.taskKind === "image"
+                ? "Approved images can feed the 3D pipeline or your game's UI."
+                : started?.taskKind === "model3d"
+                  ? "Next: Blender cleanup and final approval, then deliver into your engine project."
+                  : started?.taskKind === "video"
+                    ? "The clip is saved in the Asset Library with this run's details."
+                    : "The agent's summary is above; changed files are listed with the run."}
+            </span>
+            <div className="command-center__run-actions">
+              {started?.taskKind === "model3d" && (
+                <button type="button" className="btn btn--primary btn--sm" onClick={() => navigateTo(studioRoutes.model3dReview)}>
+                  Open 3D Review
+                </button>
+              )}
+              {started?.taskKind === "image" && (
+                <button type="button" className="btn btn--primary btn--sm" onClick={() => navigateTo(studioRoutes.imageGeneration)}>
                   Open Image Studio
                 </button>
-              ) : null}
+              )}
+              <button type="button" className="btn btn--secondary btn--sm" onClick={() => navigateTo(studioRoutes.assets)}>
+                Asset Library
+              </button>
+              <button type="button" className="btn btn--secondary btn--sm" disabled={busy !== null} onClick={() => void retry()}>
+                Create another
+              </button>
             </div>
           </div>
-        ) : null}
-        {error ? (
-          <p className="status-row__label" data-error="true">
-            {error}
-          </p>
-        ) : null}
-        <p className="status-row__label" style={{ opacity: 0.8 }}>
-          Routing uses the models this build actually has; a task family with no execution path is
-          reported, not simulated.
-        </p>
-      </div>
-    </details>
+        </div>
+      ) : null}
+
+      {error ? (
+        <p className="command-center__error" data-error="true">{error}</p>
+      ) : null}
+    </section>
   );
 }

@@ -157,9 +157,9 @@ export function StudioOperationsPanel() {
   return (
     <>
       <SmartTaskCard />
-      <details className="home-status-card studio-status-card-3d studio-operations" open>
+      <details className="home-status-card studio-status-card-3d studio-operations">
       <summary className="home-status-card__header">
-        <span className="home-status-card__title">OPERATIONS</span>
+        <span className="home-status-card__title">ACTIVE JOBS &amp; RECOVERY</span>
         <span className="status-row__value">
           <button
             type="button"
