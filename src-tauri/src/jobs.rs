@@ -1563,6 +1563,333 @@ pub fn recover_stale_remote_jobs(project: &ProjectState) -> Vec<(String, &'stati
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Test-only Dashboard fixtures
+// ---------------------------------------------------------------------------
+
+/// Every fixture job id starts with this prefix, and every fixture row carries a
+/// payload tagged as synthetic. Cleanup matches the prefix only, so it can never
+/// delete a real job.
+pub const FIXTURE_PREFIX: &str = "fixture-image-";
+
+/// Fixture seeding is refused unless this is explicitly set to `1`. A normal
+/// launch never has it, so no user build can seed fixtures.
+pub fn fixtures_enabled() -> bool {
+    std::env::var("NEXORA_E2E_FIXTURES").as_deref() == Ok("1")
+}
+
+pub struct FixtureSeed {
+    pub seeded: usize,
+    pub removed: usize,
+}
+
+fn fixture_payload(provider: &str) -> String {
+    let payload = image_generation::ImageJobPayload {
+        provider_id: provider.into(),
+        provider_version: "fixture".into(),
+        provider_license: crate::providers::LicenseMetadata {
+            status: crate::providers::LicenseStatus::Unknown,
+            name: None,
+            model_license: None,
+            commercial_use_allowed: None,
+            source_reference: None,
+        },
+        request: image_generation::ImageGenerationRequest {
+            schema_version: 1,
+            prompt: "NEXORA dashboard fixture (synthetic; never submitted to a provider)".into(),
+            negative_prompt: None,
+            width: 512,
+            height: 512,
+            seed: Some(1),
+            steps: 20,
+            guidance: 7.0,
+            output_count: 1,
+        },
+        gemini_api_key: None,
+    };
+    serde_json::to_string(&payload).unwrap_or_default()
+}
+
+/// One synthetic job per required Dashboard scenario. `remote` adds a persisted
+/// remote identity so cancel/reconcile have something real to act on in the
+/// fixture database (their URLs are absent, so no request can be sent).
+struct FixtureSpec {
+    index: usize,
+    provider: &'static str,
+    status: &'static str,
+    error_code: Option<&'static str>,
+    error_message: Option<&'static str>,
+    retryable: bool,
+    progress: u32,
+    remote: bool,
+    cancel_state: Option<&'static str>,
+}
+
+fn fixture_specs() -> Vec<FixtureSpec> {
+    use crate::image_adapters::{FAL_PROVIDER_ID, OPENAI_PROVIDER_ID, REPLICATE_PROVIDER_ID};
+    let local = image_generation::PROVIDER_ID;
+    vec![
+        FixtureSpec {
+            index: 1,
+            provider: local,
+            status: "running",
+            error_code: None,
+            error_message: None,
+            retryable: false,
+            progress: 42,
+            remote: false,
+            cancel_state: None,
+        },
+        FixtureSpec {
+            index: 2,
+            provider: local,
+            status: "failed",
+            error_code: Some("IMAGE_PROVIDER_UNREACHABLE"),
+            error_message: Some("fixture: A1111 stopped answering"),
+            retryable: true,
+            progress: 0,
+            remote: false,
+            cancel_state: None,
+        },
+        FixtureSpec {
+            index: 3,
+            provider: local,
+            status: "completed",
+            error_code: None,
+            error_message: None,
+            retryable: false,
+            progress: 100,
+            remote: false,
+            cancel_state: None,
+        },
+        FixtureSpec {
+            index: 4,
+            provider: OPENAI_PROVIDER_ID,
+            status: "completed",
+            error_code: None,
+            error_message: None,
+            retryable: false,
+            progress: 100,
+            remote: false,
+            cancel_state: None,
+        },
+        FixtureSpec {
+            index: 5,
+            provider: FAL_PROVIDER_ID,
+            status: "running",
+            error_code: None,
+            error_message: None,
+            retryable: false,
+            progress: 55,
+            remote: true,
+            cancel_state: None,
+        },
+        FixtureSpec {
+            index: 6,
+            provider: FAL_PROVIDER_ID,
+            status: "cancelled",
+            error_code: None,
+            error_message: Some("fixture: provider confirmed cancellation"),
+            retryable: false,
+            progress: 0,
+            remote: true,
+            cancel_state: Some("cancel_confirmed"),
+        },
+        FixtureSpec {
+            index: 7,
+            provider: FAL_PROVIDER_ID,
+            status: "failed",
+            error_code: Some("IMAGE_CANCELLATION_FAILED"),
+            error_message: Some("fixture: the provider refused the cancel request"),
+            retryable: false,
+            progress: 0,
+            remote: true,
+            cancel_state: Some("cancel_failed"),
+        },
+        FixtureSpec {
+            index: 8,
+            provider: REPLICATE_PROVIDER_ID,
+            status: "running",
+            error_code: None,
+            error_message: None,
+            retryable: false,
+            progress: 30,
+            remote: true,
+            cancel_state: None,
+        },
+        FixtureSpec {
+            index: 9,
+            provider: REPLICATE_PROVIDER_ID,
+            status: "completed",
+            error_code: None,
+            error_message: None,
+            retryable: false,
+            progress: 100,
+            remote: true,
+            cancel_state: None,
+        },
+        FixtureSpec {
+            index: 10,
+            provider: OPENAI_PROVIDER_ID,
+            status: "running",
+            error_code: None,
+            error_message: None,
+            retryable: false,
+            progress: 20,
+            remote: true,
+            cancel_state: Some("cancel_unsupported"),
+        },
+        FixtureSpec {
+            index: 11,
+            provider: OPENAI_PROVIDER_ID,
+            status: "failed",
+            error_code: Some("IMAGE_SUBMISSION_UNKNOWN"),
+            error_message: Some("fixture: the provider may have accepted this request"),
+            retryable: false,
+            progress: 0,
+            remote: false,
+            cancel_state: None,
+        },
+        FixtureSpec {
+            index: 12,
+            provider: FAL_PROVIDER_ID,
+            status: "failed",
+            error_code: Some("REMOTE_STATUS_UNKNOWN"),
+            error_message: Some("fixture: the provider could not be reached"),
+            retryable: false,
+            progress: 0,
+            remote: true,
+            cancel_state: None,
+        },
+        FixtureSpec {
+            index: 13,
+            provider: FAL_PROVIDER_ID,
+            status: "cancelled",
+            error_code: None,
+            error_message: Some("fixture: the generation had already finished when cancel arrived"),
+            retryable: false,
+            progress: 0,
+            remote: true,
+            cancel_state: Some("already_completed"),
+        },
+        FixtureSpec {
+            index: 14,
+            provider: local,
+            status: "failed",
+            error_code: Some("IMAGE_OUTPUT_GATE_REJECTED"),
+            error_message: Some("fixture: composition too tight, safe to retry"),
+            retryable: true,
+            progress: 0,
+            remote: false,
+            cancel_state: None,
+        },
+        FixtureSpec {
+            index: 15,
+            provider: local,
+            status: "failed",
+            error_code: Some("IMAGE_PROMPT_INVALID"),
+            error_message: Some("fixture: the prompt cannot be retried as-is"),
+            retryable: false,
+            progress: 0,
+            remote: false,
+            cancel_state: None,
+        },
+    ]
+}
+
+/// Seed the 15 Dashboard scenarios. Idempotent: deterministic ids and an upsert,
+/// so rerunning refreshes the same rows instead of duplicating them. Refused
+/// unless the fixture environment variable is set.
+pub fn seed_dashboard_fixtures(project: &ProjectState) -> Result<FixtureSeed, JobError> {
+    if !fixtures_enabled() {
+        return Err(JobError::InvalidInput(
+            "fixture seeding requires NEXORA_E2E_FIXTURES=1".into(),
+        ));
+    }
+    let timestamp = now_ms();
+    let mut seeded = 0;
+    {
+        let mut db = project.db.lock().unwrap();
+        let tx = db.transaction()?;
+        for spec in fixture_specs() {
+            let job_id = format!("{FIXTURE_PREFIX}{:02}", spec.index);
+            let payload = fixture_payload(spec.provider);
+            tx.execute(
+                "INSERT INTO jobs (job_id, job_type, status, payload_json, payload_version, created_at_ms, updated_at_ms, max_attempts, attempt_count, progress, error_code, error_message, retryable, cancellation_requested, started_at_ms, completed_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5, 3, 1, ?6, ?7, ?8, ?9, 0, ?10, ?11) \
+                 ON CONFLICT(job_id) DO UPDATE SET status=excluded.status, progress=excluded.progress, error_code=excluded.error_code, error_message=excluded.error_message, retryable=excluded.retryable, updated_at_ms=excluded.updated_at_ms",
+                rusqlite::params![
+                    job_id,
+                    image_generation::IMAGE_JOB_TYPE,
+                    spec.status,
+                    payload,
+                    timestamp,
+                    spec.progress as i64,
+                    spec.error_code,
+                    spec.error_message,
+                    spec.retryable as i64,
+                    (spec.status != "queued").then_some(timestamp),
+                    (spec.status == "completed" || spec.status == "failed" || spec.status == "cancelled").then_some(timestamp),
+                ],
+            )?;
+            if spec.remote {
+                let remote = crate::image_adapters::RemoteJob {
+                    provider_id: spec.provider.into(),
+                    remote_id: format!("fixture-remote-{:02}", spec.index),
+                    status_url: None,
+                    result_url: None,
+                    cancel_url: None,
+                    submitted_at_ms: timestamp,
+                    cancellable: spec.status == "running",
+                };
+                if let Ok(message) = serde_json::to_string(&remote) {
+                    event(
+                        &tx,
+                        &job_id,
+                        "remote_submission",
+                        None,
+                        Some(spec.status),
+                        Some(&message),
+                        1,
+                        timestamp,
+                    )?;
+                }
+            }
+            if let Some(state) = spec.cancel_state {
+                event(
+                    &tx,
+                    &job_id,
+                    "cancellation_result",
+                    None,
+                    Some(spec.status),
+                    Some(state),
+                    1,
+                    timestamp,
+                )?;
+            }
+            seeded += 1;
+        }
+        tx.commit()?;
+    }
+    Ok(FixtureSeed { seeded, removed: 0 })
+}
+
+/// Remove only fixture-owned rows (job id prefix), including their events.
+pub fn clear_dashboard_fixtures(project: &ProjectState) -> Result<FixtureSeed, JobError> {
+    if !fixtures_enabled() {
+        return Err(JobError::InvalidInput(
+            "fixture cleanup requires NEXORA_E2E_FIXTURES=1".into(),
+        ));
+    }
+    let pattern = format!("{FIXTURE_PREFIX}%");
+    let mut db = project.db.lock().unwrap();
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM job_events WHERE job_id LIKE ?1", [&pattern])?;
+    let removed = tx.execute("DELETE FROM jobs WHERE job_id LIKE ?1", [&pattern])?;
+    tx.commit()?;
+    Ok(FixtureSeed { seeded: 0, removed })
+}
+
 /// What a read-only reconciliation found.
 pub struct RemoteReconcile {
     pub state: &'static str,

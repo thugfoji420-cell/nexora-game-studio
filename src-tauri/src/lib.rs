@@ -1496,6 +1496,25 @@ async fn reconcile_image_job_remote(
     })
 }
 
+/// Test-only: seed the 15 Dashboard fixtures. Refused unless
+/// `NEXORA_E2E_FIXTURES=1`, and it only ever writes synthetic rows into the
+/// currently open (private e2e) project database.
+#[tauri::command]
+fn seed_dashboard_fixtures(state: State<'_, AppState>) -> Result<usize, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    jobs::seed_dashboard_fixtures(&project)
+        .map(|seed| seed.seeded)
+        .map_err(|error| command_error(&state, "fixture_seed_failed", error))
+}
+
+#[tauri::command]
+fn clear_dashboard_fixtures(state: State<'_, AppState>) -> Result<usize, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    jobs::clear_dashboard_fixtures(&project)
+        .map(|seed| seed.removed)
+        .map_err(|error| command_error(&state, "fixture_clear_failed", error))
+}
+
 #[tauri::command]
 fn recover_remote_jobs(state: State<'_, AppState>) -> Result<usize, String> {
     let project = ensure_project_for_jobs(&state)?;
@@ -8082,6 +8101,8 @@ pub fn run() {
             cancel_image_job_remote,
             reconcile_image_job_remote,
             recover_remote_jobs,
+            seed_dashboard_fixtures,
+            clear_dashboard_fixtures,
             retry_job,
             delete_job,
             get_hardware_snapshot,
