@@ -118,6 +118,23 @@ export const canRejectAsset = (status: AssetProcessingStatus): boolean =>
 export const canReprocessAsset = (status: AssetProcessingStatus): boolean =>
   status !== "approved"; // Can reprocess anything except approved
 
+/**
+ * Whether a `model3d.processing` job has a cleaned asset waiting for a human.
+ *
+ * The worker only marks a processing job `completed` when its result is
+ * READY_FOR_REVIEW or NEEDS_REVIEW, and it never copies that verdict into
+ * `error_code` (that column is for failures). Gating the review indicator on the
+ * code alone hid every successful job; the completed status this list already
+ * filters on is the signal.
+ */
+export const isProcessingJobReviewable = (job: {
+  status: string;
+  errorCode?: string | null;
+}): boolean =>
+  job.status === "completed" ||
+  job.errorCode === "READY_FOR_REVIEW" ||
+  job.errorCode === "NEEDS_REVIEW";
+
 export const createUnityDelivery = (input: CreateUnityDeliveryInput): Promise<string> =>
   invoke<string>("create_unity_delivery", { input });
 

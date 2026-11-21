@@ -13,6 +13,7 @@ import {
   canApproveAsset,
   canRejectAsset,
   canReprocessAsset,
+  isProcessingJobReviewable,
   discoverUnityProject,
   detectEngineTargets,
   validateUnityProject,
@@ -33,6 +34,7 @@ import { AssetReadinessReport } from "../components/AssetReadinessReport";
 import {
   MODEL3D_PROCESSING_PROFILE_ID,
   type AssetInfo,
+  type AssetProcessingStatus,
   type EngineTargetInfo,
   type JobInfo,
   type Model3dProcessingProfile,
@@ -359,8 +361,31 @@ export function Model3dReviewPage() {
     }
   };
 
+  // A processing job reports the *job* status ("completed"); approving or
+  // rejecting is a decision about the cleaned asset, whose own processing status
+  // ("ready_for_review") is what these gates describe. Reading the job status hid
+  // the Approve/Reject buttons on every finished job.
+  const selectedAssetStatus = (): AssetProcessingStatus | null => {
+    const asset = jobResult?.assetIds[0]
+      ? assets.find((candidate) => candidate.assetId === jobResult.assetIds[0])
+      : undefined;
+    return (asset?.processingStatus as AssetProcessingStatus | undefined) ?? null;
+  };
+  const canApproveSelected = () => {
+    const status = selectedAssetStatus();
+    return status ? canApproveAsset(status) : false;
+  };
+  const canRejectSelected = () => {
+    const status = selectedAssetStatus();
+    return status ? canRejectAsset(status) : false;
+  };
+  const canReprocessSelected = () => {
+    const status = selectedAssetStatus();
+    return status ? canReprocessAsset(status) : false;
+  };
+
   const handleApprove = async () => {
-    if (!jobResult || !canApproveAsset(jobResult.status as any)) return;
+    if (!jobResult || !canApproveSelected()) return;
     setActionLoading("approve");
     try {
       await approveModel3dAsset({ assetId: jobResult.assetIds[0], processingJobId: jobResult.jobId });
@@ -376,7 +401,7 @@ export function Model3dReviewPage() {
   };
 
   const handleReject = async () => {
-    if (!jobResult || !canRejectAsset(jobResult.status as any)) return;
+    if (!jobResult || !canRejectSelected()) return;
     const reason = prompt("Enter rejection reason (optional):");
     setActionLoading("reject");
     try {
@@ -397,7 +422,7 @@ export function Model3dReviewPage() {
   };
 
   const handleReprocess = async () => {
-    if (!jobResult || !canReprocessAsset(jobResult.status as any)) return;
+    if (!jobResult || !canReprocessSelected()) return;
     setActionLoading("reprocess");
     try {
       const created = await reprocessModel3dAsset({ 
@@ -452,7 +477,7 @@ export function Model3dReviewPage() {
               {jobs.map((job) => {
                 const isSelected = selectedJobId === job.jobId;
                 const statusBadge = renderJobStatus(job.status);
-                const isReviewable = job.status === "completed" && (job.errorCode === "READY_FOR_REVIEW" || job.errorCode === "NEEDS_REVIEW");
+                const isReviewable = isProcessingJobReviewable(job);
                 
                 return (
                   <li
@@ -820,7 +845,7 @@ export function Model3dReviewPage() {
                 <section className="review-panel review-panel--actions">
                   <h4>Review Actions</h4>
                   <div className="review-actions">
-                    {canApproveAsset(jobResult.status as any) && (
+                    {canApproveSelected() && (
                       <button
                         className="btn btn--primary btn--large"
                         onClick={handleApprove}
@@ -829,7 +854,7 @@ export function Model3dReviewPage() {
                         {actionLoading === "approve" ? "Approving..." : "✅ APPROVE ASSET"}
                       </button>
                     )}
-                    {canRejectAsset(jobResult.status as any) && (
+                    {canRejectSelected() && (
                       <button
                         className="btn btn--danger btn--large"
                         onClick={handleReject}
@@ -838,7 +863,7 @@ export function Model3dReviewPage() {
                         {actionLoading === "reject" ? "Rejecting..." : "❌ REJECT"}
                       </button>
                     )}
-                    {canReprocessAsset(jobResult.status as any) && (
+                    {canReprocessSelected() && (
                       <button
                         className="btn btn--secondary btn--large"
                         onClick={handleReprocess}
@@ -858,7 +883,7 @@ export function Model3dReviewPage() {
               <div className="empty-state__glyph">3D</div>
               <h3>Select a processing job</h3>
               <p>Choose a model3d.processing job from the list to review its outputs and take action.</p>
-              <p className="empty-state__hint">Jobs with ★ are ready for review (READY_FOR_REVIEW or NEEDS_REVIEW).</p>
+              <p className="empty-state__hint">Completed jobs are ready for review.</p>
             </div>
           )}
         </div>

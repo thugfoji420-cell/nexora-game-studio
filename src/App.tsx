@@ -20,6 +20,7 @@ const HunyuanGeneratorPage = lazy(() => import("./pages/HunyuanGeneratorPage").t
 import LlmSettingsPage from "./pages/LlmSettingsPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { resolveWorkspaceId, workspaces, type WorkspaceId } from "./pages/workspaces";
+import { scopeForWorkspace } from "./pages/workspaceScope";
 import { archiveProject, closeProject, createProject, deleteProject, diagnoseProjectOpen, getAppInfo, getCurrentProject, getLogLocation, getRecentProjects, loadSettings, openProject, openRecoveryOptions, projectDiagnosisSummary, saveSettings, setProjectAutoSelfEdit } from "./services/core";
 import { defaultAutopilotSettings } from "./services/autopilot";
 import type { AppInfo, AppSettings, EngineProjectScope, ProjectDiagnosis, ProjectInfo, ProjectRecoveryAction, ProjectRecoveryOption, RecentProjectInfo } from "./types/core";
@@ -37,22 +38,6 @@ type EngineProjects = Record<EngineProjectScope, ProjectInfo | null>;
 
 function emptyEngineProjects(): EngineProjects {
   return { image: null, video: null, "3d": null, studio: null };
-}
-
-function scopeForWorkspace(workspace: WorkspaceId): EngineProjectScope | null {
-  if (workspace === "image-generator") return "image";
-  if (workspace === "video-generator") return "video";
-  // 3D Engine owns the "3d" project scope. 3D Studio uses its own "studio"
-  // scope so the two never share projects.
-  if (workspace === "model3d-generator") return "3d";
-  // model3d-review is the studio pipeline's own Blender-cleanup / approval /
-  // deployment stage (the "Advanced Review" button on the one-click pipeline
-  // and the workspaces.ts stage aliases all route here). Syncing the "3d"
-  // scope here force-opened the engine project and shadowed the studio
-  // project's processing jobs, so the review page always saw an empty list.
-  if (workspace === "model3d-review") return "studio";
-  if (workspace === "hunyuan-generator") return "studio";
-  return null;
 }
 
 function workspaceForScope(scope: EngineProjectScope): WorkspaceId {

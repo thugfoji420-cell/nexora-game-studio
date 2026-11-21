@@ -279,17 +279,29 @@ def stage_clean():
         bpy.ops.mesh.delete(type='VERT')
         bpy.ops.object.mode_set(mode='OBJECT')
     
+    removed_faces = 0
+    remaining_faces = 0
     for obj in get_scene_mesh_objects():
         bpy.context.view_layer.objects.active = obj
         bpy.ops.object.mode_set(mode='EDIT')
         bm = bmesh.from_edit_mesh(obj.data)
         degen = [f for f in bm.faces if f.calc_area() < DEGENERATE_AREA_THRESHOLD]
         if degen:
+            removed_faces += len(degen)
             bmesh.ops.delete(bm, geom=degen, context='FACES')
         bmesh.update_edit_mesh(obj.data)
+        # Counted while the edit mesh is still open: the quality score has to read
+        # the geometry this job ships, not only what it inherited from the input.
+        remaining_faces += sum(
+            1
+            for face in bm.faces
+            if face.is_valid and face.calc_area() < DEGENERATE_AREA_THRESHOLD
+        )
         bpy.ops.object.mode_set(mode='OBJECT')
     
     stats = get_scene_stats()
+    stats["degenerate_faces_removed"] = removed_faces
+    stats["degenerate_faces_after"] = remaining_faces
     log(f"Clean complete: {stats}")
     return stats
 
@@ -1572,7 +1584,12 @@ def calculate_quality_score(report, final_stats):
     breakdown = {}
     
     # 1. Topology & Geometry Cleanliness (15 pts)
-    degen = report["stages"].get("analyze", {}).get("analysis", {}).get("degenerate_faces", 0)
+    analyzed_degen = report["stages"].get("analyze", {}).get("analysis", {}).get("degenerate_faces", 0)
+    # The score rates the artifact this job ships. A sliver the clean stage already
+    # removed is an input defect, not an output one, so the post-clean count wins
+    # whenever the report carries it; a report without a clean stage (older runs,
+    # or a pipeline that skipped cleanup) keeps its penalty on the analyzed count.
+    degen = report["stages"].get("clean", {}).get("stats", {}).get("degenerate_faces_after", analyzed_degen)
     non_man = report["stages"].get("repair", {}).get("stats", {}).get(
         "non_manifold_after",
         report["stages"].get("analyze", {}).get("analysis", {}).get("non_manifold_edges", 0))
@@ -1724,6 +1741,20 @@ def main():
         # 3. Clean
         stats_clean = stage_clean()
         report["stages"]["clean"] = {"status": "completed", "stats": stats_clean}
+        if (
+            analysis.get("degenerate_faces", 0) > 0
+            and stats_clean.get("degenerate_faces_after", 0) == 0
+        ):
+            # Say where the defect was, not merely that it was seen: the shipped
+            # mesh has none of those faces left.
+            note = (
+                f"Found {analysis['degenerate_faces']} degenerate faces in the input mesh "
+                "(removed during cleanup)"
+            )
+            report["warnings"] = [
+                note if "degenerate faces" in warning else warning
+                for warning in report["warnings"]
+            ]
         
         # 4. Scale & Coordinate Normalization
         norm_result = stage_normalize_scale_and_origin(args.profile)

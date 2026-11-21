@@ -35,6 +35,7 @@ import {
   canApproveAsset,
   canRejectAsset,
   canReprocessAsset,
+  isProcessingJobReviewable,
   formatProcessingStatus,
 } from "../services/model3dProcessing";
 import {
@@ -2161,7 +2162,7 @@ export function HunyuanGeneratorPage({
                     <ul className="review-job-list" role="listbox">
                       {reviewJobs.map((job) => {
                         const isSelected = selectedReviewJobId === job.jobId;
-                        const isReviewable = job.status === "completed" && (job.errorCode === "READY_FOR_REVIEW" || job.errorCode === "NEEDS_REVIEW");
+                        const isReviewable = isProcessingJobReviewable(job);
                         return (
                           <li
                             key={job.jobId}
