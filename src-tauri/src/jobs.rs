@@ -1518,15 +1518,25 @@ pub fn persisted_remote_job(
 /// (the identity reconciliation depends on), never cancellation or terminal
 /// events (the evidence of what happened). The newest `keep_per_job` checks stay
 /// so the Dashboard can still show a recent history.
-pub fn prune_remote_status_events(project: &ProjectState, keep_per_job: usize) -> usize {
+pub fn prune_remote_status_events(
+    project: &ProjectState,
+    keep_per_job: usize,
+) -> Result<usize, JobError> {
     let db = project.db.lock().unwrap();
-    db.execute(
-        "DELETE FROM job_events WHERE id IN (SELECT id FROM (\
-           SELECT id, ROW_NUMBER() OVER (PARTITION BY job_id ORDER BY created_at_ms DESC, id DESC) AS rn\
-           FROM job_events WHERE event_type='remote_status') WHERE rn > ?1)",
+    // `rowid` is the table's implicit key; the previous version keyed on a
+    // column that does not exist and turned the resulting SQL error into "0
+    // rows pruned", which hid the bug. Errors now surface.
+    Ok(db.execute(
+        concat!(
+            "DELETE FROM job_events WHERE rowid IN (",
+            " SELECT rowid FROM (",
+            "  SELECT rowid, ROW_NUMBER() OVER (PARTITION BY job_id",
+            "    ORDER BY created_at_ms DESC, rowid DESC) AS rn",
+            "  FROM job_events WHERE event_type='remote_status'",
+            " ) WHERE rn > ?1)",
+        ),
         [keep_per_job as i64],
-    )
-    .unwrap_or(0)
+    )?)
 }
 
 /// Bounded restart recovery: reconcile at most a handful of jobs that were
@@ -1552,7 +1562,11 @@ pub fn recover_stale_remote_jobs(project: &ProjectState) -> Vec<(String, &'stati
     };
     // Bounded retention: drop only redundant status polls, keeping the newest
     // checks per job alongside the identity and terminal evidence.
-    prune_remote_status_events(project, 20);
+    // Best effort, but a failure is reported rather than silently dropping the
+    // retention pass.
+    if let Err(error) = prune_remote_status_events(project, 20) {
+        eprintln!("remote event retention skipped: {error}");
+    }
     candidates
         .into_iter()
         .filter_map(|job_id| {
@@ -1574,7 +1588,21 @@ pub const FIXTURE_PREFIX: &str = "fixture-image-";
 
 /// Fixture seeding is refused unless this is explicitly set to `1`. A normal
 /// launch never has it, so no user build can seed fixtures.
+#[cfg(test)]
+static FIXTURE_OVERRIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test-only switch: mutating the process environment is `unsafe` in this
+/// edition and would race other tests, so the gate consults an atomic instead.
+#[cfg(test)]
+fn set_fixtures_for_test(enabled: bool) {
+    FIXTURE_OVERRIDE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn fixtures_enabled() -> bool {
+    #[cfg(test)]
+    if FIXTURE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
     std::env::var("NEXORA_E2E_FIXTURES").as_deref() == Ok("1")
 }
 
@@ -1831,6 +1859,12 @@ pub fn seed_dashboard_fixtures(project: &ProjectState) -> Result<FixtureSeed, Jo
                     (spec.status != "queued").then_some(timestamp),
                     (spec.status == "completed" || spec.status == "failed" || spec.status == "cancelled").then_some(timestamp),
                 ],
+            )?;
+            // Rerunning the seeder must not stack duplicate event evidence, so
+            // each fixture keeps at most one row per event type it owns.
+            tx.execute(
+                "DELETE FROM job_events WHERE job_id=?1 AND event_type IN ('remote_submission','cancellation_result')",
+                [&job_id],
             )?;
             if spec.remote {
                 let remote = crate::image_adapters::RemoteJob {
@@ -10142,5 +10176,231 @@ mod vram_preflight_tests {
         ] {
             assert!(!submission_is_ambiguous(&error), "{error}");
         }
+    }
+}
+
+/// Runtime proof for the Dashboard fixture seeder and remote-event retention.
+/// These run against a real, freshly created project database in a temp
+/// directory — never the user's project.
+#[cfg(test)]
+mod fixture_seed_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// The fixture gate is process-global, so these tests must not run in
+    /// parallel with each other while one of them flips it.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn project_with_sentinel() -> (tempfile::TempDir, ProjectState, String) {
+        let dir = tempdir().unwrap();
+        let project = ProjectState::create(dir.path(), "Fixture Test").unwrap();
+        let sentinel =
+            insert_job(&project, image_generation::IMAGE_JOB_TYPE, "{}".into(), 1).unwrap();
+        (dir, project, sentinel.job_id)
+    }
+
+    fn fixture_jobs(project: &ProjectState) -> Vec<JobInfo> {
+        list(project)
+            .unwrap()
+            .into_iter()
+            .filter(|job| job.job_id.starts_with(FIXTURE_PREFIX))
+            .collect()
+    }
+
+    #[test]
+    fn seeding_is_idempotent_and_cleanup_only_removes_fixtures() {
+        let _serial = serial();
+        set_fixtures_for_test(true);
+        let (_dir, project, sentinel) = project_with_sentinel();
+
+        let first = seed_dashboard_fixtures(&project).unwrap();
+        assert_eq!(first.seeded, 15);
+        let seeded = fixture_jobs(&project);
+        assert_eq!(seeded.len(), 15, "all fifteen scenarios must be readable");
+        let mut ids: Vec<String> = seeded.iter().map(|job| job.job_id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 15, "fixture ids must be distinct");
+        assert!(ids.iter().all(|id| id.starts_with("fixture-image-")));
+        assert!(
+            seeded
+                .iter()
+                .any(|job| job.error_code.as_deref() == Some("IMAGE_SUBMISSION_UNKNOWN")),
+            "the ambiguous paid submission must be represented"
+        );
+        assert!(
+            seeded.iter().any(|job| job.status == "running"),
+            "an active job must be represented"
+        );
+
+        // Rerunning refreshes the same rows instead of duplicating them.
+        seed_dashboard_fixtures(&project).unwrap();
+        let again = fixture_jobs(&project);
+        assert_eq!(again.len(), 15, "a second seed must not duplicate fixtures");
+        let submissions: i64 = {
+            let db = project.db.lock().unwrap();
+            db.query_row(
+                "SELECT COUNT(*) FROM job_events WHERE event_type='remote_submission' AND job_id LIKE 'fixture-image-%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            submissions, 8,
+            "rerunning must not stack remote identity events"
+        );
+
+        // The sentinel is untouched by both seeding passes.
+        assert!(
+            list(&project)
+                .unwrap()
+                .iter()
+                .any(|job| job.job_id == sentinel)
+        );
+
+        let cleared = clear_dashboard_fixtures(&project).unwrap();
+        assert_eq!(cleared.removed, 15);
+        assert!(fixture_jobs(&project).is_empty());
+        let remaining = list(&project).unwrap();
+        assert!(remaining.iter().any(|job| job.job_id == sentinel));
+        let leftover_events: i64 = {
+            let db = project.db.lock().unwrap();
+            db.query_row(
+                "SELECT COUNT(*) FROM job_events WHERE job_id LIKE 'fixture-image-%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            leftover_events, 0,
+            "fixture events must be removed with their jobs"
+        );
+
+        set_fixtures_for_test(false);
+    }
+
+    #[test]
+    fn seeding_is_refused_without_the_fixture_flag() {
+        let _serial = serial();
+        set_fixtures_for_test(false);
+        let (_dir, project, _sentinel) = project_with_sentinel();
+        assert!(seed_dashboard_fixtures(&project).is_err());
+        assert!(clear_dashboard_fixtures(&project).is_err());
+        assert!(fixture_jobs(&project).is_empty());
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_status_events_and_all_evidence() {
+        let _serial = serial();
+        let (_dir, project, first_job) = project_with_sentinel();
+        let second_job = insert_job(&project, "diagnostic.delay", "{}".into(), 1)
+            .unwrap()
+            .job_id;
+        {
+            let mut db = project.db.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            for index in 0..25 {
+                event(
+                    &tx,
+                    &first_job,
+                    "remote_status",
+                    Some("running"),
+                    Some("running"),
+                    Some(&format!("remote_running: {index}")),
+                    1,
+                    index,
+                )
+                .unwrap();
+            }
+            for index in 0..3 {
+                event(
+                    &tx,
+                    &second_job,
+                    "remote_status",
+                    Some("running"),
+                    Some("running"),
+                    Some(&format!("remote_running: {index}")),
+                    1,
+                    index,
+                )
+                .unwrap();
+            }
+            event(
+                &tx,
+                &first_job,
+                "remote_submission",
+                None,
+                Some("running"),
+                Some("{}"),
+                1,
+                0,
+            )
+            .unwrap();
+            event(
+                &tx,
+                &first_job,
+                "cancellation_result",
+                None,
+                Some("cancelled"),
+                Some("cancel_confirmed"),
+                1,
+                0,
+            )
+            .unwrap();
+            event(
+                &tx,
+                &first_job,
+                "failed",
+                Some("running"),
+                Some("failed"),
+                None,
+                1,
+                0,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        assert_eq!(prune_remote_status_events(&project, 20).unwrap(), 5);
+        let count = |sql: &str| -> i64 {
+            let db = project.db.lock().unwrap();
+            db.query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(
+            count(&format!(
+                "SELECT COUNT(*) FROM job_events WHERE event_type='remote_status' AND job_id='{first_job}'"
+            )),
+            20
+        );
+        assert_eq!(
+            count(&format!(
+                "SELECT COUNT(*) FROM job_events WHERE event_type='remote_status' AND job_id='{second_job}'"
+            )),
+            3,
+            "another job keeps all of its own events"
+        );
+        assert_eq!(
+            count(&format!(
+                "SELECT COUNT(*) FROM job_events WHERE job_id='{first_job}' AND event_type IN ('remote_submission','cancellation_result','failed')"
+            )),
+            3,
+            "identity, cancellation and terminal evidence must survive pruning"
+        );
+        // Idempotent: a second prune removes nothing more.
+        assert_eq!(prune_remote_status_events(&project, 20).unwrap(), 0);
+        assert_eq!(
+            count(&format!(
+                "SELECT COUNT(*) FROM job_events WHERE event_type='remote_status' AND job_id='{first_job}'"
+            )),
+            20
+        );
     }
 }
