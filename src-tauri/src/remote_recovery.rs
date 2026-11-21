@@ -1216,7 +1216,7 @@ mod tests {
         let png = png_bytes();
         let port = completed_with_image(&png);
 
-        let mut report = recover_remote_output(
+        let report = recover_remote_output(
             &project,
             ImageAdapter::Replicate,
             "test-key",
