@@ -143,11 +143,11 @@ pub fn plan(task: TaskKind, offers: &Offers) -> Vec<Choice> {
                     Source::Local,
                     crate::image_generation::PROVIDER_ID,
                     "stable-diffusion",
-                    "Local Automatic1111 / ComfyUI",
+                    "Local Automatic1111",
                     if offers.online && offers.gemini_image_model.is_some() {
                         "offline fallback"
                     } else {
-                        "keyless free web image APIs are not integrated yet — local setup"
+                        "runs on your own GPU — no API cost"
                     },
                 ));
             }
@@ -302,7 +302,7 @@ mod tests {
         assert_eq!(choices.len(), 1);
         assert_eq!(choices[0].source, Source::Local);
         assert!(
-            choices[0].reason.contains("not integrated"),
+            choices[0].reason.contains("no API cost"),
             "{}",
             choices[0].reason
         );
