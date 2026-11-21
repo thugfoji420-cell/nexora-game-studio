@@ -1723,6 +1723,18 @@ pub struct AssetInfo {
     pub processing_status: Option<String>,
     pub approval_status: Option<String>,
     pub source_type: Option<String>,
+    /// False when the managed master file is gone from disk (moved, deleted or
+    /// a project restored without its assets). The library must never present
+    /// a missing file as a usable asset.
+    pub managed_master_exists: bool,
+    /// Set when this asset was derived from another one (Blender optimization,
+    /// image-to-3D), so the original and the optimized file stay linked.
+    pub parent_asset_id: Option<String>,
+    pub parent_filename: Option<String>,
+    pub provenance_prompt: Option<String>,
+    pub provider_id: Option<String>,
+    pub unity_project_root: Option<String>,
+    pub unity_delivery_status: Option<String>,
 }
 
 fn serialize_opt_u32<S: serde::Serializer>(
@@ -1894,6 +1906,13 @@ fn import_asset(path: String, state: State<'_, AppState>) -> Result<AssetInfo, S
         processing_status: None,
         approval_status: None,
         source_type: Some("imported".into()),
+        managed_master_exists: true,
+        parent_asset_id: None,
+        parent_filename: None,
+        provenance_prompt: None,
+        provider_id: None,
+        unity_project_root: None,
+        unity_delivery_status: None,
     };
 
     state.logger.info(
@@ -2062,6 +2081,13 @@ fn import_model_asset(
             processing_status: Some("raw".into()),
             approval_status: None,
             source_type: Some("imported".into()),
+            managed_master_exists: true,
+            parent_asset_id: None,
+            parent_filename: None,
+            provenance_prompt: None,
+            provider_id: None,
+            unity_project_root: None,
+            unity_delivery_status: None,
         })
     })();
     let _ = fs::remove_dir_all(staging);
@@ -2161,67 +2187,89 @@ fn extract_image_metadata(path: &PathBuf) -> Result<(u32, u32, String, bool), St
     Ok((width, height, format, has_alpha))
 }
 
-#[tauri::command]
-fn list_assets(state: State<'_, AppState>) -> Result<Vec<AssetInfo>, String> {
-    let project = ensure_project_for_jobs(&state)?;
+/// Every asset read selects the same columns in the same order, so the library
+/// list and its search results can never disagree about what an asset is.
+/// Columns 26-31 are the lineage and delivery facts a creator needs before
+/// reusing an asset: review state, origin and Unity deployment.
+const ASSET_SELECT: &str = r#"
+    SELECT assets.asset_id, assets.original_filename, assets.managed_master_path,
+           assets.file_size, assets.checksum, assets.image_width, assets.image_height,
+           assets.image_format, assets.has_alpha, assets.imported_at_ms, assets.status,
+           assets.media_kind, assets.media_container, assets.media_format,
+           assets.media_width, assets.media_height, assets.duration_ms,
+           assets.fps_numerator, assets.fps_denominator, assets.validation_level,
+           assets.codec, assets.model_metadata_schema_version, assets.model_metadata_json,
+           assets.source_type, assets.processing_status,
+           (SELECT status FROM asset_approvals WHERE asset_id=assets.asset_id),
+           (SELECT parent_asset_id FROM asset_provenance WHERE asset_id=assets.asset_id),
+           (SELECT original_filename FROM assets parent
+             WHERE parent.asset_id =
+               (SELECT parent_asset_id FROM asset_provenance WHERE asset_id=assets.asset_id)),
+           (SELECT prompt FROM asset_provenance WHERE asset_id=assets.asset_id),
+           (SELECT provider_id FROM asset_provenance WHERE asset_id=assets.asset_id),
+           (SELECT unity_project_root FROM unity_deliveries
+             WHERE asset_id=assets.asset_id
+             ORDER BY delivery_revision DESC LIMIT 1),
+           (SELECT status FROM unity_deliveries
+             WHERE asset_id=assets.asset_id
+             ORDER BY delivery_revision DESC LIMIT 1)
+    FROM assets
+"#;
 
-    let db = project.db.lock().unwrap();
+/// Map one [`ASSET_SELECT`] row and add the fact SQLite cannot answer: whether
+/// the managed master file is still on disk.
+fn asset_info_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssetInfo> {
+    let width: Option<i64> = row.get(5)?;
+    let height: Option<i64> = row.get(6)?;
+    let imported_at_ms: i64 = row.get(9)?;
+    let managed_master_path: String = row.get(2)?;
+    let managed_master_exists = std::path::Path::new(&managed_master_path).is_file();
 
-    let mut stmt = db
-        .prepare(
-            r#"
-            SELECT asset_id, original_filename, managed_master_path, file_size,
-                   checksum, image_width, image_height, image_format, has_alpha,
-                   imported_at_ms, status, media_kind, media_container, media_format,
-                   media_width, media_height, duration_ms, fps_numerator, fps_denominator,
-                    validation_level, codec, model_metadata_schema_version, model_metadata_json,
-                    source_type, processing_status, (SELECT status FROM asset_approvals WHERE asset_id=assets.asset_id)
-            FROM assets
-            ORDER BY imported_at_ms DESC
-        "#,
-        )
-        .map_err(|e| e.to_string())?;
+    Ok(AssetInfo {
+        asset_id: row.get(0)?,
+        original_filename: row.get(1)?,
+        managed_master_path,
+        file_size: row.get::<_, i64>(3)? as u64,
+        checksum: row.get(4)?,
+        image_width: width.map(|v| v as u32),
+        image_height: height.map(|v| v as u32),
+        image_format: row.get(7)?,
+        has_alpha: row.get::<_, i64>(8)? == 1,
+        imported_at_ms: imported_at_ms as i128 as u128,
+        status: row.get(10)?,
+        media_kind: row.get(11)?,
+        media_container: row.get(12)?,
+        media_format: row.get(13)?,
+        media_width: row.get::<_, Option<i64>>(14)?.map(|v| v as u32),
+        media_height: row.get::<_, Option<i64>>(15)?.map(|v| v as u32),
+        duration_ms: row.get::<_, Option<i64>>(16)?.map(|v| v as u64),
+        fps_numerator: row.get::<_, Option<i64>>(17)?.map(|v| v as u32),
+        fps_denominator: row.get::<_, Option<i64>>(18)?.map(|v| v as u32),
+        validation_level: row.get(19)?,
+        codec: row.get(20)?,
+        model_metadata_schema_version: row.get::<_, Option<i64>>(21)?.map(|value| value as u32),
+        model_metadata: parse_model_metadata(row.get(22)?)?,
+        source_type: row.get(23)?,
+        processing_status: row.get(24)?,
+        approval_status: row.get(25)?,
+        managed_master_exists,
+        parent_asset_id: row.get(26)?,
+        parent_filename: row.get(27)?,
+        provenance_prompt: row.get(28)?,
+        provider_id: row.get(29)?,
+        unity_project_root: row.get(30)?,
+        unity_delivery_status: row.get(31)?,
+    })
+}
 
+fn query_assets(
+    db: &rusqlite::Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<AssetInfo>, String> {
+    let mut stmt = db.prepare(sql).map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(
-            rusqlite::params![],
-            |row: &rusqlite::Row| -> Result<AssetInfo, rusqlite::Error> {
-                let width: Option<i64> = row.get(5)?;
-                let height: Option<i64> = row.get(6)?;
-                let imported_at_ms: i64 = row.get(9)?;
-
-                Ok(AssetInfo {
-                    asset_id: row.get(0)?,
-                    original_filename: row.get(1)?,
-                    managed_master_path: row.get::<_, String>(2)?,
-                    file_size: row.get::<_, i64>(3)? as u64,
-                    checksum: row.get(4)?,
-                    image_width: width.map(|v| v as u32),
-                    image_height: height.map(|v| v as u32),
-                    image_format: row.get(7)?,
-                    has_alpha: row.get::<_, i64>(8)? == 1,
-                    imported_at_ms: imported_at_ms as i128 as u128,
-                    status: row.get(10)?,
-                    media_kind: row.get(11)?,
-                    media_container: row.get(12)?,
-                    media_format: row.get(13)?,
-                    media_width: row.get::<_, Option<i64>>(14)?.map(|v| v as u32),
-                    media_height: row.get::<_, Option<i64>>(15)?.map(|v| v as u32),
-                    duration_ms: row.get::<_, Option<i64>>(16)?.map(|v| v as u64),
-                    fps_numerator: row.get::<_, Option<i64>>(17)?.map(|v| v as u32),
-                    fps_denominator: row.get::<_, Option<i64>>(18)?.map(|v| v as u32),
-                    validation_level: row.get(19)?,
-                    codec: row.get(20)?,
-                    model_metadata_schema_version: row
-                        .get::<_, Option<i64>>(21)?
-                        .map(|value| value as u32),
-                    model_metadata: parse_model_metadata(row.get(22)?)?,
-                    source_type: row.get(23)?,
-                    processing_status: row.get(24)?,
-                    approval_status: row.get(25)?,
-                })
-            },
-        )
+        .query_map(params, asset_info_from_row)
         .map_err(|e| e.to_string())?;
 
     let mut result = Vec::new();
@@ -2233,77 +2281,46 @@ fn list_assets(state: State<'_, AppState>) -> Result<Vec<AssetInfo>, String> {
 }
 
 #[tauri::command]
-fn search_assets(query: String, state: State<'_, AppState>) -> Result<Vec<AssetInfo>, String> {
-    let pattern = format!("%{}%", query);
-
+fn list_assets(state: State<'_, AppState>) -> Result<Vec<AssetInfo>, String> {
     let project = ensure_project_for_jobs(&state)?;
 
     let db = project.db.lock().unwrap();
+    query_assets(
+        &db,
+        &format!("{ASSET_SELECT} ORDER BY assets.imported_at_ms DESC"),
+        rusqlite::params![],
+    )
+}
 
-    let mut stmt = db
-        .prepare(
-            r#"
-            SELECT asset_id, original_filename, managed_master_path, file_size,
-                   checksum, image_width, image_height, image_format, has_alpha,
-                   imported_at_ms, status, media_kind, media_container, media_format,
-                   media_width, media_height, duration_ms, fps_numerator, fps_denominator,
-                    validation_level, codec, model_metadata_schema_version, model_metadata_json,
-                    source_type, processing_status, (SELECT status FROM asset_approvals WHERE asset_id=assets.asset_id)
-            FROM assets
-            WHERE original_filename LIKE ?1
-            ORDER BY imported_at_ms DESC
-        "#,
-        )
-        .map_err(|e| e.to_string())?;
+/// Search covers what a creator actually remembers about an asset: its name,
+/// its kind, the prompt or provider that generated it, its origin and its
+/// review state. Wildcards typed by the user stay literal text, so a search
+/// for "100%" no longer matches every asset.
+#[tauri::command]
+fn search_assets(query: String, state: State<'_, AppState>) -> Result<Vec<AssetInfo>, String> {
+    let project = ensure_project_for_jobs(&state)?;
 
-    let rows = stmt
-        .query_map(
-            rusqlite::params![pattern],
-            |row: &rusqlite::Row| -> Result<AssetInfo, rusqlite::Error> {
-                let width: Option<i64> = row.get(5)?;
-                let height: Option<i64> = row.get(6)?;
-                let imported_at_ms: i64 = row.get(9)?;
+    let escaped = query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("%{escaped}%");
 
-                Ok(AssetInfo {
-                    asset_id: row.get(0)?,
-                    original_filename: row.get(1)?,
-                    managed_master_path: row.get::<_, String>(2)?,
-                    file_size: row.get::<_, i64>(3)? as u64,
-                    checksum: row.get(4)?,
-                    image_width: width.map(|v| v as u32),
-                    image_height: height.map(|v| v as u32),
-                    image_format: row.get(7)?,
-                    has_alpha: row.get::<_, i64>(8)? == 1,
-                    imported_at_ms: imported_at_ms as i128 as u128,
-                    status: row.get(10)?,
-                    media_kind: row.get(11)?,
-                    media_container: row.get(12)?,
-                    media_format: row.get(13)?,
-                    media_width: row.get::<_, Option<i64>>(14)?.map(|v| v as u32),
-                    media_height: row.get::<_, Option<i64>>(15)?.map(|v| v as u32),
-                    duration_ms: row.get::<_, Option<i64>>(16)?.map(|v| v as u64),
-                    fps_numerator: row.get::<_, Option<i64>>(17)?.map(|v| v as u32),
-                    fps_denominator: row.get::<_, Option<i64>>(18)?.map(|v| v as u32),
-                    validation_level: row.get(19)?,
-                    codec: row.get(20)?,
-                    model_metadata_schema_version: row
-                        .get::<_, Option<i64>>(21)?
-                        .map(|value| value as u32),
-                    model_metadata: parse_model_metadata(row.get(22)?)?,
-                    source_type: row.get(23)?,
-                    processing_status: row.get(24)?,
-                    approval_status: row.get(25)?,
-                })
-            },
-        )
-        .map_err(|e| e.to_string())?;
-
-    let mut result = Vec::new();
-    for asset in rows {
-        result.push(asset.map_err(|e| e.to_string())?);
-    }
-
-    Ok(result)
+    let db = project.db.lock().unwrap();
+    let sql = format!(
+        r#"{ASSET_SELECT}
+        WHERE assets.original_filename LIKE ?1 ESCAPE '\'
+           OR assets.media_kind LIKE ?1 ESCAPE '\'
+           OR assets.source_type LIKE ?1 ESCAPE '\'
+           OR COALESCE((SELECT status FROM asset_approvals WHERE asset_id=assets.asset_id), '')
+                LIKE ?1 ESCAPE '\'
+           OR COALESCE((SELECT prompt FROM asset_provenance WHERE asset_id=assets.asset_id), '')
+                LIKE ?1 ESCAPE '\'
+           OR COALESCE((SELECT provider_id FROM asset_provenance WHERE asset_id=assets.asset_id), '')
+                LIKE ?1 ESCAPE '\'
+        ORDER BY assets.imported_at_ms DESC"#
+    );
+    query_assets(&db, &sql, rusqlite::params![pattern])
 }
 
 #[tauri::command]
@@ -5375,18 +5392,54 @@ pub(crate) async fn smart_brain_offers(
 ) -> model_strategy::Offers {
     let online = connectivity::is_online().await;
     let llm = state.llm_config.lock().unwrap().clone();
-    let cloud_key = llm.providers.values().any(|entry| {
-        entry
-            .api_key
-            .as_deref()
-            .map(|key| !key.trim().is_empty())
-            .unwrap_or(false)
+    // A cloud coding route needs three facts together: the provider is enabled,
+    // it carries a key, and a model is configured for it. Anything less is not
+    // a route, so the plan can never advertise a provider the user never set up.
+    let mut cloud_coding: Vec<model_strategy::CloudChoice> = llm
+        .providers
+        .values()
+        .filter(|entry| entry.enabled)
+        .filter(|entry| {
+            entry
+                .api_key
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty())
+        })
+        .filter(|entry| !entry.model.trim().is_empty())
+        .map(|entry| model_strategy::CloudChoice {
+            provider_id: format!("cloud.{}", entry.provider.id()),
+            model: entry.model.trim().to_string(),
+            label: entry.provider.display_name().to_string(),
+        })
+        .collect();
+    // Code specialists first, then a stable provider order — never hash-map order.
+    cloud_coding.sort_by(|a, b| {
+        model_strategy::cloud_coding_rank(&a.model)
+            .cmp(&model_strategy::cloud_coding_rank(&b.model))
+            .then_with(|| a.provider_id.cmp(&b.provider_id))
     });
     let local_llm = crate::code_agent::detect_local_runtimes()
         .await
         .iter()
         .any(|runtime| runtime.is_reachable);
-    let local_image = state.image_provider_config.lock().unwrap().enabled;
+    let image_config = state.image_provider_config.lock().unwrap().clone();
+    let local_image = image_config.enabled;
+    // The cloud image leg has its own AI Studio key; a chat provider's key
+    // cannot run it, so its presence is the only evidence that counts.
+    let gemini_image_model = image_config
+        .gemini_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(|_| {
+            image_config
+                .gemini_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .unwrap_or(crate::image_generation::CLOUD_DEFAULT_MODEL)
+                .to_string()
+        });
     // Video has no "installed" switch of its own: its saved config is the
     // user's statement that ComfyUI is theirs to run. Hunyuan3D has no enable
     // flag at all, so only a real install (or a configured path) counts.
@@ -5405,7 +5458,8 @@ pub(crate) async fn smart_brain_offers(
             .any(|engine| engine == "hunyuan3d");
     model_strategy::Offers {
         online,
-        cloud_key,
+        cloud_coding,
+        gemini_image_model,
         local_llm,
         local_image,
         local_video,

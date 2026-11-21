@@ -39,6 +39,15 @@ export interface AssetInfo {
   processingStatus?: string | null;
   approvalStatus?: "pending" | "approved" | "rejected" | null;
   sourceType?: string | null;
+  /** False when the managed master file is gone from disk. */
+  managedMasterExists?: boolean;
+  /** Set when this asset was derived from another one (optimized output). */
+  parentAssetId?: string | null;
+  parentFilename?: string | null;
+  provenancePrompt?: string | null;
+  providerId?: string | null;
+  unityProjectRoot?: string | null;
+  unityDeliveryStatus?: string | null;
 }
 
 export interface DuplicateAssetResult {

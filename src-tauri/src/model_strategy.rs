@@ -5,11 +5,11 @@
 //! app use right now, best option first? Online candidates are the free
 //! tiers that actually exist (verified against provider docs 2026-10):
 //!
-//! - **coding** — free cloud code models (NVIDIA NIM `openai/gpt-oss-20b`,
-//!   OpenRouter `:free` code models, free-tier Gemini), then the local
-//!   Ollama coder.
-//! - **image** — cloud Gemini image when a key is on file (the app's
-//!   existing keyless-never path), else the local A1111/ComfyUI engines.
+//! - **coding** — the cloud providers the user enabled with a key, each at the
+//!   model configured for it, then the local Ollama coder. A provider without a
+//!   key is not a route and its model is never named.
+//! - **image** — cloud Gemini image only when an AI Studio key is on file (the
+//!   app's keyless-never path), else the local A1111/ComfyUI engines.
 //!   Keyless free web image APIs exist (Pollinations, Cloudflare FLUX) but
 //!   are not integrated yet — the reason line says so honestly.
 //! - **video** — no dependable free hosted video API exists right now
@@ -41,16 +41,31 @@ pub enum Source {
 }
 
 /// What the device actually has available right now.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Offers {
     pub online: bool,
-    /// Any configured cloud LLM/image key (OpenRouter/NIM/Gemini/…).
-    pub cloud_key: bool,
+    /// Cloud chat providers the user enabled with a key, each with its own
+    /// configured model. These are the only online routes NEXORA may name: a
+    /// provider without a key is never advertised, and no model is guessed for
+    /// an endpoint that would reject it.
+    pub cloud_coding: Vec<CloudChoice>,
+    /// The Gemini image model when an AI Studio key is on file; `None` when the
+    /// cloud image path cannot run, so no image leg is advertised.
+    pub gemini_image_model: Option<String>,
     /// A reachable local LLM runtime (Ollama / LM Studio / llama.cpp).
     pub local_llm: bool,
     pub local_image: bool,
     pub local_video: bool,
     pub local_3d: bool,
+}
+
+/// One cloud chat route with its evidence: an enabled provider, a key and the
+/// model configured for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudChoice {
+    pub provider_id: String,
+    pub model: String,
+    pub label: String,
 }
 
 /// One candidate in the plan, best first.
@@ -81,21 +96,19 @@ pub fn plan(task: TaskKind, offers: &Offers) -> Vec<Choice> {
     let mut choices = Vec::new();
     match task {
         TaskKind::Coding => {
-            if offers.online && offers.cloud_key {
-                choices.push(choice(
-                    Source::Online,
-                    "cloud.free",
-                    "openai/gpt-oss-20b",
-                    "Free cloud code model (NVIDIA NIM)",
-                    "online + cloud key — best free coding tier",
-                ));
-                choices.push(choice(
-                    Source::Online,
-                    "cloud.free",
-                    "qwen/qwen3-coder:free",
-                    "Free OpenRouter code model",
-                    "free-tier fallback (:free catalog)",
-                ));
+            if offers.online {
+                // Only the providers the user actually enabled with a key, each
+                // at its own configured model. A provider that is not keyed is
+                // not a route, and its model is never invented here.
+                for route in &offers.cloud_coding {
+                    choices.push(choice(
+                        Source::Online,
+                        &route.provider_id,
+                        &route.model,
+                        &route.label,
+                        "online + your key — an enabled cloud route you configured",
+                    ));
+                }
             }
             if offers.local_llm {
                 choices.push(choice(
@@ -103,31 +116,35 @@ pub fn plan(task: TaskKind, offers: &Offers) -> Vec<Choice> {
                     "local.ollama",
                     "qwen2.5-coder:7b",
                     "Local Ollama coder",
-                    if offers.online && offers.cloud_key {
+                    if offers.online && !offers.cloud_coding.is_empty() {
                         "offline fallback — runs without internet"
                     } else {
-                        "no usable free online tier right now — local setup"
+                        "no cloud model is configured with a key — local setup"
                     },
                 ));
             }
         }
         TaskKind::Image => {
-            if offers.online && offers.cloud_key {
+            // The cloud image leg needs its own AI Studio key. Any other cloud
+            // key (a chat provider) cannot run it, so it never advertises it.
+            if offers.online
+                && let Some(model) = offers.gemini_image_model.as_deref()
+            {
                 choices.push(choice(
                     Source::Online,
-                    "cloud.gemini",
-                    "gemini-nano-banana-2.1",
+                    crate::image_generation::CLOUD_PROVIDER_ID,
+                    model,
                     "Cloud Gemini image",
-                    "online + key — the app's cloud image path",
+                    "online + Gemini key — the app's cloud image path",
                 ));
             }
             if offers.local_image {
                 choices.push(choice(
                     Source::Local,
-                    "local.a1111",
+                    crate::image_generation::PROVIDER_ID,
                     "stable-diffusion",
                     "Local Automatic1111 / ComfyUI",
-                    if offers.online && offers.cloud_key {
+                    if offers.online && offers.gemini_image_model.is_some() {
                         "offline fallback"
                     } else {
                         "keyless free web image APIs are not integrated yet — local setup"
@@ -163,26 +180,32 @@ pub fn plan(task: TaskKind, offers: &Offers) -> Vec<Choice> {
     choices
 }
 
-/// Best coding model from a discovered catalog list (the autopilot feed),
-/// preferring code-specialist free models; `None` for an empty list.
-pub fn best_coding_model(discovered: &[String]) -> Option<String> {
-    let ranked = [
+/// Preference order for coding models by name: code specialists first, then
+/// anything else. One ranking table for the plan and the catalog pick.
+pub fn cloud_coding_rank(model: &str) -> usize {
+    const RANKED: &[&str] = &[
         "qwen3-coder",
         "qwen2.5-coder",
         "deepseek",
         "codellama",
         "starcoder",
         "glm",
+        "coder",
     ];
-    for needle in ranked {
-        if let Some(model) = discovered
-            .iter()
-            .find(|model| model.to_ascii_lowercase().contains(needle))
-        {
-            return Some(model.clone());
-        }
-    }
-    discovered.first().cloned()
+    let lowered = model.to_ascii_lowercase();
+    RANKED
+        .iter()
+        .position(|needle| lowered.contains(needle))
+        .unwrap_or(RANKED.len())
+}
+
+/// Best coding model from a discovered catalog list (the autopilot feed),
+/// preferring code-specialist free models; `None` for an empty list.
+pub fn best_coding_model(discovered: &[String]) -> Option<String> {
+    discovered
+        .iter()
+        .min_by_key(|model| cloud_coding_rank(model))
+        .cloned()
 }
 
 // -----------------------------------------------------------------------
@@ -230,10 +253,23 @@ pub async fn resolve_auto_plan(
 mod tests {
     use super::*;
 
+    fn cloud_route() -> CloudChoice {
+        CloudChoice {
+            provider_id: "cloud.openrouter".into(),
+            model: "qwen/qwen3-coder:free".into(),
+            label: "OpenRouter".into(),
+        }
+    }
+
     fn offers(online: bool, cloud_key: bool, local: bool) -> Offers {
         Offers {
             online,
-            cloud_key,
+            cloud_coding: if cloud_key {
+                vec![cloud_route()]
+            } else {
+                Vec::new()
+            },
+            gemini_image_model: cloud_key.then(|| "gemini-nano-banana-2.1".to_string()),
             local_llm: local,
             local_image: local,
             local_video: local,
@@ -245,7 +281,8 @@ mod tests {
     fn online_with_a_key_prefers_the_free_cloud_tier_and_keeps_local_as_fallback() {
         let choices = plan(TaskKind::Coding, &offers(true, true, true));
         assert_eq!(choices[0].source, Source::Online);
-        assert!(choices[0].reason.contains("best free"));
+        assert_eq!(choices[0].model, "qwen/qwen3-coder:free");
+        assert!(choices[0].reason.contains("your key"));
         assert_eq!(choices.last().unwrap().source, Source::Local);
         assert!(choices.last().unwrap().reason.contains("offline fallback"));
     }
@@ -266,6 +303,36 @@ mod tests {
         assert_eq!(choices[0].source, Source::Local);
         assert!(
             choices[0].reason.contains("not integrated"),
+            "{}",
+            choices[0].reason
+        );
+    }
+
+    #[test]
+    fn a_chat_key_alone_never_advertises_the_cloud_image_leg() {
+        // `cloud_key` used to stand for "any key", which advertised Gemini
+        // image to users who only had a chat provider configured.
+        let choices = plan(
+            TaskKind::Image,
+            &Offers {
+                online: true,
+                cloud_coding: vec![cloud_route()],
+                gemini_image_model: None,
+                local_image: true,
+                ..Offers::default()
+            },
+        );
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].provider_id, "local.a1111");
+    }
+
+    #[test]
+    fn coding_only_names_cloud_routes_the_user_enabled() {
+        let choices = plan(TaskKind::Coding, &offers(true, false, true));
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].source, Source::Local);
+        assert!(
+            choices[0].reason.contains("no cloud model is configured"),
             "{}",
             choices[0].reason
         );

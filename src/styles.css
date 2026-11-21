@@ -2911,6 +2911,43 @@ a {
   border: 1px solid rgba(112, 185, 232, 0.3);
 }
 
+/* Review state and integrity badges in the Asset Library */
+.status-badge--approval-approved {
+  background: rgba(86, 214, 201, 0.15);
+  color: var(--nx-success);
+  border: 1px solid rgba(86, 214, 201, 0.3);
+}
+
+.status-badge--approval-rejected {
+  background: rgba(232, 112, 112, 0.15);
+  color: var(--nx-error);
+  border: 1px solid rgba(232, 112, 112, 0.3);
+}
+
+.status-badge--approval-review {
+  background: rgba(232, 197, 109, 0.15);
+  color: var(--nx-warning);
+  border: 1px solid rgba(232, 197, 109, 0.3);
+}
+
+.status-badge--missing {
+  background: rgba(232, 112, 112, 0.2);
+  color: var(--nx-error);
+  border: 1px solid rgba(232, 112, 112, 0.45);
+}
+
+.asset-list-item__badges {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.metadata-value--missing {
+  color: var(--nx-error);
+}
+
 /* Job status badge variants (status-badge--job-*) */
 .status-badge--job-queued,
 .status-badge--job-running,

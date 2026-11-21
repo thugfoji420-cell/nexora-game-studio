@@ -221,7 +221,7 @@ pub fn decide(
     // LLM chain (Smart Auto picks the route per turn). It is executable when a
     // real model route exists at all: a reachable local runtime or a cloud key.
     let coding_route_ready = matches!(task, TaskKind::Coding)
-        && (offers.local_llm || (offers.online && offers.cloud_key));
+        && (offers.local_llm || (offers.online && !offers.cloud_coding.is_empty()));
     let base_executable = if matches!(task, TaskKind::Coding) {
         coding_route_ready
     } else {
@@ -468,10 +468,19 @@ pub fn has_active_duplicate(
 mod tests {
     use super::*;
 
+    fn cloud_route() -> crate::model_strategy::CloudChoice {
+        crate::model_strategy::CloudChoice {
+            provider_id: "cloud.openrouter".into(),
+            model: "qwen/qwen3-coder:free".into(),
+            label: "OpenRouter".into(),
+        }
+    }
+
     fn offers(online: bool, key: bool, local_image: bool) -> Offers {
         Offers {
             online,
-            cloud_key: key,
+            cloud_coding: if key { vec![cloud_route()] } else { Vec::new() },
+            gemini_image_model: key.then(|| "gemini-nano-banana-2.1".to_string()),
             local_llm: false,
             local_image,
             local_video: true,
@@ -840,15 +849,24 @@ mod tests {
     fn a_model_override_resolves_within_the_providers_candidates() {
         let mut offers = offers(true, true, false);
         offers.local_llm = true;
+        // The same enabled provider, a second model it offers. The override
+        // moves the pick inside that provider instead of being refused.
+        offers
+            .cloud_coding
+            .push(crate::model_strategy::CloudChoice {
+                provider_id: "cloud.openrouter".into(),
+                model: "deepseek/deepseek-chat:free".into(),
+                label: "OpenRouter".into(),
+            });
         let decision = decide(
             "refactor the parser",
             &offers,
             None,
-            Some("qwen/qwen3-coder:free"),
+            Some("deepseek/deepseek-chat:free"),
         );
         let chosen = decision.selected.expect("a candidate");
-        assert_eq!(chosen.provider_id, "cloud.free");
-        assert_eq!(chosen.model, "qwen/qwen3-coder:free");
+        assert_eq!(chosen.provider_id, "cloud.openrouter");
+        assert_eq!(chosen.model, "deepseek/deepseek-chat:free");
         assert!(decision.override_applied);
         assert!(decision.executable, "the seat has a real local route");
     }
@@ -1029,7 +1047,8 @@ mod tests {
     fn media_offers(video: bool, model_3d: bool) -> Offers {
         Offers {
             online: false,
-            cloud_key: false,
+            cloud_coding: Vec::new(),
+            gemini_image_model: None,
             local_llm: false,
             local_image: false,
             local_video: video,

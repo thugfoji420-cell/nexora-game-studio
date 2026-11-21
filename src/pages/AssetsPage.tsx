@@ -6,6 +6,8 @@ import { formatModel3dAssetFormat, formatModel3dBounds, formatModel3dCount, getS
 import { AssetVideoPreview } from "../components/AssetVideoPreview";
 import { Model3dViewer } from "../components/Model3dViewer";
 import type { AssetInfo } from "../types/core";
+import { AssetReviewBadge } from "../components/AssetReviewBadge";
+import { describeAssetOrigin, describeAssetReview, describeUnityDelivery } from "../services/assetReview";
 
 export function AssetsPage() {
   const [assets, setAssets] = useState<AssetInfo[]>([]);
@@ -183,6 +185,10 @@ export function AssetsPage() {
   const selectedAsset = assets.find((a) => a.assetId === selectedAssetId);
   const selectedPreviewKind = selectedAsset ? classifyAssetPreview(selectedAsset) : "unsupported";
   const selectedModelMetadata = selectedAsset?.mediaKind === "model3d" ? getSupportedModel3dMetadata(selectedAsset) : null;
+  const selectedReview = selectedAsset
+    ? describeAssetReview(selectedAsset)
+    : { tone: "none" as const, label: "" };
+  const selectedDelivery = selectedAsset ? describeUnityDelivery(selectedAsset) : null;
 
   useEffect(() => {
     const requestVersion = ++previewRequestVersion.current;
@@ -333,7 +339,18 @@ export function AssetsPage() {
                       {asset.hasAlpha && " • α"}
                     </span>
                   </div>
-                  <span className={`status-badge status-badge--${asset.status}`}>{asset.status.toUpperCase()}</span>
+                  <div className="asset-list-item__badges">
+                    {asset.managedMasterExists === false && (
+                      <span
+                        className="status-badge status-badge--missing"
+                        title="The managed master file is missing from disk"
+                      >
+                        MISSING FILE
+                      </span>
+                    )}
+                    <AssetReviewBadge asset={asset} />
+                    <span className={`status-badge status-badge--${asset.status}`}>{asset.status.toUpperCase()}</span>
+                  </div>
                 </li>
               ))}
             </ul>
@@ -347,6 +364,7 @@ export function AssetsPage() {
                 <h3>{selectedAsset.originalFilename}</h3>
                 <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                   <span className={`status-badge status-badge--${selectedAsset.status}`}>{selectedAsset.status.toUpperCase()}</span>
+                  <AssetReviewBadge asset={selectedAsset} />
                   <button
                     className="btn btn--danger asset-detail__delete"
                     type="button"
@@ -379,7 +397,13 @@ export function AssetsPage() {
                   />
                 ) : (
                   <div className="asset-preview asset-preview--missing">
-                    <span>{selectedAsset.mediaKind === "video" ? "Video preview unavailable" : "Preview unavailable"}</span>
+                    <span>
+                      {selectedAsset.managedMasterExists === false
+                        ? "Master file is missing from disk — the preview cannot be shown."
+                        : selectedAsset.mediaKind === "video"
+                          ? "Video preview unavailable"
+                          : "Preview unavailable"}
+                    </span>
                   </div>
                 )}
               </div>
@@ -443,6 +467,34 @@ export function AssetsPage() {
                   <dt>Master Path</dt>
                   <dd className="metadata-value--mono metadata-value--path">{selectedAsset.managedMasterPath}</dd>
                 </div>
+                <div className="metadata-row">
+                  <dt>Master File</dt>
+                  <dd className={selectedAsset.managedMasterExists === false ? "metadata-value--missing" : undefined}>
+                    {selectedAsset.managedMasterExists === false
+                      ? "Missing — the file was moved or deleted outside Nexora. The record is kept so its history stays readable."
+                      : "Present on disk"}
+                  </dd>
+                </div>
+                <div className="metadata-row">
+                  <dt>Review</dt>
+                  <dd>{selectedReview.label || "Not reviewed yet"}</dd>
+                </div>
+                <div className="metadata-row">
+                  <dt>Source</dt>
+                  <dd>{describeAssetOrigin(selectedAsset)}</dd>
+                </div>
+                {selectedAsset.provenancePrompt && (
+                  <div className="metadata-row">
+                    <dt>Prompt</dt>
+                    <dd>{selectedAsset.provenancePrompt}</dd>
+                  </div>
+                )}
+                {selectedDelivery && (
+                  <div className="metadata-row">
+                    <dt>Unity Delivery</dt>
+                    <dd>{selectedDelivery}</dd>
+                  </div>
+                )}
               </dl>
             </article>
           ) : (

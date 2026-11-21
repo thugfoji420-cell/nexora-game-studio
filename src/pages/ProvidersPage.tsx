@@ -511,7 +511,16 @@ export function ProvidersPage() {
       );
       setRuntimes(updatedRuntimes.filter((r): r is RuntimeState => r !== null));
       setEngineReport(await getEngineHealth());
-      setMessage("Runtimes reinitialized.");
+      // Report what actually happened instead of claiming success for an
+      // engine that failed to come up.
+      const failed = results
+        .filter(([, status]) => status === "failed" || status === "unavailable")
+        .map(([runtimeId]) => runtimeId);
+      setMessage(
+        failed.length === 0
+          ? "Runtimes reinitialized."
+          : `Reinitialized ${results.length - failed.length} of ${results.length} runtime(s). Not available: ${failed.join(", ")}.`
+      );
     } catch (nextError) {
       setError(presentError(nextError));
     } finally {
@@ -1354,7 +1363,11 @@ export function ProvidersPage() {
             <div className="engine-config-panel__header">
               <strong>Automatic1111</strong>
               <span className={`badge ${savingConfig === "a1111" ? "badge--info" : "badge--neutral"}`}>
-                {savingConfig === "a1111" ? "Saving..." : "Configured"}
+                {savingConfig === "a1111"
+                  ? "Saving..."
+                  : a1111Config.installPath || a1111Config.launcherPath
+                    ? "Configured"
+                    : "Not configured"}
               </span>
             </div>
             <div className="engine-config-grid">
@@ -1421,7 +1434,11 @@ export function ProvidersPage() {
             <div className="engine-config-panel__header">
               <strong>Hunyuan3D</strong>
               <span className={`badge ${savingConfig === "hunyuan" ? "badge--info" : "badge--neutral"}`}>
-                {savingConfig === "hunyuan" ? "Saving..." : "Configured"}
+                {savingConfig === "hunyuan"
+                  ? "Saving..."
+                  : hunyuanConfig.rootPath || hunyuanConfig.pythonExecutable
+                    ? "Configured"
+                    : "Not configured"}
               </span>
             </div>
             <div className="engine-config-grid">
