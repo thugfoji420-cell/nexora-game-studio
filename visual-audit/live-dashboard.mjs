@@ -250,6 +250,113 @@ try {
     checks.ambiguousRowCount > 0 &&
     (await ambiguousRow.locator("button", { hasText: "Retry" }).count()) === 0;
 
+  // Retry, actually executed on the retryable fixture. The claims are that the
+  // command runs, its real outcome is reported, and no extra job appears.
+  checks.retryInvoked = false;
+  checks.retryJobCountDelta = null;
+  if (checks.retryButtonOnRetryable) {
+    const countJobs = () =>
+      page.evaluate(async () => {
+        const invoke = window.__TAURI_INTERNALS__?.invoke;
+        if (!invoke) return -1;
+        try {
+          return (await invoke("list_jobs")).length;
+        } catch {
+          return -1;
+        }
+      });
+    const before = await countJobs();
+    await retryableRow.locator("button", { hasText: "Retry" }).click();
+    await page.waitForTimeout(8_000);
+    const retryText = (await operations.textContent()).replace(/\s+/g, " ");
+    checks.retryNotice = retryText.slice(0, 240);
+    // The panel's retry notice is the proof the command answered; the button
+    // label itself would match "Retry" even if nothing happened.
+    checks.retryInvoked =
+      /Retry requested for image job/i.test(retryText) ||
+      /Retry failed|not eligible|illegal/i.test(retryText);
+    const after = await countJobs();
+    checks.retryJobCountDelta = before >= 0 && after >= 0 ? after - before : null;
+    checks.noDuplicateJobAfterRetry =
+      checks.retryJobCountDelta !== null && checks.retryJobCountDelta <= 0;
+  }
+
+  // Assets workspace: the three synthetic fixture images must be listed by the
+  // real query, and selecting one must load real decodable pixels.
+  await page.evaluate(() => (window.location.hash = "assets"));
+  checks.assetsRendered = await page
+    .waitForSelector(".assets-page", { timeout: 20_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (checks.assetsRendered) {
+    await page.waitForTimeout(1_500);
+    const list = page.locator(".assets-list");
+    const listText = (await list.innerText()).replace(/\s+/g, " ");
+    checks.assetText = listText.slice(0, 400);
+    checks.fixtureAssetsListed = ["fixture-asset-03", "fixture-asset-04", "fixture-asset-09"].every(
+      (name) => listText.includes(name),
+    );
+    const target = page.locator(".asset-list-item").filter({ hasText: "fixture-asset-03" }).first();
+    checks.assetRowPresent = (await target.count()) > 0;
+    if (checks.assetRowPresent) {
+      await target.click();
+      checks.previewImageVisible = await page
+        .waitForSelector(".asset-preview-image", { timeout: 15_000 })
+        .then(() => true)
+        .catch(() => false);
+      if (checks.previewImageVisible) {
+        checks.preview = await page
+          .locator(".asset-preview-image")
+          .first()
+          .evaluate((img) => ({
+            width: img.naturalWidth,
+            height: img.naturalHeight,
+            scheme: img.src.slice(0, 20),
+          }));
+        checks.previewDecoded = checks.preview.width === 64 && checks.preview.height === 64;
+      }
+    }
+  }
+
+  // Approval: drive the real approve command from the review page, then leave
+  // and return so the status shown comes from the database, not from state.
+  await page.evaluate(() => (window.location.hash = "image-approval"));
+  checks.approvalPageRendered = await page
+    .waitForSelector(".image-approval-page", { timeout: 20_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (checks.approvalPageRendered) {
+    await page.waitForTimeout(1_200);
+    const card = page
+      .locator(".image-approval-list button")
+      .filter({ hasText: "fixture-asset-04" })
+      .first();
+    checks.approvalCardPresent = (await card.count()) > 0;
+    if (checks.approvalCardPresent) {
+      await card.click();
+      const approve = page.locator("button", { hasText: "Approve Image for 3D" }).first();
+      checks.approveButtonPresent = (await approve.count()) > 0;
+      if (checks.approveButtonPresent) {
+        await approve.click();
+        await page.waitForTimeout(3_000);
+        const pageText = (await page.locator(".image-approval-page").innerText()).replace(
+          /\s+/g,
+          " ",
+        );
+        checks.approveNotice = pageText.slice(-200);
+        checks.approveInvoked = /approved/i.test(pageText);
+        await page.evaluate(() => (window.location.hash = "assets"));
+        await page.waitForTimeout(800);
+        await page.evaluate(() => (window.location.hash = "image-approval"));
+        await page.waitForTimeout(1_800);
+        const again = (await page.locator(".image-approval-list").innerText()).replace(/\s+/g, " ");
+        checks.approvalPersisted = /fixture-asset-04[\s\S]{0,160}APPROVED/.test(again);
+      }
+    }
+  }
+  await page.evaluate((route) => (window.location.hash = route), checks.route ?? "studio-chat");
+  await page.waitForTimeout(500);
+
   checks.fixturesCleared = await page.evaluate(async () => {
     const invoke = window.__TAURI_INTERNALS__?.invoke;
     if (!invoke) return "no tauri invoke bridge";
@@ -281,6 +388,13 @@ try {
     checks.retryButtonOnRetryable === true &&
     checks.recoverButtonPresent === true &&
     checks.recoverInvoked === true &&
+    checks.retryInvoked === true &&
+    checks.noDuplicateJobAfterRetry === true &&
+    checks.assetsRendered === true &&
+    checks.fixtureAssetsListed === true &&
+    checks.previewDecoded === true &&
+    checks.approveInvoked === true &&
+    checks.approvalPersisted === true &&
     checks.retryHiddenForAmbiguous === true &&
     checks.fixturesCleared === 15 &&
     checks.stayedOnDashboard === true &&

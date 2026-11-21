@@ -75,6 +75,7 @@ export function StudioOperationsPanel() {
   }, [refresh]);
 
   const cancel = async (jobId: string) => {
+    if (busy) return;
     setBusy(jobId);
     try {
       await requestJobCancellation(jobId);
@@ -96,6 +97,7 @@ export function StudioOperationsPanel() {
   // Read-only: asks the provider what happened to the existing remote job. It
   // never submits a generation, so it cannot bill or duplicate a paid image.
   const reconcile = async (jobId: string) => {
+    if (busy) return;
     setBusy(jobId);
     try {
       const result = await invoke<{ state: string; label: string }>(
@@ -114,6 +116,7 @@ export function StudioOperationsPanel() {
   // Recovery downloads an existing remote result and registers it as a real
   // asset awaiting approval. It never submits a generation.
   const recover = async (jobId: string) => {
+    if (busy) return;
     setBusy(jobId);
     try {
       const result = await invoke<{
@@ -135,9 +138,13 @@ export function StudioOperationsPanel() {
   };
 
   const retry = async (jobId: string) => {
+    if (busy) return;
     setBusy(jobId);
     try {
       await retryJob(jobId);
+      // The backend either restarted the job or refused it; the notice says which
+      // actually happened rather than leaving the click without feedback.
+      setNotice(`Retry requested for image job ${jobId.slice(0, 8)}…`);
     } catch (error) {
       setNotice(String(error));
     } finally {

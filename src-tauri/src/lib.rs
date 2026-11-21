@@ -2311,16 +2311,35 @@ fn get_asset_preview(asset_id: String, state: State<'_, AppState>) -> Result<Str
 
     let db = project.db.lock().unwrap();
     let row = db.query_row(
-        "SELECT media_kind FROM assets WHERE asset_id = ?1",
+        "SELECT media_kind, status, managed_master_path FROM assets WHERE asset_id = ?1",
         rusqlite::params![asset_id],
-        |row: &rusqlite::Row| row.get::<_, String>(0),
+        |row: &rusqlite::Row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
     );
 
-    match row {
-        Ok(kind) if kind == "image" => {}
+    let (master_path, mime) = match row {
+        Ok((kind, status, master)) if kind == "image" && status == "ready" => {
+            let extension = std::path::Path::new(&master)
+                .extension()
+                .map(|value| value.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let mime = match extension.as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                "gif" => "image/gif",
+                other => return Err(format!("no image preview is available for .{other} assets")),
+            };
+            (Some(master), mime)
+        }
         Ok(_) => return Err("only image assets have image previews".to_string()),
         Err(_) => return Err("asset not found".to_string()),
-    }
+    };
 
     let preview_path = project
         .root()
@@ -2328,11 +2347,23 @@ fn get_asset_preview(asset_id: String, state: State<'_, AppState>) -> Result<Str
         .join("previews")
         .join(format!("{}_preview.png", asset_id));
 
-    if !preview_path.exists() {
-        return Err("preview not found".to_string());
-    }
-
-    let preview_data = fs::read(&preview_path).map_err(|e| e.to_string())?;
+    // Prefer the generated thumbnail, but a recovered or fixture image has none.
+    // Fall back to its own managed file so a real image is never reported as
+    // unpreviewable; sizes stay bounded and only ready image assets qualify.
+    let (preview_data, preview_mime) = if preview_path.exists() {
+        (
+            fs::read(&preview_path).map_err(|e| e.to_string())?,
+            "image/png",
+        )
+    } else {
+        let master = master_path.ok_or_else(|| "preview not found".to_string())?;
+        let path = std::path::PathBuf::from(&master);
+        let meta = fs::metadata(&path).map_err(|_| "preview not found".to_string())?;
+        if meta.len() > 25 * 1024 * 1024 {
+            return Err("this image is too large to preview".to_string());
+        }
+        (fs::read(&path).map_err(|e| e.to_string())?, mime)
+    };
 
     let base64 = base64::prelude::BASE64_STANDARD.encode(&preview_data);
 
@@ -2341,7 +2372,7 @@ fn get_asset_preview(asset_id: String, state: State<'_, AppState>) -> Result<Str
         &format!("Preview served for asset {}", asset_id),
     );
 
-    Ok(format!("data:image/png;base64,{}", base64))
+    Ok(format!("data:{preview_mime};base64,{base64}"))
 }
 
 fn parse_model_metadata(
