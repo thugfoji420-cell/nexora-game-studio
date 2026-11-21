@@ -1491,7 +1491,7 @@ pub fn persisted_remote_job(
     let db = project.db.lock().unwrap();
     let message: Option<String> = db
         .query_row(
-            "SELECT message FROM job_events WHERE job_id=?1 AND event_type='remote_submission' ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+            "SELECT message FROM job_events WHERE job_id=?1 AND event_type='remote_submission' ORDER BY created_at_ms DESC, event_id DESC LIMIT 1",
             [job_id],
             |row| row.get(0),
         )
@@ -1584,7 +1584,14 @@ pub fn recover_stale_remote_jobs(project: &ProjectState) -> Vec<(String, &'stati
 /// Every fixture job id starts with this prefix, and every fixture row carries a
 /// payload tagged as synthetic. Cleanup matches the prefix only, so it can never
 /// delete a real job.
-pub const FIXTURE_PREFIX: &str = "fixture-image-";
+/// Fixture ids are real UUIDs under one recognisable prefix: job commands
+/// validate `Uuid::parse_str`, so a plain `fixture-12` id would be rejected as
+/// an unsafe work path before any operation could run.
+pub const FIXTURE_PREFIX: &str = "f1c7a000-";
+
+fn fixture_job_id(index: usize) -> String {
+    format!("{FIXTURE_PREFIX}0000-4000-8000-{index:012}")
+}
 
 /// Fixture seeding is refused unless this is explicitly set to `1`. A normal
 /// launch never has it, so no user build can seed fixtures.
@@ -1840,7 +1847,7 @@ pub fn seed_dashboard_fixtures(project: &ProjectState) -> Result<FixtureSeed, Jo
         let mut db = project.db.lock().unwrap();
         let tx = db.transaction()?;
         for spec in fixture_specs() {
-            let job_id = format!("{FIXTURE_PREFIX}{:02}", spec.index);
+            let job_id = fixture_job_id(spec.index);
             let payload = fixture_payload(spec.provider);
             tx.execute(
                 "INSERT INTO jobs (job_id, job_type, status, payload_json, payload_version, created_at_ms, updated_at_ms, max_attempts, attempt_count, progress, error_code, error_message, retryable, cancellation_requested, started_at_ms, completed_at_ms) \
@@ -10227,7 +10234,11 @@ mod fixture_seed_tests {
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), 15, "fixture ids must be distinct");
-        assert!(ids.iter().all(|id| id.starts_with("fixture-image-")));
+        assert!(ids.iter().all(|id| id.starts_with(FIXTURE_PREFIX)));
+        assert!(
+            ids.iter().all(|id| uuid::Uuid::parse_str(id).is_ok()),
+            "every fixture id must be a valid job id"
+        );
         assert!(
             seeded
                 .iter()
@@ -10246,7 +10257,7 @@ mod fixture_seed_tests {
         let submissions: i64 = {
             let db = project.db.lock().unwrap();
             db.query_row(
-                "SELECT COUNT(*) FROM job_events WHERE event_type='remote_submission' AND job_id LIKE 'fixture-image-%'",
+                "SELECT COUNT(*) FROM job_events WHERE event_type='remote_submission' AND job_id LIKE 'f1c7a000-%'",
                 [],
                 |row| row.get(0),
             )
@@ -10273,7 +10284,7 @@ mod fixture_seed_tests {
         let leftover_events: i64 = {
             let db = project.db.lock().unwrap();
             db.query_row(
-                "SELECT COUNT(*) FROM job_events WHERE job_id LIKE 'fixture-image-%'",
+                "SELECT COUNT(*) FROM job_events WHERE job_id LIKE 'f1c7a000-%'",
                 [],
                 |row| row.get(0),
             )

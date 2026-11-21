@@ -149,13 +149,28 @@ export function StudioOperationsPanel() {
         ) : (
           jobs.map((job) => {
             const ambiguous = job.errorCode === "IMAGE_SUBMISSION_UNKNOWN";
+            // An ambiguous paid submission is not an ordinary failure: the
+            // provider may have accepted and billed it, so it must be labelled
+            // as needing review and must never offer Retry.
+            const ambiguityLabel = ambiguous
+              ? "Paid submission needs review: the provider may have accepted this job. No retry is offered."
+              : null;
             const failure = presentJobFailure(job) ?? job.errorMessage;
             return (
-              <div className="status-row" key={job.jobId} style={{ alignItems: "flex-start" }}>
+              <div
+                className="status-row"
+                key={job.jobId}
+                data-job-id={job.jobId}
+                data-ambiguous={ambiguous ? "true" : undefined}
+                style={{ alignItems: "flex-start" }}
+              >
                 <span
                   className="status-row__label"
                   style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}
                 >
+                  {ambiguityLabel ? (
+                    <span className="badge badge--warning">{ambiguityLabel}</span>
+                  ) : null}
                   <span>
                     <span className="status-indicator">
                       <span

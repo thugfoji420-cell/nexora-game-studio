@@ -106,7 +106,7 @@ try {
     if (!invoke) return 0;
     try {
       const jobs = await invoke("list_jobs");
-      return jobs.filter((job) => String(job.jobId).startsWith("fixture-image-")).length;
+      return jobs.filter((job) => String(job.jobId).startsWith("f1c7a000-")).length;
     } catch {
       return 0;
     }
@@ -128,16 +128,19 @@ try {
   await operations.evaluate((el) => el.scrollIntoView({ block: "end" }));
   await page.waitForTimeout(400);
   const rowSnapshot = await page.evaluate(() => {
-    const rows = Array.from(document.querySelectorAll(".studio-operations .status-row"));
-    const jobRows = rows.filter((row) => !/not live-verified/i.test(row.innerText));
+    // Every job row carries its id, so counting never depends on visible text.
+    const rows = Array.from(document.querySelectorAll(".studio-operations [data-job-id]"));
+    const jobRows = rows;
     return {
-      total: rows.length,
+      total: document.querySelectorAll(".studio-operations .status-row").length,
       jobRows: jobRows.length,
-      texts: jobRows.map((row) => row.innerText.replace(/\s+/g, " ").trim()),
+      ids: jobRows.map((row) => row.getAttribute("data-job-id")),
+      texts: jobRows.map((row) => (row.textContent ?? "").replace(/\s+/g, " ").trim()),
     };
   });
   checks.jobRowCount = rowSnapshot.jobRows;
   checks.adapterRowCount = rowSnapshot.total - rowSnapshot.jobRows;
+  checks.uniqueJobRowIds = new Set(rowSnapshot.ids).size;
   checks.allFifteenRowsRendered = rowSnapshot.jobRows === 15;
   checks.fixtureFailureLabels = rowSnapshot.texts.filter((text) => /fixture:/.test(text)).length;
   checks.ambiguityRowRendered = rowSnapshot.texts.some((text) =>
@@ -152,13 +155,47 @@ try {
     .filter({ hasText: "REMOTE_STATUS_UNKNOWN" })
     .first();
   checks.reconcileButtonPresent = (await reconcileRow.locator("button", { hasText: "Reconcile" }).count()) > 0;
+  // Isolate the two possible failures: does the click reach a handler, and does
+  // the command itself answer when invoked directly from the page?
+  await page.evaluate(() => {
+    window.__buttonClicks = 0;
+    document.addEventListener(
+      "click",
+      (event) => {
+        if (event.target instanceof Element && event.target.closest("button")) {
+          window.__buttonClicks += 1;
+        }
+      },
+      true,
+    );
+  });
   let reconcileNotice = "";
   if (checks.reconcileButtonPresent) {
     await reconcileRow.locator("button", { hasText: "Reconcile" }).click();
     await page.waitForTimeout(4_000);
     reconcileNotice = await operations.innerText();
   }
+  checks.buttonClicks = await page.evaluate(() => window.__buttonClicks ?? 0);
+  checks.directReconcile = await page.evaluate(async () => {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke) return "no bridge";
+    try {
+      const jobs = await invoke("list_jobs");
+      const target = jobs.find((job) => job.errorCode === "REMOTE_STATUS_UNKNOWN");
+      if (!target) return "no target";
+      return await invoke("reconcile_image_job_remote", { jobId: target.jobId });
+    } catch (error) {
+      return String(error);
+    }
+  });
   const reconcileFlat = reconcileNotice.replace(/\s+/g, " ");
+  checks.rawNotice = await page
+    .evaluate(() =>
+      Array.from(document.querySelectorAll(".studio-operations .status-row__label"))
+        .map((node) => node.textContent ?? "")
+        .join(" | "),
+    )
+    .catch(() => "");
   checks.reconcileNotice = reconcileFlat.slice(-320);
   checks.reconcileInvoked = /Remote status:/i.test(reconcileFlat);
 
@@ -183,12 +220,13 @@ try {
     .filter({ hasText: "IMAGE_OUTPUT_GATE_REJECTED" })
     .first();
   checks.retryButtonOnRetryable = (await retryableRow.locator("button", { hasText: "Retry" }).count()) > 0;
-  const ambiguousRow = page
-    .locator(".studio-operations .status-row")
-    .filter({ hasText: "IMAGE_SUBMISSION_UNKNOWN" })
-    .first();
+  const ambiguousRow = page.locator('.studio-operations [data-ambiguous="true"]').first();
+  checks.ambiguousRowCount = await ambiguousRow.count();
+  checks.ambiguousRowLabel = checks.ambiguousRowCount
+    ? (await ambiguousRow.textContent()).replace(/\s+/g, " ").trim().slice(0, 200)
+    : "";
   checks.retryHiddenForAmbiguous =
-    (await ambiguousRow.count()) === 0 ||
+    checks.ambiguousRowCount > 0 &&
     (await ambiguousRow.locator("button", { hasText: "Retry" }).count()) === 0;
 
   checks.fixturesCleared = await page.evaluate(async () => {
@@ -215,6 +253,8 @@ try {
     checks.fixtureJobsReadable === 15 &&
     checks.fixtureRowsRendered === true &&
     checks.allFifteenRowsRendered === true &&
+    checks.uniqueJobRowIds === 15 &&
+    checks.retryHiddenForAmbiguous === true &&
     checks.reconcileInvoked === true &&
     checks.cancelInvoked === true &&
     checks.retryButtonOnRetryable === true &&
