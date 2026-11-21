@@ -217,9 +217,12 @@ try {
   // Recover on a completed row: real command, real result (the fixture's
   // provider is not configured here, so the truthful answer is that it cannot
   // fetch — the point is that the click reaches the command and reports it).
+  // Only a completed job with a persisted remote identity is offered recovery,
+  // so pick that row rather than any completed row.
   const completedRow = page
     .locator(".studio-operations [data-job-id]")
     .filter({ hasText: "Completed" })
+    .filter({ has: page.locator("button", { hasText: "Recover image" }) })
     .first();
   checks.recoverButtonPresent =
     (await completedRow.locator("button", { hasText: "Recover image" }).count()) > 0;

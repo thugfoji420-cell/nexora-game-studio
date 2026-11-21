@@ -1832,6 +1832,54 @@ fn fixture_specs() -> Vec<FixtureSpec> {
     ]
 }
 
+/// Deterministic synthetic image for a completed fixture, written locally with
+/// the `image` crate (no provider, no GPU, no network). Returns the asset id.
+fn seed_fixture_image(
+    tx: &rusqlite::Transaction<'_>,
+    project_id: &str,
+    root: &std::path::Path,
+    index: usize,
+    job_id: &str,
+    timestamp: i64,
+) -> Result<String, JobError> {
+    use sha2::{Digest, Sha256};
+    let directory = root.join("recovered");
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("fixture-asset-{index:02}.png"));
+    let image = image::RgbImage::from_fn(64, 64, |x, y| {
+        image::Rgb([
+            (x * 3) as u8,
+            (y * 3) as u8,
+            ((index as u32 * 20) + x + y) as u8,
+        ])
+    });
+    image
+        .save(&path)
+        .map_err(|error| JobError::InvalidInput(format!("fixture image: {error}")))?;
+    let bytes = std::fs::read(&path)?;
+    let checksum = format!("{:x}", Sha256::digest(&bytes));
+    let asset_id = format!("fixture-asset-{index:02}");
+    tx.execute(
+        "INSERT INTO assets (asset_id, project_id, original_filename, managed_master_path, file_size, checksum, imported_at_ms, status, source_type, media_kind, image_width, image_height, image_format, has_alpha, processing_status)          VALUES (?1,?2,?3,?4,?5,?6,?7,'ready','generated','image',64,64,'png',0,'needs_review')          ON CONFLICT(asset_id) DO UPDATE SET managed_master_path=excluded.managed_master_path, file_size=excluded.file_size, checksum=excluded.checksum",
+        rusqlite::params![
+            asset_id,
+            project_id,
+            format!("fixture-asset-{index:02}.png"),
+            path.to_string_lossy(),
+            bytes.len() as i64,
+            checksum,
+            timestamp,
+        ],
+    )?;
+    // Synthetic fixtures are pending review exactly like a real recovered image:
+    // nothing in the fixture path may pretend to be approved.
+    tx.execute(
+        "INSERT INTO asset_approvals (asset_id, status, approved_job_id, created_at_ms, updated_at_ms)          VALUES (?1,'pending',?2,?3,?3) ON CONFLICT(asset_id) DO NOTHING",
+        rusqlite::params![asset_id, job_id, timestamp],
+    )?;
+    Ok(asset_id)
+}
+
 /// Seed the 15 Dashboard scenarios. Idempotent: deterministic ids and an upsert,
 /// so rerunning refreshes the same rows instead of duplicating them. Refused
 /// unless the fixture environment variable is set.
@@ -1908,6 +1956,16 @@ pub fn seed_dashboard_fixtures(project: &ProjectState) -> Result<FixtureSeed, Jo
                     timestamp,
                 )?;
             }
+            if spec.status == "completed" {
+                seed_fixture_image(
+                    &tx,
+                    &project.manifest.project_id,
+                    &project.root,
+                    spec.index,
+                    &job_id,
+                    timestamp,
+                )?;
+            }
             seeded += 1;
         }
         tx.commit()?;
@@ -1926,8 +1984,24 @@ pub fn clear_dashboard_fixtures(project: &ProjectState) -> Result<FixtureSeed, J
     let mut db = project.db.lock().unwrap();
     let tx = db.transaction()?;
     tx.execute("DELETE FROM job_events WHERE job_id LIKE ?1", [&pattern])?;
+    tx.execute(
+        "DELETE FROM asset_approvals WHERE asset_id LIKE 'fixture-asset-%'",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM assets WHERE asset_id LIKE 'fixture-asset-%'",
+        [],
+    )?;
     let removed = tx.execute("DELETE FROM jobs WHERE job_id LIKE ?1", [&pattern])?;
     tx.commit()?;
+    // Fixture-owned files only, matched by the exact generated name.
+    let directory = project.root.join("recovered");
+    for index in 1..=15 {
+        let path = directory.join(format!("fixture-asset-{index:02}.png"));
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     Ok(FixtureSeed { seeded: 0, removed })
 }
 
@@ -1938,6 +2012,27 @@ pub struct RecoveryContext {
     pub remote: crate::image_adapters::RemoteJob,
     pub status: String,
     pub attempts: u32,
+}
+
+/// Job ids the Dashboard may offer "Recover image" for: completed image jobs
+/// that have a persisted remote identity and a supported adapter. The command
+/// re-checks this itself, so a stale UI cannot force a recovery.
+pub fn recoverable_image_job_ids(project: &ProjectState) -> Result<Vec<String>, JobError> {
+    let ids: Vec<String> = {
+        let db = project.db.lock().unwrap();
+        let mut statement = db.prepare(
+            "SELECT job_id FROM jobs WHERE job_type=?1 AND status='completed' ORDER BY job_id",
+        )?;
+        let rows = statement.query_map([image_generation::IMAGE_JOB_TYPE], |row| row.get(0))?;
+        rows.collect::<Result<Vec<String>, _>>()?
+    };
+    let mut recoverable = Vec::new();
+    for id in ids {
+        if recovery_context(project, &id)?.is_some() {
+            recoverable.push(id);
+        }
+    }
+    Ok(recoverable)
 }
 
 pub fn recovery_context(
@@ -10342,6 +10437,40 @@ mod fixture_seed_tests {
             "rerunning must not stack remote identity events"
         );
 
+        // Completed fixtures get a real, decodable synthetic image, registered as
+        // an asset pending review (never pre-approved).
+        let (assets, pending): (i64, i64) = {
+            let db = project.db.lock().unwrap();
+            db.query_row(
+                "SELECT (SELECT COUNT(*) FROM assets WHERE asset_id LIKE 'fixture-asset-%'), (SELECT COUNT(*) FROM asset_approvals WHERE asset_id LIKE 'fixture-asset-%' AND status='pending')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(assets, 3, "each completed fixture owns one image asset");
+        assert_eq!(pending, 3, "fixture assets wait for review");
+        for path in [
+            project.root.join("recovered/fixture-asset-03.png"),
+            project.root.join("recovered/fixture-asset-04.png"),
+            project.root.join("recovered/fixture-asset-09.png"),
+        ] {
+            let decoded = image::open(&path).expect("fixture image must decode");
+            assert_eq!((decoded.width(), decoded.height()), (64, 64));
+        }
+
+        // Eligibility: only a completed job with persisted remote identity is
+        // offered recovery, so the local completed fixtures are excluded.
+        let recoverable = recoverable_image_job_ids(&project).unwrap();
+        assert!(
+            recoverable.contains(&fixture_job_id(9)),
+            "the completed remote fixture is recoverable"
+        );
+        assert!(
+            !recoverable.contains(&fixture_job_id(3)) && !recoverable.contains(&fixture_job_id(4)),
+            "completed jobs without a remote identity must not offer recovery"
+        );
+
         // The sentinel is untouched by both seeding passes.
         assert!(
             list(&project)
@@ -10367,6 +10496,20 @@ mod fixture_seed_tests {
         assert_eq!(
             leftover_events, 0,
             "fixture events must be removed with their jobs"
+        );
+        let leftover_assets: i64 = {
+            let db = project.db.lock().unwrap();
+            db.query_row(
+                "SELECT (SELECT COUNT(*) FROM assets WHERE asset_id LIKE 'fixture-asset-%') + (SELECT COUNT(*) FROM asset_approvals WHERE asset_id LIKE 'fixture-asset-%')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(leftover_assets, 0, "fixture assets and approvals must go");
+        assert!(
+            !project.root.join("recovered/fixture-asset-03.png").exists(),
+            "fixture images must be deleted with their fixtures"
         );
 
         set_fixtures_for_test(false);

@@ -39,6 +39,8 @@ export function StudioOperationsPanel() {
   const [adapters, setAdapters] = useState<AdapterContract[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  /** Job ids the backend says are genuinely recoverable (identity + adapter). */
+  const [recoverable, setRecoverable] = useState<string[]>([]);
 
   const refresh = useCallback(async () => {
     try {
@@ -46,6 +48,11 @@ export function StudioOperationsPanel() {
       setJobs(next.filter((job) => job.jobType === "image.generate"));
     } catch {
       // A failed read must never blank the panel into invented state.
+    }
+    try {
+      setRecoverable(await invoke<string[]>("recoverable_image_jobs"));
+    } catch {
+      setRecoverable([]);
     }
     try {
       setAdapters(await invoke<AdapterContract[]>("image_adapter_contract"));
@@ -227,7 +234,7 @@ export function StudioOperationsPanel() {
                       Cancel
                     </button>
                   )}
-                  {job.status === "completed" && (
+                  {job.status === "completed" && recoverable.includes(job.jobId) && (
                     <button
                       type="button"
                       className="btn btn--secondary"

@@ -1528,6 +1528,15 @@ struct RecoveryView {
     height: u32,
 }
 
+/// Completed jobs that can actually be recovered (persisted remote identity +
+/// supported adapter). The Dashboard only offers Recover for these, and the
+/// recovery command validates again, so stale UI cannot bypass it.
+#[tauri::command]
+fn recoverable_image_jobs(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    jobs::recoverable_image_job_ids(&project).map_err(|error| error.to_string())
+}
+
 /// Recover a completed cloud image into a local validated file.
 ///
 /// Download-only: it can issue a status GET and an image GET on provider URLs
@@ -8238,6 +8247,7 @@ pub fn run() {
             reconcile_image_job_remote,
             recover_remote_jobs,
             recover_image_job_remote,
+            recoverable_image_jobs,
             seed_dashboard_fixtures,
             clear_dashboard_fixtures,
             retry_job,
