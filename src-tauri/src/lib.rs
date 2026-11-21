@@ -25,6 +25,7 @@ mod engine_timeline;
 mod gpu_guard;
 pub mod hardware;
 pub mod hunyuan_generation;
+pub mod image_adapters;
 mod image_generation;
 pub mod jobs;
 pub mod latency_evidence;
@@ -4069,6 +4070,80 @@ fn list_image_generation_providers(state: State<'_, AppState>) -> Vec<ProviderVi
         .collect()
 }
 
+/// The implemented cloud image adapters and where each one genuinely stands.
+/// Written for the image workspace and for diagnostics: an adapter is only
+/// `configured_not_live_verified` when its credential variable holds a value,
+/// and no adapter ever reports itself callable or live-verified here — that
+/// evidence lives in the capability registry, which reads finished jobs.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageAdapterView {
+    provider_id: &'static str,
+    display_name: &'static str,
+    model: &'static str,
+    credential_env: &'static str,
+    credential_configured: bool,
+    status: &'static str,
+    status_label: &'static str,
+    cost: &'static str,
+    text_to_image: bool,
+    negative_prompt: bool,
+    output_count: bool,
+    seed: bool,
+    steps: bool,
+    quality: bool,
+    progress: bool,
+    queue_status: bool,
+    cancellation: bool,
+}
+
+#[tauri::command]
+fn image_adapter_contract() -> Vec<ImageAdapterView> {
+    image_adapters::ImageAdapter::all()
+        .into_iter()
+        .map(|adapter| {
+            let capabilities = adapter.capabilities();
+            let credential_configured = std::env::var(adapter.credential_env())
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false);
+            let status = if credential_configured {
+                image_adapters::AdapterStatus::ConfiguredNotLiveVerified
+            } else {
+                image_adapters::AdapterStatus::MockTested
+            };
+            ImageAdapterView {
+                provider_id: adapter.provider_id(),
+                display_name: adapter.display_name(),
+                model: adapter.model(),
+                credential_env: adapter.credential_env(),
+                credential_configured,
+                status: match status {
+                    image_adapters::AdapterStatus::MockTested => "mock_tested",
+                    image_adapters::AdapterStatus::ConfiguredNotLiveVerified => {
+                        "configured_not_live_verified"
+                    }
+                },
+                status_label: status.label(),
+                cost: match capabilities.cost {
+                    image_adapters::CostClass::PaidPerImage => "paid_per_image",
+                    image_adapters::CostClass::Unknown => "unknown",
+                },
+                text_to_image: capabilities
+                    .modalities
+                    .contains(&image_adapters::ImageModality::TextToImage),
+                negative_prompt: capabilities.negative_prompt,
+                output_count: capabilities.output_count,
+                seed: capabilities.seed,
+                steps: capabilities.steps,
+                quality: capabilities.quality,
+                progress: capabilities.progress,
+                queue_status: capabilities.queue_status,
+                cancellation: capabilities.cancellation,
+            }
+        })
+        .collect()
+}
+
 #[tauri::command]
 async fn create_image_generation_job(
     input: jobs::CreateImageGenerationJobInput,
@@ -7909,6 +7984,7 @@ pub fn run() {
             save_image_provider_config,
             list_image_checkpoints,
             list_image_generation_providers,
+            image_adapter_contract,
             create_image_generation_job,
             get_image_generation_result,
             get_video_provider_config,
