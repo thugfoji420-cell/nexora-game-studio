@@ -5831,6 +5831,35 @@ async fn start_task(
     if duplicate {
         return Err("an identical task is already queued or running".into());
     }
+    // A local image engine's registry health can be stale from before the
+    // engine came up (or from a previous session), while job creation refuses
+    // anything not marked healthy. Probe the engine the job will actually call
+    // and record that real answer, so a running A1111 is admitted on evidence
+    // instead of being rejected as "not healthy and compatible".
+    if provider == image_generation::PROVIDER_ID {
+        let config = state.image_provider_config.lock().unwrap().clone();
+        let probe = image_generation::health_for(&config, image_generation::PROVIDER_ID);
+        state
+            .provider_registry
+            .lock()
+            .unwrap()
+            .set_local_a1111_state(
+                config.enabled,
+                if probe.is_ok() {
+                    providers::HealthState::Healthy
+                } else {
+                    providers::HealthState::Unavailable
+                },
+                probe.as_ref().err().map(|error| error.to_string()),
+            )
+            .map_err(|error| error.to_string())?;
+        if let Err(error) = probe {
+            return Err(format!(
+                "Automatic1111 is not answering at {}: {error}",
+                config.base_url
+            ));
+        }
+    }
     let (job_id, status) = match decision.task_kind.as_str() {
         "image" => {
             let registry = state.provider_registry.lock().unwrap().clone();
