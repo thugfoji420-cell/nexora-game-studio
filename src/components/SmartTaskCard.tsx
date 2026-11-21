@@ -23,6 +23,8 @@ interface RoutingDecision {
   executable: boolean;
   executableProvider: string | null;
   executionPath: string | null;
+  selectionIsAdvisory: boolean;
+  executionRoute: string | null;
   unsupportedReason: string | null;
   overrideApplied: boolean;
 }
@@ -143,6 +145,16 @@ export function SmartTaskCard() {
             <p className="status-row__label">
               <strong>{decision.routingReason}</strong>
             </p>
+            {decision.selectionIsAdvisory ? (
+              <p className="status-row__label" data-advisory="true">
+                Recommended only — the model that runs is whichever route the coding agent uses.
+              </p>
+            ) : null}
+            {decision.executionRoute ? (
+              <p className="status-row__label" data-execution-route="true">
+                Execution route: {decision.executionRoute}
+              </p>
+            ) : null}
             {decision.executionPath ? (
               <p className="status-row__label" data-execution-path="true">
                 Run uses: {decision.executionPath}

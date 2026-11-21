@@ -5354,6 +5354,23 @@ async fn smart_brain_offers(state: &tauri::State<'_, AppState>) -> model_strateg
     }
 }
 
+/// What the code agent will actually use for a coding task, from the user's own
+/// LLM config. Smart Auto means NEXORA picks per turn; otherwise the configured
+/// provider/model runs first and the existing fallback chain may take over.
+fn configured_coding_route(llm: &crate::llm::LlmConfig) -> Option<String> {
+    if llm.smart_auto {
+        return Some(
+            "Smart Auto — NEXORA picks the route per turn from your configured providers, with fallback"
+                .into(),
+        );
+    }
+    let active = llm.get_active()?;
+    Some(format!(
+        "configured route {} / {} — the existing fallback chain may take over",
+        active.provider, active.model
+    ))
+}
+
 /// Route a goal without running anything: the Dashboard shows this decision
 /// (candidates, chosen model, evidence, why it cannot run) before the user acts.
 #[tauri::command]
@@ -5367,12 +5384,11 @@ async fn plan_task(
         return Err("a goal is required".into());
     }
     let offers = smart_brain_offers(&state).await;
-    Ok(smart_brain::decide(
-        &goal,
-        &offers,
-        provider_id.as_deref(),
-        model.as_deref(),
-    ))
+    let route = configured_coding_route(&state.llm_config.lock().unwrap().clone());
+    Ok(
+        smart_brain::decide(&goal, &offers, provider_id.as_deref(), model.as_deref())
+            .with_execution_route(route),
+    )
 }
 
 /// Start the routed task through the real job engine.
@@ -5402,49 +5418,28 @@ async fn start_task(
         // The coding path is the existing code agent, not the image job engine.
         // It needs a real open project; a job-only fallback project is not one
         // the agent may write into.
-        let project_id = {
+        let (open_project, duplicate) = {
             let guard = state.current_project.lock().unwrap();
-            guard
-                .as_ref()
-                .ok_or("open a project first — the coding task writes into it")?
-                .manifest
-                .project_id
-                .clone()
+            match guard.as_ref() {
+                None => (None, 0),
+                Some(project) => {
+                    let db = project.db.lock().unwrap();
+                    let duplicate = db
+                        .query_row(
+                            "SELECT COUNT(*) FROM code_agent_runs WHERE status='running' AND task=?1",
+                            rusqlite::params![prompt],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0);
+                    (Some(project.manifest.project_id.clone()), duplicate)
+                }
+            }
         };
-        let duplicate = {
-            let guard = state.current_project.lock().unwrap();
-            let project = guard.as_ref().ok_or("no project open")?;
-            let db = project.db.lock().unwrap();
-            db.query_row(
-                "SELECT COUNT(*) FROM code_agent_runs WHERE status='running' AND task=?1",
-                rusqlite::params![prompt],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-                > 0
-        };
-        if duplicate {
-            return Err("an identical coding task is already running".into());
-        }
-        // Re-plan against the project the agent will actually edit.
+        let project_id =
+            smart_brain::coding_dispatch_target(open_project.as_deref(), None, duplicate)?;
         let result =
             code_agent::run_dashboard_coding_task(prompt.clone(), project_id, state, app).await?;
-        return Ok(smart_brain::StartedTask {
-            job_id: result.run_id,
-            status: result.status,
-            task_kind: decision.task_kind,
-            provider_id: result.provider_id,
-            model: result.model,
-            goal: prompt,
-            summary: Some(result.summary),
-            files_written: result
-                .files_written
-                .iter()
-                .map(|file| file.rel_path.clone())
-                .collect(),
-            steps_used: Some(result.steps_used),
-            error_message: result.error_message,
-        });
+        return Ok(smart_brain::coding_started_task(result, prompt));
     }
     let project = ensure_project_for_jobs(&state)?;
     // Duplicate protection: the same goal already queued or running is refused

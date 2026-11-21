@@ -32,6 +32,11 @@ pub struct RoutingDecision {
     pub executable_provider: Option<String>,
     /// The real path Run takes for this task, in the words the Dashboard shows.
     pub execution_path: Option<String>,
+    /// True when the listed selected model is a recommendation only and the real
+    /// execution routing decides the model (Coding runs the configured chain).
+    pub selection_is_advisory: bool,
+    /// The routing strategy execution will actually follow, in the app's words.
+    pub execution_route: Option<String>,
     pub unsupported_reason: Option<String>,
     pub override_applied: bool,
 }
@@ -188,10 +193,14 @@ pub fn decide(
                 override_applied = true;
             }
             None => {
-                override_error = Some(format!(
-                    "{model} is not an available model for {}",
-                    choice.provider_id
-                ));
+                // For Coding the pick is advisory: the agent runs its configured
+                // chain, so an absent model name must not block the task.
+                if !matches!(task, TaskKind::Coding) {
+                    override_error = Some(format!(
+                        "{model} is not an available model for {}",
+                        choice.provider_id
+                    ));
+                }
             }
         }
     }
@@ -288,6 +297,8 @@ pub fn decide(
         executable,
         executable_provider: runnable_provider,
         execution_path,
+        selection_is_advisory: false,
+        execution_route: None,
         unsupported_reason,
         override_applied,
     }
@@ -320,6 +331,71 @@ pub struct StartedTask {
     pub files_written: Vec<String>,
     pub steps_used: Option<u32>,
     pub error_message: Option<String>,
+}
+
+impl RoutingDecision {
+    /// Attach what execution will really do. For Coding the planner's pick is a
+    /// recommendation: the code agent runs the configured LLM chain (or Smart
+    /// Auto), so the preview must say so instead of promising one model.
+    pub fn with_execution_route(mut self, route: Option<String>) -> Self {
+        if self.task_kind == "coding" {
+            self.selection_is_advisory = true;
+            if let Some(route) = route {
+                self.routing_reason = format!(
+                    "{} — recommended only; execution uses: {route}",
+                    self.routing_reason
+                );
+                self.execution_route = Some(route);
+            }
+        }
+        self
+    }
+}
+
+/// The Dashboard coding dispatch guard, shared with the code-agent entry point
+/// so the command and the agent cannot disagree about what is acceptable.
+///
+/// `expected` is the project the caller planned against; `active_duplicates`
+/// counts identically-tasked runs already in progress.
+pub fn coding_dispatch_target(
+    open_project: Option<&str>,
+    expected: Option<&str>,
+    active_duplicates: i64,
+) -> Result<String, String> {
+    let project = open_project.ok_or("open a project first — the coding task writes into it")?;
+    if let Some(expected) = expected
+        && expected != project
+    {
+        return Err("Project changed; reopen the coding task in the intended project.".into());
+    }
+    if active_duplicates > 0 {
+        return Err("an identical coding task is already running".into());
+    }
+    Ok(project.to_string())
+}
+
+/// Map a finished agent run onto the Dashboard's result, field for field. A
+/// failed run stays failed and keeps its error; nothing is upgraded.
+pub fn coding_started_task(
+    result: crate::code_agent::CodeAgentResult,
+    goal: String,
+) -> StartedTask {
+    StartedTask {
+        job_id: result.run_id,
+        status: result.status,
+        task_kind: "coding".to_string(),
+        provider_id: result.provider_id,
+        model: result.model,
+        goal,
+        summary: Some(result.summary),
+        files_written: result
+            .files_written
+            .iter()
+            .map(|file| file.rel_path.clone())
+            .collect(),
+        steps_used: Some(result.steps_used),
+        error_message: result.error_message,
+    }
 }
 
 /// Does this job payload carry exactly this prompt?
@@ -816,5 +892,113 @@ mod tests {
             )
             .executable
         );
+    }
+
+    fn finished_run(status: &str, error: Option<&str>) -> crate::code_agent::CodeAgentResult {
+        crate::code_agent::CodeAgentResult {
+            run_id: "run-1".into(),
+            status: status.into(),
+            provider_id: "custom".into(),
+            model: "qwen2.5-coder".into(),
+            is_fallback: false,
+            started_at_ms: 1,
+            finished_at_ms: 2,
+            steps_used: 3,
+            files_written: vec![crate::code_agent::CodeAgentFileWrite {
+                rel_path: "src/player.rs".into(),
+                bytes_written: 12,
+                syntax_checked: true,
+                syntax_check_passed: Some(true),
+                syntax_error: None,
+            }],
+            steps: Vec::new(),
+            summary: "changed the jump height".into(),
+            error_message: error.map(str::to_string),
+            retried_from_run_id: None,
+        }
+    }
+
+    #[test]
+    fn coding_dispatch_requires_an_open_project() {
+        let error = coding_dispatch_target(None, None, 0).unwrap_err();
+        assert!(error.contains("open a project first"), "{error}");
+    }
+
+    #[test]
+    fn coding_dispatch_rejects_a_changed_project() {
+        let error = coding_dispatch_target(Some("project-b"), Some("project-a"), 0).unwrap_err();
+        assert!(error.contains("Project changed"), "{error}");
+        assert_eq!(
+            coding_dispatch_target(Some("project-a"), Some("project-a"), 0).unwrap(),
+            "project-a"
+        );
+    }
+
+    #[test]
+    fn coding_dispatch_rejects_a_duplicate_running_task() {
+        let error = coding_dispatch_target(Some("project-a"), None, 1).unwrap_err();
+        assert!(error.contains("already running"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_agent_run_stays_failed_on_the_dashboard() {
+        let task = coding_started_task(
+            finished_run("failed", Some("model call failed")),
+            "fix it".into(),
+        );
+        assert_eq!(task.status, "failed");
+        assert_eq!(task.error_message.as_deref(), Some("model call failed"));
+        assert_eq!(task.provider_id, "custom");
+        assert_eq!(task.model, "qwen2.5-coder");
+        assert_eq!(task.files_written, vec!["src/player.rs".to_string()]);
+    }
+
+    #[test]
+    fn a_completed_agent_run_reports_what_it_wrote() {
+        let task = coding_started_task(finished_run("completed", None), "fix it".into());
+        assert_eq!(task.status, "completed");
+        assert!(task.error_message.is_none());
+        assert_eq!(task.steps_used, Some(3));
+        assert_eq!(task.summary.as_deref(), Some("changed the jump height"));
+    }
+
+    #[test]
+    fn coding_preview_marks_its_pick_as_advisory_with_the_real_route() {
+        let mut local = offers(false, false, false);
+        local.local_llm = true;
+        let decision = decide("refactor the parser", &local, None, None)
+            .with_execution_route(Some("Smart Auto — picks per turn".into()));
+        assert!(decision.selection_is_advisory);
+        assert_eq!(
+            decision.execution_route.as_deref(),
+            Some("Smart Auto — picks per turn")
+        );
+
+        let image = decide(
+            "an image of a neon street",
+            &offers(false, false, true),
+            None,
+            None,
+        )
+        .with_execution_route(Some("ignored".into()));
+        assert!(!image.selection_is_advisory);
+        assert!(image.execution_route.is_none());
+    }
+
+    #[test]
+    fn a_coding_model_override_is_advisory_and_never_blocks_the_task() {
+        let mut local = offers(false, false, false);
+        local.local_llm = true;
+        let decision = decide(
+            "refactor the parser",
+            &local,
+            None,
+            Some("qwen/qwen3-coder:free"),
+        );
+        assert!(
+            decision.executable,
+            "the advisory pick must not refuse the run"
+        );
+        assert!(decision.unsupported_reason.is_none());
     }
 }

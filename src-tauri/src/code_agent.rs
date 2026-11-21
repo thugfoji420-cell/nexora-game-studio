@@ -1687,9 +1687,11 @@ pub(crate) async fn code_agent_run(
         let guard = state.current_project.lock().unwrap();
         guard.as_ref().ok_or("no project open")?.clone()
     };
-    if request.expected_project_id.as_deref() != Some(project.manifest.project_id.as_str()) {
-        return Err("Project changed; reopen the coding task in the intended project.".into());
-    }
+    crate::smart_brain::coding_dispatch_target(
+        Some(project.manifest.project_id.as_str()),
+        request.expected_project_id.as_deref(),
+        0,
+    )?;
     let config = state.llm_config.lock().unwrap().clone();
     let policy = state.settings.lock().unwrap().command_execution.clone();
     let approval = crate::command_exec::ApprovalPrompt::Interactive(app);
