@@ -1615,26 +1615,103 @@ fn render_read_context(contexts: &[(String, String)]) -> String {
 
 static AGENT_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 static ACTIVE_RUN: Mutex<Option<(String, tokio::sync::watch::Sender<bool>)>> = Mutex::new(None);
-struct ActiveRunGuard;
+
+/// Cancellations requested for a run that is dispatched but not yet registered
+/// in `ACTIVE_RUN`. Bounded: newest wins, oldest evicted; matching is exact.
+const MAX_PENDING_CANCELLATIONS: usize = 32;
+static PENDING_CANCELLATIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+// Used by the pending-cancellation tests; `code_agent_cancel` inlines the push
+// because it already holds the lock.
+#[cfg(test)]
+fn remember_pending_cancel(request_id: &str) {
+    if let Ok(mut pending) = PENDING_CANCELLATIONS.lock() {
+        if pending.iter().any(|id| id == request_id) {
+            return;
+        }
+        if pending.len() >= MAX_PENDING_CANCELLATIONS {
+            pending.remove(0);
+        }
+        pending.push(request_id.to_string());
+    }
+}
+
+#[cfg(test)]
+fn take_pending_cancel(request_id: &str) -> bool {
+    if let Ok(mut pending) = PENDING_CANCELLATIONS.lock()
+        && let Some(index) = pending.iter().position(|id| id == request_id)
+    {
+        pending.remove(index);
+        return true;
+    }
+    false
+}
+
+fn forget_pending_cancel(request_id: &str) {
+    if let Ok(mut pending) = PENDING_CANCELLATIONS.lock() {
+        pending.retain(|id| id != request_id);
+    }
+}
+
+/// Register the run and consume a cancellation that arrived before registration.
+/// The pending check and the `ACTIVE_RUN` install happen under the pending lock,
+/// and `code_agent_cancel` holds that lock around its own check, so neither side
+/// can miss the request.
+fn register_active_run(request_id: &str) -> Result<tokio::sync::watch::Receiver<bool>, String> {
+    let (sender, receiver) = tokio::sync::watch::channel(false);
+    let cancelled_before_start = {
+        let mut pending = PENDING_CANCELLATIONS.lock().map_err(|e| e.to_string())?;
+        let prior = pending
+            .iter()
+            .position(|id| id == request_id)
+            .map(|index| pending.remove(index))
+            .is_some();
+        let mut active = ACTIVE_RUN.lock().map_err(|e| e.to_string())?;
+        *active = Some((request_id.to_string(), sender.clone()));
+        prior
+    };
+    if cancelled_before_start {
+        // The agent reads `*cancellation.borrow()` before its first step, so an
+        // already-signalled channel means it exits without writing anything.
+        let _ = sender.send(true);
+    }
+    Ok(receiver)
+}
+
+struct ActiveRunGuard(String);
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
         if let Ok(mut active) = ACTIVE_RUN.lock() {
             *active = None;
         }
+        // Cleanup on success, failure, cancellation, early error and unwind.
+        forget_pending_cancel(&self.0);
     }
 }
 
 #[tauri::command]
 pub(crate) fn code_agent_cancel(request_id: String) -> Result<(), String> {
+    // Same lock order as `register_active_run` (pending, then active).
+    let mut pending = PENDING_CANCELLATIONS.lock().map_err(|e| e.to_string())?;
     let active = ACTIVE_RUN.lock().map_err(|e| e.to_string())?;
-    if let Some((id, sender)) = active.as_ref() {
-        if id != &request_id {
-            return Err("Run identity does not match.".into());
-        }
+    if let Some((id, sender)) = active.as_ref()
+        && id == &request_id
+    {
         sender.send(true).map_err(|e| e.to_string())?;
-        // Unblock any command approval the run is waiting on (it resolves to
-        // Deny, so an abandoned dialog can never leak into a later run).
+        drop(active);
+        drop(pending);
+        // Unblock any command approval the run is waiting on (Deny), so an
+        // abandoned dialog can never leak into a later run.
         crate::command_exec::deny_all_pending();
+        return Ok(());
+    }
+    // Not registered yet, or registered under a different id: never touch the
+    // other run, and never lose this request.
+    if pending.len() >= MAX_PENDING_CANCELLATIONS {
+        pending.remove(0);
+    }
+    if !pending.iter().any(|id| id == &request_id) {
+        pending.push(request_id);
     }
     Ok(())
 }
@@ -1800,9 +1877,8 @@ pub(crate) async fn code_agent_run(
         .map_err(|_| "An agent run is already active; stop it or wait.")?;
     let request_id = request.request_id.clone().ok_or("requestId is required")?;
     Uuid::parse_str(&request_id).map_err(|_| "requestId must be a UUID")?;
-    let (sender, mut cancellation) = tokio::sync::watch::channel(false);
-    *ACTIVE_RUN.lock().map_err(|e| e.to_string())? = Some((request_id.clone(), sender));
-    let _control = ActiveRunGuard;
+    let mut cancellation = register_active_run(&request_id)?;
+    let _control = ActiveRunGuard(request_id.clone());
     // Clone the Arc so we can drop the mutex guard BEFORE awaiting — holding
     // a MutexGuard across an await point would freeze every other Tauri
     // command that touches the project state.
@@ -1987,6 +2063,113 @@ pub(crate) async fn detect_local_runtimes_cmd() -> Result<Vec<DetectedRuntime>, 
 
 #[cfg(test)]
 mod tests {
+
+    /// `PENDING_CANCELLATIONS` and `ACTIVE_RUN` are process-global.
+    static CANCEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn reset_cancel_state() {
+        *ACTIVE_RUN.lock().unwrap() = None;
+        PENDING_CANCELLATIONS.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn a_cancel_before_registration_is_honoured_when_the_run_starts() {
+        let _serial = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_cancel_state();
+        code_agent_cancel("run-a".into()).expect("cancel before registration");
+        assert!(
+            PENDING_CANCELLATIONS
+                .lock()
+                .unwrap()
+                .contains(&"run-a".to_string())
+        );
+        let cancellation = register_active_run("run-a").expect("register");
+        assert!(
+            *cancellation.borrow(),
+            "the run must start already cancelled"
+        );
+        assert!(PENDING_CANCELLATIONS.lock().unwrap().is_empty());
+        reset_cancel_state();
+    }
+
+    #[test]
+    fn cancelling_a_run_does_not_touch_a_different_registered_run() {
+        let _serial = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_cancel_state();
+        let active_a = register_active_run("run-a").expect("register a");
+        code_agent_cancel("run-b".into()).expect("cancel b");
+        assert!(!*active_a.borrow(), "run a must not be cancelled");
+        assert!(
+            PENDING_CANCELLATIONS
+                .lock()
+                .unwrap()
+                .contains(&"run-b".to_string())
+        );
+        let cancellation_b = register_active_run("run-b").expect("register b");
+        assert!(
+            *cancellation_b.borrow(),
+            "run b sees its own pending cancel"
+        );
+        reset_cancel_state();
+    }
+
+    #[test]
+    fn an_unrelated_pending_id_never_cancels_another_run() {
+        let _serial = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_cancel_state();
+        remember_pending_cancel("run-x");
+        assert!(!take_pending_cancel("run-y"), "ids must match exactly");
+        assert!(take_pending_cancel("run-x"));
+        assert!(!take_pending_cancel("run-x"), "a request is consumed once");
+        reset_cancel_state();
+    }
+
+    #[test]
+    fn repeated_cancellation_does_not_leak_and_terminal_cleanup_removes_entries() {
+        let _serial = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_cancel_state();
+        code_agent_cancel("run-a".into()).expect("first");
+        code_agent_cancel("run-a".into()).expect("repeat");
+        assert_eq!(
+            PENDING_CANCELLATIONS.lock().unwrap().len(),
+            1,
+            "deduplicated"
+        );
+        let cancellation = register_active_run("run-a").expect("register");
+        assert!(*cancellation.borrow());
+        drop(ActiveRunGuard("run-a".to_string()));
+        assert!(PENDING_CANCELLATIONS.lock().unwrap().is_empty());
+        reset_cancel_state();
+    }
+
+    #[test]
+    fn a_stale_cancellation_cannot_affect_a_later_run_with_another_id() {
+        let _serial = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_cancel_state();
+        remember_pending_cancel("old-run");
+        drop(ActiveRunGuard("old-run".to_string()));
+        let cancellation = register_active_run("new-run").expect("register");
+        assert!(!*cancellation.borrow(), "the new run must start clean");
+        reset_cancel_state();
+    }
+
+    #[test]
+    fn the_pending_collection_is_bounded_and_evicts_the_oldest_entry() {
+        let _serial = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_cancel_state();
+        for index in 0..(MAX_PENDING_CANCELLATIONS + 3) {
+            remember_pending_cancel(&format!("run-{index}"));
+        }
+        let pending = PENDING_CANCELLATIONS.lock().unwrap();
+        assert_eq!(pending.len(), MAX_PENDING_CANCELLATIONS);
+        assert!(!pending.contains(&"run-0".to_string()), "oldest evicted");
+        assert!(
+            pending.contains(&format!("run-{}", MAX_PENDING_CANCELLATIONS + 2)),
+            "newest kept"
+        );
+        drop(pending);
+        reset_cancel_state();
+    }
 
     /// The claim is a process-global flag, so these tests must not interleave.
     static CLAIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
