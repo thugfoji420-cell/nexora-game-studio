@@ -5400,18 +5400,10 @@ async fn start_task(
     let prompt = goal.trim().to_string();
     // Duplicate protection: the same goal already queued or running is refused
     // before a second job row exists.
-    let duplicate: bool = {
+    let duplicate = {
         let db = project.db.lock().unwrap();
-        db.query_row(
-            "SELECT COUNT(*) FROM jobs WHERE job_type=?1 AND status IN ('queued','running') AND payload_json LIKE ?2",
-            rusqlite::params![
-                image_generation::IMAGE_JOB_TYPE,
-                format!("%{}%", prompt.replace('"', ""))
-            ],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-            > 0
+        smart_brain::has_active_duplicate(&db, image_generation::IMAGE_JOB_TYPE, &prompt)
+            .unwrap_or(false)
     };
     if duplicate {
         return Err("an identical task is already queued or running".into());
