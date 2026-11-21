@@ -52,6 +52,10 @@ pub enum JobError {
     IllegalTransition { from: String, to: String },
     #[error("job is not eligible for retry")]
     RetryNotAllowed,
+    #[error(
+        "3D generation is limited to {max} attempt(s) per job; start a new generation request to try again"
+    )]
+    HunyuanAttemptsExhausted { max: u32 },
     #[error("job is still active: {0}")]
     ActiveJob(String),
     #[error("unsafe job work path")]
@@ -834,19 +838,23 @@ pub fn create_hunyuan_generation(
     let payload = HunyuanJobPayload {
         provider_id: provider.manifest.provider_id.clone(),
         provider_version: provider.manifest.version.clone(),
+        model_identifier: Some(crate::hunyuan_generation::HUNYUAN_MODEL_IDENTIFIER.to_string()),
         request,
     };
     let compatibility = provider.fit;
-    // Two attempts: a 3D generation costs tens of minutes of GPU time and its
-    // interrupted attempt is resumable (the server job's uid and any
-    // downloaded mesh survive in the job's staging directory). The duplicate
-    // check runs inside the insert transaction so two simultaneous clicks
-    // cannot both queue a GPU run for the same source.
+    // One attempt: a 3D generation costs tens of minutes of GPU time, so the
+    // budget is a promise about GPU runs, not a retry count. An interrupted
+    // attempt is still recoverable — the server's uid and any downloaded mesh
+    // survive in the job's staging directory, and the next attempt resumes or
+    // adopts them — but it can never submit a second generation on its own.
+    // Starting over is a new, explicit request. The duplicate check runs inside
+    // the insert transaction so two simultaneous clicks cannot both queue a GPU
+    // run for the same source.
     let job = insert_job_guarded(
         project,
         HUNYUAN_JOB_TYPE,
         serde_json::to_string(&payload)?,
-        2,
+        1,
         |tx| {
             if let Some(source) = duplicate_source.as_deref()
                 && let Some(active) = active_hunyuan_job_for_source(tx, source)?
@@ -2438,16 +2446,30 @@ pub fn retry(project: &ProjectState, job_id: &str) -> Result<JobInfo, JobError> 
     validate_job_id(job_id)?;
     let mut db = project.db.lock().unwrap();
     let tx = db.transaction()?;
-    let (status, retryable, cancelled, max_attempts): (String, bool, bool, u32) = tx
+    let (status, retryable, cancelled, max_attempts, job_type, attempt_count): (
+        String,
+        bool,
+        bool,
+        u32,
+        String,
+        u32,
+    ) = tx
         .query_row(
-            "SELECT status, retryable, cancellation_requested, max_attempts FROM jobs WHERE job_id=?1",
+            "SELECT status, retryable, cancellation_requested, max_attempts, job_type, attempt_count FROM jobs WHERE job_id=?1",
             [job_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         )
         .optional()?
         .ok_or_else(|| JobError::NotFound(job_id.into()))?;
     if status != "failed" || !retryable || cancelled || max_attempts >= MAX_ATTEMPTS {
         return Err(JobError::RetryNotAllowed);
+    }
+    // A 3D job's attempt budget is a promise about GPU runs. The retry that lease
+    // recovery performs is a resume (it reuses the server uid or adopts the
+    // staged mesh), so once the single attempt is spent only a fresh request can
+    // honestly buy another generation.
+    if job_type == HUNYUAN_JOB_TYPE && attempt_count >= max_attempts {
+        return Err(JobError::HunyuanAttemptsExhausted { max: max_attempts });
     }
     // No gate to clear: only a `queued` row carries `not_before_ms` (a park),
     // and `claim` clears it on the way to `running`, so every `failed` row — the
@@ -3533,6 +3555,9 @@ fn run_claimed_body(
             let hunyuan_payload = crate::hunyuan_generation::HunyuanJobPayload {
                 provider_id: "local.hunyuan".to_string(),
                 provider_version: "1.0.0".to_string(),
+                model_identifier: Some(
+                    crate::hunyuan_generation::HUNYUAN_MODEL_IDENTIFIER.to_string(),
+                ),
                 request: hunyuan_request,
             };
             let result = crate::hunyuan_generation::run_hunyuan_generation(
@@ -6286,6 +6311,7 @@ mod tests {
         let payload = crate::hunyuan_generation::HunyuanJobPayload {
             provider_id: "local.hunyuan".into(),
             provider_version: "1".into(),
+            model_identifier: None,
             request: crate::hunyuan_generation::HunyuanGenerationRequest {
                 schema_version: 1,
                 mode: crate::hunyuan_generation::HunyuanMode::TextTo3d,

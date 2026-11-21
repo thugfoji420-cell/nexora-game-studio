@@ -85,6 +85,27 @@ const STAGED_MODEL: &str = "output.glb";
 /// starting a second multi-minute job.
 const PENDING_UID: &str = "pending.json";
 
+/// Proof that this job has already asked the server for an inference.
+///
+/// [`PENDING_UID`] is only a resume pointer: [`live_server_job`] deletes it once
+/// the server has forgotten the uid, because polling a dead job is pointless.
+/// That deletion would otherwise erase the only trace that a GPU run was already
+/// paid for, and the next attempt would submit a fresh `/send`. This marker
+/// outlives the pointer, so a later attempt of the same job can still tell
+/// "resume or adopt" from "start generation two".
+const ATTEMPT_MARKER: &str = "attempt.json";
+
+/// The `Hunyuan3D` checkpoint the managed runtime is configured to serve.
+///
+/// The server's `/health` reports device and VRAM but not which model it loaded,
+/// so provenance records this declared pipeline identity instead of pretending a
+/// value was observed. `generation_settings_json` carries `modelIdentitySource`
+/// so a reader can tell a declared model from a verified one.
+pub const HUNYUAN_MODEL_IDENTIFIER: &str = "tencent/Hunyuan3D-2mini";
+
+/// Why an attempt of a 3D job refused to submit: one job buys one generation.
+pub const ONE_ATTEMPT_POLICY: &str = "one job buys one generation";
+
 const MAX_PROMPT_CHARS: usize = 2000;
 const MAX_SOURCE_BYTES: u64 = 40 * 1024 * 1024;
 const MAX_SOURCE_PIXELS: u64 = 64 * 1024 * 1024;
@@ -167,6 +188,10 @@ pub fn quality_params(quality: &str) -> (u32, u32, f64, u32) {
 pub struct HunyuanJobPayload {
     pub provider_id: String,
     pub provider_version: String,
+    /// Declared model identity for provenance. `default` keeps payloads written
+    /// before this field existed readable.
+    #[serde(default)]
+    pub model_identifier: Option<String>,
     pub request: HunyuanGenerationRequest,
 }
 
@@ -371,7 +396,29 @@ pub fn run_hunyuan_generation(
     // submit blocks inside the server's queue — there is no liveness write to be
     // had here, and none is needed: the runner's keeper renews the lease every
     // 5 s for as long as this body runs (`jobs::with_lease_keepalive`).
-    let uid = start_or_resume(&client, &base_url, payload, &job_output_dir, input_path_buf)?;
+    // One reasoning trip, not a guess: `attempt_count` is the worker's own claim
+    // counter, incremented when this body was claimed. Attempt 1 may submit;
+    // every later attempt of the same job (a lease-expired rerun, an interrupted
+    // worker) may only resume a live uid or adopt a staged mesh.
+    let attempt_number: u32 = project
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT attempt_count FROM jobs WHERE job_id=?1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let allow_fresh_submission = attempt_number <= 1;
+    let uid = start_or_resume(
+        &client,
+        &base_url,
+        payload,
+        &job_output_dir,
+        input_path_buf,
+        allow_fresh_submission,
+    )?;
 
     // Poll for completion
     let mut status = String::from("pending");
@@ -542,6 +589,8 @@ fn commit_generated_model(
     // Save to database
     let now = now_ms();
     let checksum = format!("{:x}", Sha256::digest(model_bytes));
+    let (octree_resolution, num_inference_steps, guidance_scale, face_count) =
+        quality_params(&payload.request.quality);
     tx.execute(
                 "INSERT INTO assets (asset_id, project_id, original_filename, managed_master_path, file_size, checksum, imported_at_ms, status, source_type, media_kind, media_container, media_format, validation_level, model_metadata_schema_version, model_metadata_json) VALUES (?1,?2,'generated-model.glb',?3,?4,?5,?6,'ready','generated','model3d','GLB','glTF 2.0',?7,1,?8)",
                 rusqlite::params![
@@ -560,9 +609,9 @@ fn commit_generated_model(
                 rusqlite::params![
                     asset_id,
                     payload.request.source_asset_id,
-                    "hunyuan3d",
-                    "1.0",
-                    "foundation.hunyuan.v1",
+                    payload.provider_id,
+                    payload.provider_version,
+                    payload.model_identifier,
                     payload.request.prompt,
                     payload.request.negative_prompt,
                     payload.request.seed.unwrap_or(0),
@@ -570,8 +619,19 @@ fn commit_generated_model(
                         "schemaVersion": 1,
                         "mode": payload.request.mode,
                         "sourceAssetId": payload.request.source_asset_id,
+                        "profile": payload.request.profile,
                         "quality": payload.request.quality,
-                        "outputFormat": "glb",
+                        // The shape parameters the server was actually asked for,
+                        // not a re-derivation a later reader would have to trust.
+                        "octreeResolution": octree_resolution,
+                        "numInferenceSteps": num_inference_steps,
+                        "guidanceScale": guidance_scale,
+                        "faceCount": face_count,
+                        "seed": payload.request.seed,
+                        "generateTexture": payload.request.generate_texture.unwrap_or(true),
+                        "outputFormat": payload.request.output_format,
+                        "modelIdentifier": payload.model_identifier,
+                        "modelIdentitySource": "pipeline-configuration",
                         "validationLevel": "structural"
                     }).to_string(),
                     job_id,
@@ -679,10 +739,29 @@ fn start_or_resume(
     payload: &HunyuanJobPayload,
     job_output_dir: &Path,
     input_path: Option<PathBuf>,
+    allow_fresh_submission: bool,
 ) -> Result<String, HunyuanError> {
     if let Some(uid) = live_server_job(client, base_url, job_output_dir) {
         eprintln!("[hunyuan] resuming server job {uid}");
         return Ok(uid);
+    }
+    // Nothing left to resume and no staged mesh to adopt (the caller already
+    // tried): submitting here would buy a second inference for one request.
+    if !allow_fresh_submission {
+        let previous = fs::read_to_string(job_output_dir.join(ATTEMPT_MARKER))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        return Err(HunyuanError::InvalidRequest(format!(
+            "a previous attempt of this job already submitted a Hunyuan3D generation ({}); 
+             this job cannot start another one — {} per request, so retry by starting a new generation",
+            if previous.is_empty() {
+                "server job no longer held".to_string()
+            } else {
+                format!("marker: {previous}")
+            },
+            ONE_ATTEMPT_POLICY
+        )));
     }
     let mut request_json = serde_json::json!({
         "text": payload.request.prompt,
@@ -740,7 +819,25 @@ fn start_or_resume(
     let temporary = job_output_dir.join("pending.json.tmp");
     fs::write(&temporary, &uid)?;
     fs::rename(&temporary, &pointer)?;
+    // Written after the pointer: a marker without a uid is still enough to stop
+    // a silent second submission, which is the failure it exists to prevent.
+    write_attempt_marker(job_output_dir, &uid)?;
     Ok(uid)
+}
+
+/// Persist that this job has spent its one inference.
+fn write_attempt_marker(job_output_dir: &Path, uid: &str) -> Result<(), HunyuanError> {
+    let marker = serde_json::json!({
+        "uid": uid,
+        "submittedAtMs": now_ms(),
+        "providerId": "local.hunyuan",
+        "modelIdentifier": HUNYUAN_MODEL_IDENTIFIER,
+    })
+    .to_string();
+    let temporary = job_output_dir.join("attempt.json.tmp");
+    fs::write(&temporary, marker)?;
+    fs::rename(&temporary, job_output_dir.join(ATTEMPT_MARKER))?;
+    Ok(())
 }
 
 #[derive(Debug, Error)]
@@ -788,6 +885,78 @@ mod tests {
         }
     }
 
+    /// One request buys one generation. A later attempt of the same job may
+    /// resume a live server uid or adopt a staged mesh, but it must never submit
+    /// a fresh `/send` on its own.
+    #[test]
+    fn a_second_attempt_never_submits_another_generation() {
+        let dir = tempdir().unwrap();
+        let project = ProjectState::create(&dir.path().join("project"), "Models").unwrap();
+        let job_id = Uuid::now_v7().to_string();
+        let payload = HunyuanJobPayload {
+            provider_id: "local.hunyuan".into(),
+            provider_version: "1.0.0".into(),
+            model_identifier: Some(HUNYUAN_MODEL_IDENTIFIER.into()),
+            request: request(None).normalize().unwrap(),
+        };
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts,attempt_count,owner_token) VALUES (?1,'hunyuan.generate','running',?2,1,1,1,1,2,'worker')",
+                    rusqlite::params![&job_id, &serde_json::to_string(&payload).unwrap()],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        let error = run_hunyuan_generation(&project, &job_id, "worker", &payload).unwrap_err();
+        assert!(
+            error.to_string().contains(ONE_ATTEMPT_POLICY),
+            "expected the one-attempt refusal, got: {error}"
+        );
+        let models = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM assets WHERE media_kind='model3d'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(models, 0, "a refused attempt must not mint an asset");
+    }
+
+    /// The retry action cannot become a second GPU run: with the attempt budget
+    /// spent, only a fresh job is honest.
+    #[test]
+    fn retry_is_refused_once_the_single_attempt_is_spent() {
+        let dir = tempdir().unwrap();
+        let project = ProjectState::create(&dir.path().join("project"), "Models").unwrap();
+        let job_id = Uuid::now_v7().to_string();
+        let payload = HunyuanJobPayload {
+            provider_id: "local.hunyuan".into(),
+            provider_version: "1.0.0".into(),
+            model_identifier: Some(HUNYUAN_MODEL_IDENTIFIER.into()),
+            request: request(None).normalize().unwrap(),
+        };
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts,attempt_count,retryable,error_code,error_message) VALUES (?1,'hunyuan.generate','failed',?2,1,1,1,1,1,1,'HUNYUAN_UNAVAILABLE','server went away')",
+                    rusqlite::params![&job_id, &serde_json::to_string(&payload).unwrap()],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        let error = crate::jobs::retry(&project, &job_id).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                crate::jobs::JobError::HunyuanAttemptsExhausted { .. }
+            ),
+            "unexpected retry outcome: {error}"
+        );
+    }
+
     #[test]
     fn staged_mesh_is_adopted_without_calling_the_gpu() {
         let dir = tempdir().unwrap();
@@ -796,6 +965,7 @@ mod tests {
         let payload = HunyuanJobPayload {
             provider_id: "local.hunyuan".into(),
             provider_version: "1.0.0".into(),
+            model_identifier: Some(HUNYUAN_MODEL_IDENTIFIER.into()),
             request: request(None).normalize().unwrap(),
         };
         project
@@ -845,6 +1015,36 @@ mod tests {
             .join(format!("{}.glb", result.asset_ids[0]));
         assert!(master.exists());
         assert!(!staging.join(STAGED_MODEL).exists());
+
+        // Provenance is the audit trail, so it must name the provider that ran,
+        // the model declared for the run, and the exact shape parameters the
+        // server was asked for — not the profile string in the model column.
+        let (parent, provider, version, model, settings): (
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            String,
+        ) = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT parent_asset_id, provider_id, provider_version, model_identifier, generation_settings_json FROM asset_provenance WHERE asset_id=?1",
+                    [&result.asset_ids[0]],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(parent, None, "text_to_3d has no source image to point at");
+        assert_eq!(provider, "local.hunyuan");
+        assert_eq!(version, "1.0.0");
+        assert_eq!(model.as_deref(), Some(HUNYUAN_MODEL_IDENTIFIER));
+        let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(settings["quality"], "standard");
+        assert_eq!(settings["profile"], HUNYUAN_PROFILE_ID);
+        assert_eq!(settings["octreeResolution"], 192);
+        assert_eq!(settings["numInferenceSteps"], 10);
+        assert_eq!(settings["faceCount"], 40000);
+        assert_eq!(settings["modelIdentifier"], HUNYUAN_MODEL_IDENTIFIER);
 
         // Re-running the same job (a manual retry, a double scan) adopts the
         // committed asset instead of minting a second one.
@@ -1040,6 +1240,7 @@ mod tests {
         let payload = HunyuanJobPayload {
             provider_id: "local.hunyuan".into(),
             provider_version: "1.0.0".into(),
+            model_identifier: Some(HUNYUAN_MODEL_IDENTIFIER.into()),
             request: request(None).normalize().unwrap(),
         };
         project
@@ -1086,6 +1287,7 @@ mod tests {
                 &payload,
                 &staging,
                 None,
+                true,
             )
             .unwrap();
             assert_eq!(uid, "server-uid-1", "a {status} server job must be resumed");
@@ -1177,6 +1379,7 @@ mod tests {
             let payload = HunyuanJobPayload {
                 provider_id: "local.hunyuan".into(),
                 provider_version: "1.0.0".into(),
+                model_identifier: Some(HUNYUAN_MODEL_IDENTIFIER.into()),
                 request: request(None).normalize().unwrap(),
             };
             let server = test_support::MockHttpServer::serve_with(2, move |index, request| {
@@ -1194,6 +1397,7 @@ mod tests {
                 &payload,
                 &staging,
                 None,
+                true,
             )
             .unwrap();
             assert_eq!(uid, "fresh-uid", "a {label} uid must not be resumed");
