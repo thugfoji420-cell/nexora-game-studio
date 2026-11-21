@@ -5576,6 +5576,11 @@ async fn enqueue_hunyuan_generation(
     state: &State<'_, AppState>,
     input: jobs::CreateHunyuanGenerationJobInput,
 ) -> Result<jobs::CreateHunyuanGenerationJobResult, String> {
+    // Validate the handoff BEFORE touching the engine: an unapproved image or
+    // a duplicate request must not start a heavy 3D process at all.
+    let project = ensure_project_for_jobs(state)?;
+    jobs::ensure_hunyuan_source_available(&project, &input.request)
+        .map_err(|error| command_error(state, "hunyuan_generation_job_create_failed", error))?;
     let mut reachable = local_hunyuan_reachable();
     if !reachable
         && installed_demand_engines()
@@ -5615,7 +5620,6 @@ async fn enqueue_hunyuan_generation(
     let admission_inputs = job_creation::hunyuan_inputs(&input.request);
     let snapshot = current_hardware_snapshot(state);
     let registry = state.provider_registry.lock().unwrap().clone();
-    let project = ensure_project_for_jobs(state)?;
     let mut created = jobs::create_hunyuan_generation(&project, &registry, &snapshot, input)
         .map_err(|error| command_error(state, "hunyuan_generation_job_create_failed", error))?;
     record_test_configuration(state, &project, &created.job.job_id);

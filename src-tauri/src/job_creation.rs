@@ -1114,6 +1114,130 @@ mod tests {
         }
     }
 
+    /// A ready managed image master plus (optionally) its review record. The
+    /// 3D gate reads both, so creation tests need a real on-disk fixture.
+    fn seed_hunyuan_image(project: &ProjectState, id: &str, approval: Option<&str>) {
+        use sha2::{Digest, Sha256};
+        let masters = project.root.join("assets").join("masters");
+        std::fs::create_dir_all(&masters).unwrap();
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(8, 8)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        let bytes = cursor.into_inner();
+        let path = masters.join(format!("{id}.png"));
+        std::fs::write(&path, &bytes).unwrap();
+        let checksum = format!("{:x}", Sha256::digest(&bytes));
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO assets (asset_id,project_id,original_filename,managed_master_path,file_size,checksum,imported_at_ms,status,media_kind,source_type) VALUES (?1,?2,'concept.png',?3,?4,?5,1,'ready','image','generated')",
+                    rusqlite::params![id, project.manifest.project_id, path.to_string_lossy(), bytes.len(), checksum],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        match approval {
+            Some("approved") => jobs::approve_image_asset(project, id, None).unwrap(),
+            Some(status) => project
+                .with_db(|db| {
+                    db.execute(
+                        "INSERT INTO asset_approvals (asset_id,status,created_at_ms,updated_at_ms) VALUES (?1,?2,1,1)",
+                        rusqlite::params![id, status],
+                    )
+                    .map(|_| ())
+                })
+                .unwrap(),
+            None => {}
+        }
+    }
+
+    fn seed_approved_hunyuan_source(project: &ProjectState) {
+        seed_hunyuan_image(
+            project,
+            "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e6f",
+            Some("approved"),
+        );
+    }
+
+    fn hunyuan_image_request_for(id: &str) -> HunyuanGenerationRequest {
+        let mut request = hunyuan_image_request();
+        request.source_asset_id = Some(id.into());
+        request
+    }
+
+    fn create_image_to_3d(
+        project: &ProjectState,
+        registry: &ProviderRegistry,
+        id: &str,
+    ) -> Result<jobs::CreateHunyuanGenerationJobResult, jobs::JobError> {
+        jobs::create_hunyuan_generation(
+            project,
+            registry,
+            &HardwareSnapshot::unknown(),
+            jobs::CreateHunyuanGenerationJobInput {
+                request: hunyuan_image_request_for(id),
+                provider_id: Some("local.hunyuan".into()),
+            },
+        )
+    }
+
+    #[test]
+    fn image_to_3d_creation_blocks_unapproved_sources() {
+        let (_dir, project) = project();
+        let registry = ProviderRegistry::phase8(false, true).unwrap();
+
+        for (id, status, label) in [
+            ("0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e60", None, "pending"),
+            (
+                "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e61",
+                Some("rejected"),
+                "rejected",
+            ),
+        ] {
+            seed_hunyuan_image(&project, id, status);
+            let error = create_image_to_3d(&project, &registry, id)
+                .expect_err("an unapproved image must not create a 3D job")
+                .to_string();
+            assert!(
+                error.contains("sourceAssetId"),
+                "{label} refusal should name the gate: {error}"
+            );
+        }
+
+        let error = create_image_to_3d(&project, &registry, "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e62")
+            .expect_err("a missing image must not create a 3D job")
+            .to_string();
+        assert!(error.contains("sourceAssetId"), "{error}");
+    }
+
+    #[test]
+    fn approved_image_handoff_is_exact_and_duplicate_start_is_refused() {
+        let (_dir, project) = project();
+        let registry = ProviderRegistry::phase8(false, true).unwrap();
+        let id = "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e63";
+        seed_hunyuan_image(&project, id, Some("approved"));
+
+        let created = create_image_to_3d(&project, &registry, id).unwrap();
+        let payload_json: String = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT payload_json FROM jobs WHERE job_id=?1",
+                    [&created.job.job_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        let payload: crate::hunyuan_generation::HunyuanJobPayload =
+            serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(payload.request.source_asset_id.as_deref(), Some(id));
+
+        let error = create_image_to_3d(&project, &registry, id)
+            .expect_err("a second active 3D job for one image must be refused")
+            .to_string();
+        assert!(error.contains("already queued or running"), "{error}");
+    }
+
     fn job_admission_param(key: &str, value: &str) -> crate::job_admission::AdmissionParameter {
         crate::job_admission::AdmissionParameter {
             key: key.to_string(),
@@ -1124,6 +1248,7 @@ mod tests {
     #[test]
     fn hunyuan_image_to_3d_creation_attaches_its_own_evidence() {
         let (_dir, project) = project();
+        seed_approved_hunyuan_source(&project);
         let registry = ProviderRegistry::phase8(false, true).unwrap();
         let created = jobs::create_hunyuan_generation(
             &project,
@@ -1170,6 +1295,7 @@ mod tests {
     #[test]
     fn hunyuan_image_to_3d_refusal_is_recorded_as_blocked() {
         let (_dir, project) = project();
+        seed_approved_hunyuan_source(&project);
         let registry = ProviderRegistry::phase8(false, true).unwrap();
         let created = jobs::create_hunyuan_generation(
             &project,
@@ -1204,6 +1330,7 @@ mod tests {
     #[test]
     fn hunyuan_image_to_3d_without_provider_facts_records_nothing() {
         let (_dir, project) = project();
+        seed_approved_hunyuan_source(&project);
         let registry = ProviderRegistry::phase8(false, true).unwrap();
         let created = jobs::create_hunyuan_generation(
             &project,

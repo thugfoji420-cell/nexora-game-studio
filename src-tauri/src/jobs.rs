@@ -743,6 +743,61 @@ pub fn hunyuan_vram_preflight(
     ))
 }
 
+/// Gate A, enforced in the backend before any job or engine work: an
+/// image-to-3D job must name a READY, intact source image that carries an
+/// explicit approval record when it is a generated asset. Pending, rejected
+/// and missing images are refused here, and one source cannot have two active
+/// 3D jobs (a duplicate click or a restart must not buy a second GPU run).
+///
+/// Returns the active job id in the duplicate case so the caller can point the
+/// user at the run that is already in flight.
+pub fn ensure_hunyuan_source_available(
+    project: &ProjectState,
+    request: &hunyuan_generation::HunyuanGenerationRequest,
+) -> Result<(), JobError> {
+    if request.mode != hunyuan_generation::HunyuanMode::ImageTo3d {
+        return Ok(());
+    }
+    hunyuan_generation::resolve_source(project, request)
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    let Some(source_asset_id) = request.source_asset_id.as_deref() else {
+        return Err(JobError::InvalidInput(
+            "image_to_3d requires a managed source image asset".into(),
+        ));
+    };
+    let db = project.db.lock().unwrap();
+    if let Some(active) = active_hunyuan_job_for_source(&db, source_asset_id)? {
+        return Err(JobError::ActiveJob(format!(
+            "a 3D generation for this approved image is already queued or running (job {active})"
+        )));
+    }
+    Ok(())
+}
+
+/// The queued/running 3D job for one source image, if any. Read from the
+/// persisted payloads, so this survives a restart and cannot be fooled by a
+/// fresh UI session.
+fn active_hunyuan_job_for_source(
+    conn: &rusqlite::Connection,
+    source_asset_id: &str,
+) -> Result<Option<String>, JobError> {
+    let mut statement = conn.prepare(
+        "SELECT job_id, payload_json FROM jobs WHERE job_type=?1 AND status IN ('queued','running')",
+    )?;
+    let rows = statement.query_map([HUNYUAN_JOB_TYPE], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (job_id, payload) = row?;
+        if let Ok(payload) = serde_json::from_str::<hunyuan_generation::HunyuanJobPayload>(&payload)
+            && payload.request.source_asset_id.as_deref() == Some(source_asset_id)
+        {
+            return Ok(Some(job_id));
+        }
+    }
+    Ok(None)
+}
+
 pub fn create_hunyuan_generation(
     project: &ProjectState,
     registry: &ProviderRegistry,
@@ -753,6 +808,7 @@ pub fn create_hunyuan_generation(
         .request
         .normalize()
         .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    ensure_hunyuan_source_available(project, &request)?;
     hunyuan_vram_preflight(&request, snapshot).map_err(JobError::InvalidInput)?;
     let capability = match request.mode {
         HunyuanMode::TextTo3d => Capability::HunyuanTextTo3d,
@@ -770,6 +826,11 @@ pub fn create_hunyuan_generation(
                 "no compatible Hunyuan generation provider is configured".into(),
             )
         })?;
+    let duplicate_source = if request.mode == HunyuanMode::ImageTo3d {
+        request.source_asset_id.clone()
+    } else {
+        None
+    };
     let payload = HunyuanJobPayload {
         provider_id: provider.manifest.provider_id.clone(),
         provider_version: provider.manifest.version.clone(),
@@ -778,12 +839,24 @@ pub fn create_hunyuan_generation(
     let compatibility = provider.fit;
     // Two attempts: a 3D generation costs tens of minutes of GPU time and its
     // interrupted attempt is resumable (the server job's uid and any
-    // downloaded mesh survive in the job's staging directory).
-    let job = insert_job(
+    // downloaded mesh survive in the job's staging directory). The duplicate
+    // check runs inside the insert transaction so two simultaneous clicks
+    // cannot both queue a GPU run for the same source.
+    let job = insert_job_guarded(
         project,
         HUNYUAN_JOB_TYPE,
         serde_json::to_string(&payload)?,
         2,
+        |tx| {
+            if let Some(source) = duplicate_source.as_deref()
+                && let Some(active) = active_hunyuan_job_for_source(tx, source)?
+            {
+                return Err(JobError::ActiveJob(format!(
+                    "a 3D generation for this approved image is already queued or running (job {active})"
+                )));
+            }
+            Ok(())
+        },
     )?;
     Ok(CreateHunyuanGenerationJobResult { job, compatibility })
 }
@@ -1052,10 +1125,26 @@ fn insert_job(
     payload: String,
     max_attempts: u32,
 ) -> Result<JobInfo, JobError> {
+    insert_job_guarded(project, job_type, payload, max_attempts, |_| Ok(()))
+}
+
+/// Insert a job with a guard evaluated inside the same transaction. A guard
+/// failure rolls the insert back, so the check and the write cannot race.
+fn insert_job_guarded<G>(
+    project: &ProjectState,
+    job_type: &str,
+    payload: String,
+    max_attempts: u32,
+    guard: G,
+) -> Result<JobInfo, JobError>
+where
+    G: FnOnce(&Transaction<'_>) -> Result<(), JobError>,
+{
     let job_id = Uuid::now_v7().to_string();
     let timestamp = now_ms();
     let mut db = project.db.lock().unwrap();
     let tx = db.transaction()?;
+    guard(&tx)?;
     tx.execute(
         "INSERT INTO jobs (job_id, job_type, status, payload_json, payload_version, created_at_ms, updated_at_ms, max_attempts) VALUES (?1, ?2, 'queued', ?3, 1, ?4, ?4, ?5)",
         params![job_id, job_type, payload, timestamp, max_attempts],

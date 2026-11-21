@@ -454,9 +454,27 @@ pub fn deliver(request: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, String>
         let _ = std::fs::remove_file(&temp_path);
         format!("could not finish writing the asset: {error}")
     })?;
+    // Success is only reported for a file that is really on disk with the
+    // approved bytes. A short or empty copy must not look like a delivery.
     let bytes_written = std::fs::metadata(&target_path)
-        .map(|m| m.len())
-        .unwrap_or(0);
+        .map_err(|error| format!("the deployed file could not be read back: {error}"))?
+        .len();
+    if bytes_written == 0 {
+        return Err(format!(
+            "the deployed file {} is empty; the approved asset was kept",
+            target_path.display()
+        ));
+    }
+    if source == request.master {
+        let expected = std::fs::metadata(request.master)
+            .map_err(|error| format!("could not re-read the approved asset: {error}"))?
+            .len();
+        if bytes_written != expected {
+            return Err(format!(
+                "the deployed file is {bytes_written} bytes but the approved asset is {expected} bytes"
+            ));
+        }
+    }
 
     let import_confirmed = import_confirmed(request.engine, &target_path);
     let status = if import_confirmed {
