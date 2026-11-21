@@ -26,6 +26,8 @@
 //!   until a credentialed live generation proves otherwise.
 
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -817,6 +819,411 @@ pub fn classify_api_error(
     }
 }
 
+// ── Execution ───────────────────────────────────────────────────────────────
+
+/// Connect timeout for every adapter call. A stalled TCP handshake must not
+/// hold a job thread for the full generation window.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// One HTTP request's timeout (submit, poll, result, download).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Whole queue wait budget for one generation.
+const QUEUE_DEADLINE: Duration = Duration::from_secs(300);
+const MAX_HTTP_BYTES: u64 = 40 * 1024 * 1024;
+
+/// True for the provider ids this module can execute.
+pub fn is_adapter_provider(provider_id: &str) -> bool {
+    from_provider_id(provider_id).is_some()
+}
+
+pub fn from_provider_id(provider_id: &str) -> Option<ImageAdapter> {
+    ImageAdapter::all()
+        .into_iter()
+        .find(|adapter| adapter.provider_id() == provider_id)
+}
+
+impl ImageAdapter {
+    /// The credential for this adapter, read from its documented environment
+    /// variable. Never persisted, logged or returned to the UI as a value.
+    pub fn credential(self) -> Option<String> {
+        std::env::var(self.credential_env())
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// The registry manifest for this adapter. `enabled` is true only when a
+    /// credential exists, so an unconfigured provider can never be validated
+    /// into a job while still being visible to status surfaces.
+    pub fn manifest(self) -> crate::providers::ProviderManifest {
+        use crate::providers::{
+            Capability, Classification, ExecutionMode, HardwareRequirements, HealthCheckType,
+            LicenseMetadata, LicenseStatus, Permission, ProviderManifest, ProviderNature,
+            ProviderType, ResourceClass,
+        };
+        ProviderManifest {
+            schema_version: crate::providers::PROVIDER_MANIFEST_SCHEMA_VERSION,
+            provider_id: self.provider_id().to_string(),
+            display_name: self.display_name().to_string(),
+            // Adapter semantics (endpoints, payloads, queue states) are
+            // versioned here so provenance pins the shape that produced an
+            // image, not just the vendor name.
+            version: "1.0.0".to_string(),
+            provider_type: ProviderType::ImageGeneration,
+            execution_mode: ExecutionMode::RemoteApi,
+            nature: ProviderNature::Real,
+            classification: Classification::Remote,
+            enabled: self.credential().is_some(),
+            capabilities: vec![Capability::TextToImage],
+            health_check: HealthCheckType::Manual,
+            requirements: HardwareRequirements {
+                min_ram_mib: Some(512),
+                recommended_ram_mib: Some(1024),
+                min_vram_mib: None,
+                recommended_vram_mib: None,
+                gpu_required: false,
+                supported_gpu_vendors: Vec::new(),
+                cpu_fallback: true,
+                min_disk_mib: Some(64),
+                exclusive: false,
+                resource_class: ResourceClass::Minimal,
+            },
+            license: LicenseMetadata {
+                status: LicenseStatus::Known,
+                name: Some(format!("{} API terms", self.display_name())),
+                model_license: Some(self.model().to_string()),
+                commercial_use_allowed: None,
+                source_reference: Some(self.model().to_string()),
+            },
+            permissions: vec![
+                Permission::Network,
+                Permission::InputAssetsRead,
+                Permission::OutputStagingWrite,
+            ],
+        }
+    }
+}
+
+fn transport_client() -> Result<reqwest::blocking::Client, ImageError> {
+    reqwest::blocking::Client::builder()
+        // Local proxies must not intercept provider API traffic for image
+        // jobs; the same choice the Gemini path makes.
+        .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|error| ImageError::Http(error.to_string()))
+}
+
+/// Execute one generation against the adapter's real API.
+///
+/// Retry policy is deliberately conservative: a submit is **never** retried,
+/// because a paid image may already have been generated and billed even when
+/// its response was lost. Only status polls repeat, and they are idempotent
+/// reads. The queue loop is bounded by [`QUEUE_DEADLINE`].
+pub fn execute(
+    adapter: ImageAdapter,
+    request: &ImageGenerationRequest,
+    credential: &str,
+) -> Result<Vec<u8>, ImageError> {
+    execute_at(adapter, request, credential, None)
+}
+
+/// Same as [`execute`], with an origin override used by transport tests so a
+/// local mock server can stand in for the provider. Production callers pass
+/// `None`.
+pub fn execute_at(
+    adapter: ImageAdapter,
+    request: &ImageGenerationRequest,
+    credential: &str,
+    base: Option<&str>,
+) -> Result<Vec<u8>, ImageError> {
+    let client = transport_client()?;
+    let plan = rebase(adapter.build_request(request, credential)?, base);
+    match adapter {
+        ImageAdapter::OpenAi => {
+            let body = send(&client, &plan)?;
+            let output = adapter.parse_response(&body)?;
+            bundle(adapter, request, output, |url| download(&client, url))
+        }
+        _ => {
+            let submitted = send(&client, &plan)?;
+            let submission = adapter.parse_submission(credential, &submitted)?;
+            let poll = submission.poll.ok_or_else(|| {
+                ImageError::Malformed(format!(
+                    "{} did not return an status URL",
+                    adapter.display_name()
+                ))
+            })?;
+            let result = submission.result.ok_or_else(|| {
+                ImageError::Malformed(format!(
+                    "{} did not return a result URL",
+                    adapter.display_name()
+                ))
+            })?;
+            let deadline = Instant::now() + QUEUE_DEADLINE;
+            let mut delay = Duration::from_millis(400);
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(ImageError::Timeout);
+                }
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_secs(4));
+                match adapter.parse_poll(&send(&client, &poll)?)? {
+                    QueueState::Succeeded => {
+                        let output = adapter.parse_response(&send(&client, &result)?)?;
+                        return bundle(adapter, request, output, |url| download(&client, url));
+                    }
+                    QueueState::Failed(message) => return Err(ImageError::Malformed(message)),
+                    QueueState::Cancelled => {
+                        return Err(ImageError::Unavailable(format!(
+                            "{} cancelled the prediction",
+                            adapter.display_name()
+                        )));
+                    }
+                    QueueState::Queued { .. } | QueueState::Running => {}
+                }
+            }
+        }
+    }
+}
+
+/// For tests and future alternate origins. Only the origin is rewritten; the
+/// provider's own returned URLs are used verbatim afterwards.
+fn rebase(mut plan: HttpRequest, base: Option<&str>) -> HttpRequest {
+    let Some(base) = base else { return plan };
+    let trimmed = base.trim_end_matches('/');
+    for origin in [
+        "https://api.openai.com",
+        "https://queue.fal.run",
+        "https://api.replicate.com",
+    ] {
+        if let Some(rest) = plan.url.strip_prefix(origin) {
+            plan.url = format!("{trimmed}{rest}");
+            break;
+        }
+    }
+    plan
+}
+
+fn send(client: &reqwest::blocking::Client, plan: &HttpRequest) -> Result<Vec<u8>, ImageError> {
+    let method = reqwest::Method::from_bytes(plan.method.as_bytes())
+        .map_err(|_| ImageError::Http("unsupported adapter method".into()))?;
+    let mut builder = client.request(method, &plan.url);
+    for (name, value) in &plan.headers {
+        builder = builder.header(name, value);
+    }
+    if let Some(body) = &plan.body {
+        builder = builder.json(body);
+    }
+    let mut response = builder
+        .send()
+        .map_err(|error| classify_transport_error(error, &plan.url))?;
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let status = response.status();
+    let mut bytes = Vec::new();
+    response
+        .by_ref()
+        .take(MAX_HTTP_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ImageError::Http(error.to_string()))?;
+    if !status.is_success() {
+        // Providers sometimes quote the rejected credential back in their error
+        // text (OpenAI does). Redact it here so a job trail can never carry it.
+        let secret = plan
+            .headers
+            .get("authorization")
+            .and_then(|value| value.split_whitespace().last())
+            .map(str::to_string);
+        return Err(redact_error(
+            classify_api_error(
+                "image provider",
+                status.as_u16(),
+                &bytes,
+                retry_after.as_deref(),
+            ),
+            secret.as_deref(),
+        ));
+    }
+    if bytes.len() as u64 > MAX_HTTP_BYTES {
+        return Err(ImageError::Malformed(
+            "provider response exceeds 40 MiB".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Remove a credential from any provider-supplied text before it becomes part
+/// of an error, a job record or a log line.
+fn redact_error(error: ImageError, secret: Option<&str>) -> ImageError {
+    let Some(secret) = secret.filter(|value| !value.is_empty()) else {
+        return error;
+    };
+    let scrub = |message: String| message.replace(secret, "[redacted]");
+    match error {
+        ImageError::InvalidConfig(message) => ImageError::InvalidConfig(scrub(message)),
+        ImageError::CloudRejected { status, message } => ImageError::CloudRejected {
+            status,
+            message: scrub(message),
+        },
+        ImageError::QuotaExhausted {
+            retry_after_seconds,
+            message,
+        } => ImageError::QuotaExhausted {
+            retry_after_seconds,
+            message: scrub(message),
+        },
+        ImageError::Malformed(message) => ImageError::Malformed(scrub(message)),
+        ImageError::Unavailable(message) => ImageError::Unavailable(scrub(message)),
+        ImageError::InvalidRequest(message) => ImageError::InvalidRequest(scrub(message)),
+        ImageError::FailoverExhausted {
+            failures,
+            retry_after_seconds,
+        } => ImageError::FailoverExhausted {
+            failures: failures
+                .into_iter()
+                .map(|mut failure| {
+                    failure.detail = scrub(failure.detail);
+                    failure
+                })
+                .collect(),
+            retry_after_seconds,
+        },
+        other => other,
+    }
+}
+
+fn download(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, ImageError> {
+    let mut response = client
+        .get(url)
+        .send()
+        .map_err(|error| classify_transport_error(error, url))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ImageError::Malformed(format!(
+            "provider image download failed with HTTP {status}"
+        )));
+    }
+    let mut bytes = Vec::new();
+    response
+        .by_ref()
+        .take(MAX_REMOTE_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ImageError::Http(error.to_string()))?;
+    if bytes.len() > MAX_REMOTE_IMAGE_BYTES {
+        return Err(ImageError::Malformed(
+            "provider image exceeds 16 MiB".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Connection-level failures never include the URL's query (some providers
+/// put a token there) or any header value.
+fn classify_transport_error(error: reqwest::Error, _url: &str) -> ImageError {
+    if error.is_timeout() {
+        ImageError::Timeout
+    } else if error.is_connect() {
+        ImageError::Unavailable("image provider is unreachable".into())
+    } else {
+        ImageError::Http("image provider transport error".into())
+    }
+}
+
+/// Normalise provider output into the shape the existing pipeline validates:
+/// one base64 PNG per requested image, at the requested dimensions.
+///
+/// A cloud model renders at its own native size, so a mismatch is resampled to
+/// the size the job promised and the native size is recorded in `info`, rather
+/// than quietly shipping an image whose dimensions differ from its provenance.
+fn bundle(
+    adapter: ImageAdapter,
+    request: &ImageGenerationRequest,
+    output: AdapterOutput,
+    fetch: impl Fn(&str) -> Result<Vec<u8>, ImageError>,
+) -> Result<Vec<u8>, ImageError> {
+    let images = resolve_output(output, fetch)?;
+    if images.len() != request.output_count as usize {
+        return Err(ImageError::Malformed(format!(
+            "{} returned {} images for a {} image request",
+            adapter.display_name(),
+            images.len(),
+            request.output_count
+        )));
+    }
+    let mut encoded = Vec::with_capacity(images.len());
+    let mut native = None;
+    for bytes in images {
+        let (bytes, source) = resample(bytes, request.width, request.height)?;
+        if let Some(source) = source {
+            native = Some(source);
+        }
+        encoded.push(base64_encode(&bytes));
+    }
+    let mut info = serde_json::json!({
+        "model": adapter.model(),
+        "provider": adapter.display_name(),
+        "seed": request.seed,
+        // Queue providers ignore a step count; recording the effective value
+        // keeps provenance from claiming steps the model never ran.
+        "effective_steps": adapter.effective_steps(request.steps),
+    });
+    if let Some((width, height)) = native {
+        info["resampled_from"] = serde_json::json!({ "width": width, "height": height });
+    }
+    Ok(serde_json::json!({ "images": encoded, "info": info })
+        .to_string()
+        .into_bytes())
+}
+
+/// Staged bytes plus the provider's native size when it had to be resampled.
+type Resampled = (Vec<u8>, Option<(u32, u32)>);
+
+fn resample(bytes: Vec<u8>, width: u32, height: u32) -> Result<Resampled, ImageError> {
+    use std::io::Cursor;
+    let format = image::guess_format(&bytes)
+        .map_err(|_| ImageError::Malformed("provider output is not an image".into()))?;
+    let decoded = image::load_from_memory_with_format(&bytes, format)
+        .map_err(|_| ImageError::Malformed("provider output is a corrupt image".into()))?;
+    let (native_width, native_height) = (decoded.width(), decoded.height());
+    if (native_width, native_height) == (width, height) {
+        return Ok((bytes, None));
+    }
+    let resized = decoded.resize_exact(width, height, image::imageops::FilterType::Lanczos3);
+    let mut buffer = Cursor::new(Vec::new());
+    resized
+        .write_to(&mut buffer, image::ImageFormat::Png)
+        .map_err(|_| ImageError::Malformed("could not encode provider image".into()))?;
+    Ok((buffer.into_inner(), Some((native_width, native_height))))
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(triple >> 18) as usize & 0x3f] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 0x3f] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(triple >> 6) as usize & 0x3f] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[triple as usize & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1181,5 +1588,301 @@ mod tests {
         assert_eq!(replicate_aspect_ratio(1024, 1024), "1:1");
         assert_eq!(replicate_aspect_ratio(768, 512), "3:2");
         assert_eq!(replicate_aspect_ratio(512, 768), "2:3");
+    }
+}
+
+/// Transport tests: a real TCP server on loopback stands in for the provider,
+/// so request framing, auth headers, status handling, queue polling and output
+/// download are exercised over HTTP — not just as JSON fixtures.
+#[cfg(test)]
+mod transport_tests {
+    use std::io::{BufRead, BufReader, Cursor, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    struct MockResponse {
+        status: u16,
+        headers: &'static str,
+        body: Vec<u8>,
+    }
+
+    fn response(status: u16, body: impl Into<Vec<u8>>) -> MockResponse {
+        MockResponse {
+            status,
+            headers: "Content-Type: application/json\r\n",
+            body: body.into(),
+        }
+    }
+
+    fn spawn_mock(
+        build: impl FnOnce(&str) -> Vec<MockResponse>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let responses = build(&base);
+        std::thread::spawn(move || {
+            for response in responses {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut request_headers = String::new();
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("content-length:") {
+                        content_length = line
+                            .split(':')
+                            .nth(1)
+                            .unwrap_or("0")
+                            .trim()
+                            .parse()
+                            .unwrap_or(0);
+                    }
+                    request_headers.push_str(&line);
+                }
+                let mut request_body = vec![0u8; content_length];
+                let _ = reader.read_exact(&mut request_body);
+                recorded.lock().unwrap().push(request_headers);
+                let mut stream = stream;
+                let head = format!(
+                    "HTTP/1.1 {} X\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.status,
+                    response.headers,
+                    response.body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&response.body);
+                let _ = stream.flush();
+            }
+        });
+        (base, requests)
+    }
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::new(width, height));
+        let mut buffer = Cursor::new(Vec::new());
+        image
+            .write_to(&mut buffer, image::ImageFormat::Png)
+            .expect("encode png");
+        buffer.into_inner()
+    }
+
+    fn stub_request() -> ImageGenerationRequest {
+        ImageGenerationRequest {
+            schema_version: 1,
+            prompt: "a stone arch".into(),
+            negative_prompt: None,
+            width: 768,
+            height: 512,
+            seed: Some(7),
+            steps: 20,
+            guidance: 6.5,
+            output_count: 1,
+        }
+    }
+
+    #[test]
+    fn openai_transport_sends_auth_posts_json_and_resamples_native_output() {
+        let encoded = base64_encode(&png(1024, 1024));
+        let body = json!({ "model": "gpt-image-2.5-sunburst", "data": [{ "b64_json": encoded }] })
+            .to_string();
+        let (base, seen) = spawn_mock(|_| vec![response(200, body)]);
+
+        let bytes = execute_at(
+            ImageAdapter::OpenAi,
+            &stub_request(),
+            "sk-test-key",
+            Some(&base),
+        )
+        .expect("openai transport runs");
+        let result: Value = serde_json::from_slice(&bytes).expect("wrapper json");
+        let inline = result["images"][0].as_str().expect("inline image");
+        let decoded = base64_decode(inline).expect("decode inline image");
+        let image = image::load_from_memory(&decoded).expect("valid png");
+        // The provider rendered 1024 square; the job promised 768x512, so the
+        // output is resampled and the native size is recorded.
+        assert_eq!((image.width(), image.height()), (768, 512));
+        assert_eq!(result["info"]["model"], "gpt-image-2.5-sunburst");
+        assert_eq!(result["info"]["resampled_from"]["width"], 1024);
+        assert_eq!(result["info"]["effective_steps"], 0);
+
+        let headers = seen.lock().unwrap().join("\n").to_ascii_lowercase();
+        assert!(headers.contains("authorization: bearer sk-test-key"));
+        assert!(headers.contains("content-type: application/json"));
+    }
+
+    #[test]
+    fn transport_maps_auth_and_rate_limit_failures_without_leaking_the_key() {
+        let (base, _) = spawn_mock(|_| {
+            vec![response(
+                401,
+                json!({ "error": { "message": "Incorrect API key provided: sk-test-key" } })
+                    .to_string(),
+            )]
+        });
+        let error = execute_at(
+            ImageAdapter::OpenAi,
+            &stub_request(),
+            "sk-test-key",
+            Some(&base),
+        )
+        .expect_err("401 must fail");
+        let message = error.to_string();
+        assert!(matches!(error, ImageError::InvalidConfig(_)));
+        assert!(!message.contains("sk-test-key"));
+
+        let (base, _) = spawn_mock(|_| {
+            vec![MockResponse {
+                status: 429,
+                headers: "Retry-After: 9\r\nContent-Type: application/json\r\n",
+                body: json!({ "error": { "message": "rate limited" } })
+                    .to_string()
+                    .into_bytes(),
+            }]
+        });
+        let error = execute_at(
+            ImageAdapter::OpenAi,
+            &stub_request(),
+            "sk-test-key",
+            Some(&base),
+        )
+        .expect_err("429 must fail");
+        assert_eq!(error.retry_after_seconds(), Some(9));
+        assert!(error.rate_limited());
+    }
+
+    #[test]
+    fn fal_transport_submits_polls_completes_and_downloads_the_image() {
+        let file = png(512, 512);
+        let (base, seen) = spawn_mock(move |base| {
+            let submitted = json!({
+                "request_id": "req-1",
+                "status_url": format!("{base}/status"),
+                "response_url": format!("{base}/result"),
+                "cancel_url": format!("{base}/cancel"),
+                "queue_position": 0
+            })
+            .to_string();
+            vec![
+                response(200, submitted),
+                response(202, json!({ "status": "IN_QUEUE", "queue_position": 0 }).to_string()),
+                response(200, json!({ "status": "IN_PROGRESS" }).to_string()),
+                response(200, json!({ "status": "COMPLETED" }).to_string()),
+                response(
+                    200,
+                    json!({ "images": [{ "url": format!("{base}/image.png"), "width": 512, "height": 512 }], "seed": 7 })
+                        .to_string(),
+                ),
+                MockResponse {
+                    status: 200,
+                    headers: "Content-Type: image/png\r\n",
+                    body: file,
+                },
+            ]
+        });
+
+        let bytes = execute_at(ImageAdapter::Fal, &stub_request(), "fal-key", Some(&base))
+            .expect("fal transport runs");
+        let result: Value = serde_json::from_slice(&bytes).expect("wrapper json");
+        let decoded = base64_decode(result["images"][0].as_str().unwrap()).unwrap();
+        let image = image::load_from_memory(&decoded).unwrap();
+        assert_eq!((image.width(), image.height()), (768, 512));
+        assert_eq!(result["info"]["seed"], 7);
+        assert_eq!(result["info"]["effective_steps"], 4);
+
+        let headers = seen.lock().unwrap().join("\n").to_ascii_lowercase();
+        assert!(headers.contains("authorization: key fal-key"));
+    }
+
+    #[test]
+    fn a_queue_failure_surfaces_the_provider_message_instead_of_a_fake_image() {
+        let (base, _) = spawn_mock(|base| {
+            vec![
+                response(
+                    200,
+                    json!({
+                        "request_id": "req-2",
+                        "status_url": format!("{base}/status"),
+                        "response_url": format!("{base}/result")
+                    })
+                    .to_string(),
+                ),
+                response(
+                    200,
+                    json!({ "status": "COMPLETED", "error": "NSFW content detected" }).to_string(),
+                ),
+            ]
+        });
+        let error = execute_at(ImageAdapter::Fal, &stub_request(), "fal-key", Some(&base))
+            .expect_err("failed prediction must not produce an image");
+        assert!(error.to_string().contains("NSFW content detected"));
+    }
+
+    #[test]
+    fn an_unreachable_provider_reports_unavailable_rather_than_a_fake_success() {
+        // Nothing listens on this port: bind then drop to get a free one.
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let base = format!("http://127.0.0.1:{port}");
+        let error = execute_at(
+            ImageAdapter::Replicate,
+            &stub_request(),
+            "r8-token",
+            Some(&base),
+        )
+        .expect_err("unreachable provider must fail");
+        assert!(
+            matches!(
+                error,
+                ImageError::Unavailable(_) | ImageError::Http(_) | ImageError::Timeout
+            ),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn adapter_manifests_are_enabled_only_with_a_credential() {
+        let manifest = ImageAdapter::OpenAi.manifest();
+        assert_eq!(manifest.provider_id, OPENAI_PROVIDER_ID);
+        assert_eq!(
+            manifest.execution_mode,
+            crate::providers::ExecutionMode::RemoteApi
+        );
+        assert_eq!(
+            manifest.classification,
+            crate::providers::Classification::Remote
+        );
+        assert!(
+            manifest
+                .capabilities
+                .contains(&crate::providers::Capability::TextToImage)
+        );
+        assert!(
+            !manifest
+                .capabilities
+                .contains(&crate::providers::Capability::ImageToImage)
+        );
+        // Enabled state tracks the credential, so an unconfigured adapter can
+        // never be validated into a job.
+        assert_eq!(
+            manifest.enabled,
+            ImageAdapter::OpenAi.credential().is_some()
+        );
+        assert!(is_adapter_provider("cloud.fal"));
+        assert!(!is_adapter_provider("cloud.gemini"));
+        assert!(!is_adapter_provider("local.a1111"));
     }
 }

@@ -4054,7 +4054,22 @@ fn save_image_provider_config(
 }
 
 #[tauri::command]
+/// Register the cloud image adapters that have a credential. Idempotent, and it
+/// never enables an unconfigured adapter: without its credential a provider is
+/// only visible through `image_adapter_contract`, as setup-required.
+fn ensure_adapter_providers(state: &AppState) {
+    let mut registry = state.provider_registry.lock().unwrap();
+    for adapter in image_adapters::ImageAdapter::all() {
+        if adapter.credential().is_none() {
+            continue;
+        }
+        let _ = registry.register_remote_api(adapter.manifest(), providers::HealthState::Healthy);
+    }
+}
+
+#[tauri::command]
 fn list_image_generation_providers(state: State<'_, AppState>) -> Vec<ProviderView> {
+    ensure_adapter_providers(&state);
     let snapshot = current_hardware_snapshot(&state);
     let views = state
         .provider_registry
@@ -4066,6 +4081,7 @@ fn list_image_generation_providers(state: State<'_, AppState>) -> Vec<ProviderVi
         .filter(|view| {
             view.manifest.provider_id == image_generation::PROVIDER_ID
                 || view.manifest.provider_id == image_generation::CLOUD_PROVIDER_ID
+                || image_adapters::is_adapter_provider(&view.manifest.provider_id)
         })
         .collect()
 }
@@ -4146,7 +4162,7 @@ fn image_adapter_contract() -> Vec<ImageAdapterView> {
 
 #[tauri::command]
 async fn create_image_generation_job(
-    input: jobs::CreateImageGenerationJobInput,
+    mut input: jobs::CreateImageGenerationJobInput,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateImageGenerationJobResult, String> {
     // The provider is a user setting, not a side effect of owning a chat key:
@@ -4159,6 +4175,37 @@ async fn create_image_generation_job(
     // readiness wait) before falling back.
     let cloud_available = cloud_image_key(&state).is_some();
     let cloud_consent = state.settings.lock().unwrap().cloud_execution_consent;
+    // A cloud image adapter is billed per image, so it needs BOTH its credential
+    // and the user's paid-execution consent. Neither gate is ever inferred
+    // from the other, and the refusal names the exact missing piece.
+    if let Some(adapter) = requested
+        .as_deref()
+        .and_then(image_adapters::from_provider_id)
+    {
+        if adapter.credential().is_none() {
+            return Err(command_error(
+                &state,
+                "image_provider_setup_required",
+                image_generation::ImageError::InvalidConfig(format!(
+                    "{} needs {} set in the environment before it can generate",
+                    adapter.display_name(),
+                    adapter.credential_env()
+                )),
+            ));
+        }
+        if !cloud_consent {
+            return Err(command_error(
+                &state,
+                "image_provider_consent_required",
+                image_generation::ImageError::InvalidConfig(format!(
+                    "{} renders on a paid API; enable cloud execution consent first",
+                    adapter.display_name()
+                )),
+            ));
+        }
+        ensure_adapter_providers(&state);
+        input.provider_id = Some(adapter.provider_id().to_string());
+    }
     if should_use_cloud(
         requested.as_deref(),
         config.enabled,
@@ -4170,6 +4217,10 @@ async fn create_image_generation_job(
     let mut health = image_generation::health_for(&config, image_generation::PROVIDER_ID);
     if health.is_err()
         && config.enabled
+        // A job aimed at a cloud adapter must never wait for the local engine.
+        && requested
+            .as_deref()
+            .is_none_or(|provider_id| provider_id == image_generation::PROVIDER_ID)
         && cold_engine_wait_is_worth_it(requested.as_deref(), cloud_available, cloud_consent)
     {
         // Cold or mid-restart engine: kick the runtime and wait for the health
@@ -4230,8 +4281,13 @@ async fn create_image_generation_job(
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
-    let test_configuration =
-        test_configuration_for(&state, &registry, image_generation::PROVIDER_ID);
+    let test_configuration = test_configuration_for(
+        &state,
+        &registry,
+        requested
+            .as_deref()
+            .unwrap_or(image_generation::PROVIDER_ID),
+    );
     // The estimate is scaled by the request the job will actually run, captured
     // before the request moves into the worker closure.
     let admission_inputs = job_creation::image_inputs(&input.request);

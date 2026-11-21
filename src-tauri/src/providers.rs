@@ -860,6 +860,10 @@ impl ProviderRegistry {
             .filter(|manifest| {
                 manifest.enabled
                     && manifest.nature == ProviderNature::Real
+                    // Paid, user-selected cloud image adapters are never a
+                    // silent failover destination: a provider failure must not
+                    // move a job onto a different billed account.
+                    && !crate::image_adapters::is_adapter_provider(&manifest.provider_id)
                     && manifest.capabilities.contains(&capability)
                     && (manifest.classification == Classification::Local
                         || (manifest.classification == Classification::Remote

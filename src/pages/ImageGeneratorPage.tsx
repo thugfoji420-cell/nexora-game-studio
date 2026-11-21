@@ -732,6 +732,14 @@ function ImageGenerationWorkspace({ currentProject, onOpenProjectModal }: ImageG
                   </option>
                 ))}
               </select>
+              {(providerId === "cloud.openai" ||
+                providerId === "cloud.fal" ||
+                providerId === "cloud.replicate") && (
+                <small className="image-provider-note">
+                  This provider has no negative-prompt parameter, so a negative
+                  prompt is refused instead of being silently ignored.
+                </small>
+              )}
             </label>
 
             <label>

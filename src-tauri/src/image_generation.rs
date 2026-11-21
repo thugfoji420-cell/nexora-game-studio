@@ -584,6 +584,19 @@ pub fn execute_http(
 ) -> Result<Vec<u8>, ImageError> {
     validate_payload(payload)?;
     let request = &payload.request;
+    // Cloud adapters carry no key in the payload: the worker reads their
+    // documented environment variable at execution time, so a credential is
+    // never persisted to the project database.
+    if let Some(adapter) = crate::image_adapters::from_provider_id(&payload.provider_id) {
+        let credential = adapter.credential().ok_or_else(|| {
+            ImageError::InvalidConfig(format!(
+                "{} needs {} set in the environment",
+                adapter.display_name(),
+                adapter.credential_env()
+            ))
+        })?;
+        return crate::image_adapters::execute(adapter, request, &credential);
+    }
     if payload.provider_id == CLOUD_PROVIDER_ID {
         // Cloud jobs carry their own key and must not depend on the separate
         // local A1111 provider toggle being enabled.
@@ -851,6 +864,11 @@ fn checkpoint_name(entry: &serde_json::Value) -> Option<String> {
 /// provider N means registering its manifest AND adding the adapter arm in
 /// `execute_http`.
 fn has_adapter(provider_id: &str) -> bool {
+    // The cloud adapters added in image_adapters execute through this same
+    // pipeline (staging, validation, promotion), so their ids are adapters.
+    if crate::image_adapters::is_adapter_provider(provider_id) {
+        return true;
+    }
     matches!(provider_id, PROVIDER_ID | CLOUD_PROVIDER_ID)
 }
 
