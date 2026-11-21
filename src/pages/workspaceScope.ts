@@ -1,4 +1,4 @@
-import type { EngineProjectScope } from "../types/core";
+import type { EngineProjectScope, ProjectInfo } from "../types/core";
 import type { WorkspaceId } from "./workspaces";
 
 /**
@@ -19,4 +19,26 @@ export function scopeForWorkspace(workspace: WorkspaceId): EngineProjectScope | 
   if (workspace === "hunyuan-generator") return "studio";
   if (workspace === "model3d-review") return null;
   return null;
+}
+
+/**
+ * The project a workspace may open on arrival, or `null` to leave the active
+ * project exactly as it is.
+ *
+ * Navigation never closes or replaces an open project. The scope map used to
+ * close whatever was open whenever the workspace's engine had no project on
+ * file, and the next command then silently opened the scratch project — a
+ * project the user had opened was discarded just by changing screens. With a
+ * project already open the answer is always "leave it alone"; with none open a
+ * workspace may still pick up the project recorded for its engine.
+ */
+export function projectToOpenForWorkspace(
+  workspace: WorkspaceId,
+  currentProject: ProjectInfo | null,
+  engineProjects: Record<EngineProjectScope, ProjectInfo | null>,
+): ProjectInfo | null {
+  if (currentProject) return null;
+  const scope = scopeForWorkspace(workspace);
+  if (!scope) return null;
+  return engineProjects[scope] ?? null;
 }

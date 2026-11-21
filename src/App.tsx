@@ -20,7 +20,7 @@ const HunyuanGeneratorPage = lazy(() => import("./pages/HunyuanGeneratorPage").t
 import LlmSettingsPage from "./pages/LlmSettingsPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { resolveWorkspaceId, workspaces, type WorkspaceId } from "./pages/workspaces";
-import { scopeForWorkspace } from "./pages/workspaceScope";
+import { projectToOpenForWorkspace, scopeForWorkspace } from "./pages/workspaceScope";
 import { archiveProject, closeProject, createProject, deleteProject, diagnoseProjectOpen, getAppInfo, getCurrentProject, getLogLocation, getRecentProjects, loadSettings, openProject, openRecoveryOptions, projectDiagnosisSummary, saveSettings, setProjectAutoSelfEdit } from "./services/core";
 import { defaultAutopilotSettings } from "./services/autopilot";
 import type { AppInfo, AppSettings, EngineProjectScope, ProjectDiagnosis, ProjectInfo, ProjectRecoveryAction, ProjectRecoveryOption, RecentProjectInfo } from "./types/core";
@@ -149,9 +149,9 @@ export function App() {
   // Without this, every create/open lands on the scope's default workspace
   // (always 3D Studio for 3D), ignoring where the user initiated the action.
   const [projectModalReturnWorkspace, setProjectModalReturnWorkspace] = useState<WorkspaceId | null>(null);
-  // Set when an engine workspace's project open/close fails, so the sync gate
-  // opens and the page can surface its own error instead of a permanent loader.
-  const [projectSyncFailed, setProjectSyncFailed] = useState(false);
+  // True only while a workspace fills an empty project slot from its own engine
+  // project; no navigation path closes or replaces an open project.
+  const [pendingWorkspaceProject, setPendingWorkspaceProject] = useState(false);
 
   useEffect(() => {
     let mounted = true;
@@ -191,41 +191,32 @@ export function App() {
     return () => window.removeEventListener("hashchange", handleHashChange);
   }, []);
 
+  // Navigation only fills a gap: a workspace whose engine has a project on file
+  // may open it when nothing is open, and otherwise the open project is left
+  // exactly as it is — never closed, replaced, or re-scoped to render a page.
   useEffect(() => {
     if (!initial) return;
-    const scope = scopeForWorkspace(active);
-    if (!scope) return;
-    const target = initial.engineProjects[scope];
-    const current = initial.currentProject;
-    if (current?.root === target?.root && (!current || current.manifest.engineScope === scope)) {
-      setProjectSyncFailed(false);
-      return;
-    }
+    const target = projectToOpenForWorkspace(active, initial.currentProject, initial.engineProjects);
+    if (!target) return;
 
     let cancelled = false;
-    setProjectSyncFailed(false);
-    const syncProject = async () => {
-      try {
-        if (target) {
-          const result = await openProject(target.root, scope);
-          if (!cancelled) {
-            setInitial((state) => state ? {
-              ...state,
-              currentProject: result.project,
-              recentProjects: result.recent,
-              engineProjects: { ...state.engineProjects, [scope]: result.project },
-            } : state);
-          }
-        } else {
-          await closeProject();
-          if (!cancelled) setInitial((state) => state ? { ...state, currentProject: null } : state);
-        }
-      } catch {
-        // The engine page remains usable and will surface its own project error.
-        if (!cancelled) setProjectSyncFailed(true);
-      }
-    };
-    void syncProject();
+    setPendingWorkspaceProject(true);
+    openProject(target.root)
+      .then((result) => {
+        if (cancelled) return;
+        setInitial((state) => state ? {
+          ...state,
+          currentProject: result.project,
+          recentProjects: result.recent,
+          engineProjects: { ...state.engineProjects, [result.project.manifest.engineScope ?? "studio"]: result.project },
+        } : state);
+      })
+      .catch(() => {
+        // Nothing was mutated; the workspace renders its own empty state.
+      })
+      .finally(() => {
+        if (!cancelled) setPendingWorkspaceProject(false);
+      });
     return () => { cancelled = true; };
   }, [active, initial]);
 
@@ -428,27 +419,19 @@ export function App() {
   }
 
   const renderWorkspace = (workspaceId: WorkspaceId) => {
-    const engineScope = scopeForWorkspace(workspaceId);
-    const engineProject = engineScope ? initial.engineProjects[engineScope] : initial.currentProject;
+    // Every workspace renders the project that is actually open. Nothing here
+    // consults the scope map to pick a different one.
+    const engineProject = initial.currentProject;
     const definition = workspaces.find(({ id }) => id === workspaceId) ?? workspaces[0];
-    // Gate engine workspaces until the backend's open project matches the
-    // project this workspace is meant to show. This prevents an engine page
-    // from mounting (and fetching assets/jobs) against a previously opened
-    // project while the async open/close triggered by navigation is in flight.
-    const projectSynced = !engineScope || (
-      initial.currentProject?.root === engineProject?.root &&
-      (!initial.currentProject || initial.currentProject.manifest.engineScope === engineScope)
-    );
     // Keying engine pages by project identity forces a fresh mount whenever the
     // open project changes, so each project loads its own data and transient
     // pipeline state resets (no leakage between projects of the same engine).
     const projectKey = engineProject?.manifest.projectId ?? "no-project";
-    if (engineScope && !projectSynced && !projectSyncFailed) {
-      const engineLabel = engineScope === "3d" ? "3D" : engineScope === "image" ? "Image" : "Video";
+    if (pendingWorkspaceProject) {
       return (
         <div className="loading-placeholder" role="status">
           <div className="loading-spinner" />
-          <p style={{ marginTop: 12 }}>Opening {engineLabel} project…</p>
+          <p style={{ marginTop: 12 }}>Opening project…</p>
         </div>
       );
     }

@@ -643,7 +643,14 @@ export function HunyuanGeneratorPage({
       try {
         const nextJobs = await listJobs();
         const processingJobs = nextJobs.filter((item: JobInfo) => item.jobType === "model3d.processing");
-        if (mounted) setReviewJobs(processingJobs);
+        if (mounted) {
+          setReviewJobs(processingJobs);
+          // Land on the newest job that is actually ready for review so the
+          // inline panel shows its preview and approval actions immediately.
+          setSelectedReviewJobId((current) => current
+            ?? processingJobs.find((item: JobInfo) => isProcessingJobReviewable(item))?.jobId
+            ?? null);
+        }
       } catch {
         // ignore
       }
@@ -696,6 +703,12 @@ export function HunyuanGeneratorPage({
       setFactoryStep("prompt");
     }
   };
+
+  // Bring the inline review panel into view when it is opened from the banner.
+  useEffect(() => {
+    if (studioMode !== "review") return;
+    document.querySelector(".review-jobs-panel")?.scrollIntoView({ block: "start", behavior: "smooth" });
+  }, [studioMode]);
 
   // Launch Full Circle Pipeline
   const handleStartFullCircle = async () => {
@@ -1430,6 +1443,14 @@ export function HunyuanGeneratorPage({
            <strong style={{ color: '#00f0ff', fontSize: '14px', display: 'block' }}>1-Prompt Full Production Pipeline</strong>
            <span style={{ fontSize: '13px', color: '#94a3b8' }}>Automated studio flow: Single Prompt ➔ 2D Concept Art ➔ Checkpoint Approval ➔ 3D Neural Reconstruction ➔ Blender Retopology & LODs ➔ Final Verification ➔ Engine Deployment.</span>
          </div>
+         <button
+           className="btn btn--primary btn--sm"
+           type="button"
+           style={{ marginLeft: 'auto', flexShrink: 0 }}
+           onClick={() => setStudioMode("review")}
+         >
+           Review 3D Assets
+         </button>
        </div>
 
        <section className="asset-creation-modes" aria-labelledby="asset-creation-modes-title">
@@ -2166,13 +2187,18 @@ export function HunyuanGeneratorPage({
           </div>
         )}
 
-        {studioMode === "review" && (
+        {(studioMode === "review" || factoryStep === "unity_ready") && (
           <div className="studio-main-grid">
             <div className="studio-controls-column">
               <div className="studio-panel studio-form-panel">
                 <div className="studio-panel-header">
-                  <div className="panel-label">PROCESSING REVIEW</div>
-                  <h3>Inspect, Approve, Deploy</h3>
+                  <div>
+                    <div className="panel-label">PROCESSING REVIEW</div>
+                    <h3>Inspect, Approve, Deploy</h3>
+                  </div>
+                  <button className="btn btn--ghost btn--sm" type="button" onClick={() => setStudioMode("full_circle")}>
+                    ← Back to pipeline
+                  </button>
                 </div>
                 <div className="review-jobs-panel">
                   <div className="review-panel-heading">
