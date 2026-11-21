@@ -1578,12 +1578,17 @@ pub fn reconcile_remote(project: &ProjectState, job_id: &str) -> Result<RemoteRe
     validate_job_id(job_id)?;
     // One query at a time per job: a second Reconcile click must not start a
     // duplicate status request.
-    let Some(_guard) = crate::job_guard::try_acquire(job_id) else {
-        return Ok(RemoteReconcile {
+    crate::job_guard::try_with_job_lock(job_id, || reconcile_remote_locked(project, job_id))
+        .unwrap_or(Ok(RemoteReconcile {
             state: "operation_in_progress",
             label: "another operation on this job is already running".into(),
-        });
-    };
+        }))
+}
+
+fn reconcile_remote_locked(
+    project: &ProjectState,
+    job_id: &str,
+) -> Result<RemoteReconcile, JobError> {
     let (payload_json, attempts, status) = {
         let db = project.db.lock().unwrap();
         db.query_row(
@@ -1662,7 +1667,7 @@ pub struct RemoteCancellation {
 /// provider with no cancellation route, reports that truthfully instead of
 /// pretending the request stopped.
 pub fn cancel_remote(project: &ProjectState, job_id: &str) -> Result<RemoteCancellation, JobError> {
-    use crate::image_adapters::{CancelOutcome, ImageAdapter};
+    use crate::image_adapters::ImageAdapter;
     validate_job_id(job_id)?;
     let (status, payload_json, attempts) = {
         let db = project.db.lock().unwrap();
@@ -1700,20 +1705,30 @@ pub fn cancel_remote(project: &ProjectState, job_id: &str) -> Result<RemoteCance
     // this build, or the app restarted): the outcome is unknown, not cancelled.
     // Serialize with reconciliation and promotion for this job, so a duplicate
     // cancel cannot be issued while one is in flight.
-    let Some(_guard) = crate::job_guard::try_acquire(job_id) else {
-        return Ok(RemoteCancellation {
-            state: "operation_in_progress",
-            label: "another operation on this job is already running".into(),
-        });
-    };
+    crate::job_guard::try_with_job_lock(job_id, || {
+        cancel_remote_locked(project, job_id, adapter, attempts)
+    })
+    .unwrap_or(Ok(RemoteCancellation {
+        state: "operation_in_progress",
+        label: "another operation on this job is already running".into(),
+    }))
+}
+
+fn cancel_remote_locked(
+    project: &ProjectState,
+    job_id: &str,
+    adapter: crate::image_adapters::ImageAdapter,
+    attempts: u32,
+) -> Result<RemoteCancellation, JobError> {
+    use crate::image_adapters::CancelOutcome;
     let remote =
         image_generation::remote_job_for(job_id).or_else(|| persisted_remote_job(project, job_id));
     let outcome = match (remote, adapter.credential()) {
         (Some(remote), Some(credential)) => {
             crate::image_adapters::cancel(adapter, &remote, &credential)
-                .unwrap_or(CancelOutcome::Unknown)
+                .unwrap_or(crate::image_adapters::CancelOutcome::Unknown)
         }
-        _ => CancelOutcome::Unknown,
+        _ => crate::image_adapters::CancelOutcome::Unknown,
     };
     let state = match outcome {
         CancelOutcome::Requested => "cancel_requested",
@@ -2584,31 +2599,48 @@ fn run_claimed_body(
                 // Hold this job's guard across the final cancellation re-check
                 // and the promotion, so a cancel confirmed in between can never
                 // be overwritten by a completed output.
-                let promotion = {
-                    let _guard = crate::job_guard::acquire(&job.job_id);
-                    if !project.execution_enabled() || image_cancelled(project, &job.job_id, owner)?
-                    {
-                        image_generation::purge_staging(project, &job.job_id);
-                        if project.execution_enabled() {
-                            finish_image_cancelled(
-                                project,
-                                &job,
-                                "output discarded after cancellation",
-                            )?;
+                enum Promoted {
+                    Cancelled,
+                    Done(Result<bool, image_generation::ImageError>),
+                }
+                let promotion = crate::job_guard::with_job_lock(
+                    &job.job_id,
+                    || -> Result<Promoted, JobError> {
+                        if !project.execution_enabled()
+                            || image_cancelled(project, &job.job_id, owner)?
+                        {
+                            image_generation::purge_staging(project, &job.job_id);
+                            if project.execution_enabled() {
+                                finish_image_cancelled(
+                                    project,
+                                    &job,
+                                    "output discarded after cancellation",
+                                )?;
+                            }
+                            return Ok(Promoted::Cancelled);
                         }
-                        return Ok(true);
-                    }
-                    update_image_progress_for_project(
-                        project,
-                        &job,
-                        owner,
-                        90,
-                        "promoting validated output",
-                    )?;
-                    // Provenance records the provider that actually generated
-                    // the output — the offline fallback's payload after a
-                    // failover, not the chain's primary.
-                    image_generation::promote(project, &job.job_id, owner, &ran_with, &result)
+                        update_image_progress_for_project(
+                            project,
+                            &job,
+                            owner,
+                            90,
+                            "promoting validated output",
+                        )?;
+                        // Provenance records the provider that actually generated
+                        // the output — the offline fallback's payload after a
+                        // failover, not the chain's primary.
+                        Ok(Promoted::Done(image_generation::promote(
+                            project,
+                            &job.job_id,
+                            owner,
+                            &ran_with,
+                            &result,
+                        )))
+                    },
+                );
+                let promotion = match promotion? {
+                    Promoted::Cancelled => return Ok(true),
+                    Promoted::Done(promotion) => promotion,
                 };
                 image_generation::purge_staging(project, &job.job_id);
                 if let Err(error) = promotion {
