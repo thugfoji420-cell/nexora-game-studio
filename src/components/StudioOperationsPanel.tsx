@@ -133,14 +133,21 @@ export function StudioOperationsPanel() {
           </button>
         </span>
       </summary>
-      <div className="home-status-card__body">
+      {/* Every image job is listed, not just the newest four: a finished or
+          failed job is exactly what a user comes to the Dashboard to inspect,
+          and hiding it made completed output and cancellation evidence
+          unreachable. The card scrolls instead. */}
+      <div
+        className="home-status-card__body"
+        style={{ maxHeight: 460, overflowY: "auto" }}
+      >
         {jobs.length === 0 ? (
           <p className="status-row__label">
             No image jobs yet. Start one from the prompt box; results appear here without
             leaving the Dashboard.
           </p>
         ) : (
-          jobs.slice(0, 4).map((job) => {
+          jobs.map((job) => {
             const ambiguous = job.errorCode === "IMAGE_SUBMISSION_UNKNOWN";
             const failure = presentJobFailure(job) ?? job.errorMessage;
             return (

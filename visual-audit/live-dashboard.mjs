@@ -123,6 +123,74 @@ try {
   checks.paidAmbiguityVisible = /may have accepted|IMAGE_SUBMISSION_UNKNOWN/.test(seededText);
   checks.operationsTextPopulated = seededText.slice(0, 1200);
 
+  // Every fixture row, not just the viewport: count the job rows (adapter rows
+  // are the ones that advertise transport testing) and scroll the panel.
+  await operations.evaluate((el) => el.scrollIntoView({ block: "end" }));
+  await page.waitForTimeout(400);
+  const rowSnapshot = await page.evaluate(() => {
+    const rows = Array.from(document.querySelectorAll(".studio-operations .status-row"));
+    const jobRows = rows.filter((row) => !/not live-verified/i.test(row.innerText));
+    return {
+      total: rows.length,
+      jobRows: jobRows.length,
+      texts: jobRows.map((row) => row.innerText.replace(/\s+/g, " ").trim()),
+    };
+  });
+  checks.jobRowCount = rowSnapshot.jobRows;
+  checks.adapterRowCount = rowSnapshot.total - rowSnapshot.jobRows;
+  checks.allFifteenRowsRendered = rowSnapshot.jobRows === 15;
+  checks.fixtureFailureLabels = rowSnapshot.texts.filter((text) => /fixture:/.test(text)).length;
+  checks.ambiguityRowRendered = rowSnapshot.texts.some((text) =>
+    /IMAGE_SUBMISSION_UNKNOWN|may have accepted/.test(text),
+  );
+  checks.completedRowsRendered = rowSnapshot.texts.filter((text) => /Completed/.test(text)).length;
+  checks.unknownRowRendered = rowSnapshot.texts.some((text) => /REMOTE_STATUS_UNKNOWN/.test(text));
+
+  // Reconcile through the real button and command.
+  const reconcileRow = page
+    .locator(".studio-operations .status-row")
+    .filter({ hasText: "REMOTE_STATUS_UNKNOWN" })
+    .first();
+  checks.reconcileButtonPresent = (await reconcileRow.locator("button", { hasText: "Reconcile" }).count()) > 0;
+  let reconcileNotice = "";
+  if (checks.reconcileButtonPresent) {
+    await reconcileRow.locator("button", { hasText: "Reconcile" }).click();
+    await page.waitForTimeout(4_000);
+    reconcileNotice = await operations.innerText();
+  }
+  const reconcileFlat = reconcileNotice.replace(/\s+/g, " ");
+  checks.reconcileNotice = reconcileFlat.slice(-320);
+  checks.reconcileInvoked = /Remote status:/i.test(reconcileFlat);
+
+  // Cancel through the real button on a running fixture.
+  const runningRow = page
+    .locator(".studio-operations .status-row")
+    .filter({ hasText: "Running" })
+    .first();
+  checks.cancelButtonPresent = (await runningRow.locator("button", { hasText: "Cancel" }).count()) > 0;
+  if (checks.cancelButtonPresent) {
+    await runningRow.locator("button", { hasText: "Cancel" }).click();
+    await page.waitForTimeout(4_000);
+  }
+  const cancelText = await operations.innerText();
+  const cancelFlat = cancelText.replace(/\s+/g, " ");
+  checks.cancelNotice = cancelFlat.slice(-320);
+  checks.cancelInvoked = /Local job stopped\. Remote:/.test(cancelFlat);
+
+  // Retry is offered only on an explicitly retryable fixture.
+  const retryableRow = page
+    .locator(".studio-operations .status-row")
+    .filter({ hasText: "IMAGE_OUTPUT_GATE_REJECTED" })
+    .first();
+  checks.retryButtonOnRetryable = (await retryableRow.locator("button", { hasText: "Retry" }).count()) > 0;
+  const ambiguousRow = page
+    .locator(".studio-operations .status-row")
+    .filter({ hasText: "IMAGE_SUBMISSION_UNKNOWN" })
+    .first();
+  checks.retryHiddenForAmbiguous =
+    (await ambiguousRow.count()) === 0 ||
+    (await ambiguousRow.locator("button", { hasText: "Retry" }).count()) === 0;
+
   checks.fixturesCleared = await page.evaluate(async () => {
     const invoke = window.__TAURI_INTERNALS__?.invoke;
     if (!invoke) return "no tauri invoke bridge";
@@ -146,6 +214,11 @@ try {
     checks.fixturesSeeded === 15 &&
     checks.fixtureJobsReadable === 15 &&
     checks.fixtureRowsRendered === true &&
+    checks.allFifteenRowsRendered === true &&
+    checks.reconcileInvoked === true &&
+    checks.cancelInvoked === true &&
+    checks.retryButtonOnRetryable === true &&
+    checks.retryHiddenForAmbiguous === true &&
     checks.fixturesCleared === 15 &&
     checks.stayedOnDashboard === true &&
     consoleErrors.length === 0;
