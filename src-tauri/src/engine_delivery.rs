@@ -1093,6 +1093,145 @@ mod tests {
         assert_eq!(stored.5, 1);
     }
 
+    fn python_path(path: &Path) -> String {
+        path.to_string_lossy().replace('\\', "/")
+    }
+
+    fn blender_executable() -> Option<PathBuf> {
+        let info = crate::blender::find_and_validate_blender(None);
+        if info.valid {
+            info.executable_path.map(PathBuf::from)
+        } else {
+            None
+        }
+    }
+
+    fn run_blender(blender: &Path, python: &str) -> std::process::Output {
+        std::process::Command::new(blender)
+            .args(["--background", "--python-expr", python])
+            .output()
+            .expect("blender should start")
+    }
+
+    /// Real walkthrough of the stages that can run on this machine: the app's
+    /// own Blender processor cleans a generated model, the delivery adapter
+    /// writes the processed master into an actual Blender project, and Blender
+    /// itself imports the delivered file. Skipped when Blender is not installed.
+    #[test]
+    fn processed_asset_reaches_a_blender_project() {
+        let Some(blender) = blender_executable() else {
+            return;
+        };
+        let work = tempfile::tempdir().unwrap();
+        let project_dir = work.path().join("MyGame");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let blend = project_dir.join("MyGame.blend");
+        let saved = run_blender(
+            &blender,
+            &format!(
+                "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.wm.save_as_mainfile(filepath='{}')",
+                python_path(&blend)
+            ),
+        );
+        assert!(saved.status.success(), "could not create the test .blend");
+
+        // A generated model, then the real pipeline processor on it.
+        let job_dir = work.path().join("job");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        let generated = job_dir.join("generated.glb");
+        let exported = run_blender(
+            &blender,
+            &format!(
+                "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.mesh.primitive_cube_add(); bpy.ops.export_scene.gltf(filepath='{}', export_format='GLB')",
+                python_path(&generated)
+            ),
+        );
+        assert!(exported.status.success(), "could not export the test GLB");
+
+        let out_dir = job_dir.join("model3d_processing");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("blender")
+            .join("nexora_mesh_processor.py");
+        let report_path = out_dir.join("processing_report.json");
+        let processed = std::process::Command::new(&blender)
+            .arg("--background")
+            .arg("--python")
+            .arg(&script)
+            .arg("--")
+            .arg("--input")
+            .arg(&generated)
+            .arg("--output")
+            .arg(&out_dir)
+            .arg("--profile")
+            .arg("generic")
+            .arg("--quality")
+            .arg("mobile_high")
+            .arg("--report")
+            .arg(&report_path)
+            .output()
+            .expect("the processor should run");
+        assert!(
+            processed.status.success(),
+            "processor failed: {}",
+            String::from_utf8_lossy(&processed.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert_eq!(report["stages"]["import"]["status"], "completed");
+        assert_eq!(
+            report["stages"]["validate"]["validation"]["master_exists"],
+            true
+        );
+        assert!(report["final_status"].is_string());
+
+        let master = out_dir.join("clean_master.glb");
+        assert!(
+            master.is_file(),
+            "the processor must write a cleaned master"
+        );
+        assert!(
+            out_dir.join("vehicle_lod1.glb").is_file(),
+            "LOD1 must be generated"
+        );
+        let checksum = format!("{:x}", Sha256::digest(std::fs::read(&master).unwrap()));
+
+        let outcome = deliver(&DeliveryRequest {
+            engine: Engine::Blender,
+            project_root: &project_dir,
+            destination: None,
+            master: &master,
+            filename: "wooden crate.glb",
+            checksum: &checksum,
+            fbx_twin: None,
+            replace_existing: false,
+        })
+        .unwrap();
+        assert!(
+            !outcome.import_confirmed,
+            "Blender never reports an import itself"
+        );
+
+        let opened = run_blender(
+            &blender,
+            &format!(
+                "import bpy; bpy.ops.import_scene.gltf(filepath='{}'); print('NEXORA_MESHES=%d' % len([o for o in bpy.data.objects if o.type=='MESH']))",
+                python_path(Path::new(&outcome.target_path))
+            ),
+        );
+        let stdout = String::from_utf8_lossy(&opened.stdout);
+        let mesh_count = stdout
+            .split("NEXORA_MESHES=")
+            .nth(1)
+            .and_then(|rest| rest.lines().next())
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        assert!(
+            mesh_count >= 1,
+            "Blender did not import the delivered asset: {stdout}"
+        );
+    }
+
     #[test]
     fn format_plan_never_claims_a_conversion_it_cannot_do() {
         let (_dir, master, _) = approved_master();

@@ -300,6 +300,7 @@ impl BlenderAdapter {
             .join(job_id.to_string())
             .join("model3d_processing");
         let asset_ids = self.collect_output_assets(&job_output_dir)?;
+        let master_path = self.find_output_file(&job_output_dir, "clean_master.glb");
 
         Ok(model3d_processing::Model3dProcessingResult {
             job_id: job_id.to_string(),
@@ -320,8 +321,12 @@ impl BlenderAdapter {
                 .and_then(|v| v["progress"].as_u64())
                 .map(|v| v as u32)
                 .unwrap_or(100),
-            output_master_path: self.find_output_file(&job_output_dir, "clean_master.glb"),
-            lod0_path: self.find_output_file(&job_output_dir, "vehicle_lod0.glb"),
+            output_master_path: master_path.clone(),
+            // The processor's LOD0 *is* the cleaned master (`lod0: "master"` in
+            // the report); reporting it as missing hid the highest-detail mesh.
+            lod0_path: self
+                .find_output_file(&job_output_dir, "vehicle_lod0.glb")
+                .or_else(|| master_path.clone()),
             lod1_path: self.find_output_file(&job_output_dir, "vehicle_lod1.glb"),
             lod2_path: self.find_output_file(&job_output_dir, "vehicle_lod2.glb"),
             vehicle_analysis_path: self.find_output_file(&job_output_dir, "vehicle_analysis.json"),

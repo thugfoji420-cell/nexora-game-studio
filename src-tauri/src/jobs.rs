@@ -4910,6 +4910,38 @@ pub fn approve_model3d_asset(
         ));
     }
 
+    // The approval must name the model this job produced. Without this the raw
+    // generated mesh (which is also marked ready_for_review once processing
+    // finishes) could be approved with the processing job's id and then
+    // delivered as if Blender had cleaned it.
+    let source_asset_id: Option<String> = tx
+        .query_row(
+            "SELECT source_asset_id FROM model3d_processing_jobs WHERE job_id=?1",
+            [job_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if source_asset_id.as_deref() == Some(asset_id.as_str()) {
+        return Err(JobError::InvalidInput(
+            "the raw generated model cannot be approved — approve the Blender-processed model"
+                .into(),
+        ));
+    }
+    let produced_by: Option<String> = tx
+        .query_row(
+            "SELECT generating_job_id FROM asset_provenance WHERE asset_id=?1",
+            [asset_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if produced_by.is_some_and(|produced_by| produced_by != job_id) {
+        return Err(JobError::InvalidInput(
+            "asset was produced by a different processing job".into(),
+        ));
+    }
+
     // Check asset processing status
     let processing_status: Option<String> = tx
         .query_row(
@@ -5491,6 +5523,48 @@ mod tests {
         let dir = tempdir().unwrap();
         let state = ProjectState::create(&dir.path().join("project"), "Jobs").unwrap();
         (dir, state)
+    }
+
+    #[test]
+    fn the_raw_generated_mesh_cannot_be_approved_as_the_processed_model() {
+        let (_dir, project) = project();
+        let project_id = project.manifest.project_id.clone();
+        let job_id = Uuid::now_v7().to_string();
+        let raw_id = Uuid::now_v7().to_string();
+        let processed_id = Uuid::now_v7().to_string();
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts) VALUES (?1,'model3d.processing','completed','{}',1,1,2,1)",
+                    [&job_id],
+                )?;
+                db.execute(
+                    "INSERT INTO model3d_processing_jobs (job_id, source_asset_id, profile, quality, progress, created_at_ms, updated_at_ms) VALUES (?1, ?2, 'generic', 'mobile_high', 100, 1, 2)",
+                    params![job_id, raw_id],
+                )?;
+                for (id, name) in [(&raw_id, "raw.glb"), (&processed_id, "processed.glb")] {
+                    db.execute(
+                        "INSERT INTO assets (asset_id, project_id, original_filename, managed_master_path, file_size, checksum, imported_at_ms, status, media_kind, processing_status) VALUES (?1,?2,?3,?4,4,'abcd',1,'ready','model3d','ready_for_review')",
+                        params![id, project_id, name, format!("assets/masters/{id}.glb")],
+                    )?;
+                }
+                db.execute(
+                    "INSERT INTO asset_provenance (asset_id, parent_asset_id, source_type, provider_id, provider_version, model_identifier, commercial_use_allowed, prompt, actual_seed, generation_settings_version, generation_settings_json, generating_job_id, generated_at_ms) VALUES (?1, ?2, 'generated', 'local.blender', '1', 'foundation.processing.v1', 1, 'Blender optimization', 0, 1, '{}', ?3, 2)",
+                    params![processed_id, raw_id, job_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // The raw Hunyuan mesh is also marked ready_for_review once processing
+        // finishes; it must never satisfy the final approval gate.
+        let raw_error = approve_model3d_asset(&project, &raw_id, &job_id)
+            .unwrap_err()
+            .to_string();
+        assert!(raw_error.contains("raw generated model"), "{raw_error}");
+
+        // The model this job actually produced is approvable.
+        approve_model3d_asset(&project, &processed_id, &job_id).unwrap();
     }
 
     #[test]
