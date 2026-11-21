@@ -1336,6 +1336,103 @@ pub fn allowed_remote_url(adapter: ImageAdapter, url: &str, allow_http: bool) ->
 
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The result of a read-only remote status query. `state` is a stable machine
+/// value; `detail` is the provider's own message where it gave one.
+pub struct RemoteStatus {
+    pub state: &'static str,
+    pub detail: String,
+}
+
+/// Ask the provider what happened to an existing job. Read-only by
+/// construction: it issues a status GET and never creates a prediction, so a
+/// reconciliation can never produce a second paid image.
+pub fn query_remote_status(
+    adapter: ImageAdapter,
+    remote: &RemoteJob,
+    credential: &str,
+) -> RemoteStatus {
+    query_remote_status_at(adapter, remote, credential, false)
+}
+
+pub fn query_remote_status_at(
+    adapter: ImageAdapter,
+    remote: &RemoteJob,
+    credential: &str,
+    allow_http: bool,
+) -> RemoteStatus {
+    let unknown = |detail: &str| RemoteStatus {
+        state: "remote_status_unknown",
+        detail: detail.to_string(),
+    };
+    if adapter == ImageAdapter::OpenAi {
+        return RemoteStatus {
+            state: "unsupported",
+            detail: "this provider exposes no status endpoint for an image job".into(),
+        };
+    }
+    let Some(url) = remote
+        .status_url
+        .as_deref()
+        .filter(|url| allowed_remote_url(adapter, url, allow_http))
+    else {
+        return RemoteStatus {
+            state: "unsupported",
+            detail: "no valid provider status URL was recorded for this job".into(),
+        };
+    };
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(CANCEL_TIMEOUT)
+        .build()
+    else {
+        return unknown("could not create an HTTP client");
+    };
+    let auth = match adapter {
+        ImageAdapter::Fal => format!("Key {}", credential.trim()),
+        _ => format!("Bearer {}", credential.trim()),
+    };
+    let mut response = match client.get(url).header("authorization", auth).send() {
+        Ok(response) => response,
+        // A provider we cannot reach proves nothing about the job.
+        Err(error) if error.is_timeout() => return unknown("the provider did not answer in time"),
+        Err(_) => return unknown("the provider is unreachable"),
+    };
+    let status = response.status();
+    let mut bytes = Vec::new();
+    if response
+        .by_ref()
+        .take(1024 * 1024)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return unknown("the provider response could not be read");
+    }
+    // fal answers 202 while a request is still queued or running.
+    if !(status.is_success() || status.as_u16() == 202) {
+        return unknown(&format!("provider status query returned HTTP {status}"));
+    }
+    match adapter.parse_poll(&bytes) {
+        Ok(QueueState::Queued { .. }) | Ok(QueueState::Running) => RemoteStatus {
+            state: "remote_running",
+            detail: "the provider still has this job".into(),
+        },
+        Ok(QueueState::Succeeded) => RemoteStatus {
+            state: "remote_completed",
+            detail: "the provider reports the generation finished".into(),
+        },
+        Ok(QueueState::Failed(message)) => RemoteStatus {
+            state: "remote_failed",
+            detail: message,
+        },
+        Ok(QueueState::Cancelled) => RemoteStatus {
+            state: "remote_cancelled",
+            detail: "the provider reports the job cancelled".into(),
+        },
+        Err(_) => unknown("the provider returned an unreadable status"),
+    }
+}
+
 /// Ask the provider to stop a generation. No credential is ever sent to a URL
 /// that failed [`allowed_remote_url`].
 pub fn cancel(
@@ -2194,6 +2291,66 @@ mod transport_tests {
         assert!(record.status_url.is_none());
         assert!(record.cancel_url.is_none());
         assert!(!record.cancellable);
+    }
+
+    #[test]
+    fn reconciliation_reads_status_and_never_submits() {
+        let (base, seen) = spawn_mock(|_base| {
+            vec![
+                response(200, json!({ "status": "IN_PROGRESS" }).to_string()),
+                response(200, json!({ "status": "COMPLETED" }).to_string()),
+                response(
+                    200,
+                    json!({ "status": "COMPLETED", "error": "NSFW content detected" }).to_string(),
+                ),
+            ]
+        });
+        let job = RemoteJob {
+            provider_id: FAL_PROVIDER_ID.into(),
+            remote_id: "req-1".into(),
+            status_url: Some(format!("{base}/status")),
+            result_url: None,
+            cancel_url: None,
+            submitted_at_ms: 0,
+            cancellable: false,
+        };
+        assert_eq!(
+            query_remote_status_at(ImageAdapter::Fal, &job, "fal-key", true).state,
+            "remote_running"
+        );
+        assert_eq!(
+            query_remote_status_at(ImageAdapter::Fal, &job, "fal-key", true).state,
+            "remote_completed"
+        );
+        assert_eq!(
+            query_remote_status_at(ImageAdapter::Fal, &job, "fal-key", true).state,
+            "remote_failed"
+        );
+
+        let requests = seen.lock().unwrap().join("\n").to_ascii_lowercase();
+        // Only status GETs: nothing here can create a new paid generation.
+        assert_eq!(requests.matches("get /status").count(), 3);
+        assert!(!requests.contains("post "));
+    }
+
+    #[test]
+    fn reconciliation_reports_unknown_when_the_provider_cannot_be_reached() {
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let job = RemoteJob {
+            provider_id: FAL_PROVIDER_ID.into(),
+            remote_id: "req-2".into(),
+            status_url: Some(format!("http://127.0.0.1:{port}/status")),
+            result_url: None,
+            cancel_url: None,
+            submitted_at_ms: 0,
+            cancellable: false,
+        };
+        let status = query_remote_status_at(ImageAdapter::Fal, &job, "fal-key", true);
+        // Unreachable is never "completed" and never "failed".
+        assert_eq!(status.state, "remote_status_unknown");
     }
 
     #[test]

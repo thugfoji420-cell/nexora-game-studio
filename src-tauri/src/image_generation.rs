@@ -84,6 +84,29 @@ pub fn remote_job_for(job_id: &str) -> Option<crate::image_adapters::RemoteJob> 
     remote_jobs().lock().ok()?.get(job_id).cloned()
 }
 
+/// The record for this job if the database has not been told yet. The worker
+/// flushes it within one poll tick, so a crash or shutdown cannot leave the
+/// remote identity only in memory.
+pub fn unpersisted_remote_job(job_id: &str) -> Option<crate::image_adapters::RemoteJob> {
+    let persisted = persisted_remote_jobs();
+    if persisted.lock().ok()?.contains(job_id) {
+        return None;
+    }
+    remote_job_for(job_id)
+}
+
+fn persisted_remote_jobs() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static PERSISTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    PERSISTED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+pub fn mark_remote_job_persisted(job_id: &str) {
+    if let Ok(mut set) = persisted_remote_jobs().lock() {
+        set.insert(job_id.to_string());
+    }
+}
+
 pub fn forget_remote_job(job_id: &str) {
     if let Ok(mut jobs) = remote_jobs().lock() {
         jobs.remove(job_id);

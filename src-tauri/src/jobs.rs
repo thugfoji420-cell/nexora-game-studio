@@ -1447,6 +1447,179 @@ pub fn request_cancellation(project: &ProjectState, job_id: &str) -> Result<JobI
     get(project, job_id)
 }
 
+/// Persist the remote identity of a just-submitted cloud job.
+///
+/// Written as a `remote_submission` job event (the existing event table), so no
+/// schema migration is needed and a job created before this build simply has no
+/// such event. The record never contains a credential.
+pub fn persist_remote_submission(
+    project: &ProjectState,
+    job_id: &str,
+    attempts: u32,
+) -> Result<(), JobError> {
+    let Some(remote) = image_generation::unpersisted_remote_job(job_id) else {
+        return Ok(());
+    };
+    let Ok(message) = serde_json::to_string(&remote) else {
+        return Ok(());
+    };
+    {
+        let mut db = project.db.lock().unwrap();
+        let tx = db.transaction()?;
+        event(
+            &tx,
+            job_id,
+            "remote_submission",
+            Some("running"),
+            Some("running"),
+            Some(&message),
+            attempts,
+            now_ms(),
+        )?;
+        tx.commit()?;
+    }
+    image_generation::mark_remote_job_persisted(job_id);
+    Ok(())
+}
+
+/// The persisted remote identity, newest first. `None` for local jobs and for
+/// jobs created before remote identities were recorded.
+pub fn persisted_remote_job(
+    project: &ProjectState,
+    job_id: &str,
+) -> Option<crate::image_adapters::RemoteJob> {
+    let db = project.db.lock().unwrap();
+    let message: Option<String> = db
+        .query_row(
+            "SELECT message FROM job_events WHERE job_id=?1 AND event_type='remote_submission' ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let remote = serde_json::from_str::<crate::image_adapters::RemoteJob>(&message?).ok()?;
+    // Re-validate on load: stored URLs are data, and only the provider's own
+    // endpoints may ever be called.
+    let adapter = crate::image_adapters::from_provider_id(&remote.provider_id)?;
+    let url_ok = |url: &Option<String>| {
+        url.as_deref()
+            .is_none_or(|url| crate::image_adapters::allowed_remote_url(adapter, url, false))
+    };
+    if !url_ok(&remote.status_url) || !url_ok(&remote.result_url) || !url_ok(&remote.cancel_url) {
+        return None;
+    }
+    Some(remote)
+}
+
+/// Bounded restart recovery: reconcile at most a handful of jobs that were
+/// still running when the app stopped and whose remote identity was persisted.
+///
+/// Read-only and rate-limit aware by construction — each job gets one status
+/// query, no job is re-submitted, and a provider we cannot reach stays unknown.
+pub fn recover_stale_remote_jobs(project: &ProjectState) -> Vec<(String, &'static str)> {
+    const MAX_RECOVERED: usize = 5;
+    let candidates: Vec<String> = {
+        let db = project.db.lock().unwrap();
+        let mut statement = match db.prepare(
+            "SELECT DISTINCT j.job_id FROM jobs j JOIN job_events e ON e.job_id=j.job_id \
+             WHERE j.status='running' AND e.event_type='remote_submission' LIMIT ?1",
+        ) {
+            Ok(statement) => statement,
+            Err(_) => return Vec::new(),
+        };
+        statement
+            .query_map([MAX_RECOVERED as i64], |row| row.get::<_, String>(0))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    };
+    candidates
+        .into_iter()
+        .filter_map(|job_id| {
+            reconcile_remote(project, &job_id)
+                .ok()
+                .map(|report| (job_id, report.state))
+        })
+        .collect()
+}
+
+/// What a read-only reconciliation found.
+pub struct RemoteReconcile {
+    pub state: &'static str,
+    pub label: String,
+}
+
+/// Query the provider for an existing remote job's real state.
+///
+/// Read-only: it loads the persisted remote identity, issues a status GET and
+/// records the evidence. It never creates a generation, so a reconciliation can
+/// neither bill nor duplicate a paid image.
+pub fn reconcile_remote(project: &ProjectState, job_id: &str) -> Result<RemoteReconcile, JobError> {
+    validate_job_id(job_id)?;
+    let (payload_json, attempts, status) = {
+        let db = project.db.lock().unwrap();
+        db.query_row(
+            "SELECT payload_json, attempt_count, status FROM jobs WHERE job_id=?1",
+            [job_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| JobError::NotFound(job_id.into()))?
+    };
+    let adapter = serde_json::from_str::<image_generation::ImageJobPayload>(&payload_json)
+        .ok()
+        .and_then(|payload| crate::image_adapters::from_provider_id(&payload.provider_id));
+    let Some(adapter) = adapter else {
+        return Ok(RemoteReconcile {
+            state: "unsupported",
+            label: "this job has no remote provider to reconcile".into(),
+        });
+    };
+    let remote =
+        persisted_remote_job(project, job_id).or_else(|| image_generation::remote_job_for(job_id));
+    let Some(remote) = remote else {
+        return Ok(RemoteReconcile {
+            state: "remote_identity_missing",
+            label: "no remote identity was recorded for this job".into(),
+        });
+    };
+    let Some(credential) = adapter.credential() else {
+        return Ok(RemoteReconcile {
+            state: "remote_status_unknown",
+            label: format!(
+                "{} is not configured in this environment, so its status cannot be checked",
+                adapter.display_name()
+            ),
+        });
+    };
+    let result = crate::image_adapters::query_remote_status(adapter, &remote, &credential);
+    {
+        let mut db = project.db.lock().unwrap();
+        let tx = db.transaction()?;
+        event(
+            &tx,
+            job_id,
+            "remote_status",
+            Some(&status),
+            Some(&status),
+            Some(&format!("{}: {}", result.state, result.detail)),
+            attempts,
+            now_ms(),
+        )?;
+        tx.commit()?;
+    }
+    Ok(RemoteReconcile {
+        state: result.state,
+        label: result.detail,
+    })
+}
+
 /// What a remote cancellation attempt achieved, for the command result.
 pub struct RemoteCancellation {
     pub state: &'static str,
@@ -1497,10 +1670,9 @@ pub fn cancel_remote(project: &ProjectState, job_id: &str) -> Result<RemoteCance
     };
     // No registry entry means the submission was never observed (job predates
     // this build, or the app restarted): the outcome is unknown, not cancelled.
-    let outcome = match (
-        image_generation::remote_job_for(job_id),
-        adapter.credential(),
-    ) {
+    let remote =
+        image_generation::remote_job_for(job_id).or_else(|| persisted_remote_job(project, job_id));
+    let outcome = match (remote, adapter.credential()) {
         (Some(remote), Some(credential)) => {
             crate::image_adapters::cancel(adapter, &remote, &credential)
                 .unwrap_or(CancelOutcome::Unknown)
@@ -2188,6 +2360,14 @@ fn run_claimed_body(
                         || !project.execution_enabled()
                     {
                         break None;
+                    }
+                    // Flush the remote identity (request id, provider status
+                    // URL) within one tick of submission, so a crash or restart
+                    // cannot leave it only in memory.
+                    if let Err(error) =
+                        persist_remote_submission(project, &job.job_id, job.attempt_count)
+                    {
+                        progress_write_error = Some(error.to_string());
                     }
                     // Real engine progress: A1111 states its own fraction and
                     // step count, so the bar moves with the sampler instead of

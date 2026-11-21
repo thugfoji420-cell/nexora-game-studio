@@ -1468,6 +1468,39 @@ async fn cancel_image_job_remote(
     })
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteReconcileView {
+    state: String,
+    label: String,
+}
+
+/// Query the provider about an existing remote job. Read-only: the command has
+/// no path that submits a generation.
+#[tauri::command]
+async fn reconcile_image_job_remote(
+    job_id: String,
+    state: State<'_, AppState>,
+) -> Result<RemoteReconcileView, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    let job = job_id.clone();
+    let report =
+        tauri::async_runtime::spawn_blocking(move || jobs::reconcile_remote(&project, &job))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| command_error(&state, "job_reconcile_failed", error))?;
+    Ok(RemoteReconcileView {
+        state: report.state.to_string(),
+        label: report.label,
+    })
+}
+
+#[tauri::command]
+fn recover_remote_jobs(state: State<'_, AppState>) -> Result<usize, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    Ok(jobs::recover_stale_remote_jobs(&project).len())
+}
+
 #[tauri::command]
 fn request_job_cancellation(
     job_id: String,
@@ -8046,6 +8079,8 @@ pub fn run() {
             get_job_details,
             request_job_cancellation,
             cancel_image_job_remote,
+            reconcile_image_job_remote,
+            recover_remote_jobs,
             retry_job,
             delete_job,
             get_hardware_snapshot,

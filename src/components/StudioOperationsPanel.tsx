@@ -55,7 +55,14 @@ export function StudioOperationsPanel() {
   }, []);
 
   useEffect(() => {
-    void refresh();
+    // Restart recovery: reattach persisted remote jobs by querying their status
+    // (bounded, read-only, never a new generation), then show the result.
+    void invoke<number>("recover_remote_jobs")
+      .then((count) => {
+        if (count > 0) setNotice(`Recovered ${count} remote job(s) by status query.`);
+      })
+      .catch(() => undefined)
+      .finally(() => void refresh());
     const interval = window.setInterval(() => void refresh(), 5000);
     return () => window.clearInterval(interval);
   }, [refresh]);
@@ -71,6 +78,24 @@ export function StudioOperationsPanel() {
         { jobId },
       );
       setNotice(`Local job stopped. Remote: ${remote.label}`);
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(null);
+      await refresh();
+    }
+  };
+
+  // Read-only: asks the provider what happened to the existing remote job. It
+  // never submits a generation, so it cannot bill or duplicate a paid image.
+  const reconcile = async (jobId: string) => {
+    setBusy(jobId);
+    try {
+      const result = await invoke<{ state: string; label: string }>(
+        "reconcile_image_job_remote",
+        { jobId },
+      );
+      setNotice(`Remote status: ${result.label}`);
     } catch (error) {
       setNotice(String(error));
     } finally {
@@ -155,6 +180,17 @@ export function StudioOperationsPanel() {
                       onClick={() => void cancel(job.jobId)}
                     >
                       Cancel
+                    </button>
+                  )}
+                  {(job.status === "running" || job.status === "failed") && (
+                    <button
+                      type="button"
+                      className="btn btn--secondary"
+                      title="Query the provider about this job without generating anything"
+                      disabled={busy === job.jobId}
+                      onClick={() => void reconcile(job.jobId)}
+                    >
+                      Reconcile
                     </button>
                   )}
                   {canRetryJob(job) && !ambiguous && (
