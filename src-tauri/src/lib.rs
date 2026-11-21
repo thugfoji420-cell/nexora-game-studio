@@ -69,6 +69,7 @@ pub mod routing_preferences;
 pub mod runtime_manager;
 mod settings;
 pub mod shadow_ranking;
+mod smart_brain;
 mod source_normalization;
 mod startup_policy;
 mod unity_scripts;
@@ -5326,6 +5327,127 @@ async fn create_hunyuan_generation_job(
     Ok(created)
 }
 
+/// The offers the planner needs, computed from the same live facts
+/// `resolve_auto_plan` uses so both agree on what is actually available.
+async fn smart_brain_offers(state: &tauri::State<'_, AppState>) -> model_strategy::Offers {
+    let online = connectivity::is_online().await;
+    let llm = state.llm_config.lock().unwrap().clone();
+    let cloud_key = llm.providers.values().any(|entry| {
+        entry
+            .api_key
+            .as_deref()
+            .map(|key| !key.trim().is_empty())
+            .unwrap_or(false)
+    });
+    let local_llm = crate::code_agent::detect_local_runtimes()
+        .await
+        .iter()
+        .any(|runtime| runtime.is_reachable);
+    let local_image = state.image_provider_config.lock().unwrap().enabled;
+    model_strategy::Offers {
+        online,
+        cloud_key,
+        local_llm,
+        local_image,
+        local_video: true,
+        local_3d: true,
+    }
+}
+
+/// Route a goal without running anything: the Dashboard shows this decision
+/// (candidates, chosen model, evidence, why it cannot run) before the user acts.
+#[tauri::command]
+async fn plan_task(
+    goal: String,
+    provider_id: Option<String>,
+    model: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<smart_brain::RoutingDecision, String> {
+    if goal.trim().is_empty() {
+        return Err("a goal is required".into());
+    }
+    let offers = smart_brain_offers(&state).await;
+    Ok(smart_brain::decide(
+        &goal,
+        &offers,
+        provider_id.as_deref(),
+        model.as_deref(),
+    ))
+}
+
+/// Start the routed task through the real job engine.
+///
+/// Only a task family with a genuine job path is accepted; anything else returns
+/// the routing decision's own reason instead of creating a placeholder job.
+#[tauri::command]
+async fn start_task(
+    goal: String,
+    provider_id: Option<String>,
+    model: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<smart_brain::StartedTask, String> {
+    if goal.trim().is_empty() {
+        return Err("a goal is required".into());
+    }
+    let offers = smart_brain_offers(&state).await;
+    let decision = smart_brain::decide(&goal, &offers, provider_id.as_deref(), model.as_deref());
+    if !decision.executable {
+        return Err(decision
+            .unsupported_reason
+            .unwrap_or_else(|| "this task cannot be started".into()));
+    }
+    let project = ensure_project_for_jobs(&state)?;
+    let prompt = goal.trim().to_string();
+    // Duplicate protection: the same goal already queued or running is refused
+    // before a second job row exists.
+    let duplicate: bool = {
+        let db = project.db.lock().unwrap();
+        db.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE job_type=?1 AND status IN ('queued','running') AND payload_json LIKE ?2",
+            rusqlite::params![
+                image_generation::IMAGE_JOB_TYPE,
+                format!("%{}%", prompt.replace('"', ""))
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            > 0
+    };
+    if duplicate {
+        return Err("an identical task is already queued or running".into());
+    }
+    let provider = decision
+        .provider_id
+        .clone()
+        .ok_or_else(|| "no provider was selected".to_string())?;
+    let input = jobs::CreateImageGenerationJobInput {
+        provider_id: Some(provider.clone()),
+        request: image_generation::ImageGenerationRequest {
+            schema_version: 1,
+            prompt: prompt.clone(),
+            negative_prompt: None,
+            width: 512,
+            height: 512,
+            seed: None,
+            steps: 20,
+            guidance: 7.0,
+            output_count: 1,
+        },
+    };
+    let registry = state.provider_registry.lock().unwrap().clone();
+    let snapshot = current_hardware_snapshot(&state);
+    let created = jobs::create_image_generation(&project, &registry, &snapshot, input)
+        .map_err(|error| error.to_string())?;
+    Ok(smart_brain::StartedTask {
+        job_id: created.job.job_id,
+        status: created.job.status,
+        task_kind: decision.task_kind,
+        provider_id: provider,
+        model: decision.model.unwrap_or_default(),
+        goal: prompt,
+    })
+}
+
 #[tauri::command]
 async fn agent_interpret_prompt(
     prompt: String,
@@ -8362,6 +8484,8 @@ pub fn run() {
             create_hunyuan_generation_job,
             get_hunyuan_generation_result,
             agent_interpret_prompt,
+            plan_task,
+            start_task,
             code_agent::code_agent_run,
             code_agent::code_agent_cancel,
             code_agent::code_agent_list_runs,

@@ -1,0 +1,180 @@
+import { useCallback, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+
+/** The routing decision the backend actually made. Nothing here is inferred. */
+interface Candidate {
+  source: "online" | "local";
+  providerId: string;
+  model: string;
+  label: string;
+  reason: string;
+}
+
+interface RoutingDecision {
+  goal: string;
+  taskKind: string;
+  candidates: Candidate[];
+  selected: Candidate | null;
+  providerId: string | null;
+  model: string | null;
+  evidence: string[];
+  routingReason: string;
+  requiresConfirmation: boolean;
+  executable: boolean;
+  unsupportedReason: string | null;
+  overrideApplied: boolean;
+}
+
+interface StartedTask {
+  jobId: string;
+  status: string;
+  taskKind: string;
+  providerId: string;
+  model: string;
+  goal: string;
+}
+
+/**
+ * Dashboard entry point for AI work.
+ *
+ * Plan asks the backend to route the goal; Run starts it through the job engine
+ * only when the decision says a real execution path exists. A task the engine
+ * cannot run shows the reason instead of a button that pretends to work.
+ */
+export function SmartTaskCard() {
+  const [goal, setGoal] = useState("");
+  const [provider, setProvider] = useState("");
+  const [decision, setDecision] = useState<RoutingDecision | null>(null);
+  const [started, setStarted] = useState<StartedTask | null>(null);
+  const [busy, setBusy] = useState<"plan" | "run" | null>(null);
+  const [error, setError] = useState("");
+
+  const plan = useCallback(async () => {
+    if (!goal.trim() || busy) return;
+    setBusy("plan");
+    setError("");
+    setStarted(null);
+    try {
+      const next = await invoke<RoutingDecision>("plan_task", {
+        goal: goal.trim(),
+        providerId: provider.trim() || null,
+        model: null,
+      });
+      setDecision(next);
+    } catch (planError) {
+      setDecision(null);
+      setError(String(planError));
+    } finally {
+      setBusy(null);
+    }
+  }, [goal, provider, busy]);
+
+  const run = useCallback(async () => {
+    if (!decision?.executable || busy) return;
+    setBusy("run");
+    setError("");
+    try {
+      const task = await invoke<StartedTask>("start_task", {
+        goal: decision.goal,
+        providerId: decision.providerId,
+        model: decision.model,
+      });
+      setStarted(task);
+    } catch (runError) {
+      setError(String(runError));
+    } finally {
+      setBusy(null);
+    }
+  }, [decision, busy]);
+
+  return (
+    <details className="home-status-card studio-status-card-3d smart-task-card" open>
+      <summary className="home-status-card__header">
+        <span className="home-status-card__title">NEW AI TASK</span>
+        <span className="status-row__value">{decision ? decision.taskKind : "idle"}</span>
+      </summary>
+      <div className="home-status-card__body">
+        <label className="status-row__label" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+          <span>Goal</span>
+          <textarea
+            value={goal}
+            onChange={(event) => setGoal(event.target.value)}
+            rows={2}
+            placeholder="Describe what you want, e.g. a concept image of a ruined cathedral"
+            style={{ width: "100%" }}
+          />
+        </label>
+        <label className="status-row__label" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+          <span>Provider override (optional)</span>
+          <input
+            value={provider}
+            onChange={(event) => setProvider(event.target.value)}
+            placeholder="e.g. local.a1111"
+            style={{ width: "100%" }}
+          />
+        </label>
+        <div className="status-row__value" style={{ gap: 6 }}>
+          <button
+            type="button"
+            className="btn btn--secondary"
+            disabled={busy !== null || !goal.trim()}
+            onClick={() => void plan()}
+          >
+            {busy === "plan" ? "Planning…" : "Plan"}
+          </button>
+          <button
+            type="button"
+            className="btn btn--primary"
+            disabled={busy !== null || !decision?.executable}
+            onClick={() => void run()}
+          >
+            {busy === "run" ? "Starting…" : "Run"}
+          </button>
+        </div>
+
+        {decision ? (
+          <div className="smart-task-decision">
+            <p className="status-row__label">
+              <strong>{decision.routingReason}</strong>
+            </p>
+            <small>
+              {decision.candidates.length} available candidate(s)
+              {decision.overrideApplied ? " · override applied" : ""}
+            </small>
+            <ul style={{ margin: "6px 0 6px 18px" }}>
+              {decision.candidates.map((candidate) => (
+                <li key={`${candidate.providerId}:${candidate.model}`}>
+                  <code>
+                    {candidate.providerId} / {candidate.model}
+                  </code>{" "}
+                  — {candidate.label}: {candidate.reason}
+                </li>
+              ))}
+            </ul>
+            {decision.unsupportedReason ? (
+              <p className="status-row__label" data-unsupported="true">
+                Cannot run: {decision.unsupportedReason}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
+        {started ? (
+          <p className="status-row__label" data-task-id={started.jobId}>
+            Started {started.taskKind} job {started.jobId.slice(0, 8)}… ({started.status}) with{" "}
+            {started.providerId} / {started.model}
+          </p>
+        ) : null}
+        {error ? (
+          <p className="status-row__label" data-error="true">
+            {error}
+          </p>
+        ) : null}
+        <p className="status-row__label" style={{ opacity: 0.8 }}>
+          Routing uses the models this build actually has; a task family with no execution path is
+          reported, not simulated.
+        </p>
+      </div>
+    </details>
+  );
+}

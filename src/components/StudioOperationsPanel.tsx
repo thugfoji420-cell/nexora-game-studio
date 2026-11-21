@@ -11,6 +11,7 @@ import {
   retryJob,
 } from "../services/jobs";
 import type { JobInfo } from "../types/core";
+import { SmartTaskCard } from "./SmartTaskCard";
 
 /** One implemented cloud image adapter, as reported by the backend contract. */
 interface AdapterContract {
@@ -154,7 +155,9 @@ export function StudioOperationsPanel() {
   };
 
   return (
-    <details className="home-status-card studio-status-card-3d studio-operations" open>
+    <>
+      <SmartTaskCard />
+      <details className="home-status-card studio-status-card-3d studio-operations" open>
       <summary className="home-status-card__header">
         <span className="home-status-card__title">OPERATIONS</span>
         <span className="status-row__value">
@@ -301,6 +304,7 @@ export function StudioOperationsPanel() {
         </p>
         {notice ? <p className="status-row__label">{notice}</p> : null}
       </div>
-    </details>
+      </details>
+    </>
   );
 }
