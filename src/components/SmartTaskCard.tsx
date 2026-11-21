@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 /** The routing decision the backend actually made. Nothing here is inferred. */
@@ -29,6 +29,17 @@ interface RoutingDecision {
   overrideApplied: boolean;
 }
 
+interface CodingRunStatus {
+  runId: string;
+  status: string;
+  terminal: boolean;
+  providerId: string;
+  model: string;
+  summary: string;
+  errorMessage: string | null;
+  stepsUsed: number;
+}
+
 interface StartedTask {
   jobId: string;
   status: string;
@@ -56,6 +67,8 @@ export function SmartTaskCard() {
   const [started, setStarted] = useState<StartedTask | null>(null);
   const [busy, setBusy] = useState<"plan" | "run" | null>(null);
   const [error, setError] = useState("");
+  const [runStatus, setRunStatus] = useState<CodingRunStatus | null>(null);
+  const [cancelling, setCancelling] = useState(false);
 
   const plan = useCallback(async () => {
     if (!goal.trim() || busy) return;
@@ -94,6 +107,42 @@ export function SmartTaskCard() {
       setBusy(null);
     }
   }, [decision, busy]);
+
+  // Poll the persisted run row; stop at a terminal state or unmount. The card
+  // shows the agent's own status, never a client-invented progress value.
+  useEffect(() => {
+    if (!started || started.taskKind !== "coding" || runStatus?.terminal) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const next = await invoke<CodingRunStatus>("code_agent_run_status", {
+          runId: started.jobId,
+        });
+        if (!cancelled) setRunStatus(next);
+      } catch (pollError) {
+        if (!cancelled) setError(String(pollError));
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [started, runStatus?.terminal]);
+
+  const cancel = useCallback(async () => {
+    if (!started || cancelling) return;
+    setCancelling(true);
+    setError("");
+    try {
+      await invoke("code_agent_cancel", { requestId: started.jobId });
+    } catch (cancelError) {
+      setError(String(cancelError));
+    } finally {
+      setCancelling(false);
+    }
+  }, [started, cancelling]);
 
   return (
     <details className="home-status-card studio-status-card-3d smart-task-card" open>
@@ -205,7 +254,31 @@ export function SmartTaskCard() {
               {started.jobId.slice(0, 8)}… ({started.status}) with {started.providerId} /{" "}
               {started.model}
             </p>
-            {started.summary ? <p data-summary="true">{started.summary}</p> : null}
+            {runStatus ? (
+              <p data-run-status={runStatus.status}>
+                {runStatus.status}
+                {runStatus.providerId
+                  ? ` with ${runStatus.providerId} / ${runStatus.model}`
+                  : ""}
+                {runStatus.stepsUsed ? ` · ${runStatus.stepsUsed} step(s)` : ""}
+              </p>
+            ) : null}
+            {!runStatus?.terminal && started.taskKind === "coding" ? (
+              <button
+                type="button"
+                className="btn btn--secondary"
+                disabled={cancelling}
+                onClick={() => void cancel()}
+              >
+                {cancelling ? "Cancelling…" : "Cancel run"}
+              </button>
+            ) : null}
+            {(runStatus?.summary || started.summary) ? (
+              <p data-summary="true">{runStatus?.summary || started.summary}</p>
+            ) : null}
+            {runStatus?.errorMessage ? (
+              <p data-error="true">{runStatus.errorMessage}</p>
+            ) : null}
             {started.filesWritten.length > 0 ? (
               <p data-files-written={started.filesWritten.length}>
                 Files written: {started.filesWritten.join(", ")}

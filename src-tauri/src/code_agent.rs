@@ -1639,31 +1639,134 @@ pub(crate) fn code_agent_cancel(request_id: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Dashboard entry for a coding task: the same agent loop, single-run slot,
-/// audit row, command approvals and parse-failure retry as the chat command.
+/// One Dashboard coding run may be in flight at a time. Claimed synchronously
+/// before the background task starts, released on every exit path.
+static DASHBOARD_RUN_CLAIMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Map a persisted run status onto the Dashboard's display state. A run that has
+/// no row yet is queued (accepted, not started); only the three persisted
+/// terminal states stop polling.
+pub fn run_status_state(status: Option<&str>) -> (&'static str, bool) {
+    match status {
+        None => ("queued", false),
+        Some("running") => ("running", false),
+        Some("succeeded") => ("succeeded", true),
+        Some("completed") => ("completed", true),
+        Some("failed") => ("failed", true),
+        Some("cancelled") => ("cancelled", true),
+        Some(_) => ("running", false),
+    }
+}
+
+/// Accept a Dashboard coding task and run the existing agent in the background.
 ///
-/// Pressing Run in the Dashboard is the user's explicit opt-in for writes, so
-/// `allow_writes` is set here. Every terminal command still goes through the
-/// existing approval prompt, and file paths are gated by the same
-/// `resolve_under`/extension checks as any other agent run.
-pub(crate) async fn run_dashboard_coding_task(
+/// Returns the real run id immediately. The run row, provider/model and final
+/// summary are written by the agent itself, so the Dashboard polls real
+/// persisted state instead of a promise.
+pub(crate) fn spawn_dashboard_coding_task(
+    app: tauri::AppHandle,
     goal: String,
     expected_project_id: String,
-    state: tauri::State<'_, crate::AppState>,
-    app: tauri::AppHandle,
-) -> Result<CodeAgentResult, String> {
+) -> Result<String, String> {
+    use std::sync::atomic::Ordering;
+    DASHBOARD_RUN_CLAIMED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .map_err(|_| {
+            "A Dashboard coding run is already active; wait for it or cancel it.".to_string()
+        })?;
+    let request_id = Uuid::now_v7().to_string();
+    let run_id = request_id.clone();
     let request = CodeAgentRequest {
         schema_version: SCHEMA_VERSION,
         task: goal,
-        // Bounded on purpose: the Dashboard task is one focused change, and a
-        // runaway loop must not spend the user's quota step by step.
         max_steps: Some(8),
         focus_files: Vec::new(),
         allow_writes: true,
-        request_id: Some(Uuid::now_v7().to_string()),
+        request_id: Some(request_id),
         expected_project_id: Some(expected_project_id),
     };
-    code_agent_run(request, state, app).await
+    tauri::async_runtime::spawn(async move {
+        use tauri::Manager as _;
+        let state = app.state::<crate::AppState>();
+        // `code_agent_run` owns the single-run slot, the audit row, the
+        // cancellation channel and the failure row on error.
+        let _ = code_agent_run(request, state, app.clone()).await;
+        DASHBOARD_RUN_CLAIMED.store(false, Ordering::SeqCst);
+    });
+    Ok(run_id)
+}
+
+/// Persisted state of one coding run, for Dashboard polling.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingRunStatus {
+    pub run_id: String,
+    pub status: String,
+    pub terminal: bool,
+    pub provider_id: String,
+    pub model: String,
+    pub summary: String,
+    pub error_message: Option<String>,
+    pub steps_used: u32,
+}
+
+#[tauri::command]
+pub(crate) fn code_agent_run_status(
+    run_id: String,
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<CodingRunStatus, String> {
+    let guard = state.current_project.lock().unwrap();
+    let project = guard.as_ref().ok_or("no project open")?;
+    let db = project.db.lock().map_err(|e| e.to_string())?;
+    let row = db.query_row(
+        "SELECT status, provider_id, model, summary, error_message, steps_used FROM code_agent_runs WHERE run_id=?1",
+        params![run_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, u32>(5)?,
+            ))
+        },
+    );
+    let (status, terminal, provider_id, model, summary, error_message, steps_used) = match row {
+        Ok((status, provider, model, summary, error, steps)) => {
+            let (label, terminal) = run_status_state(Some(status.as_str()));
+            (
+                label.to_string(),
+                terminal,
+                provider,
+                model,
+                summary,
+                error,
+                steps,
+            )
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => (
+            "queued".to_string(),
+            false,
+            String::new(),
+            String::new(),
+            String::new(),
+            None,
+            0,
+        ),
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(CodingRunStatus {
+        run_id,
+        status,
+        terminal,
+        provider_id,
+        model,
+        summary,
+        error_message,
+        steps_used,
+    })
 }
 
 #[tauri::command]
@@ -1864,6 +1967,16 @@ pub(crate) async fn detect_local_runtimes_cmd() -> Result<Vec<DetectedRuntime>, 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_absent_run_row_reads_as_queued_and_only_finished_states_are_terminal() {
+        assert_eq!(run_status_state(None), ("queued", false));
+        assert_eq!(run_status_state(Some("running")), ("running", false));
+        assert_eq!(run_status_state(Some("succeeded")), ("succeeded", true));
+        assert_eq!(run_status_state(Some("failed")), ("failed", true));
+        assert_eq!(run_status_state(Some("cancelled")), ("cancelled", true));
+        assert_eq!(run_status_state(Some("unexpected")), ("running", false));
+    }
     use super::*;
     use std::fs;
 

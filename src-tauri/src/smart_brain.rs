@@ -376,6 +376,10 @@ pub fn coding_dispatch_target(
 
 /// Map a finished agent run onto the Dashboard's result, field for field. A
 /// failed run stays failed and keeps its error; nothing is upgraded.
+///
+/// Kept for the result-mapping tests: background runs return their id at once,
+/// so production no longer maps a finished result here.
+#[cfg(test)]
 pub fn coding_started_task(
     result: crate::code_agent::CodeAgentResult,
     goal: String,

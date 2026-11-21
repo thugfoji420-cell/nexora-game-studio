@@ -5437,9 +5437,22 @@ async fn start_task(
         };
         let project_id =
             smart_brain::coding_dispatch_target(open_project.as_deref(), None, duplicate)?;
-        let result =
-            code_agent::run_dashboard_coding_task(prompt.clone(), project_id, state, app).await?;
-        return Ok(smart_brain::coding_started_task(result, prompt));
+        // Runs in the background: the Dashboard receives the real run id now and
+        // polls persisted state; the agent persists its own result.
+        let run_id = code_agent::spawn_dashboard_coding_task(app, prompt.clone(), project_id)?;
+        return Ok(smart_brain::StartedTask {
+            job_id: run_id,
+            status: "queued".into(),
+            task_kind: decision.task_kind,
+            // Nothing has run yet, so no provider/model is claimed.
+            provider_id: String::new(),
+            model: String::new(),
+            goal: prompt,
+            summary: None,
+            files_written: Vec::new(),
+            steps_used: None,
+            error_message: None,
+        });
     }
     let project = ensure_project_for_jobs(&state)?;
     // Duplicate protection: the same goal already queued or running is refused
@@ -8528,6 +8541,7 @@ pub fn run() {
             start_task,
             code_agent::code_agent_run,
             code_agent::code_agent_cancel,
+            code_agent::code_agent_run_status,
             code_agent::code_agent_list_runs,
             code_agent::code_agent_repair_stats,
             code_agent::detect_local_runtimes_cmd,
