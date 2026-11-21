@@ -231,7 +231,15 @@ pub fn register_recovered_asset(
         .extension()
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_else(|| "png".into());
-    let asset_id = format!("recovered-{job_id}");
+    // A recovered job id is a canonical UUID, and the 3D handoff only accepts
+    // canonical ids in `sourceAssetId`. Reusing it as the asset id keeps the
+    // recovered image eligible for handoff without inventing a second identity;
+    // a non-UUID job id keeps the prefixed form and simply stays ineligible.
+    let asset_id = if uuid::Uuid::parse_str(job_id).is_ok() {
+        job_id.to_string()
+    } else {
+        format!("recovered-{job_id}")
+    };
     let filename = format!("recovered-{job_id}.{extension}");
     // The 3D handoff only accepts a master inside `assets/masters`, so the
     // validated file is moved there instead of staying in `recovered/`. Moving
@@ -363,15 +371,20 @@ fn download_image(adapter: ImageAdapter, url: &str, allow_http: bool) -> Result<
     // to loopback or a private range. Every resolved address must be publicly
     // routable before a single byte is requested. `allow_http` is the loopback
     // transport used by tests, so the check is skipped only there.
+    // The validated address is also the address the connection uses: reqwest's
+    // per-host resolver override pins the socket target, so a second DNS answer
+    // cannot swap in a private address between the check and the connect. The URL
+    // still carries the original hostname, which keeps the Host header and TLS
+    // certificate/SNI validation unchanged.
+    let mut pinned: Option<(String, std::net::SocketAddr)> = None;
     if !allow_http {
-        let host = reqwest::Url::parse(url)
-            .ok()
-            .and_then(|parsed| parsed.host_str().map(str::to_string))
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|_| "the provider image URL is not a valid URL".to_string())?;
+        let host = parsed
+            .host_str()
+            .map(str::to_string)
             .ok_or_else(|| "the provider image URL has no host".to_string())?;
-        let port = reqwest::Url::parse(url)
-            .ok()
-            .and_then(|parsed| parsed.port_or_known_default())
-            .unwrap_or(443);
+        let port = parsed.port_or_known_default().unwrap_or(443);
         let addresses: Vec<std::net::IpAddr> =
             std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
                 .map_err(|_| "the provider host could not be resolved".to_string())?
@@ -385,12 +398,17 @@ fn download_image(adapter: ImageAdapter, url: &str, allow_http: bool) -> Result<
                 "the provider image host resolves to a non-public address ({unsafe_address})"
             ));
         }
+        pinned = Some((host, std::net::SocketAddr::new(addresses[0], port)));
     }
-    let client = reqwest::blocking::Client::builder()
+    let mut builder = reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(DOWNLOAD_TIMEOUT)
+        .timeout(DOWNLOAD_TIMEOUT);
+    if let Some((host, address)) = pinned {
+        builder = builder.resolve(&host, address);
+    }
+    let client = builder
         .build()
         .map_err(|_| "could not create an HTTP client".to_string())?;
     let response = client
@@ -597,6 +615,91 @@ mod tests {
         assert_eq!(checksum, expected);
         assert_eq!((width, height), (8, 6));
         assert_eq!(approval, "pending", "recovery must never auto-approve");
+        drop(db);
+
+        // Review gate: the recovered image is pending, so the real handoff gate
+        // refuses it, and approval is what unlocks it.
+        let request = crate::hunyuan_generation::HunyuanGenerationRequest {
+            schema_version: 1,
+            mode: crate::hunyuan_generation::HunyuanMode::ImageTo3d,
+            prompt: "recovered concept".into(),
+            negative_prompt: None,
+            source_asset_id: Some(asset_id.clone()),
+            profile: crate::hunyuan_generation::HUNYUAN_PROFILE_ID.into(),
+            quality: "draft".into(),
+            seed: None,
+            output_format: "glb".into(),
+            generate_texture: None,
+        };
+        let request = request.normalize().unwrap();
+        assert!(
+            crate::hunyuan_generation::resolve_source(&project, &request).is_err(),
+            "a pending recovered image must not reach 3D"
+        );
+        crate::jobs::approve_image_asset(&project, &asset_id, None).unwrap();
+        assert!(
+            crate::hunyuan_generation::resolve_source(&project, &request).is_ok(),
+            "an approved recovered image must be eligible for the handoff"
+        );
+        let decision: String = {
+            let db = project.db.lock().unwrap();
+            db.query_row(
+                "SELECT status FROM asset_approvals WHERE asset_id=?1",
+                [&asset_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(decision, "approved");
+    }
+
+    /// Two registrations of the same recovered job at the same time must still
+    /// leave exactly one asset and one approval.
+    #[test]
+    fn concurrent_registration_keeps_one_asset() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(dir.path(), "Recovery Race").unwrap();
+        let png = png_bytes();
+        let port = completed_with_image(&png);
+        let job = "22222222-2222-4222-8222-222222222222";
+        let report = recover_remote_output(
+            &project,
+            ImageAdapter::Replicate,
+            "test-key",
+            job,
+            &remote(format!("http://127.0.0.1:{port}/status")),
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.state, "recovered");
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(report));
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let shared = std::sync::Arc::clone(&shared);
+                let project = &project;
+                scope.spawn(move || {
+                    let mut report = shared.lock().unwrap();
+                    register_recovered_asset(project, job, &mut report)
+                        .expect("registration should not fail under a race");
+                });
+            }
+        });
+        let db = project.db.lock().unwrap();
+        let (assets, approvals): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM assets WHERE asset_id=?1), (SELECT COUNT(*) FROM asset_approvals WHERE asset_id=?1)",
+                [job.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            assets, 1,
+            "a concurrent recovery must not duplicate the asset"
+        );
+        assert_eq!(
+            approvals, 1,
+            "a concurrent recovery must not duplicate review"
+        );
     }
 
     #[test]

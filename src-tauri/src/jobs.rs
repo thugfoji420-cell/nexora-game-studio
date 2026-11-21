@@ -10676,6 +10676,51 @@ mod fixture_seed_tests {
         set_fixtures_for_test(false);
     }
 
+    /// Approve and reject racing on one image must leave exactly one review row
+    /// and a state that matches whichever decision actually landed.
+    #[test]
+    fn concurrent_approve_and_reject_cannot_disagree() {
+        let _serial = serial();
+        set_fixtures_for_test(true);
+        let (_dir, project, _sentinel) = project_with_sentinel();
+        seed_dashboard_fixtures(&project).unwrap();
+        let asset = "fixture-asset-03";
+
+        let (approved, rejected) = std::thread::scope(|scope| {
+            let approve = scope.spawn(|| approve_image_asset(&project, asset, None).is_ok());
+            let reject = scope.spawn(|| reject_image_asset(&project, asset, None).is_ok());
+            (approve.join().unwrap(), reject.join().unwrap())
+        });
+        // At most one decision can win; the other is refused by the gate.
+        assert!(
+            !(approved && rejected),
+            "approval and rejection must not both succeed"
+        );
+        let (rows, status, processing): (i64, String, String) = {
+            let db = project.db.lock().unwrap();
+            db.query_row(
+                "SELECT (SELECT COUNT(*) FROM asset_approvals WHERE asset_id=?1), a.status, b.processing_status FROM asset_approvals a JOIN assets b ON b.asset_id=a.asset_id WHERE a.asset_id=?1",
+                [asset],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(rows, 1, "one review row per asset");
+        assert!(
+            matches!(status.as_str(), "approved" | "rejected"),
+            "the final state must be a real decision: {status}"
+        );
+        if status == "approved" {
+            assert!(approved, "approved state needs the approval call to win");
+            assert_ne!(processing, "rejected");
+        } else {
+            assert!(rejected, "rejected state needs the rejection call to win");
+            assert_eq!(processing, "rejected");
+        }
+        clear_dashboard_fixtures(&project).unwrap();
+        set_fixtures_for_test(false);
+    }
+
     #[test]
     fn seeding_is_refused_without_the_fixture_flag() {
         let _serial = serial();
