@@ -1521,6 +1521,7 @@ fn clear_dashboard_fixtures(state: State<'_, AppState>) -> Result<usize, String>
 struct RecoveryView {
     state: String,
     label: String,
+    asset_id: Option<String>,
     checksum: Option<String>,
     path: Option<String>,
     width: u32,
@@ -1547,6 +1548,7 @@ async fn recover_image_job_remote(
                 return Ok(RecoveryView {
                     state: "unsupported".into(),
                     label: "no persisted remote identity exists for this job".into(),
+                    asset_id: None,
                     checksum: None,
                     path: None,
                     width: 0,
@@ -1556,6 +1558,7 @@ async fn recover_image_job_remote(
             let Some(credential) = context.adapter.credential() else {
                 return Ok(RecoveryView {
                     state: "remote_status_unknown".into(),
+                    asset_id: None,
                     label: format!(
                         "{} is not configured in this environment, so its output cannot be recovered",
                         context.adapter.display_name()
@@ -1603,6 +1606,17 @@ async fn recover_image_job_remote(
                 checksum: report.checksum.clone(),
                 status: report.state.to_string(),
             };
+            // Register the validated file as a real asset awaiting approval, so
+            // it appears in Assets and the existing review workflow. Only a
+            // recovered file is registered; a refused recovery creates nothing.
+            let asset_id = if report.state == "recovered" {
+                Some(
+                    remote_recovery::register_recovered_asset(&project, &job, &report)
+                        .map_err(|error| error.to_string())?,
+                )
+            } else {
+                None
+            };
             jobs::record_recovery(
                 &project,
                 &job,
@@ -1614,6 +1628,7 @@ async fn recover_image_job_remote(
             Ok(RecoveryView {
                 state: report.state.to_string(),
                 label: report.detail,
+                asset_id,
                 checksum: report.checksum,
                 path: report
                     .path
@@ -1625,6 +1640,7 @@ async fn recover_image_job_remote(
         .unwrap_or(Ok(RecoveryView {
             state: "operation_in_progress".into(),
             label: "another operation on this job is already running".into(),
+            asset_id: None,
             checksum: None,
             path: None,
             width: 0,

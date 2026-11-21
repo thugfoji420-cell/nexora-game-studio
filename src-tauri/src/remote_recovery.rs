@@ -204,6 +204,78 @@ pub fn recover_remote_output(
     })
 }
 
+/// Register a recovered file as a real image asset, awaiting approval.
+///
+/// Uses the same `assets`/`asset_approvals` tables the rest of NEXORA uses.
+/// Registration is idempotent: the asset id is derived from the job, so a
+/// repeated recovery updates the one row instead of adding another. The row is
+/// written only after the file exists and has been validated, and `source_type`
+/// stays `generated` so the existing Hunyuan handoff still requires an approved
+/// approval record — a recovered image can never reach 3D unreviewed.
+pub fn register_recovered_asset(
+    project: &ProjectState,
+    job_id: &str,
+    report: &RecoveryReport,
+) -> Result<String, ImageError> {
+    let (Some(path), Some(checksum)) = (report.path.as_ref(), report.checksum.as_ref()) else {
+        return Err(ImageError::Malformed(
+            "only a validated file can be registered as an asset".into(),
+        ));
+    };
+    if !path.exists() {
+        return Err(ImageError::Malformed(
+            "the recovered file is missing, so no asset was registered".into(),
+        ));
+    }
+    let file_size = std::fs::metadata(path)?.len() as i64;
+    let extension = path
+        .extension()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "png".into());
+    let asset_id = format!("recovered-{job_id}");
+    let filename = format!("recovered-{job_id}.{extension}");
+    let project_id = project.manifest.project_id.clone();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+
+    let mut db = project.db.lock().unwrap();
+    let tx = db
+        .transaction()
+        .map_err(|error| ImageError::Malformed(format!("asset registration failed: {error}")))?;
+    tx.execute(
+        "INSERT INTO assets (asset_id, project_id, original_filename, managed_master_path, file_size, checksum, imported_at_ms, status, source_type, media_kind, image_width, image_height, image_format, has_alpha, processing_status) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,'ready','generated','image',?8,?9,?10,?11,'needs_review') \
+         ON CONFLICT(asset_id) DO UPDATE SET managed_master_path=excluded.managed_master_path, file_size=excluded.file_size, checksum=excluded.checksum, image_width=excluded.image_width, image_height=excluded.image_height, image_format=excluded.image_format, imported_at_ms=excluded.imported_at_ms",
+        rusqlite::params![
+            asset_id,
+            project_id,
+            filename,
+            path.to_string_lossy(),
+            file_size,
+            checksum,
+            now,
+            report.width as i64,
+            report.height as i64,
+            extension,
+            0_i64,
+        ],
+    )
+    .map_err(|error| ImageError::Malformed(format!("asset registration failed: {error}")))?;
+    // Approval stays pending: recovery never approves an image, and the row is
+    // only inserted once (an existing decision, e.g. approved, is preserved).
+    tx.execute(
+        "INSERT INTO asset_approvals (asset_id, status, created_at_ms, updated_at_ms) \
+         VALUES (?1,'pending',?2,?2) ON CONFLICT(asset_id) DO NOTHING",
+        rusqlite::params![asset_id, now],
+    )
+    .map_err(|error| ImageError::Malformed(format!("asset registration failed: {error}")))?;
+    tx.commit()
+        .map_err(|error| ImageError::Malformed(format!("asset registration failed: {error}")))?;
+    Ok(asset_id)
+}
+
 fn extension(format: image::ImageFormat) -> Result<&'static str, ImageError> {
     match format {
         image::ImageFormat::Png => Ok("png"),
@@ -378,7 +450,7 @@ mod tests {
             report.source_url.as_deref(),
             Some(format!("http://127.0.0.1:{port}/out.png").as_str())
         );
-        let path = report.path.expect("a staged file");
+        let path = report.path.clone().expect("a staged file");
         assert!(path.exists());
         // Idempotency: recovering the same job reuses the same file name.
         assert!(
@@ -389,6 +461,50 @@ mod tests {
         );
         let decoded = image::open(&path).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (8, 6));
+
+        // The validated file must become a real asset awaiting approval, through
+        // the same tables ordinary assets use.
+        let asset_id =
+            register_recovered_asset(&project, "11111111-1111-4111-8111-111111111111", &report)
+                .expect("registration should succeed");
+        // Repeating recovery must update that one asset, not add another.
+        let again =
+            register_recovered_asset(&project, "11111111-1111-4111-8111-111111111111", &report)
+                .expect("repeat registration should succeed");
+        assert_eq!(asset_id, again);
+
+        let db = project.db.lock().unwrap();
+        let (rows, status, kind, checksum, width, height, approval): (
+            i64,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            String,
+        ) = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM assets WHERE asset_id=?1), a.status, a.media_kind, a.checksum, a.image_width, a.image_height, (SELECT status FROM asset_approvals WHERE asset_id=a.asset_id) FROM assets a WHERE a.asset_id=?1",
+                [&asset_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "a repeat recovery must not duplicate the asset");
+        assert_eq!(status, "ready");
+        assert_eq!(kind, "image");
+        assert_eq!(checksum, expected);
+        assert_eq!((width, height), (8, 6));
+        assert_eq!(approval, "pending", "recovery must never auto-approve");
     }
 
     #[test]
