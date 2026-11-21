@@ -36,6 +36,7 @@ import {
   canRejectAsset,
   canReprocessAsset,
   isProcessingJobReviewable,
+  modelAssetReviewStatus,
   formatProcessingStatus,
 } from "../services/model3dProcessing";
 import {
@@ -1125,7 +1126,7 @@ export function HunyuanGeneratorPage({
   };
 
   const handleReviewDeployToUnity = async () => {
-    if (!reviewJobResult || reviewJobResult.assetIds.length === 0 || !unityProjectRoot) return;
+    if (!reviewJobResult || !selectedReviewAssetId || !unityProjectRoot || !selectedReviewApproved) return;
     setReviewDeploying(true);
     setError("");
     setReviewDeploymentSuccess(false);
@@ -1135,7 +1136,7 @@ export function HunyuanGeneratorPage({
       if (!val.isValid) {
         throw new Error(val.errorMessage || "Invalid Unity project path");
       }
-      const assetId = reviewJobResult.assetIds[0];
+      const assetId = selectedReviewAssetId;
       // The backend interprets targetId as the Unity project ROOT path when
       // non-empty (empty triggers auto-discovery). The old literal
       // "default-unity-target" was treated as a relative path and made every
@@ -1161,15 +1162,37 @@ export function HunyuanGeneratorPage({
     }
   };
 
+  // Approving or rejecting is a decision about the cleaned model asset; the job
+  // only reports "completed". Gate on the asset's own status and send its own id,
+  // so a missing or unready asset can never be approved and a job id is never
+  // sent where an asset id belongs.
+  const selectedReviewAsset = reviewJobResult?.assetIds[0]
+    ? assets.find(
+        (asset) => asset.assetId === reviewJobResult.assetIds[0] && asset.mediaKind === "model3d",
+      )
+    : undefined;
+  const selectedReviewAssetId = selectedReviewAsset?.assetId ?? null;
+  const selectedReviewAssetStatus = modelAssetReviewStatus(selectedReviewAsset);
+  const selectedReviewApproved = selectedReviewAsset?.approvalStatus === "approved";
+  const canApproveReview = () =>
+    selectedReviewAssetStatus ? canApproveAsset(selectedReviewAssetStatus) : false;
+  const canRejectReview = () =>
+    selectedReviewAssetStatus ? canRejectAsset(selectedReviewAssetStatus) : false;
+  const canReprocessReview = () =>
+    selectedReviewAssetStatus ? canReprocessAsset(selectedReviewAssetStatus) : false;
+
   const handleReviewApprove = async () => {
-    if (!reviewJobResult || !canApproveAsset(reviewJobResult.status as any)) return;
+    if (!reviewJobResult || !selectedReviewAssetId || !canApproveReview()) return;
+    const assetId = selectedReviewAssetId;
     setReviewActionLoading("approve");
     try {
-      await approveModel3dAsset({ assetId: reviewJobResult.assetIds[0], processingJobId: reviewJobResult.jobId });
+      await approveModel3dAsset({ assetId, processingJobId: reviewJobResult.jobId });
       const updated = await getModel3dProcessingResult(reviewJobResult.jobId);
       setReviewJobResult(updated);
       const nextAssets = await listAssets();
       setAssets(nextAssets);
+      // Keep the pipeline's deployment checkpoint in step with this approval.
+      if (assetId === processed3dAssetId) setFinal3dApproved(true);
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : "Approval failed");
     } finally {
@@ -1178,12 +1201,13 @@ export function HunyuanGeneratorPage({
   };
 
   const handleReviewReject = async () => {
-    if (!reviewJobResult || !canRejectAsset(reviewJobResult.status as any)) return;
+    if (!reviewJobResult || !selectedReviewAssetId || !canRejectReview()) return;
+    const assetId = selectedReviewAssetId;
     const reason = prompt("Enter rejection reason (optional):");
     setReviewActionLoading("reject");
     try {
       await rejectModel3dAsset({ 
-        assetId: reviewJobResult.assetIds[0], 
+        assetId, 
         processingJobId: reviewJobResult.jobId,
         rejectionReason: reason?.trim() || undefined 
       });
@@ -1191,6 +1215,7 @@ export function HunyuanGeneratorPage({
       setReviewJobResult(updated);
       const nextAssets = await listAssets();
       setAssets(nextAssets);
+      if (assetId === processed3dAssetId) setFinal3dApproved(false);
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : "Rejection failed");
     } finally {
@@ -1199,11 +1224,11 @@ export function HunyuanGeneratorPage({
   };
 
   const handleReviewReprocess = async () => {
-    if (!reviewJobResult || !canReprocessAsset(reviewJobResult.status as any)) return;
+    if (!reviewJobResult || !selectedReviewAssetId || !canReprocessReview()) return;
     setReviewActionLoading("reprocess");
     try {
       const created = await reprocessModel3dAsset({ 
-        assetId: reviewJobResult.assetIds[0], 
+        assetId: selectedReviewAssetId, 
         processingJobId: reviewJobResult.jobId 
       });
       const nextJobs = await listJobs();
@@ -2317,10 +2342,11 @@ export function HunyuanGeneratorPage({
                             <button
                               className="btn btn--primary btn--large unity-deploy-btn"
                               type="button"
-                              disabled={reviewDeploying || !unityProjectRoot || !unityValidation?.isValid || !reviewJobResult.assetIds.length}
+                              disabled={reviewDeploying || !unityProjectRoot || !unityValidation?.isValid || !selectedReviewAssetId || !selectedReviewApproved}
+                              title={selectedReviewApproved ? "Export the approved asset" : "Approve the cleaned asset before exporting"}
                               onClick={handleReviewDeployToUnity}
                             >
-                              {reviewDeploying ? "Exporting..." : "Export Asset"}
+                              {reviewDeploying ? "Exporting..." : selectedReviewApproved ? "Export Asset" : "🔒 Approve asset to export"}
                             </button>
                             {reviewDeploymentSuccess && reviewDeploymentResult && (
                               <div className="deployment-success-card">
@@ -2355,13 +2381,13 @@ export function HunyuanGeneratorPage({
                           <h4>Asset Readiness Report</h4>
                           <AssetReadinessReport
                             jobResult={reviewJobResult}
-                            onDeploy={handleReviewDeployToUnity}
+                            onDeploy={selectedReviewApproved ? handleReviewDeployToUnity : undefined}
                           />
                         </section>
                         <section className="review-panel review-panel--actions">
                           <h4>Review Actions</h4>
                           <div className="review-actions">
-                            {canApproveAsset(reviewJobResult.status as any) && (
+                            {canApproveReview() && (
                               <button
                                 className="btn btn--primary btn--large"
                                 onClick={handleReviewApprove}
@@ -2370,7 +2396,7 @@ export function HunyuanGeneratorPage({
                                 {reviewActionLoading === "approve" ? "Approving..." : "APPROVE ASSET"}
                               </button>
                             )}
-                            {canRejectAsset(reviewJobResult.status as any) && (
+                            {canRejectReview() && (
                               <button
                                 className="btn btn--danger btn--large"
                                 onClick={handleReviewReject}
@@ -2379,7 +2405,7 @@ export function HunyuanGeneratorPage({
                                 {reviewActionLoading === "reject" ? "Rejecting..." : "REJECT"}
                               </button>
                             )}
-                            {canReprocessAsset(reviewJobResult.status as any) && (
+                            {canReprocessReview() && (
                               <button
                                 className="btn btn--secondary btn--large"
                                 onClick={handleReviewReprocess}

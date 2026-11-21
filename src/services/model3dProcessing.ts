@@ -119,6 +119,21 @@ export const canReprocessAsset = (status: AssetProcessingStatus): boolean =>
   status !== "approved"; // Can reprocess anything except approved
 
 /**
+ * The status review gates must read: the cleaned model asset's own processing
+ * status, and only for a `model3d` asset.
+ *
+ * A processing job reports its job status ("completed"), so gating on the job
+ * read the wrong value and hid every action; and an id that is not a model asset
+ * must never satisfy an approval gate.
+ */
+export const modelAssetReviewStatus = (
+  asset?: { mediaKind?: string | null; processingStatus?: string | null } | null,
+): AssetProcessingStatus | null =>
+  asset && asset.mediaKind === "model3d" && asset.processingStatus
+    ? (asset.processingStatus as AssetProcessingStatus)
+    : null;
+
+/**
  * Whether a `model3d.processing` job has a cleaned asset waiting for a human.
  *
  * The worker only marks a processing job `completed` when its result is

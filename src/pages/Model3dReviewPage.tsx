@@ -14,6 +14,7 @@ import {
   canRejectAsset,
   canReprocessAsset,
   isProcessingJobReviewable,
+  modelAssetReviewStatus,
   discoverUnityProject,
   detectEngineTargets,
   validateUnityProject,
@@ -365,12 +366,12 @@ export function Model3dReviewPage() {
   // rejecting is a decision about the cleaned asset, whose own processing status
   // ("ready_for_review") is what these gates describe. Reading the job status hid
   // the Approve/Reject buttons on every finished job.
-  const selectedAssetStatus = (): AssetProcessingStatus | null => {
-    const asset = jobResult?.assetIds[0]
-      ? assets.find((candidate) => candidate.assetId === jobResult.assetIds[0])
-      : undefined;
-    return (asset?.processingStatus as AssetProcessingStatus | undefined) ?? null;
-  };
+  const selectedAssetStatus = (): AssetProcessingStatus | null =>
+    modelAssetReviewStatus(
+      jobResult?.assetIds[0]
+        ? assets.find((candidate) => candidate.assetId === jobResult.assetIds[0] && candidate.mediaKind === "model3d")
+        : undefined,
+    );
   const canApproveSelected = () => {
     const status = selectedAssetStatus();
     return status ? canApproveAsset(status) : false;
