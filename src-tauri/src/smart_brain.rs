@@ -30,6 +30,8 @@ pub struct RoutingDecision {
     /// A candidate this card can actually start, when one exists but is not the
     /// selected one — the Dashboard shows it so the override is discoverable.
     pub executable_provider: Option<String>,
+    /// The real path Run takes for this task, in the words the Dashboard shows.
+    pub execution_path: Option<String>,
     pub unsupported_reason: Option<String>,
     pub override_applied: bool,
 }
@@ -200,9 +202,27 @@ pub fn decide(
                 && candidate.provider_id == crate::image_generation::PROVIDER_ID
         })
         .map(|candidate| candidate.provider_id.clone());
-    let base_executable = selected
-        .as_ref()
-        .is_some_and(|choice| Some(&choice.provider_id) == runnable_provider.as_ref());
+    // Coding runs through the existing code agent, which uses the configured
+    // LLM chain (Smart Auto picks the route per turn). It is executable when a
+    // real model route exists at all: a reachable local runtime or a cloud key.
+    let coding_route_ready = matches!(task, TaskKind::Coding)
+        && (offers.local_llm || (offers.online && offers.cloud_key));
+    let base_executable = if matches!(task, TaskKind::Coding) {
+        coding_route_ready
+    } else {
+        selected
+            .as_ref()
+            .is_some_and(|choice| Some(&choice.provider_id) == runnable_provider.as_ref())
+    };
+    let execution_path = if matches!(task, TaskKind::Coding) {
+        coding_route_ready.then(|| {
+            "code agent — reads project files, proposes edits, runs approved commands".to_string()
+        })
+    } else if base_executable {
+        Some("image job — local generation engine".to_string())
+    } else {
+        None
+    };
 
     // A refused override makes the task non-executable even when the default
     // candidate would have been runnable: the user's choice was not available.
@@ -211,7 +231,12 @@ pub fn decide(
         if executable {
             None
         } else if selected.is_none() {
-            Some("no available provider satisfies this task right now".into())
+            Some(match task {
+                TaskKind::Coding => {
+                    "no coding model is available right now — connect a cloud key or start a local runtime".into()
+                }
+                _ => "no available provider satisfies this task right now".into(),
+            })
         } else {
             Some(match (task, runnable_provider.as_deref(), selected.as_ref()) {
                 (_, Some(runnable), Some(choice)) => format!(
@@ -262,6 +287,7 @@ pub fn decide(
         requires_confirmation: false,
         executable,
         executable_provider: runnable_provider,
+        execution_path,
         unsupported_reason,
         override_applied,
     }
@@ -282,12 +308,18 @@ impl RoutingDecision {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartedTask {
+    /// Job id for image tasks, code-agent run id for coding tasks.
     pub job_id: String,
     pub status: String,
     pub task_kind: String,
     pub provider_id: String,
     pub model: String,
     pub goal: String,
+    /// The agent's own summary of what it did, when it produced one.
+    pub summary: Option<String>,
+    pub files_written: Vec<String>,
+    pub steps_used: Option<u32>,
+    pub error_message: Option<String>,
 }
 
 /// Does this job payload carry exactly this prompt?
@@ -446,8 +478,11 @@ mod tests {
             decision.selected.is_some(),
             "a real candidate is still shown"
         );
-        assert!(!decision.executable, "no job path is wired for coding yet");
-        assert!(decision.unsupported_reason.is_some());
+        assert!(
+            decision.executable,
+            "a configured route makes coding runnable"
+        );
+        assert!(decision.execution_path.is_some());
     }
 
     #[test]
@@ -715,10 +750,7 @@ mod tests {
         assert_eq!(chosen.provider_id, "cloud.free");
         assert_eq!(chosen.model, "qwen/qwen3-coder:free");
         assert!(decision.override_applied);
-        assert_eq!(
-            decision.unsupported_reason.as_deref(),
-            Some("this task family has no executable path wired to the Dashboard yet")
-        );
+        assert!(decision.executable, "the seat has a real local route");
     }
 
     #[test]
@@ -753,5 +785,36 @@ mod tests {
             None,
         );
         assert!(overridden.executable);
+    }
+
+    #[test]
+    fn coding_needs_a_real_model_route_to_be_executable() {
+        let decision = decide(
+            "refactor the parser",
+            &offers(false, false, false),
+            None,
+            None,
+        );
+        assert_eq!(decision.task_kind, "coding");
+        assert!(!decision.executable);
+        assert!(
+            decision
+                .unsupported_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("no coding model"))
+        );
+
+        let mut local = offers(false, false, false);
+        local.local_llm = true;
+        assert!(decide("refactor the parser", &local, None, None).executable);
+        assert!(
+            decide(
+                "refactor the parser",
+                &offers(true, true, false),
+                None,
+                None
+            )
+            .executable
+        );
     }
 }

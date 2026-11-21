@@ -1639,6 +1639,33 @@ pub(crate) fn code_agent_cancel(request_id: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Dashboard entry for a coding task: the same agent loop, single-run slot,
+/// audit row, command approvals and parse-failure retry as the chat command.
+///
+/// Pressing Run in the Dashboard is the user's explicit opt-in for writes, so
+/// `allow_writes` is set here. Every terminal command still goes through the
+/// existing approval prompt, and file paths are gated by the same
+/// `resolve_under`/extension checks as any other agent run.
+pub(crate) async fn run_dashboard_coding_task(
+    goal: String,
+    expected_project_id: String,
+    state: tauri::State<'_, crate::AppState>,
+    app: tauri::AppHandle,
+) -> Result<CodeAgentResult, String> {
+    let request = CodeAgentRequest {
+        schema_version: SCHEMA_VERSION,
+        task: goal,
+        // Bounded on purpose: the Dashboard task is one focused change, and a
+        // runaway loop must not spend the user's quota step by step.
+        max_steps: Some(8),
+        focus_files: Vec::new(),
+        allow_writes: true,
+        request_id: Some(Uuid::now_v7().to_string()),
+        expected_project_id: Some(expected_project_id),
+    };
+    code_agent_run(request, state, app).await
+}
+
 #[tauri::command]
 pub(crate) async fn code_agent_run(
     request: CodeAgentRequest,

@@ -5385,6 +5385,7 @@ async fn start_task(
     provider_id: Option<String>,
     model: Option<String>,
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<smart_brain::StartedTask, String> {
     if goal.trim().is_empty() {
         return Err("a goal is required".into());
@@ -5396,8 +5397,56 @@ async fn start_task(
             .unsupported_reason
             .unwrap_or_else(|| "this task cannot be started".into()));
     }
-    let project = ensure_project_for_jobs(&state)?;
     let prompt = goal.trim().to_string();
+    if decision.task_kind == "coding" {
+        // The coding path is the existing code agent, not the image job engine.
+        // It needs a real open project; a job-only fallback project is not one
+        // the agent may write into.
+        let project_id = {
+            let guard = state.current_project.lock().unwrap();
+            guard
+                .as_ref()
+                .ok_or("open a project first — the coding task writes into it")?
+                .manifest
+                .project_id
+                .clone()
+        };
+        let duplicate = {
+            let guard = state.current_project.lock().unwrap();
+            let project = guard.as_ref().ok_or("no project open")?;
+            let db = project.db.lock().unwrap();
+            db.query_row(
+                "SELECT COUNT(*) FROM code_agent_runs WHERE status='running' AND task=?1",
+                rusqlite::params![prompt],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+                > 0
+        };
+        if duplicate {
+            return Err("an identical coding task is already running".into());
+        }
+        // Re-plan against the project the agent will actually edit.
+        let result =
+            code_agent::run_dashboard_coding_task(prompt.clone(), project_id, state, app).await?;
+        return Ok(smart_brain::StartedTask {
+            job_id: result.run_id,
+            status: result.status,
+            task_kind: decision.task_kind,
+            provider_id: result.provider_id,
+            model: result.model,
+            goal: prompt,
+            summary: Some(result.summary),
+            files_written: result
+                .files_written
+                .iter()
+                .map(|file| file.rel_path.clone())
+                .collect(),
+            steps_used: Some(result.steps_used),
+            error_message: result.error_message,
+        });
+    }
+    let project = ensure_project_for_jobs(&state)?;
     // Duplicate protection: the same goal already queued or running is refused
     // before a second job row exists.
     let duplicate = {
@@ -5437,6 +5486,10 @@ async fn start_task(
         provider_id: provider,
         model: decision.model.unwrap_or_default(),
         goal: prompt,
+        summary: None,
+        files_written: Vec::new(),
+        steps_used: None,
+        error_message: None,
     })
 }
 

@@ -22,6 +22,7 @@ interface RoutingDecision {
   requiresConfirmation: boolean;
   executable: boolean;
   executableProvider: string | null;
+  executionPath: string | null;
   unsupportedReason: string | null;
   overrideApplied: boolean;
 }
@@ -33,6 +34,10 @@ interface StartedTask {
   providerId: string;
   model: string;
   goal: string;
+  summary: string | null;
+  filesWritten: string[];
+  stepsUsed: number | null;
+  errorMessage: string | null;
 }
 
 /**
@@ -129,7 +134,7 @@ export function SmartTaskCard() {
             disabled={busy !== null || !decision?.executable}
             onClick={() => void run()}
           >
-            {busy === "run" ? "Starting…" : "Run"}
+            {busy === "run" ? "Running…" : "Run"}
           </button>
         </div>
 
@@ -138,6 +143,11 @@ export function SmartTaskCard() {
             <p className="status-row__label">
               <strong>{decision.routingReason}</strong>
             </p>
+            {decision.executionPath ? (
+              <p className="status-row__label" data-execution-path="true">
+                Run uses: {decision.executionPath}
+              </p>
+            ) : null}
             <small>
               {decision.candidates.length} available candidate(s)
               {decision.overrideApplied ? " · override applied" : ""}
@@ -177,10 +187,23 @@ export function SmartTaskCard() {
         ) : null}
 
         {started ? (
-          <p className="status-row__label" data-task-id={started.jobId}>
-            Started {started.taskKind} job {started.jobId.slice(0, 8)}… ({started.status}) with{" "}
-            {started.providerId} / {started.model}
-          </p>
+          <div className="status-row__label" data-task-id={started.jobId}>
+            <p>
+              {started.status === "failed" ? "Failed" : "Finished"} {started.taskKind} run{" "}
+              {started.jobId.slice(0, 8)}… ({started.status}) with {started.providerId} /{" "}
+              {started.model}
+            </p>
+            {started.summary ? <p data-summary="true">{started.summary}</p> : null}
+            {started.filesWritten.length > 0 ? (
+              <p data-files-written={started.filesWritten.length}>
+                Files written: {started.filesWritten.join(", ")}
+              </p>
+            ) : null}
+            {started.stepsUsed !== null ? <p>{started.stepsUsed} step(s) used.</p> : null}
+            {started.errorMessage ? (
+              <p data-error="true">{started.errorMessage}</p>
+            ) : null}
+          </div>
         ) : null}
         {error ? (
           <p className="status-row__label" data-error="true">
