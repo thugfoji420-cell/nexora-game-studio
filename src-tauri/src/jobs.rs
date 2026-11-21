@@ -10838,3 +10838,229 @@ mod fixture_seed_tests {
         );
     }
 }
+
+/// Focused proof that the real retry path re-queues the same job and that the
+/// worker can then complete it against a local mock provider.
+#[cfg(test)]
+mod retry_success_tests {
+    use super::*;
+    use crate::image_generation::{ImageProviderConfig, PROVIDER_ID};
+    use base64::Engine as _;
+    use tempfile::tempdir;
+    use test_support::{MockHttpServer, ok_response};
+
+    fn project() -> (tempfile::TempDir, ProjectState) {
+        let dir = tempdir().unwrap();
+        let project = ProjectState::create(dir.path(), "Retry Test").unwrap();
+        (dir, project)
+    }
+
+    fn payload() -> String {
+        serde_json::to_string(&image_generation::ImageJobPayload {
+            provider_id: PROVIDER_ID.into(),
+            provider_version: "1.0.0".into(),
+            provider_license: crate::providers::LicenseMetadata {
+                status: crate::providers::LicenseStatus::Unknown,
+                name: None,
+                model_license: None,
+                commercial_use_allowed: None,
+                source_reference: None,
+            },
+            request: image_generation::ImageGenerationRequest {
+                schema_version: 1,
+                prompt: "retry fixture".into(),
+                negative_prompt: None,
+                width: 256,
+                height: 256,
+                seed: Some(1),
+                steps: 1,
+                guidance: 7.0,
+                output_count: 1,
+            },
+            gemini_api_key: None,
+        })
+        .unwrap()
+    }
+
+    /// A failed, retryable image job exactly as the worker leaves one.
+    fn failed_job(project: &ProjectState) -> String {
+        let job_id = uuid::Uuid::now_v7().to_string();
+        project
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts,attempt_count,progress,error_code,error_message,retryable,cancellation_requested) VALUES (?1,'image.generate','failed',?2,1,1,1,3,1,0,'IMAGE_PROVIDER_UNREACHABLE','mock engine down',1,0)",
+                rusqlite::params![job_id, payload()],
+            )
+            .unwrap();
+        job_id
+    }
+
+    fn png_base64() -> String {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        // The provider must return the requested 256x256; anything else is
+        // rejected as a mismatched output.
+        image::DynamicImage::new_rgb8(256, 256)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        base64::prelude::BASE64_STANDARD.encode(cursor.into_inner())
+    }
+
+    fn provider(config_url: &str) -> ImageProviderConfig {
+        ImageProviderConfig {
+            enabled: true,
+            base_url: config_url.into(),
+            timeout_seconds: 5,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn retry_requeues_the_same_job_and_the_worker_completes_it() {
+        let (_dir, project) = project();
+        let job_id = failed_job(&project);
+        let before = list(&project).unwrap().len();
+
+        let queued = retry(&project, &job_id).unwrap();
+        assert_eq!(
+            queued.job_id, job_id,
+            "retry reuses the job, it does not copy it"
+        );
+        assert_eq!(queued.status, "queued");
+        assert_eq!(
+            list(&project).unwrap().len(),
+            before,
+            "no duplicate job row"
+        );
+        let event_count: i64 = project
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND event_type='manual_retry'",
+                [&job_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_count, 1, "the retry is recorded as its own event");
+
+        let body = serde_json::json!({
+            "images": [png_base64()],
+            "info": "{\"sd_model_name\":\"mock-engine\"}"
+        });
+        // The run may probe the engine before the real call, so the mock serves
+        // the same successful answer twice.
+        let answer = ok_response(&serde_json::to_vec(&body).unwrap());
+        let server = MockHttpServer::serve(vec![answer.clone(), answer]);
+        let config = provider(server.base_url());
+        let ticked = tick_with_configs(
+            &project,
+            "retry-worker",
+            TickInputs {
+                image_config: Some(&config),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ticked, "the re-queued job should be claimed and run");
+
+        let done = get(&project, &job_id).unwrap();
+        assert_eq!(done.status, "completed", "{:?}", done.error_message);
+        let assets: i64 = project
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM assets WHERE status='ready' AND media_kind='image'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(assets, 1, "the retried output is promoted once");
+    }
+
+    #[test]
+    fn retry_is_refused_for_ineligible_and_duplicate_requests() {
+        let (_dir, project) = project();
+        let job_id = failed_job(&project);
+        retry(&project, &job_id).unwrap();
+
+        // A second retry while the job is queued must not stack attempts.
+        assert!(matches!(
+            retry(&project, &job_id),
+            Err(JobError::RetryNotAllowed)
+        ));
+
+        // A completed job is not retryable, and nothing about it changes.
+        project
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE jobs SET status='completed', retryable=0 WHERE job_id=?1",
+                [&job_id],
+            )
+            .unwrap();
+        assert!(matches!(
+            retry(&project, &job_id),
+            Err(JobError::RetryNotAllowed)
+        ));
+        assert_eq!(get(&project, &job_id).unwrap().status, "completed");
+
+        // An ambiguous paid submission is explicitly non-retryable.
+        let ambiguous = uuid::Uuid::now_v7().to_string();
+        project
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts,attempt_count,progress,error_code,error_message,retryable,cancellation_requested) VALUES (?1,'image.generate','failed',?2,1,1,1,3,1,0,'IMAGE_SUBMISSION_UNKNOWN','paid submission unknown',0,0)",
+                rusqlite::params![ambiguous, payload()],
+            )
+            .unwrap();
+        assert!(matches!(
+            retry(&project, &ambiguous),
+            Err(JobError::RetryNotAllowed)
+        ));
+        assert_eq!(get(&project, &ambiguous).unwrap().status, "failed");
+    }
+
+    #[test]
+    fn a_retried_job_fails_truthfully_when_the_mock_provider_errors() {
+        let (_dir, project) = project();
+        let job_id = failed_job(&project);
+        retry(&project, &job_id).unwrap();
+
+        let server = MockHttpServer::serve(vec![
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        ]);
+        let config = provider(server.base_url());
+        let _ = tick_with_configs(
+            &project,
+            "retry-worker",
+            TickInputs {
+                image_config: Some(&config),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // A 500 either fails the attempt or re-queues it for the remaining
+        // budget; both are honest outcomes. What must never happen is a
+        // completed job or a promoted asset.
+        let after = get(&project, &job_id).unwrap();
+        assert_ne!(
+            after.status, "completed",
+            "a provider error must not be reported as success"
+        );
+        let assets: i64 = project
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM assets", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(assets, 0, "a failed retry promotes nothing");
+    }
+}
