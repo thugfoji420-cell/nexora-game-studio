@@ -513,6 +513,8 @@ mod tests {
             steps: 20,
             guidance: 7.0,
             output_count: 2,
+            checkpoint: None,
+            intent: image_generation::ImageIntent::ConceptArt,
         }
     }
 

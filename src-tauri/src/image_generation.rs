@@ -286,6 +286,25 @@ pub fn save_config(path: &Path, config: &ImageProviderConfig) -> Result<(), Imag
     Ok(())
 }
 
+/// What the generated image is for. Only a 3D source image owns the
+/// isolated-subject composition contract; general concept art (environments,
+/// landscapes, characters, props) is the whole frame and must never be judged
+/// by it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImageIntent {
+    #[default]
+    ConceptArt,
+    ThreeDSource,
+}
+
+impl ImageIntent {
+    /// True only for images that will be reconstructed into geometry.
+    pub fn requires_composition_gate(self) -> bool {
+        matches!(self, Self::ThreeDSource)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImageGenerationRequest {
@@ -298,6 +317,17 @@ pub struct ImageGenerationRequest {
     pub steps: u32,
     pub guidance: f32,
     pub output_count: u32,
+    /// The model this image must be generated with, decided when the task is
+    /// created. Precedence: this explicit selection, else the provider's saved
+    /// checkpoint setting, else whatever the provider already has loaded.
+    /// Once a job is created this value is pinned into the payload, so a later
+    /// settings change can never silently replace the model a job runs with.
+    #[serde(default)]
+    pub checkpoint: Option<String>,
+    /// Defaults to general concept art: no 3D reconstruction contract, so no
+    /// automatic regeneration for composition reasons.
+    #[serde(default)]
+    pub intent: ImageIntent,
 }
 
 impl ImageGenerationRequest {
@@ -332,8 +362,107 @@ impl ImageGenerationRequest {
             let bytes = Uuid::now_v7().into_bytes();
             self.seed = Some(i64::from_be_bytes(bytes[..8].try_into().unwrap()) & i64::MAX);
         }
+        if let Some(checkpoint) = self.checkpoint.as_deref() {
+            self.checkpoint = Some(normalize_checkpoint_name(checkpoint)?);
+        }
         Ok(self)
     }
+}
+
+/// Validates a checkpoint name without touching the filesystem: a provider
+/// model file name, never a path. A1111 resolves names inside its own models
+/// directory, so separators, traversal segments and absolute paths are
+/// rejected here instead of being handed to the engine.
+pub fn normalize_checkpoint_name(name: &str) -> Result<String, ImageError> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.chars().count() > 256
+        || name.chars().any(char::is_control)
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains(':')
+        || !name.chars().all(|character| {
+            character.is_ascii_alphanumeric()
+                || matches!(
+                    character,
+                    ' ' | '-' | '_' | '.' | '(' | ')' | '[' | ']' | '+'
+                )
+        })
+    {
+        return Err(ImageError::InvalidRequest(format!(
+            "checkpoint {name:?} is not a provider model file name"
+        )));
+    }
+    Ok(name.to_string())
+}
+
+/// Comparison key for a checkpoint name: A1111 titles and filenames differ by
+/// their ` [hash]` display suffix and `.safetensors`/`.ckpt` extension.
+fn checkpoint_stem(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    let stem = lower.split(" [").next().unwrap_or(&lower).trim();
+    stem.strip_suffix(".safetensors")
+        .or_else(|| stem.strip_suffix(".ckpt"))
+        .or_else(|| stem.strip_suffix(".pt"))
+        .unwrap_or(stem)
+        .to_string()
+}
+
+/// True when both names refer to the same provider checkpoint.
+pub fn checkpoint_matches(left: &str, right: &str) -> bool {
+    checkpoint_stem(left) == checkpoint_stem(right)
+}
+
+/// Resolves the checkpoint a new job will use and proves it is installed.
+///
+/// Precedence: the explicit task selection, else the provider's saved
+/// checkpoint. `None` means "keep whatever the provider has loaded" — never a
+/// substitute model. An unavailable selection is an actionable error listing
+/// what the provider actually offers; it is never silently swapped.
+pub fn resolve_checkpoint(
+    config: &ImageProviderConfig,
+    explicit: Option<&str>,
+) -> Result<Option<String>, ImageError> {
+    let requested = explicit
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            config
+                .local_checkpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        });
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    let requested = normalize_checkpoint_name(requested)?;
+    let available = list_checkpoints(config).map_err(|error| {
+        ImageError::Unavailable(format!(
+            "could not verify checkpoint {requested:?} against Automatic1111: {error}"
+        ))
+    })?;
+    if let Some(found) = available
+        .iter()
+        .find(|checkpoint| checkpoint_matches(&checkpoint.name, &requested))
+    {
+        return Ok(Some(found.name.clone()));
+    }
+    let names = available
+        .iter()
+        .map(|checkpoint| checkpoint.name.as_str())
+        .take(10)
+        .collect::<Vec<_>>();
+    Err(ImageError::InvalidRequest(format!(
+        "requested checkpoint {requested:?} is not available in Automatic1111; available: {}",
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
+    )))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -424,6 +553,10 @@ pub enum ImageError {
     )]
     CroppedComposition,
     #[error(
+        "model selection failed: requested {requested:?} but the provider generated with {reported:?}"
+    )]
+    ModelMismatch { requested: String, reported: String },
+    #[error(
         "generated concept still failed the 3D-safety gate after all retries (subject too large in frame or cropped)"
     )]
     CompositionRejected,
@@ -483,7 +616,6 @@ impl ImageError {
                 // A quota window resets on its own; the scheduler honors the
                 // provider's delay before trying again.
                 | Self::QuotaExhausted { .. }
-                | Self::CroppedComposition
                 // A failover chain is only entered through a transient 429;
                 // a later attempt may find cloud quota restored or the
                 // offline fallback running.
@@ -492,11 +624,26 @@ impl ImageError {
     }
 
     /// True when the request payload should be mutated before the next
-    /// attempt. Cropped compositions get a fresh seed (an unchanged requeue
-    /// would reproduce the identical framing) and an escalated CFG, which
-    /// pushes the composition away from the model's close-up prior.
+    /// explicitly authorized attempt. Automatic retries never happen for
+    /// composition verdicts: one Create is one inference.
     pub fn needs_reseed(&self) -> bool {
-        matches!(self, Self::CroppedComposition)
+        false
+    }
+}
+
+/// Checks the model the provider reports against the model the job requested.
+/// A provider that generated with a different checkpoint than the one asked
+/// for is a failure, not a silent substitution; an unreported model is left
+/// unknown rather than invented.
+pub fn verify_model(requested: Option<&str>, reported: Option<&str>) -> Result<(), ImageError> {
+    match (requested, reported) {
+        (Some(requested), Some(reported)) if !checkpoint_matches(requested, reported) => {
+            Err(ImageError::ModelMismatch {
+                requested: requested.to_string(),
+                reported: reported.to_string(),
+            })
+        }
+        _ => Ok(()),
     }
 }
 
@@ -658,6 +805,38 @@ pub fn progress_percent(engine: EngineProgress) -> u32 {
     (scaled.round() as u32).clamp(10, 55)
 }
 
+/// The A1111 txt2img body for one request. The checkpoint override comes only
+/// from the request's pinned selection; with none, the provider keeps whatever
+/// it has loaded instead of being switched to a stale setting.
+fn local_txt2img_body(request: &ImageGenerationRequest) -> serde_json::Value {
+    let checkpoint = request
+        .checkpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let mut body = serde_json::json!({
+        "prompt": request.prompt,
+        "negative_prompt": request.negative_prompt.as_deref().unwrap_or(""),
+        "width": request.width,
+        "height": request.height,
+        "seed": request.seed.unwrap(),
+        "steps": request.steps,
+        "cfg_scale": request.guidance,
+        "sampler_name": sampler_for_model(checkpoint),
+        "batch_size": request.output_count,
+        "n_iter": 1,
+        "send_images": true,
+        "save_images": false
+    });
+    if let Some(checkpoint) = checkpoint {
+        // Select the pinned checkpoint for this request and keep it loaded
+        // afterwards (swapping models per request would be pure overhead).
+        body["override_settings"] = serde_json::json!({ "sd_model_checkpoint": checkpoint });
+        body["override_settings_restore_afterwards"] = serde_json::json!(false);
+    }
+    body
+}
+
 pub fn execute_http(
     payload: &ImageJobPayload,
     config: &ImageProviderConfig,
@@ -709,31 +888,10 @@ pub fn execute_http(
             }
         }
     }
-    let checkpoint = config
-        .local_checkpoint
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty());
-    let mut body = serde_json::json!({
-        "prompt": request.prompt,
-        "negative_prompt": request.negative_prompt.as_deref().unwrap_or(""),
-        "width": request.width,
-        "height": request.height,
-        "seed": request.seed.unwrap(),
-        "steps": request.steps,
-        "cfg_scale": request.guidance,
-        "sampler_name": sampler_for_model(checkpoint),
-        "batch_size": request.output_count,
-        "n_iter": 1,
-        "send_images": true,
-        "save_images": false
-    });
-    if let Some(checkpoint) = checkpoint {
-        // Select the configured checkpoint for this request and keep it loaded
-        // afterwards (swapping models per request would be pure overhead).
-        body["override_settings"] = serde_json::json!({ "sd_model_checkpoint": checkpoint });
-        body["override_settings_restore_afterwards"] = serde_json::json!(false);
-    }
+    // The job's own pinned checkpoint is the selection of record. The saved
+    // provider setting is only a default applied (and validated) when the job
+    // was created, so editing it later cannot redirect a queued job.
+    let body = local_txt2img_body(request);
     let mut response = client(config)?
         .post(endpoint(config, "/sdapi/v1/txt2img")?)
         .json(&body)
@@ -961,43 +1119,6 @@ fn fallback_label(manifest: &ProviderManifest) -> String {
     format!("{} ({suffix})", manifest.provider_id)
 }
 
-/// True when a failed local leg should retry on the commercial-safe
-/// checkpoint. Model-attributable failures only (A1111 server errors,
-/// crashes, garbage responses): 429 is a provider quota signal the failover
-/// chain owns, and request-shaped errors would fail on every checkpoint. A
-/// fallback never re-runs itself — the primary must differ from SDXL base.
-fn checkpoint_fallback_applies(
-    error: &ImageError,
-    config: &ImageProviderConfig,
-    provider_id: &str,
-) -> bool {
-    let model_attributable = match error {
-        ImageError::Server(status) => *status != 429,
-        ImageError::Http(_) | ImageError::Malformed(_) => true,
-        _ => false,
-    };
-    provider_id == PROVIDER_ID
-        && model_attributable
-        && config
-            .local_checkpoint
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .is_some_and(|name| !is_sdxl_base_checkpoint(name))
-}
-
-/// The fallback leg's command: the same request re-adapted to the fallback
-/// checkpoint (SDXL base is neither SD1.x nor few-step, so the user's
-/// size/steps/guidance survive) with the checkpoint pinned to SDXL base.
-fn checkpoint_fallback_payload(payload: &ImageJobPayload) -> ImageJobPayload {
-    let mut fallback = payload.clone();
-    adapt_request_to_model(&mut fallback.request, SDXL_BASE_CHECKPOINT);
-    if is_few_step_family(SDXL_BASE_CHECKPOINT) {
-        adapt_request_to_few_step(&mut fallback.request);
-    }
-    fallback
-}
-
 /// The structured trail records live in `providers` — one shape shared by
 /// the image and video failover chains (and their `provider_failed` job
 /// events). Re-exported here so image-side call sites read naturally.
@@ -1164,11 +1285,12 @@ impl FailoverCommandExecutor {
             // actually generated.
             let mut payload = current.payload.clone();
             if payload.provider_id == PROVIDER_ID {
-                // Prefer the configured checkpoint name (what
-                // override_settings will actually load) and fall back to the
-                // probe of whatever A1111 currently has loaded.
-                let model = config
-                    .local_checkpoint
+                // The job's pinned checkpoint is what override_settings will
+                // load; without one, size adaptation follows whatever A1111
+                // already has loaded (read-only probe).
+                let model = payload
+                    .request
+                    .checkpoint
                     .as_deref()
                     .map(str::trim)
                     .filter(|name| !name.is_empty())
@@ -1241,28 +1363,10 @@ impl FailoverCommandExecutor {
                             continue;
                         }
                     }
-                    // Checkpoint-level fallback: a configured checkpoint that
-                    // fails for a model-attributable reason retries once on
-                    // the commercial-safe SDXL base inside the SAME attempt.
-                    // The leg is rebuilt from the untouched request so the
-                    // primary's few-step clamp does not leak into the
-                    // fallback, and provenance stays truthful either way —
-                    // the response info names the checkpoint that actually
-                    // generated.
-                    if checkpoint_fallback_applies(&error, config, &current.payload.provider_id) {
-                        let fallback_payload = checkpoint_fallback_payload(&current.payload);
-                        let fallback_config = ImageProviderConfig {
-                            local_checkpoint: Some(SDXL_BASE_CHECKPOINT.to_string()),
-                            ..config.clone()
-                        };
-                        if let Ok(bytes) = run(&fallback_payload, &fallback_config) {
-                            return Ok(FailoverOutcome {
-                                payload: fallback_payload,
-                                bytes,
-                                failures,
-                            });
-                        }
-                    }
+                    // No checkpoint-level fallback: replacing the requested
+                    // model with another one is exactly the silent
+                    // substitution this contract forbids. A model-attributable
+                    // failure surfaces to the user with the requested name.
                     if failures.is_empty() {
                         return Err(error);
                     }
@@ -1806,11 +1910,13 @@ pub fn promote(
         let tx = db
             .transaction()
             .map_err(|error| ImageError::InvalidRequest(error.to_string()))?;
-        let (status, cancelled): (String, bool) = tx.query_row(
-            "SELECT status, cancellation_requested FROM jobs WHERE job_id=?1 AND owner_token=?2",
-            rusqlite::params![job_id, owner],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).map_err(|error| ImageError::InvalidRequest(error.to_string()))?;
+        let (status, cancelled, attempt_number, max_attempts): (String, bool, u32, u32) = tx
+            .query_row(
+                "SELECT status, cancellation_requested, attempt_count, max_attempts FROM jobs WHERE job_id=?1 AND owner_token=?2",
+                rusqlite::params![job_id, owner],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|error| ImageError::InvalidRequest(error.to_string()))?;
         if status != "running" || cancelled {
             if status == "running" && cancelled {
                 let now = now_ms();
@@ -1825,6 +1931,17 @@ pub fn promote(
         }
         let now = now_ms();
         let settings = serde_json::to_string(&payload.request)?;
+        let model_metadata = model_metadata_json(
+            &payload.request,
+            &payload.provider_id,
+            &payload.provider_version,
+            result.model_identifier.as_deref(),
+            attempt_number,
+            max_attempts,
+            job_id,
+            now,
+        );
+        let model_metadata = serde_json::to_string(&model_metadata)?;
         for (index, (asset_id, master, _, _, _, output)) in files.iter().enumerate() {
             let format = if output.format == ImageFormat::Png {
                 "PNG"
@@ -1835,8 +1952,8 @@ pub fn promote(
                 .map(|image| image.color().has_alpha())
                 .unwrap_or(false);
             tx.execute(
-                "INSERT INTO assets (asset_id,project_id,original_filename,managed_master_path,file_size,checksum,image_width,image_height,image_format,has_alpha,imported_at_ms,status,source_type,media_kind,media_format,media_width,media_height) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'ready','generated','image',?9,?7,?8)",
-                rusqlite::params![asset_id, project.manifest.project_id, format!("generated-{}.{}", index + 1, if output.format == ImageFormat::Png { "png" } else { "jpg" }), master.to_string_lossy(), output.bytes.len() as i64, output.checksum, output.width, output.height, format, has_alpha, now],
+                "INSERT INTO assets (asset_id,project_id,original_filename,managed_master_path,file_size,checksum,image_width,image_height,image_format,has_alpha,imported_at_ms,status,source_type,media_kind,media_format,media_width,media_height,model_metadata_schema_version,model_metadata_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'ready','generated','image',?9,?7,?8,1,?12)",
+                rusqlite::params![asset_id, project.manifest.project_id, format!("generated-{}.{}", index + 1, if output.format == ImageFormat::Png { "png" } else { "jpg" }), master.to_string_lossy(), output.bytes.len() as i64, output.checksum, output.width, output.height, format, has_alpha, now, model_metadata],
             ).map_err(|error| ImageError::InvalidRequest(error.to_string()))?;
             tx.execute(
                 "INSERT INTO asset_provenance (asset_id,source_type,provider_id,provider_version,model_identifier,provider_license_state,provider_license_ref,model_license_state,model_license_ref,commercial_use_allowed,prompt,negative_prompt,actual_seed,generation_settings_version,generation_settings_json,generating_job_id,generated_at_ms) VALUES (?1,'generated',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,1,?13,?14,?15)",
@@ -1871,6 +1988,53 @@ fn cleanup_promoted_files(
         let _ = fs::remove_file(master_temp);
         let _ = fs::remove_file(preview_temp);
     }
+}
+
+/// Verified provenance for one promoted image. Records what was requested,
+/// what the provider said it actually generated with, and which of the two is
+/// the effective model. An unreported model is `null` — never guessed.
+#[allow(clippy::too_many_arguments)]
+pub fn model_metadata_json(
+    request: &ImageGenerationRequest,
+    provider_id: &str,
+    provider_version: &str,
+    reported_model: Option<&str>,
+    attempt_number: u32,
+    max_attempts: u32,
+    job_id: &str,
+    generated_at_ms: i64,
+) -> serde_json::Value {
+    let requested = request.checkpoint.as_deref();
+    let verified = requested
+        .zip(reported_model)
+        .map(|(requested, reported)| checkpoint_matches(requested, reported))
+        .unwrap_or(reported_model.is_some());
+    serde_json::json!({
+        "schemaVersion": 1,
+        "providerId": provider_id,
+        "providerType": if provider_id.starts_with("local.") { "local" } else { "remote" },
+        "providerVersion": provider_version,
+        "requestedModel": requested,
+        "providerReportedModel": reported_model,
+        // Without a provider-reported model the effective model is unknown;
+        // the requested name is kept separately, never promoted to fact.
+        "effectiveModel": reported_model,
+        "modelVerified": verified,
+        "intent": request.intent,
+        "generation": {
+            "width": request.width,
+            "height": request.height,
+            "steps": request.steps,
+            "cfgScale": request.guidance,
+            "sampler": sampler_for_model(requested),
+            "seed": request.seed,
+            "outputCount": request.output_count,
+        },
+        "attemptNumber": attempt_number,
+        "maxAttempts": max_attempts,
+        "jobId": job_id,
+        "generatedAtMs": generated_at_ms,
+    })
 }
 
 fn now_ms() -> i64 {
@@ -1919,6 +2083,11 @@ pub struct ImageGenerationResult {
     pub selected_asset_id: Option<String>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
+    /// Non-fatal findings about the accepted image (e.g. the composition check
+    /// for a 3D-source image): shown to the user, never a hidden retry.
+    pub warnings: Vec<String>,
+    /// Verified model/generation metadata of the surfaced asset, when stored.
+    pub model_metadata: Option<serde_json::Value>,
 }
 
 pub fn get_result(
@@ -1948,6 +2117,28 @@ pub fn get_result(
             .collect::<Result<Vec<(String, String)>, _>>()
             .map_err(|error| ImageError::InvalidRequest(error.to_string()))?
     };
+    let warnings = {
+        let mut statement = db
+            .prepare(
+                "SELECT message FROM job_events WHERE job_id=?1 AND event_type='warning' ORDER BY event_id",
+            )
+            .map_err(|error| ImageError::InvalidRequest(error.to_string()))?;
+        statement
+            .query_map([job_id], |row| row.get::<_, String>(0))
+            .map_err(|error| ImageError::InvalidRequest(error.to_string()))?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(|error| ImageError::InvalidRequest(error.to_string()))?
+    };
+    let model_metadata = assets.first().and_then(|(asset_id, _)| {
+        db.query_row(
+            "SELECT model_metadata_json FROM assets WHERE asset_id=?1",
+            [asset_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+    });
     drop(db);
     // Best-of-N surfacing: the variant whose stored master passes the
     // composition gate. Assets are promoted winner-first (the worker reorders
@@ -1967,6 +2158,8 @@ pub fn get_result(
         selected_asset_id,
         error_code,
         error_message,
+        warnings,
+        model_metadata,
     })
 }
 
@@ -2000,6 +2193,8 @@ mod tests {
             steps: 10,
             guidance: 7.0,
             output_count,
+            checkpoint: None,
+            intent: ImageIntent::ConceptArt,
         }
     }
 
@@ -3161,6 +3356,8 @@ mod tests {
                     steps: 20,
                     guidance: 7.0,
                     output_count: 1,
+                    checkpoint: None,
+                    intent: ImageIntent::ConceptArt,
                 },
                 provider_id: Some(CLOUD_PROVIDER_ID.into()),
             },
@@ -3544,27 +3741,34 @@ mod tests {
     }
 
     #[test]
-    fn local_checkpoint_pins_the_model_and_its_sampler() {
-        let (base_url, captured) = http_fixture(response(
-            "HTTP/1.1 200 OK",
-            &[("Content-Type", "application/json")],
-            br#"{"images":["abc"],"info":"{}"}"#,
-        ));
+    fn jobs_pinned_checkpoint_wins_over_the_saved_setting() {
+        // The job's own model is authoritative. A stale provider setting is a
+        // default for NEW jobs only; it must never redirect an existing one.
         let config = ImageProviderConfig {
             enabled: true,
-            base_url,
             local_checkpoint: Some("Juggernaut-XI-byRunDiffusion-Lightning".into()),
             ..ImageProviderConfig::default()
         };
-        execute_http(&payload(), &config).unwrap();
-        let request = captured.next_request();
-        let json: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
+        let mut command = payload();
+        command.request.checkpoint = Some("v1-5-pruned-emaonly.safetensors".into());
+        let outcome = FailoverCommandExecutor::new(FailoverCommand {
+            label: PROVIDER_ID.into(),
+            payload: command,
+        })
+        .execute_with(&config, |command, _config| {
+            assert_eq!(
+                command.request.checkpoint.as_deref(),
+                Some("v1-5-pruned-emaonly.safetensors")
+            );
+            assert_eq!(command.request.steps, 10, "SD1.5 keeps its own schedule");
+            assert_eq!(command.request.guidance, 7.0);
+            Ok(b"images".to_vec())
+        })
+        .unwrap();
         assert_eq!(
-            json["override_settings"]["sd_model_checkpoint"],
-            "Juggernaut-XI-byRunDiffusion-Lightning"
+            outcome.payload.request.checkpoint.as_deref(),
+            Some("v1-5-pruned-emaonly.safetensors")
         );
-        assert_eq!(json["override_settings_restore_afterwards"], false);
-        assert_eq!(json["sampler_name"], "DPM++ SDE Karras");
     }
 
     #[test]
@@ -3616,55 +3820,6 @@ mod tests {
     }
 
     #[test]
-    fn sdxl_base_is_the_checkpoint_fallback_when_the_primary_fails() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let config = ImageProviderConfig {
-            enabled: true,
-            local_checkpoint: Some("Juggernaut-XI-byRunDiffusion-Lightning".into()),
-            ..ImageProviderConfig::default()
-        };
-        let calls = AtomicUsize::new(0);
-        let outcome = FailoverCommandExecutor::new(FailoverCommand {
-            label: PROVIDER_ID.into(),
-            payload: payload(),
-        })
-        .execute_with(&config, |command, config| {
-            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                // Primary leg: the Lightning checkpoint is pinned and its
-                // few-step recipe clamp applied (10 steps → 8, CFG 7 → 2).
-                assert_eq!(
-                    config.local_checkpoint.as_deref(),
-                    Some("Juggernaut-XI-byRunDiffusion-Lightning")
-                );
-                assert_eq!(command.request.steps, 8);
-                assert_eq!(command.request.guidance, 2.0);
-                Err(ImageError::Server(500))
-            } else {
-                // Fallback leg: SDXL base pinned and the clamp rebuilt from
-                // the untouched request (the recipe restored).
-                assert_eq!(
-                    config.local_checkpoint.as_deref(),
-                    Some(SDXL_BASE_CHECKPOINT)
-                );
-                assert_eq!(command.request.steps, 10);
-                assert_eq!(command.request.guidance, 7.0);
-                Ok(b"fallback images".to_vec())
-            }
-        })
-        .unwrap();
-        assert_eq!(outcome.bytes, b"fallback images");
-        // The outcome carries the request actually generated — the
-        // provenance settings record the fallback's recipe, not the clamp.
-        assert_eq!(outcome.payload.request.steps, 10);
-        assert_eq!(outcome.payload.request.guidance, 7.0);
-        assert!(
-            outcome.failures.is_empty(),
-            "same-provider checkpoint fallback is not a failover trail"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
     fn rate_limits_never_switch_checkpoints() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // 429 belongs to the provider failover chain: retrying another
@@ -3686,52 +3841,6 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, ImageError::Server(429)), "{error:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn checkpoint_fallback_never_re_runs_itself() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let config = ImageProviderConfig {
-            enabled: true,
-            local_checkpoint: Some(SDXL_BASE_CHECKPOINT.into()),
-            ..ImageProviderConfig::default()
-        };
-        let calls = AtomicUsize::new(0);
-        let error = FailoverCommandExecutor::new(FailoverCommand {
-            label: PROVIDER_ID.into(),
-            payload: payload(),
-        })
-        .execute_with(&config, |_command, _config| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Err(ImageError::Server(500))
-        })
-        .unwrap_err();
-        assert!(matches!(error, ImageError::Server(500)), "{error:?}");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn failed_checkpoint_fallback_preserves_the_primary_error() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        // Both legs fail: the caller still sees the primary error class so
-        // the job-level retry classification is unchanged.
-        let config = ImageProviderConfig {
-            enabled: true,
-            local_checkpoint: Some("Juggernaut-XI-byRunDiffusion-Lightning".into()),
-            ..ImageProviderConfig::default()
-        };
-        let calls = AtomicUsize::new(0);
-        let error = FailoverCommandExecutor::new(FailoverCommand {
-            label: PROVIDER_ID.into(),
-            payload: payload(),
-        })
-        .execute_with(&config, |_command, _config| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Err(ImageError::Server(500))
-        })
-        .unwrap_err();
-        assert!(matches!(error, ImageError::Server(500)), "{error:?}");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -3991,13 +4100,14 @@ mod tests {
     fn promotion_persists_each_outputs_actual_seed() {
         let (_dir, project) = project();
         let job_id = Uuid::now_v7().to_string();
-        project.with_db(|db| db.execute("INSERT INTO jobs (job_id,job_type,status,payload_json,created_at_ms,updated_at_ms,max_attempts,attempt_count,owner_token) VALUES (?1,'image.generate','running','{}',1,1,2,1,'worker')", [&job_id]).map(|_| ())).unwrap();
+        project.with_db(|db| db.execute("INSERT INTO jobs (job_id,job_type,status,payload_json,created_at_ms,updated_at_ms,max_attempts,attempt_count,owner_token) VALUES (?1,'image.generate','running','{}',1,1,1,1,'worker')", [&job_id]).map(|_| ())).unwrap();
         let body = serde_json::to_vec(&serde_json::json!({
             "images": [encoded(ImageFormat::Png), encoded(ImageFormat::Png)],
-            "info": {"all_seeds": [101, 202]}
+            "info": {"all_seeds": [101, 202], "sd_model_name": "fixture-model"}
         }))
         .unwrap();
-        let request = request(2);
+        let mut request = request(2);
+        request.checkpoint = Some("fixture-model.safetensors".into());
         let result = parse_response(&project, &job_id, &request, &body).unwrap();
         let mut payload = payload();
         payload.request = request;
@@ -4013,6 +4123,27 @@ mod tests {
             })
             .unwrap();
         assert_eq!(seeds, [101, 202]);
+
+        // Real provenance travels with the asset: requested vs provider
+        // reported model, verification, attempt accounting and job id.
+        let metadata: String = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT model_metadata_json FROM assets ORDER BY asset_id LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+        assert_eq!(metadata["requestedModel"], "fixture-model.safetensors");
+        assert_eq!(metadata["providerReportedModel"], "fixture-model");
+        assert_eq!(metadata["effectiveModel"], "fixture-model");
+        assert_eq!(metadata["modelVerified"], true);
+        assert_eq!(metadata["jobId"], job_id.as_str());
+        assert_eq!(metadata["attemptNumber"], 1);
+        assert_eq!(metadata["maxAttempts"], 1);
+        assert_eq!(metadata["generation"]["outputCount"], 2);
     }
 
     #[test]
@@ -4064,6 +4195,195 @@ mod tests {
             !masters.exists() || fs::read_dir(masters).unwrap().next().is_none(),
             "failed promotion left destination files"
         );
+    }
+    #[test]
+    fn checkpoint_names_are_provider_files_not_paths() {
+        for valid in [
+            "v1-5-pruned-emaonly.safetensors",
+            "Juggernaut-XI-byRunDiffusion-Lightning.safetensors",
+            "model-v1.5 [6ce0161689]",
+        ] {
+            assert!(normalize_checkpoint_name(valid).is_ok(), "rejected {valid}");
+        }
+        let long = "a".repeat(257);
+        for invalid in [
+            "../models/x.safetensors",
+            "C:\\models\\x.safetensors",
+            "/etc/passwd",
+            "models/x.safetensors",
+            ".hidden",
+            " ",
+            long.as_str(),
+        ] {
+            assert!(
+                normalize_checkpoint_name(invalid).is_err(),
+                "accepted {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoint_identity_tolerates_title_hash_and_extension() {
+        assert!(checkpoint_matches(
+            "v1-5-pruned-emaonly.safetensors",
+            "v1-5-pruned-emaonly"
+        ));
+        assert!(checkpoint_matches(
+            "Juggernaut-XI-byRunDiffusion-Lightning.safetensors",
+            "juggernaut-xi-byrundiffusion-lightning [7782222e93]"
+        ));
+        assert!(!checkpoint_matches("v1-5-pruned-emaonly", "sd_xl_base_1.0"));
+    }
+
+    #[test]
+    fn installed_checkpoint_resolves_to_its_provider_name() {
+        let listing = serde_json::to_vec(&serde_json::json!([
+            {"filename": "v1-5-pruned-emaonly.safetensors"},
+            {"filename": "sd_xl_base_1.0.safetensors"}
+        ]))
+        .unwrap();
+        let (base_url, _captured) = http_fixture(ok_response(&listing));
+        let config = ImageProviderConfig {
+            enabled: true,
+            base_url,
+            local_checkpoint: Some("v1-5-pruned-emaonly".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_checkpoint(&config, None).unwrap().as_deref(),
+            Some("v1-5-pruned-emaonly.safetensors")
+        );
+    }
+
+    #[test]
+    fn unavailable_checkpoint_is_an_error_listing_installed_models() {
+        let listing = serde_json::to_vec(&serde_json::json!([
+            {"filename": "v1-5-pruned-emaonly.safetensors"},
+            {"filename": "sd_xl_base_1.0.safetensors"}
+        ]))
+        .unwrap();
+        let (base_url, _captured) = http_fixture(ok_response(&listing));
+        let config = ImageProviderConfig {
+            enabled: true,
+            base_url,
+            local_checkpoint: Some("missing-model.safetensors".into()),
+            ..Default::default()
+        };
+        let error = resolve_checkpoint(&config, None).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("missing-model.safetensors"), "{message}");
+        assert!(
+            message.contains("v1-5-pruned-emaonly.safetensors"),
+            "{message}"
+        );
+        assert!(matches!(error, ImageError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn request_body_pins_only_the_jobs_checkpoint() {
+        let mut request = request(1);
+        request.checkpoint = Some("v1-5-pruned-emaonly.safetensors".into());
+        let body = local_txt2img_body(&request);
+        assert_eq!(
+            body["override_settings"]["sd_model_checkpoint"],
+            "v1-5-pruned-emaonly.safetensors"
+        );
+        assert_eq!(body["override_settings_restore_afterwards"], false);
+
+        request.checkpoint = None;
+        assert!(
+            local_txt2img_body(&request)
+                .get("override_settings")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn provider_model_must_match_the_requested_checkpoint() {
+        assert!(
+            verify_model(
+                Some("v1-5-pruned-emaonly.safetensors"),
+                Some("v1-5-pruned-emaonly")
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            verify_model(
+                Some("v1-5-pruned-emaonly.safetensors"),
+                Some("Juggernaut-XI-byRunDiffusion-Lightning")
+            ),
+            Err(ImageError::ModelMismatch { .. })
+        ));
+        assert!(
+            !ImageError::ModelMismatch {
+                requested: "a".into(),
+                reported: "b".into()
+            }
+            .retryable()
+        );
+        // An unreported model is unknown, not a mismatch to invent.
+        assert!(verify_model(Some("v1-5-pruned-emaonly.safetensors"), None).is_ok());
+    }
+
+    #[test]
+    fn provenance_distinguishes_requested_reported_and_unknown_models() {
+        let mut request = request(1);
+        request.checkpoint = Some("v1-5-pruned-emaonly.safetensors".into());
+        let verified = model_metadata_json(
+            &request,
+            PROVIDER_ID,
+            "1.0.0",
+            Some("v1-5-pruned-emaonly"),
+            1,
+            1,
+            "job-1",
+            42,
+        );
+        assert_eq!(
+            verified["requestedModel"],
+            "v1-5-pruned-emaonly.safetensors"
+        );
+        assert_eq!(verified["providerReportedModel"], "v1-5-pruned-emaonly");
+        assert_eq!(verified["effectiveModel"], "v1-5-pruned-emaonly");
+        assert_eq!(verified["modelVerified"], true);
+        assert_eq!(verified["attemptNumber"], 1);
+        assert_eq!(verified["maxAttempts"], 1);
+        assert_eq!(verified["providerType"], "local");
+
+        let unknown = model_metadata_json(&request, PROVIDER_ID, "1.0.0", None, 1, 1, "job-1", 42);
+        assert!(unknown["providerReportedModel"].is_null());
+        assert!(unknown["effectiveModel"].is_null());
+        assert_eq!(unknown["modelVerified"], false);
+    }
+
+    #[test]
+    fn only_3d_source_images_require_the_composition_gate() {
+        assert!(!ImageIntent::ConceptArt.requires_composition_gate());
+        assert!(ImageIntent::ThreeDSource.requires_composition_gate());
+    }
+
+    #[test]
+    fn composition_verdicts_never_trigger_automatic_retries() {
+        assert!(!ImageError::CroppedComposition.retryable());
+        assert!(!ImageError::CroppedComposition.needs_reseed());
+    }
+
+    #[test]
+    fn existing_image_requests_without_model_fields_still_parse() {
+        let request: ImageGenerationRequest = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "prompt": "fixture",
+            "negativePrompt": null,
+            "width": 512,
+            "height": 512,
+            "seed": 7,
+            "steps": 20,
+            "guidance": 7.0,
+            "outputCount": 1
+        }))
+        .unwrap();
+        assert!(request.checkpoint.is_none());
+        assert_eq!(request.intent, ImageIntent::ConceptArt);
     }
 }
 

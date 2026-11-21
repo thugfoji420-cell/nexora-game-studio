@@ -2661,6 +2661,8 @@ mod tests {
                     steps: 20,
                     guidance: 7.0,
                     output_count: 1,
+                    checkpoint: None,
+                    intent: crate::image_generation::ImageIntent::ConceptArt,
                 },
                 provider_id: Some("local.a1111".into()),
             },

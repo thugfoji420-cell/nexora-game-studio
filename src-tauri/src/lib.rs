@@ -4724,6 +4724,20 @@ async fn create_image_generation_job(
             command_error(&state, "image_generation_provider_unavailable", error)
         })?;
     }
+    // Pin the model for this job: the task's own selection wins; otherwise the
+    // provider's saved checkpoint is the documented fallback. Validation proves
+    // the checkpoint exists, so an unavailable model is a clear error (with the
+    // available list) rather than a silent substitution during generation.
+    if requested
+        .as_deref()
+        .is_none_or(|provider_id| provider_id == image_generation::PROVIDER_ID)
+    {
+        input.request.checkpoint =
+            image_generation::resolve_checkpoint(&config, input.request.checkpoint.as_deref())
+                .map_err(|error| {
+                    command_error(&state, "image_generation_checkpoint_unavailable", error)
+                })?;
+    }
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
@@ -5864,6 +5878,18 @@ async fn start_task(
         "image" => {
             let registry = state.provider_registry.lock().unwrap().clone();
             let snapshot = current_hardware_snapshot(&state);
+            // The engine is chosen by the task; the model is resolved once, at
+            // creation, and pinned into the payload. A saved setting can be a
+            // default but can never override the task's model later, and an
+            // unavailable model fails here instead of silently becoming another
+            // one. Dashboard image tasks are general concept art, not 3D sources.
+            let checkpoint = if provider == image_generation::PROVIDER_ID {
+                let config = state.image_provider_config.lock().unwrap().clone();
+                image_generation::resolve_checkpoint(&config, None)
+                    .map_err(|error| error.to_string())?
+            } else {
+                None
+            };
             let input = jobs::CreateImageGenerationJobInput {
                 provider_id: Some(provider.clone()),
                 request: image_generation::ImageGenerationRequest {
@@ -5876,6 +5902,8 @@ async fn start_task(
                     steps: 20,
                     guidance: 7.0,
                     output_count: 1,
+                    checkpoint,
+                    intent: image_generation::ImageIntent::ConceptArt,
                 },
             };
             if provider == image_generation::CLOUD_PROVIDER_ID {

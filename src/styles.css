@@ -13011,6 +13011,7 @@ textarea:focus,
 .command-center__run-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .command-center__results { margin-top: 12px; border-top: 1px solid rgba(255, 255, 255, 0.06); padding-top: 12px; display: flex; flex-direction: column; gap: 10px; }
 .command-center__result-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; }
+.command-center__result-meta { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: rgba(255, 255, 255, 0.66); }
 .command-center__result { display: flex; flex-direction: column; gap: 8px; border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 12px; padding: 8px; background: rgba(255, 255, 255, 0.02); }
 .command-center__result img { width: 100%; border-radius: 8px; display: block; }
 .command-center__result-actions { display: flex; gap: 6px; }

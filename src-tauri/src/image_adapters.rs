@@ -1613,6 +1613,8 @@ mod tests {
             steps: 20,
             guidance: 6.5,
             output_count: 1,
+            checkpoint: None,
+            intent: crate::image_generation::ImageIntent::ConceptArt,
         }
     }
 
@@ -2063,6 +2065,8 @@ mod transport_tests {
             steps: 20,
             guidance: 6.5,
             output_count: 1,
+            checkpoint: None,
+            intent: crate::image_generation::ImageIntent::ConceptArt,
         }
     }
 

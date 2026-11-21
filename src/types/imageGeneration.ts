@@ -13,11 +13,11 @@ export interface ImageProviderConfig {
   geminiApiKey?: string;
   /** Image model id for the cloud provider (e.g. "gemini-nano-banana-2.1"). */
   geminiModel?: string;
-  /** Local A1111 checkpoint to select per request (an A1111 model name such
-   * as "sd_xl_base_1.0.safetensors" or "Juggernaut-XI-byRunDiffusion-Lightning").
-   * Empty keeps A1111's loaded one. When the named checkpoint fails for a
-   * model-attributable reason, the request retries once on the commercial-safe
-   * SDXL base 1.0 fallback. */
+  /** Default local A1111 checkpoint for NEW jobs (an installed model file such
+   * as "v1-5-pruned-emaonly.safetensors"). Empty keeps A1111's loaded one.
+   * Validated against the engine's model list at job creation; an unavailable
+   * name is an error, never a silent substitute. Once a job exists, its own
+   * pinned checkpoint is authoritative and this setting cannot redirect it. */
   localCheckpoint?: string;
 }
 
@@ -44,6 +44,11 @@ export interface ImageGenerationRequest {
   steps: number;
   guidance: number;
   outputCount: number;
+  /** Explicit model selection for this job. Omitted = provider default. */
+  checkpoint?: string;
+  /** `conceptArt` (default; whole frame, no 3D contract) or `threeDSource`
+   * (isolated-subject composition gate applies). */
+  intent?: "conceptArt" | "threeDSource";
 }
 
 export interface CreateImageGenerationJobInput {
@@ -63,4 +68,22 @@ export interface ImageGenerationResult {
   /** Best-of-N: the variant that passes the composition gate (surfaced first).
    * Null when no variant passed — the user picks manually. */
   selectedAssetId: string | null;
+  /** Non-fatal findings about the accepted image (e.g. a 3D-source composition
+   * check). Shown to the user; never a hidden retry. */
+  warnings?: string[];
+  /** Verified model/generation provenance of the surfaced asset. */
+  modelMetadata?: ImageModelMetadata | null;
+}
+
+export interface ImageModelMetadata {
+  schemaVersion: number;
+  providerId: string;
+  providerType?: "local" | "remote";
+  requestedModel: string | null;
+  providerReportedModel: string | null;
+  effectiveModel: string | null;
+  modelVerified: boolean;
+  intent?: "conceptArt" | "threeDSource";
+  attemptNumber?: number;
+  maxAttempts?: number;
 }

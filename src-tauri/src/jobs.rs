@@ -526,6 +526,12 @@ pub fn create_provider_diagnostic(
     )
 }
 
+/// One user Create is one GPU inference. The composition/quality checks run
+/// inside that single attempt and report to the user; they must never launch
+/// another render on their own. An explicit, user-initiated retry raises this
+/// budget by exactly one attempt.
+pub const IMAGE_AUTOMATIC_ATTEMPTS: u32 = 1;
+
 pub fn create_image_generation(
     project: &ProjectState,
     registry: &ProviderRegistry,
@@ -557,14 +563,11 @@ pub fn create_image_generation(
     image_generation::validate_payload(&payload)
         .map_err(|error| JobError::InvalidInput(error.to_string()))?;
     let compatibility = provider.fit;
-    // Five attempts: the composition gate rejects tight framings and each
-    // retry re-seeds and escalates CFG, so more attempts directly increase
-    // the odds of a 3D-safe concept without user intervention.
     let job = insert_job(
         project,
         IMAGE_GENERATION_JOB_TYPE,
         serde_json::to_string(&payload)?,
-        5,
+        IMAGE_AUTOMATIC_ATTEMPTS,
     )?;
     Ok(CreateImageGenerationJobResult { job, compatibility })
 }
@@ -607,7 +610,7 @@ pub fn create_image_generation_with_key(
         project,
         IMAGE_GENERATION_JOB_TYPE,
         serde_json::to_string(&payload)?,
-        5,
+        IMAGE_AUTOMATIC_ATTEMPTS,
     )?;
     Ok(CreateImageGenerationJobResult { job, compatibility })
 }
@@ -1660,6 +1663,8 @@ fn fixture_payload(provider: &str) -> String {
             steps: 20,
             guidance: 7.0,
             output_count: 1,
+            checkpoint: None,
+            intent: image_generation::ImageIntent::ConceptArt,
         },
         gemini_api_key: None,
     };
@@ -3073,23 +3078,25 @@ fn run_claimed_body(
                 "provider output validated",
             )
             .map_err(|error| image_generation::ImageError::Http(error.to_string()))?;
-            // A concept that fails the 3D-safety gate (cropped or no margin)
-            // must never be promoted: Hunyuan3D reconstructs geometry it
-            // cannot see, and an edge-filling subject yields garbage meshes.
-            // With attempts left, reject retryably so the job re-queues with
-            // a fresh seed; on the final attempt reject permanently — a
-            // failed job with a clear error beats a silently promoted
-            // mesh-hostile image.
-            // Composition gate: repair first, reject only what cannot be
-            // repaired. A tight-but-complete subject (no edge contact) is
-            // auto-reframed onto a margined canvas — the mesh pipeline gets a
-            // usable concept without burning a retry. Edge contact means
-            // pixels are genuinely missing, so the attempt is rejected: with
-            // attempts left it requeues reseeded with escalated CFG, on the
-            // final attempt it fails loudly rather than promoting garbage.
+            // A model that does not match the one the job requested is a
+            // failed selection, never a silent substitution. An unreported
+            // model stays unknown (and is recorded as such).
+            image_generation::verify_model(
+                ran_with.request.checkpoint.as_deref(),
+                result.model_identifier.as_deref(),
+            )?;
+            // Composition gate — ONLY for images that will be reconstructed
+            // into geometry. General concept art (the default intent) is the
+            // whole frame: environments, scenes and crowds are exactly what
+            // was asked for, so isolated-subject rules must never touch it
+            // and must never cause another render.
             let mut repaired = false;
             let mut verdicts = Vec::with_capacity(result.outputs.len());
             for output in &mut result.outputs {
+                // General concept art has no isolated-subject contract.
+                if !ran_with.request.intent.requires_composition_gate() {
+                    break;
+                }
                 // Verdict on the candidate as generated: clean means it
                 // passed the composition gate untouched.
                 let clean = !crate::source_normalization::subject_touches_border(&output.bytes);
@@ -3125,22 +3132,18 @@ fn run_claimed_body(
                 });
             }
             // Best-of-N: surface the strongest candidate first so the variant
-            // selector pre-selects it. A reseeded retry fires only when EVERY
-            // candidate failed the gate — one bad variant must never sink a
-            // batch that contains a passing one.
+            // selector pre-selects it. A rejection is a verdict for the
+            // human, never a reason to spend another GPU render: the image is
+            // kept and the warning explains why it may not suit 3D.
             if let Some(winner) = image_generation::select_winning_variant(&verdicts) {
                 result.outputs.swap(0, winner);
-            } else if image_generation::variants_need_requeue(&verdicts)
-                && job.attempt_count < job.max_attempts
-            {
-                // Unrepairable batch (scene background, or subject too close
-                // to the backdrop color for a safe fill): try fresh seeds
-                // while attempts remain — but NEVER fail the job. The human
-                // checkpoint A exists precisely to judge the concept; a
-                // complete-but-tight image still reconstructs, and the user
-                // can hit Regenerate Concept if they dislike it. On the final
-                // attempt the batch is kept as-is for that human judgment.
-                return Err(image_generation::ImageError::CroppedComposition);
+            } else if image_generation::variants_need_requeue(&verdicts) {
+                record_image_warning(
+                    project,
+                    &job,
+                    "composition check failed: the image does not isolate a single subject with margins, so it may not suit 3D reconstruction. The image was kept for your review.",
+                )
+                .map_err(|error| image_generation::ImageError::Http(error.to_string()))?;
             }
             if repaired {
                 update_image_progress_for_project(
@@ -4280,6 +4283,21 @@ fn park_for_quota(
     tx.execute(
         "UPDATE jobs SET not_before_ms=?1, attempt_count=MAX(attempt_count-1,0),\n                quota_parks=quota_parks+1, quota_park_since_ms=COALESCE(quota_park_since_ms, ?3)\n          WHERE job_id=?2",
         params![resume_at + quota_jitter_ms(&job.job_id), &job.job_id, now],
+    )?;
+    Ok(())
+}
+
+/// Records a non-fatal finding about an accepted image. Warnings are job
+/// events, so they survive a reload and are never a hidden retry.
+fn record_image_warning(
+    project: &ProjectState,
+    job: &ClaimedJob,
+    message: &str,
+) -> Result<(), JobError> {
+    let db = project.db.lock().unwrap();
+    db.execute(
+        "INSERT INTO job_events (job_id,event_type,from_status,to_status,message,attempt_count,created_at_ms) VALUES (?1,'warning','running','running',?2,?3,?4)",
+        params![job.job_id, message, job.attempt_count, now_ms()],
     )?;
     Ok(())
 }
@@ -6740,12 +6758,35 @@ mod tests {
                     steps: 10,
                     guidance: 7.0,
                     output_count: 1,
+                    checkpoint: None,
+                    intent: image_generation::ImageIntent::ConceptArt,
                 },
                 provider_id: None,
             },
         )
         .unwrap()
         .job
+    }
+
+    #[test]
+    fn a_create_request_authorizes_exactly_one_inference() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        assert_eq!(IMAGE_AUTOMATIC_ATTEMPTS, 1);
+        assert_eq!(
+            job.max_attempts, 1,
+            "one Create must authorize one GPU inference"
+        );
+        let consumed: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND attempt_count > 0",
+                    [&job.job_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(consumed, 0, "creating a job consumes no attempt");
     }
 
     #[test]
@@ -6858,6 +6899,8 @@ mod tests {
                     steps: 20,
                     guidance: 7.0,
                     output_count: 1,
+                    checkpoint: None,
+                    intent: image_generation::ImageIntent::ConceptArt,
                 },
                 provider_id: Some(image_generation::PROVIDER_ID.into()),
             },
@@ -8239,7 +8282,7 @@ mod tests {
             payload_json: "{}".into(),
             started_at_ms: now_ms(),
             attempt_count: 1,
-            max_attempts: 5,
+            max_attempts: IMAGE_AUTOMATIC_ATTEMPTS,
             payload_version: 1,
         }
     }
@@ -8725,108 +8768,12 @@ mod tests {
     }
 
     #[test]
-    fn crop_rejection_reseeds_and_escalates_guidance_only_when_needed() {
-        // Regression guard (docs/notes/image-fallback-failure-patterns.md,
-        // pattern 3): a crop rejection must never requeue identical framing —
-        // the seed is baked into the stored payload, so finish_image_error
-        // re-seeds and escalates CFG (+2.5 per retry, capped at 10) only for
-        // needs_reseed() errors. Any other transient error keeps the payload
-        // untouched because the request itself was fine. Unit-level for the
-        // same reason as the 429 backoff test: drive finish_image_error
-        // directly instead of racing the HTTP worker on loopback.
+    fn composition_rejections_never_spend_a_second_inference() {
+        // One Create is one inference. A composition verdict is reported to the
+        // user with the image preserved; it must never re-queue the job or
+        // mutate its seed to buy another GPU render.
         let (_dir, project) = project();
         let job = image_job(&project);
-        let read_payload =
-            |project: &ProjectState, job_id: &str| -> image_generation::ImageJobPayload {
-                let json: String = project
-                    .with_db(|db| {
-                        db.query_row(
-                            "SELECT payload_json FROM jobs WHERE job_id=?1",
-                            [job_id],
-                            |row| row.get(0),
-                        )
-                    })
-                    .unwrap();
-                serde_json::from_str(&json).unwrap()
-            };
-        // Classification contract: crop rejections drive the payload
-        // mutation, and nothing else does.
-        assert!(image_generation::ImageError::CroppedComposition.retryable());
-        assert!(image_generation::ImageError::CroppedComposition.needs_reseed());
-        for error in [
-            image_generation::ImageError::Timeout,
-            image_generation::ImageError::Server(500),
-            image_generation::ImageError::Unavailable("offline".into()),
-        ] {
-            assert!(!error.needs_reseed(), "{} must keep its payload", error);
-        }
-
-        let mut previous_seed = read_payload(&project, &job.job_id).request.seed;
-        assert_eq!(previous_seed, Some(7), "fixture seed");
-        let mut expected_guidance = 7.0_f32;
-        // Three crop rejections: a fresh seed every time and guidance
-        // 7 -> 9.5 -> 10 (capped — CFG above ~10 overcooks SD1.x outputs).
-        for round in 1..=3 {
-            project
-                .with_db(|db| {
-                    db.execute(
-                        "UPDATE jobs SET status='running', owner_token='worker', attempt_count=1 WHERE job_id=?1",
-                        [&job.job_id],
-                    )
-                    .map(|_| ())
-                })
-                .unwrap();
-            let payload_json: String = project
-                .with_db(|db| {
-                    db.query_row(
-                        "SELECT payload_json FROM jobs WHERE job_id=?1",
-                        [&job.job_id],
-                        |row| row.get(0),
-                    )
-                })
-                .unwrap();
-            let claimed = ClaimedJob {
-                job_id: job.job_id.clone(),
-                job_type: IMAGE_GENERATION_JOB_TYPE.into(),
-                payload_json,
-                started_at_ms: now_ms(),
-                attempt_count: 1,
-                max_attempts: 5,
-                payload_version: 1,
-            };
-            finish_image_error(
-                &project,
-                &claimed,
-                &image_generation::ImageError::CroppedComposition,
-            )
-            .unwrap();
-            let info = get(&project, &job.job_id).unwrap();
-            assert_eq!(info.status, "queued", "round {round} must auto-retry");
-            assert_eq!(
-                info.error_code.as_deref(),
-                Some("IMAGE_PROVIDER_TRANSIENT"),
-                "round {round} must stay on the transient path"
-            );
-            let payload = read_payload(&project, &job.job_id);
-            assert_ne!(
-                payload.request.seed, previous_seed,
-                "round {round} must not repeat the baked-in seed"
-            );
-            previous_seed = payload.request.seed;
-            expected_guidance = (expected_guidance + 2.5).min(10.0);
-            assert!(
-                (payload.request.guidance - expected_guidance).abs() < 1e-6,
-                "round {round} guidance must escalate to {expected_guidance}, got {}",
-                payload.request.guidance
-            );
-        }
-        assert_eq!(
-            expected_guidance, 10.0,
-            "guidance escalation must cap at 10"
-        );
-
-        // A plain transient error must not touch the payload: the request was
-        // fine and only the provider hiccuped.
         project
             .with_db(|db| {
                 db.execute(
@@ -8836,7 +8783,7 @@ mod tests {
                 .map(|_| ())
             })
             .unwrap();
-        let before: String = project
+        let payload_json: String = project
             .with_db(|db| {
                 db.query_row(
                     "SELECT payload_json FROM jobs WHERE job_id=?1",
@@ -8845,17 +8792,27 @@ mod tests {
                 )
             })
             .unwrap();
+        let before: image_generation::ImageJobPayload =
+            serde_json::from_str(&payload_json).unwrap();
         let claimed = ClaimedJob {
             job_id: job.job_id.clone(),
             job_type: IMAGE_GENERATION_JOB_TYPE.into(),
-            payload_json: before.clone(),
+            payload_json,
             started_at_ms: now_ms(),
             attempt_count: 1,
-            max_attempts: 5,
+            max_attempts: IMAGE_AUTOMATIC_ATTEMPTS,
             payload_version: 1,
         };
-        finish_image_error(&project, &claimed, &image_generation::ImageError::Timeout).unwrap();
-        let after: String = project
+        finish_image_error(
+            &project,
+            &claimed,
+            &image_generation::ImageError::CroppedComposition,
+        )
+        .unwrap();
+        let info = get(&project, &job.job_id).unwrap();
+        assert_eq!(info.status, "failed", "a rejection must not requeue");
+        assert_eq!(info.attempt_count, 1, "no extra attempt was consumed");
+        let after_json: String = project
             .with_db(|db| {
                 db.query_row(
                     "SELECT payload_json FROM jobs WHERE job_id=?1",
@@ -8864,15 +8821,9 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(
-            before, after,
-            "non-reseed errors must keep the stored payload"
-        );
-        assert_eq!(
-            get(&project, &job.job_id).unwrap().status,
-            "queued",
-            "timeout must still auto-retry"
-        );
+        let after: image_generation::ImageJobPayload = serde_json::from_str(&after_json).unwrap();
+        assert_eq!(after.request.seed, before.request.seed);
+        assert_eq!(after.request.guidance, before.request.guidance);
     }
 
     /// Stall handler body for the two detach tests: report the stall to the
@@ -10971,6 +10922,8 @@ mod retry_success_tests {
                 steps: 1,
                 guidance: 7.0,
                 output_count: 1,
+                checkpoint: None,
+                intent: image_generation::ImageIntent::ConceptArt,
             },
             gemini_api_key: None,
         })

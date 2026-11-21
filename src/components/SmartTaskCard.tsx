@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getJobDetails, requestJobCancellation } from "../services/jobs";
 import { getImageGenerationResult } from "../services/imageGeneration";
+import type { ImageModelMetadata } from "../types/imageGeneration";
 import { getVideoGenerationResult } from "../services/videoGeneration";
 import {
   createHunyuanGenerationJob,
@@ -121,6 +122,11 @@ export function SmartTaskCard() {
   const [cancelNote, setCancelNote] = useState("");
   const [resultLoaded, setResultLoaded] = useState(false);
   const [resultCount, setResultCount] = useState(0);
+  const [resultMeta, setResultMeta] = useState<{
+    model: string | null;
+    verified: boolean;
+    warnings: string[];
+  } | null>(null);
   const [providerNames, setProviderNames] = useState<Record<string, string>>({});
   const [catalog, setCatalog] = useState<DiscoveredModels | null>(null);
   const [catalogError, setCatalogError] = useState("");
@@ -310,7 +316,11 @@ export function SmartTaskCard() {
     if (!started || started.taskKind === "coding") return;
     if (jobInfo?.status !== "completed") return;
     let cancelled = false;
-    const loadResult = (): Promise<{ assetIds: string[] }> => {
+    const loadResult = (): Promise<{
+      assetIds: string[];
+      warnings?: string[];
+      modelMetadata?: ImageModelMetadata | null;
+    }> => {
       switch (started.taskKind) {
         case "image":
           return getImageGenerationResult(started.jobId);
@@ -326,6 +336,17 @@ export function SmartTaskCard() {
         const rejected = new Set(rejectedIds);
         setResultAssetIds(result.assetIds.filter((id) => !rejected.has(id)));
         setResultCount(result.assetIds.length);
+        // Show the model the provider actually reported, not the plan label.
+        const metadata = result.modelMetadata ?? null;
+        setResultMeta(
+          metadata || (result.warnings?.length ?? 0) > 0
+            ? {
+                model: metadata?.effectiveModel ?? null,
+                verified: metadata?.modelVerified ?? false,
+                warnings: result.warnings ?? [],
+              }
+            : null,
+        );
         setResultLoaded(true);
       })
       .catch(() => {
@@ -1046,6 +1067,19 @@ export function SmartTaskCard() {
 
       {resultAssetIds.length > 0 ? (
         <div className="command-center__results" data-task-result={resultAssetIds.length}>
+          {resultMeta ? (
+            <div className="command-center__result-meta">
+              {resultMeta.model ? (
+                <span>
+                  Model: {resultMeta.model}
+                  {resultMeta.verified ? " · verified" : " · not confirmed by the provider"}
+                </span>
+              ) : null}
+              {resultMeta.warnings.map((warning) => (
+                <span key={warning}>{warning}</span>
+              ))}
+            </div>
+          ) : null}
           <div className="command-center__result-grid">
             {resultAssetIds.slice(0, 4).map((assetId) => (
               <div className="command-center__result" key={assetId}>
