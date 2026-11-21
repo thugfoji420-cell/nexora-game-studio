@@ -184,6 +184,15 @@ pub fn recover_remote_output(
     let extension = extension(format)?;
     let checksum = format!("{:x}", Sha256::digest(&bytes));
 
+    // Last check before anything is written: a cancellation that arrived while
+    // the bytes were downloading must not leave a recovered file or an asset.
+    if job_cancelled(project, job_id) {
+        return Ok(RecoveryReport::refused(
+            "cancelled",
+            "this job was cancelled while its output was being recovered, so nothing was kept",
+        ));
+    }
+
     let directory = project.root.join("recovered");
     std::fs::create_dir_all(&directory)?;
     let path = directory.join(format!("{job_id}.{extension}"));
@@ -227,6 +236,13 @@ pub fn register_recovered_asset(
             "the recovered file is missing, so no asset was registered".into(),
         ));
     }
+    if job_cancelled(project, job_id) {
+        // The staged file is removed too: a cancelled job keeps no output.
+        let _ = std::fs::remove_file(&path);
+        return Err(ImageError::Malformed(
+            "this job was cancelled, so its image was not registered".into(),
+        ));
+    }
     let extension = path
         .extension()
         .map(|value| value.to_string_lossy().into_owned())
@@ -247,7 +263,8 @@ pub fn register_recovered_asset(
     let masters = project.root.join("assets").join("masters");
     std::fs::create_dir_all(&masters).map_err(ImageError::Io)?;
     let master_path = masters.join(&filename);
-    if path != master_path {
+    let moved_new_file = path != master_path;
+    if moved_new_file {
         std::fs::rename(&path, &master_path)
             .or_else(|_| std::fs::copy(&path, &master_path).map(|_| ()))
             .map_err(ImageError::Io)?;
@@ -265,10 +282,20 @@ pub fn register_recovered_asset(
         .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or(0);
 
+    // If the database refuses the row, the file that was just promoted must go
+    // with it: an asset-less master is an orphan, not a recovery. A repeat
+    // registration updates an existing row, so its master is left alone.
+    let rollback_master = |error: String| {
+        if moved_new_file {
+            let _ = std::fs::remove_file(&master_path);
+        }
+        ImageError::Malformed(format!("asset registration failed: {error}"))
+    };
+
     let mut db = project.db.lock().unwrap();
     let tx = db
         .transaction()
-        .map_err(|error| ImageError::Malformed(format!("asset registration failed: {error}")))?;
+        .map_err(|error| rollback_master(error.to_string()))?;
     tx.execute(
         "INSERT INTO assets (asset_id, project_id, original_filename, managed_master_path, file_size, checksum, imported_at_ms, status, source_type, media_kind, image_width, image_height, image_format, has_alpha, processing_status) \
          VALUES (?1,?2,?3,?4,?5,?6,?7,'ready','generated','image',?8,?9,?10,?11,'needs_review') \
@@ -287,7 +314,7 @@ pub fn register_recovered_asset(
             0_i64,
         ],
     )
-    .map_err(|error| ImageError::Malformed(format!("asset registration failed: {error}")))?;
+    .map_err(|error| rollback_master(error.to_string()))?;
     // Approval stays pending: recovery never approves an image, and the row is
     // only inserted once (an existing decision, e.g. approved, is preserved).
     tx.execute(
@@ -295,9 +322,9 @@ pub fn register_recovered_asset(
          VALUES (?1,'pending',?2,?2) ON CONFLICT(asset_id) DO NOTHING",
         rusqlite::params![asset_id, now],
     )
-    .map_err(|error| ImageError::Malformed(format!("asset registration failed: {error}")))?;
+    .map_err(|error| rollback_master(error.to_string()))?;
     tx.commit()
-        .map_err(|error| ImageError::Malformed(format!("asset registration failed: {error}")))?;
+        .map_err(|error| rollback_master(error.to_string()))?;
     Ok(asset_id)
 }
 
@@ -363,7 +390,29 @@ fn fetch_status_body_at(
 ///
 /// Redirects are refused outright rather than followed: a redirect is the
 /// cheapest way to move a download to an address the allowlist never approved.
+/// Whether the job was asked to stop. A cancelled job must not have its remote
+/// output promoted into the library: the user already withdrew that work.
+fn job_cancelled(project: &ProjectState, job_id: &str) -> bool {
+    let db = project.db.lock().unwrap();
+    db.query_row(
+        "SELECT cancellation_requested FROM jobs WHERE job_id=?1",
+        [job_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|value| value != 0)
+    .unwrap_or(false)
+}
+
 fn download_image(adapter: ImageAdapter, url: &str, allow_http: bool) -> Result<Vec<u8>, String> {
+    download_image_with(adapter, url, allow_http, DOWNLOAD_TIMEOUT)
+}
+
+fn download_image_with(
+    adapter: ImageAdapter,
+    url: &str,
+    allow_http: bool,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
     if !allowed_remote_url(adapter, url, allow_http) {
         return Err("the provider image URL is not an approved provider address".into());
     }
@@ -404,7 +453,7 @@ fn download_image(adapter: ImageAdapter, url: &str, allow_http: bool) -> Result<
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(DOWNLOAD_TIMEOUT);
+        .timeout(timeout);
     if let Some((host, address)) = pinned {
         builder = builder.resolve(&host, address);
     }
@@ -502,12 +551,18 @@ mod tests {
     /// Start a server that answers the status query with a completed Replicate
     /// payload naming its own image endpoint, then answers that download.
     fn completed_with_image(png: &[u8]) -> u16 {
+        completed_with_body(png, "image/png")
+    }
+
+    /// Same completed status document, but the image endpoint answers with the
+    /// given body and content type so a bad response can be exercised.
+    fn completed_with_body(body: &[u8], content_type: &str) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let body =
+        let status_body =
             format!(r#"{{"status":"succeeded","output":["http://127.0.0.1:{port}/out.png"]}}"#);
-        let status = response("200 OK", "application/json", body.as_bytes(), "");
-        let image = response("200 OK", "image/png", png, "");
+        let status = response("200 OK", "application/json", status_body.as_bytes(), "");
+        let image = response("200 OK", content_type, body, "");
         std::thread::spawn(move || {
             for payload in [status, image] {
                 let Ok((mut stream, _)) = listener.accept() else {
@@ -651,6 +706,244 @@ mod tests {
             .unwrap()
         };
         assert_eq!(decision, "approved");
+    }
+
+    /// Insert the job row the cancellation guard reads.
+    fn seed_job(project: &ProjectState, job_id: &str, cancelled: bool) {
+        let db = project.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts,cancellation_requested) VALUES (?1,'image.generate','completed','{}',1,1,1,3,?2)",
+            rusqlite::params![job_id, cancelled as i64],
+        )
+        .unwrap();
+    }
+
+    fn recovered_dir(project: &ProjectState) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(project.root.join("recovered"))
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_timed_out_download_is_refused() {
+        // Accept the connection, then answer nothing at all.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                drop(stream);
+            }
+        });
+        let error = download_image_with(
+            ImageAdapter::Replicate,
+            &format!("http://127.0.0.1:{port}/out.png"),
+            true,
+            std::time::Duration::from_millis(250),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("could not be downloaded"),
+            "timeout should be reported as a download failure: {error}"
+        );
+    }
+
+    #[test]
+    fn empty_invalid_and_oversized_images_never_reach_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(dir.path(), "Recovery Failures").unwrap();
+        let job = "33333333-3333-4333-8333-333333333333";
+        seed_job(&project, job, false);
+
+        for (label, body, content_type) in [
+            ("empty", Vec::new(), "image/png"),
+            ("html", b"<html>not an image</html>".to_vec(), "text/html"),
+            ("garbage", b"not a png at all".to_vec(), "image/png"),
+        ] {
+            let port = completed_with_body(&body, content_type);
+            let result = recover_remote_output(
+                &project,
+                ImageAdapter::Replicate,
+                "test-key",
+                job,
+                &remote(format!("http://127.0.0.1:{port}/status")),
+                true,
+            );
+            assert!(result.is_err(), "{label} must be refused");
+            assert!(
+                recovered_dir(&project).is_empty(),
+                "{label} must not leave a staged file"
+            );
+        }
+
+        // A declared size above the cap is refused before the body is buffered.
+        let oversized = vec![0u8; (MAX_IMAGE_BYTES + 1024) as usize];
+        let port = completed_with_body(&oversized, "image/png");
+        let result = recover_remote_output(
+            &project,
+            ImageAdapter::Replicate,
+            "test-key",
+            job,
+            &remote(format!("http://127.0.0.1:{port}/status")),
+            true,
+        );
+        assert!(result.is_err(), "an oversized image must be refused");
+        assert!(recovered_dir(&project).is_empty());
+
+        let db = project.db.lock().unwrap();
+        let (assets, approvals): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM assets), (SELECT COUNT(*) FROM asset_approvals)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((assets, approvals), (0, 0), "no asset or review may appear");
+    }
+
+    #[test]
+    fn a_cancelled_job_never_keeps_its_recovered_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(dir.path(), "Recovery Cancel").unwrap();
+        let job = "44444444-4444-4444-8444-444444444444";
+        seed_job(&project, job, true);
+        let png = png_bytes();
+        let port = completed_with_image(&png);
+
+        let mut report = recover_remote_output(
+            &project,
+            ImageAdapter::Replicate,
+            "test-key",
+            job,
+            &remote(format!("http://127.0.0.1:{port}/status")),
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.state, "cancelled", "{}", report.detail);
+        assert!(report.path.is_none());
+        assert!(
+            recovered_dir(&project).is_empty(),
+            "a cancelled recovery keeps no file"
+        );
+        assert!(register_recovered_asset(&project, job, &mut report).is_err());
+        let db = project.db.lock().unwrap();
+        let (assets, approvals): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM assets), (SELECT COUNT(*) FROM asset_approvals)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (assets, approvals),
+            (0, 0),
+            "cancellation must block promotion"
+        );
+    }
+
+    #[test]
+    fn cancellation_arriving_before_promotion_blocks_the_asset() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(dir.path(), "Recovery Promote Cancel").unwrap();
+        let job = "55555555-5555-4555-8555-555555555555";
+        seed_job(&project, job, false);
+        let png = png_bytes();
+        let port = completed_with_image(&png);
+        let mut report = recover_remote_output(
+            &project,
+            ImageAdapter::Replicate,
+            "test-key",
+            job,
+            &remote(format!("http://127.0.0.1:{port}/status")),
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.state, "recovered");
+        // Cancel after the download but before the promotion.
+        project
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE jobs SET cancellation_requested=1 WHERE job_id=?1",
+                [job],
+            )
+            .unwrap();
+        assert!(register_recovered_asset(&project, job, &mut report).is_err());
+        assert!(
+            recovered_dir(&project).is_empty(),
+            "the staged file must be removed with the refused promotion"
+        );
+        let master = project
+            .root
+            .join("assets/masters")
+            .join(format!("recovered-{job}.png"));
+        assert!(!master.exists(), "no master may be left behind");
+        let db = project.db.lock().unwrap();
+        let (assets, approvals): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM assets), (SELECT COUNT(*) FROM asset_approvals)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((assets, approvals), (0, 0), "no asset or review row");
+    }
+
+    #[test]
+    fn a_failed_registration_leaves_no_orphan_master() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectState::create(dir.path(), "Recovery DB Failure").unwrap();
+        let job = "66666666-6666-4666-8666-666666666666";
+        seed_job(&project, job, false);
+        let png = png_bytes();
+        let port = completed_with_image(&png);
+        let mut report = recover_remote_output(
+            &project,
+            ImageAdapter::Replicate,
+            "test-key",
+            job,
+            &remote(format!("http://127.0.0.1:{port}/status")),
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.state, "recovered");
+
+        // Make the assets insert fail exactly as a database error would.
+        project
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_asset_insert BEFORE INSERT ON assets BEGIN SELECT RAISE(ABORT,'simulated failure'); END;",
+            )
+            .unwrap();
+        let error = register_recovered_asset(&project, job, &mut report).unwrap_err();
+        assert!(
+            error.to_string().contains("asset registration failed"),
+            "{error}"
+        );
+        let master = project
+            .root
+            .join("assets/masters")
+            .join(format!("recovered-{job}.png"));
+        assert!(
+            !master.exists(),
+            "a failed registration must not leave a master file"
+        );
+        let db = project.db.lock().unwrap();
+        let (assets, approvals): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM assets), (SELECT COUNT(*) FROM asset_approvals)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((assets, approvals), (0, 0), "no half-written asset");
     }
 
     /// Two registrations of the same recovered job at the same time must still
