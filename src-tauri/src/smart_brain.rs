@@ -27,6 +27,9 @@ pub struct RoutingDecision {
     pub requires_confirmation: bool,
     /// Whether `start_task` can run this kind today, and why not when it can't.
     pub executable: bool,
+    /// A candidate this card can actually start, when one exists but is not the
+    /// selected one — the Dashboard shows it so the override is discoverable.
+    pub executable_provider: Option<String>,
     pub unsupported_reason: Option<String>,
     pub override_applied: bool,
 }
@@ -167,20 +170,39 @@ pub fn decide(
         None => candidates.first().cloned(),
     };
 
-    // A model override is only accepted when it names a model the chosen
-    // provider genuinely offers according to the planner.
+    // A model override must name a model the chosen provider really offers. It
+    // is resolved against that provider's candidates, so a decision made before
+    // a catalog change still starts the model the user saw instead of being
+    // refused for a candidate that merely moved down the list.
+    let mut selected = selected;
     if let (Some(model), Some(choice)) = (model_override, selected.as_ref())
         && choice.model != model
     {
-        override_error = Some(format!(
-            "{model} is not an available model for {}",
-            choice.provider_id
-        ));
+        match candidates.iter().find(|candidate| {
+            candidate.provider_id == choice.provider_id && candidate.model == model
+        }) {
+            Some(matching) => {
+                selected = Some(matching.clone());
+                override_applied = true;
+            }
+            None => {
+                override_error = Some(format!(
+                    "{model} is not an available model for {}",
+                    choice.provider_id
+                ));
+            }
+        }
     }
-    let base_executable = matches!(task, TaskKind::Image)
-        && selected
-            .as_ref()
-            .is_some_and(|choice| choice.provider_id == crate::image_generation::PROVIDER_ID);
+    let runnable_provider = candidates
+        .iter()
+        .find(|candidate| {
+            matches!(task, TaskKind::Image)
+                && candidate.provider_id == crate::image_generation::PROVIDER_ID
+        })
+        .map(|candidate| candidate.provider_id.clone());
+    let base_executable = selected
+        .as_ref()
+        .is_some_and(|choice| Some(&choice.provider_id) == runnable_provider.as_ref());
 
     // A refused override makes the task non-executable even when the default
     // candidate would have been runnable: the user's choice was not available.
@@ -191,8 +213,12 @@ pub fn decide(
         } else if selected.is_none() {
             Some("no available provider satisfies this task right now".into())
         } else {
-            Some(match task {
-                TaskKind::Image => {
+            Some(match (task, runnable_provider.as_deref(), selected.as_ref()) {
+                (_, Some(runnable), Some(choice)) => format!(
+                    "{} cannot be started from this card; set the provider override to {runnable}",
+                    choice.provider_id
+                ),
+                (TaskKind::Image, _, _) => {
                     "only the local image engine can be started from here; enable it in the image provider settings".into()
                 }
                 _ => "this task family has no executable path wired to the Dashboard yet".into(),
@@ -235,6 +261,7 @@ pub fn decide(
         model: None,
         requires_confirmation: false,
         executable,
+        executable_provider: runnable_provider,
         unsupported_reason,
         override_applied,
     }
@@ -672,5 +699,59 @@ mod tests {
             !has_active_duplicate(&db, crate::image_generation::IMAGE_JOB_TYPE, "Car model")
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn a_model_override_resolves_within_the_providers_candidates() {
+        let mut offers = offers(true, true, false);
+        offers.local_llm = true;
+        let decision = decide(
+            "refactor the parser",
+            &offers,
+            None,
+            Some("qwen/qwen3-coder:free"),
+        );
+        let chosen = decision.selected.expect("a candidate");
+        assert_eq!(chosen.provider_id, "cloud.free");
+        assert_eq!(chosen.model, "qwen/qwen3-coder:free");
+        assert!(decision.override_applied);
+        assert_eq!(
+            decision.unsupported_reason.as_deref(),
+            Some("this task family has no executable path wired to the Dashboard yet")
+        );
+    }
+
+    #[test]
+    fn a_cloud_top_candidate_points_at_the_runnable_local_one() {
+        let decision = decide(
+            "an image of a neon street",
+            &offers(true, true, true),
+            None,
+            None,
+        );
+        assert_eq!(
+            decision.selected.expect("a candidate").provider_id,
+            "cloud.gemini"
+        );
+        assert!(
+            !decision.executable,
+            "the cloud image path is not wired to this card"
+        );
+        assert_eq!(decision.executable_provider.as_deref(), Some("local.a1111"));
+        assert!(
+            decision
+                .unsupported_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("local.a1111"))
+        );
+
+        // The override the reason names really is accepted and executable.
+        let overridden = decide(
+            "an image of a neon street",
+            &offers(true, true, true),
+            Some("local.a1111"),
+            None,
+        );
+        assert!(overridden.executable);
     }
 }

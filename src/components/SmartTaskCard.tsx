@@ -21,6 +21,7 @@ interface RoutingDecision {
   routingReason: string;
   requiresConfirmation: boolean;
   executable: boolean;
+  executableProvider: string | null;
   unsupportedReason: string | null;
   overrideApplied: boolean;
 }
@@ -155,6 +156,22 @@ export function SmartTaskCard() {
               <p className="status-row__label" data-unsupported="true">
                 Cannot run: {decision.unsupportedReason}
               </p>
+            ) : null}
+            {!decision.executable &&
+            decision.executableProvider &&
+            decision.executableProvider !== decision.providerId ? (
+              <button
+                type="button"
+                className="btn btn--secondary"
+                disabled={busy !== null}
+                onClick={() => {
+                  setProvider(decision.executableProvider ?? "");
+                  setDecision(null);
+                  setError("");
+                }}
+              >
+                Use {decision.executableProvider}
+              </button>
             ) : null}
           </div>
         ) : null}
