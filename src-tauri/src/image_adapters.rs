@@ -1346,6 +1346,63 @@ pub struct RemoteStatus {
 /// Ask the provider what happened to an existing job. Read-only by
 /// construction: it issues a status GET and never creates a prediction, so a
 /// reconciliation can never produce a second paid image.
+/// Fetch the provider's status document for an existing job. Read-only.
+pub fn fetch_status_body(
+    adapter: ImageAdapter,
+    remote: &RemoteJob,
+    credential: &str,
+) -> Result<Vec<u8>, String> {
+    fetch_status_body_at(adapter, remote, credential, false)
+}
+
+pub fn fetch_status_body_at(
+    adapter: ImageAdapter,
+    remote: &RemoteJob,
+    credential: &str,
+    allow_http: bool,
+) -> Result<Vec<u8>, String> {
+    let Some(url) = remote
+        .status_url
+        .as_deref()
+        .filter(|url| allowed_remote_url(adapter, url, allow_http))
+    else {
+        return Err("no valid provider status URL was recorded for this job".into());
+    };
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(CANCEL_TIMEOUT)
+        .build()
+        .map_err(|_| "could not create an HTTP client".to_string())?;
+    let auth = match adapter {
+        ImageAdapter::Fal => format!("Key {}", credential.trim()),
+        _ => format!("Bearer {}", credential.trim()),
+    };
+    let response = client
+        .get(url)
+        .header("authorization", auth)
+        .send()
+        .map_err(|_| "the provider is unreachable".to_string())?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err("the provider answered with a redirect instead of a status".into());
+    }
+    if !(status.is_success() || status.as_u16() == 202) {
+        return Err(format!("provider status query returned HTTP {status}"));
+    }
+    let mut body = Vec::new();
+    response
+        .take(MAX_STATUS_BYTES)
+        .read_to_end(&mut body)
+        .map_err(|_| "the provider response could not be read".to_string())?;
+    Ok(body)
+}
+
+/// Upper bound on a status document; large enough for fal/Replicate metadata,
+/// small enough that a hostile response cannot exhaust memory.
+const MAX_STATUS_BYTES: u64 = 2 * 1024 * 1024;
+
 pub fn query_remote_status(
     adapter: ImageAdapter,
     remote: &RemoteJob,

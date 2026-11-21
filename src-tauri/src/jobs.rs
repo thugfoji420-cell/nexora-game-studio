@@ -1931,6 +1931,80 @@ pub fn clear_dashboard_fixtures(project: &ProjectState) -> Result<FixtureSeed, J
     Ok(FixtureSeed { seeded: 0, removed })
 }
 
+/// Everything recovery needs about a job, resolved through the existing
+/// persisted records (no new table).
+pub struct RecoveryContext {
+    pub adapter: crate::image_adapters::ImageAdapter,
+    pub remote: crate::image_adapters::RemoteJob,
+    pub status: String,
+    pub attempts: u32,
+}
+
+pub fn recovery_context(
+    project: &ProjectState,
+    job_id: &str,
+) -> Result<Option<RecoveryContext>, JobError> {
+    validate_job_id(job_id)?;
+    let (payload_json, attempts, status) = {
+        let db = project.db.lock().unwrap();
+        db.query_row(
+            "SELECT payload_json, attempt_count, status FROM jobs WHERE job_id=?1",
+            [job_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| JobError::NotFound(job_id.into()))?
+    };
+    let Some(adapter) = serde_json::from_str::<image_generation::ImageJobPayload>(&payload_json)
+        .ok()
+        .and_then(|payload| crate::image_adapters::from_provider_id(&payload.provider_id))
+    else {
+        return Ok(None);
+    };
+    let Some(remote) =
+        persisted_remote_job(project, job_id).or_else(|| image_generation::remote_job_for(job_id))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(RecoveryContext {
+        adapter,
+        remote,
+        status,
+        attempts,
+    }))
+}
+
+/// Record a recovery attempt as job evidence. Only a real recovered file gets a
+/// `recovered` status; anything else keeps the remote evidence and says why.
+pub fn record_recovery(
+    project: &ProjectState,
+    job_id: &str,
+    status: &str,
+    attempts: u32,
+    detail: &str,
+) -> Result<(), JobError> {
+    let mut db = project.db.lock().unwrap();
+    let tx = db.transaction()?;
+    event(
+        &tx,
+        job_id,
+        "recovery_result",
+        Some(status),
+        Some(status),
+        Some(detail),
+        attempts,
+        now_ms(),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// What a read-only reconciliation found.
 pub struct RemoteReconcile {
     pub state: &'static str,

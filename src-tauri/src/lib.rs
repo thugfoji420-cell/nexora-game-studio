@@ -32,6 +32,7 @@ mod jobs;
 pub mod latency_evidence;
 pub mod llama_local;
 mod logging;
+mod remote_recovery;
 pub mod retry_evidence;
 
 /// Concurrent-download gate for the managed GGUF model.
@@ -1513,6 +1514,125 @@ fn clear_dashboard_fixtures(state: State<'_, AppState>) -> Result<usize, String>
     jobs::clear_dashboard_fixtures(&project)
         .map(|seed| seed.removed)
         .map_err(|error| command_error(&state, "fixture_clear_failed", error))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecoveryView {
+    state: String,
+    label: String,
+    checksum: Option<String>,
+    path: Option<String>,
+    width: u32,
+    height: u32,
+}
+
+/// Recover a completed cloud image into a local validated file.
+///
+/// Download-only: it can issue a status GET and an image GET on provider URLs
+/// that were already recorded, and nothing that submits a generation. The file
+/// is stored under the project's `recovered` directory and recorded as job
+/// evidence; approval is untouched.
+#[tauri::command]
+async fn recover_image_job_remote(
+    job_id: String,
+    state: State<'_, AppState>,
+) -> Result<RecoveryView, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    let job = job_id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::job_guard::try_with_job_lock(&job, || -> Result<RecoveryView, String> {
+            let Some(context) = jobs::recovery_context(&project, &job).map_err(|error| error.to_string())?
+            else {
+                return Ok(RecoveryView {
+                    state: "unsupported".into(),
+                    label: "no persisted remote identity exists for this job".into(),
+                    checksum: None,
+                    path: None,
+                    width: 0,
+                    height: 0,
+                });
+            };
+            let Some(credential) = context.adapter.credential() else {
+                return Ok(RecoveryView {
+                    state: "remote_status_unknown".into(),
+                    label: format!(
+                        "{} is not configured in this environment, so its output cannot be recovered",
+                        context.adapter.display_name()
+                    ),
+                    checksum: None,
+                    path: None,
+                    width: 0,
+                    height: 0,
+                });
+            };
+            let report = remote_recovery::recover_remote_output(
+                &project,
+                context.adapter,
+                &credential,
+                &job,
+                &context.remote,
+                false,
+            )
+            .map_err(|error| error.to_string())?;
+            let provenance = remote_recovery::RecoveryProvenance {
+                job_id: job.clone(),
+                provider_id: context.adapter.provider_id().to_string(),
+                remote_id: context.remote.remote_id.clone(),
+                source_url: report.source_url.clone(),
+                recovered_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_millis() as i64)
+                    .unwrap_or(0),
+                local_path: report
+                    .path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                format: report
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.extension().map(|value| value.to_string_lossy().into_owned())),
+                width: report.width,
+                height: report.height,
+                byte_size: report
+                    .path
+                    .as_ref()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .map(|meta| meta.len() as usize)
+                    .unwrap_or(0),
+                checksum: report.checksum.clone(),
+                status: report.state.to_string(),
+            };
+            jobs::record_recovery(
+                &project,
+                &job,
+                &context.status,
+                context.attempts,
+                &serde_json::to_string(&provenance).unwrap_or_default(),
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(RecoveryView {
+                state: report.state.to_string(),
+                label: report.detail,
+                checksum: report.checksum,
+                path: report
+                    .path
+                    .map(|path| path.to_string_lossy().into_owned()),
+                width: report.width,
+                height: report.height,
+            })
+        })
+        .unwrap_or(Ok(RecoveryView {
+            state: "operation_in_progress".into(),
+            label: "another operation on this job is already running".into(),
+            checksum: None,
+            path: None,
+            width: 0,
+            height: 0,
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -8101,6 +8221,7 @@ pub fn run() {
             cancel_image_job_remote,
             reconcile_image_job_remote,
             recover_remote_jobs,
+            recover_image_job_remote,
             seed_dashboard_fixtures,
             clear_dashboard_fixtures,
             retry_job,
