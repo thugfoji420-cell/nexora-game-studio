@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeAssetOrigin, describeAssetReview, describeUnityDelivery } from "./assetReview";
+import { describeAssetOrigin, describeAssetReview } from "./assetReview";
 
 describe("describeAssetReview", () => {
   it("prefers the approval audit row over processing status", () => {
@@ -58,23 +58,5 @@ describe("describeAssetOrigin", () => {
     expect(
       describeAssetOrigin({ ...base, assetId: "same", parentAssetId: "same", sourceType: "generated" }),
     ).toBe("Generated");
-  });
-});
-
-describe("describeUnityDelivery", () => {
-  it("is null until an asset is delivered", () => {
-    expect(describeUnityDelivery({ unityDeliveryStatus: null, unityProjectRoot: null })).toBeNull();
-  });
-
-  it("names the destination project", () => {
-    expect(
-      describeUnityDelivery({
-        unityDeliveryStatus: "delivered",
-        unityProjectRoot: "D:/Game",
-      }),
-    ).toBe("Delivered to D:/Game");
-    expect(
-      describeUnityDelivery({ unityDeliveryStatus: "not_delivered", unityProjectRoot: null }),
-    ).toBe("Not delivered yet");
   });
 });

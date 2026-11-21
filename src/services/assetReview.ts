@@ -63,21 +63,3 @@ export const describeAssetOrigin = (
   if (asset.sourceType === "imported") return "Imported by the user";
   return asset.providerId ? `Generated${provider}` : "Unknown origin";
 };
-
-/** Latest Unity delivery of an asset, or null when it was never delivered. */
-export const describeUnityDelivery = (
-  asset: Pick<AssetInfo, "unityDeliveryStatus" | "unityProjectRoot">,
-): string | null => {
-  if (!asset.unityDeliveryStatus) return null;
-  const status =
-    asset.unityDeliveryStatus === "delivered"
-      ? "Delivered"
-      : asset.unityDeliveryStatus === "needs_review"
-        ? "Delivered — needs review"
-        : asset.unityDeliveryStatus === "failed"
-          ? "Delivery failed"
-          : asset.unityDeliveryStatus === "not_delivered"
-            ? "Not delivered yet"
-            : `Delivery ${asset.unityDeliveryStatus.replace(/_/g, " ")}`;
-  return asset.unityProjectRoot ? `${status} to ${asset.unityProjectRoot}` : status;
-};

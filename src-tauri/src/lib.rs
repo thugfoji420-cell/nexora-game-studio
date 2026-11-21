@@ -2393,6 +2393,181 @@ fn get_asset_preview(asset_id: String, state: State<'_, AppState>) -> Result<Str
     Ok(format!("data:{preview_mime};base64,{base64}"))
 }
 
+/// Longest edge of a library thumbnail. Cards render at 56-96 px, so 320 keeps
+/// a retina grid sharp while a thumbnail stays a few tens of kilobytes.
+const THUMBNAIL_MAX_EDGE: u32 = 320;
+/// A source bigger than this is never decoded just to draw a row: the card
+/// keeps its format placeholder and the detail view still opens the full file.
+const THUMBNAIL_MAX_SOURCE_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Write (or reuse) the bounded PNG for `master_path` and return its bytes.
+///
+/// The thumbnail is reused while it is not older than the master it was made
+/// from; replacing a master writes a newer file, which invalidates the cached
+/// thumbnail without any bookkeeping. A missing or unreadable master is reported
+/// as such instead of served from a stale cache.
+fn asset_thumbnail_bytes(
+    master_path: &str,
+    thumbnail_path: &std::path::Path,
+) -> Result<Vec<u8>, String> {
+    let master = std::path::Path::new(master_path);
+    let source_meta = fs::metadata(master).map_err(|_| "master file is missing".to_string())?;
+    if !source_meta.is_file() {
+        return Err("master file is missing".to_string());
+    }
+
+    if let Some(parent) = thumbnail_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let fresh = fs::metadata(thumbnail_path)
+        .ok()
+        .and_then(|thumbnail| thumbnail.modified().ok())
+        .zip(source_meta.modified().ok())
+        .is_some_and(|(thumbnail, source)| thumbnail >= source);
+    if fresh {
+        return fs::read(thumbnail_path).map_err(|e| e.to_string());
+    }
+
+    if source_meta.len() > THUMBNAIL_MAX_SOURCE_BYTES {
+        return Err("this image is too large to thumbnail".to_string());
+    }
+    let decoded = image::open(master).map_err(|_| "this image cannot be decoded".to_string())?;
+    // `thumbnail` scales to the box it is given, so the box is computed from the
+    // source: a small image keeps its own size instead of being blown up to 320.
+    let (width, height) = (decoded.width().max(1), decoded.height().max(1));
+    let largest = width.max(height);
+    let thumbnail = if largest > THUMBNAIL_MAX_EDGE {
+        let scale = THUMBNAIL_MAX_EDGE as f32 / largest as f32;
+        let target_width = ((width as f32) * scale).round().max(1.0) as u32;
+        let target_height = ((height as f32) * scale).round().max(1.0) as u32;
+        decoded.thumbnail(target_width, target_height)
+    } else {
+        decoded
+    };
+    // Write beside the target and rename, so a reader never sees a partial PNG
+    // and a failed write leaves the previous thumbnail intact.
+    let temp_path = thumbnail_path.with_file_name(format!(
+        ".{}.tmp",
+        thumbnail_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "thumbnail.png".to_string())
+    ));
+    thumbnail
+        .save_with_format(&temp_path, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    fs::rename(&temp_path, thumbnail_path).map_err(|e| e.to_string())?;
+    fs::read(thumbnail_path).map_err(|e| e.to_string())
+}
+
+/// A small PNG for one image asset, cached on disk.
+///
+/// The thumbnail lives at `assets/thumbnails/<asset_id>.png` — deterministic, so
+/// a row asks for it and gets the same file every time.
+#[tauri::command]
+fn get_asset_thumbnail(asset_id: String, state: State<'_, AppState>) -> Result<String, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    let (media_kind, master_path): (String, String) = {
+        let db = project.db.lock().unwrap();
+        db.query_row(
+            "SELECT media_kind, managed_master_path FROM assets WHERE asset_id=?1",
+            rusqlite::params![asset_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| "asset not found".to_string())?
+    };
+    if media_kind != "image" {
+        return Err("only image assets have thumbnails".to_string());
+    }
+
+    let thumbnail_path = project
+        .root()
+        .join("assets")
+        .join("thumbnails")
+        .join(format!("{asset_id}.png"));
+    let bytes = asset_thumbnail_bytes(&master_path, &thumbnail_path)?;
+
+    Ok(format!(
+        "data:image/png;base64,{}",
+        base64::prelude::BASE64_STANDARD.encode(&bytes)
+    ))
+}
+
+/// One recorded delivery of an asset, in the shape the library shows.
+///
+/// The record is engine-agnostic (`target`, `project_root`, `revision`, `status`);
+/// only Unity writes rows today, so that is the only target ever named.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetDeliveryInfo {
+    pub delivery_id: String,
+    pub target: String,
+    pub project_root: String,
+    pub destination_folder: String,
+    pub revision: u32,
+    pub status: String,
+    pub imported_asset_path: Option<String>,
+    pub prefab_path: Option<String>,
+    pub error_message: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+/// Delivery history for one asset, newest revision first. Read-only: it never
+/// re-runs or upgrades a delivery, so a `ready_for_import` row keeps saying the
+/// files were exported but the engine has not confirmed the import.
+#[tauri::command]
+fn list_asset_deliveries(
+    asset_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<AssetDeliveryInfo>, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    let db = project.db.lock().unwrap();
+    let mut stmt = db
+        .prepare(
+            r#"
+            SELECT unity_deliveries.delivery_id,
+                   COALESCE(unity_project_targets.display_name, 'Unity'),
+                   unity_deliveries.unity_project_root,
+                   unity_deliveries.unity_destination_folder,
+                   unity_deliveries.delivery_revision,
+                   unity_deliveries.status,
+                   unity_deliveries.imported_asset_path,
+                   unity_deliveries.prefab_path,
+                   unity_deliveries.error_message,
+                   unity_deliveries.updated_at_ms
+            FROM unity_deliveries
+            LEFT JOIN unity_project_targets
+              ON unity_project_targets.target_id = unity_deliveries.target_id
+            WHERE unity_deliveries.asset_id = ?1
+            ORDER BY unity_deliveries.delivery_revision DESC,
+                     unity_deliveries.updated_at_ms DESC
+        "#,
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params![asset_id], |row| {
+            Ok(AssetDeliveryInfo {
+                delivery_id: row.get(0)?,
+                target: row.get(1)?,
+                project_root: row.get(2)?,
+                destination_folder: row.get(3)?,
+                revision: row.get::<_, i64>(4)? as u32,
+                status: row.get(5)?,
+                imported_asset_path: row.get(6)?,
+                prefab_path: row.get(7)?,
+                error_message: row.get(8)?,
+                updated_at_ms: row.get::<_, i64>(9)? as u64,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut deliveries = Vec::new();
+    for delivery in rows {
+        deliveries.push(delivery.map_err(|e| e.to_string())?);
+    }
+    Ok(deliveries)
+}
+
 fn parse_model_metadata(
     value: Option<String>,
 ) -> rusqlite::Result<Option<model3d_validation::Model3dMetadata>> {
@@ -4635,6 +4810,15 @@ async fn create_cloud_image_job(
             "cloud.gemini needs a Gemini API key; add one in AI Settings, or select the local engine",
         ));
     };
+    // Consent is checked here as well as before the call: a paid render must not
+    // start because it was planned a moment before the setting was turned off.
+    if !state.settings.lock().unwrap().cloud_execution_consent {
+        return Err(command_error(
+            state,
+            "image_generation_consent_required",
+            "cloud.gemini renders on a paid API; enable cloud execution consent in Settings first",
+        ));
+    }
     // Mirror the key into the provider config: the job payload never persists
     // it, so a payload recovered from the database reads it from there.
     state.image_provider_config.lock().unwrap().gemini_api_key = Some(key.clone());
@@ -5424,22 +5608,25 @@ pub(crate) async fn smart_brain_offers(
         .any(|runtime| runtime.is_reachable);
     let image_config = state.image_provider_config.lock().unwrap().clone();
     let local_image = image_config.enabled;
-    // The cloud image leg has its own AI Studio key; a chat provider's key
-    // cannot run it, so its presence is the only evidence that counts.
-    let gemini_image_model = image_config
-        .gemini_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-        .map(|_| {
+    // The cloud image leg needs three facts together: its own AI Studio key, the
+    // user's paid-execution consent, and a model. A chat provider's key cannot
+    // run it, so without all three it is not offered at all — the Dashboard must
+    // never show an image route that job creation would refuse.
+    let cloud_execution_consent = state.settings.lock().unwrap().cloud_execution_consent;
+    let gemini_image_model = if cloud_execution_consent && cloud_image_key(state.inner()).is_some()
+    {
+        Some(
             image_config
                 .gemini_model
                 .as_deref()
                 .map(str::trim)
                 .filter(|model| !model.is_empty())
                 .unwrap_or(crate::image_generation::CLOUD_DEFAULT_MODEL)
-                .to_string()
-        });
+                .to_string(),
+        )
+    } else {
+        None
+    };
     // Video has no "installed" switch of its own: its saved config is the
     // user's statement that ComfyUI is theirs to run. Hunyuan3D has no enable
     // flag at all, so only a real install (or a configured path) counts.
@@ -5605,9 +5792,17 @@ async fn start_task(
                     output_count: 1,
                 },
             };
-            let created = jobs::create_image_generation(&project, &registry, &snapshot, input)
-                .map_err(|error| error.to_string())?;
-            (created.job.job_id, created.job.status)
+            if provider == image_generation::CLOUD_PROVIDER_ID {
+                // The cloud image adapter runs through the same create path the
+                // Image Studio uses, so its key, consent and provider gate are
+                // enforced once, in one place.
+                let created = create_cloud_image_job(&state, input).await?;
+                (created.job.job_id, created.job.status)
+            } else {
+                let created = jobs::create_image_generation(&project, &registry, &snapshot, input)
+                    .map_err(|error| error.to_string())?;
+                (created.job.job_id, created.job.status)
+            }
         }
         "video" => {
             // The same low-VRAM Wan defaults the Dashboard chat uses, so this
@@ -8656,6 +8851,8 @@ pub fn run() {
             delete_assets,
             asset_index::assets_existing,
             get_asset_preview,
+            get_asset_thumbnail,
+            list_asset_deliveries,
             create_diagnostic_job,
             create_provider_diagnostic_job,
             list_jobs,
@@ -8825,4 +9022,84 @@ pub fn run() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod asset_thumbnail_tests {
+    use super::*;
+
+    fn write_master(dir: &std::path::Path, width: u32, height: u32) -> String {
+        let path = dir.join("master.png");
+        let image = image::RgbaImage::from_pixel(width, height, image::Rgba([200, 40, 40, 255]));
+        image
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn a_large_master_becomes_one_bounded_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = write_master(dir.path(), 1200, 600);
+        let thumbnail = dir.path().join("assets/thumbnails/asset.png");
+
+        let bytes = asset_thumbnail_bytes(&master, &thumbnail).unwrap();
+
+        assert!(
+            thumbnail.exists(),
+            "the thumbnail is written where the row asks"
+        );
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (320, 160));
+        assert!(
+            bytes.len() < fs::read(&master).unwrap().len(),
+            "the cached preview must be smaller than the master"
+        );
+    }
+
+    #[test]
+    fn a_small_image_is_never_upscaled() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = write_master(dir.path(), 96, 64);
+        let thumbnail = dir.path().join("thumbs/asset.png");
+
+        let bytes = asset_thumbnail_bytes(&master, &thumbnail).unwrap();
+
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (96, 64));
+    }
+
+    #[test]
+    fn an_unchanged_asset_reuses_its_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = write_master(dir.path(), 640, 640);
+        let thumbnail = dir.path().join("thumbs/asset.png");
+
+        let first = asset_thumbnail_bytes(&master, &thumbnail).unwrap();
+        let stamp = fs::metadata(&thumbnail).unwrap().modified().unwrap();
+        let second = asset_thumbnail_bytes(&master, &thumbnail).unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(
+            fs::metadata(&thumbnail).unwrap().modified().unwrap(),
+            stamp,
+            "a fresh thumbnail is served without being rewritten"
+        );
+    }
+
+    #[test]
+    fn a_missing_master_is_reported_instead_of_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let thumbnail = dir.path().join("thumbs/asset.png");
+
+        let error =
+            asset_thumbnail_bytes(&dir.path().join("gone.png").to_string_lossy(), &thumbnail)
+                .unwrap_err();
+
+        assert!(error.contains("master file is missing"), "{error}");
+        assert!(
+            !thumbnail.exists(),
+            "no thumbnail is invented for a missing file"
+        );
+    }
 }

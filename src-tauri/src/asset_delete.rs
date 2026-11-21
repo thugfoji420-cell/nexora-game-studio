@@ -213,6 +213,11 @@ pub fn delete_asset(project: &ProjectState, asset_id: &str) -> Result<DeleteAsse
     let preview_path =
         managed_dir(project, &["assets", "previews"]).join(format!("{asset_id}_preview.png"));
     remove_file_reported(&preview_path, &mut deleted_files, &mut skipped_files);
+    // The cached library thumbnail belongs to this asset too; leaving it behind
+    // would keep disk usage growing with every deleted image.
+    let thumbnail_path =
+        managed_dir(project, &["assets", "thumbnails"]).join(format!("{asset_id}.png"));
+    remove_file_reported(&thumbnail_path, &mut deleted_files, &mut skipped_files);
 
     let jobs_root = managed_dir(project, &[".nexora", "jobs"]);
     for job_id in generation_job_ids.iter().chain(processing_job_ids.iter()) {

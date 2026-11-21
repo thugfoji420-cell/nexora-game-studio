@@ -144,6 +144,24 @@ fn kind_name(task: TaskKind) -> String {
     format!("{task:?}").to_ascii_lowercase()
 }
 
+/// Whether `start_task` has a real job path for this provider in this family.
+///
+/// Image is the one family with two launchable providers today: the local engine
+/// and the cloud Gemini adapter. A candidate only reaches the plan once its own
+/// evidence exists (an enabled engine, or a key plus cloud consent), so this
+/// check names the execution paths without inventing another availability gate.
+fn is_launchable(task: TaskKind, provider_id: &str) -> bool {
+    match task {
+        TaskKind::Image => {
+            provider_id == crate::image_generation::PROVIDER_ID
+                || provider_id == crate::image_generation::CLOUD_PROVIDER_ID
+        }
+        TaskKind::Video => provider_id == crate::video_generation::PROVIDER_ID,
+        TaskKind::Model3d => provider_id == crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
+        TaskKind::Coding => false,
+    }
+}
+
 /// Build the decision from the real planner plus an optional validated override.
 pub fn decide(
     goal: &str,
@@ -204,18 +222,11 @@ pub fn decide(
             }
         }
     }
-    // The one candidate each launchable family can start, named by the real
+    // The first candidate this card can actually start, named by the real
     // provider id the job engine validates against.
     let runnable_provider = candidates
         .iter()
-        .find(|candidate| match task {
-            TaskKind::Image => candidate.provider_id == crate::image_generation::PROVIDER_ID,
-            TaskKind::Video => candidate.provider_id == crate::video_generation::PROVIDER_ID,
-            TaskKind::Model3d => {
-                candidate.provider_id == crate::hunyuan_generation::HUNYUAN_PROVIDER_ID
-            }
-            TaskKind::Coding => false,
-        })
+        .find(|candidate| is_launchable(task, &candidate.provider_id))
         .map(|candidate| candidate.provider_id.clone());
     // Coding runs through the existing code agent, which uses the configured
     // LLM chain (Smart Auto picks the route per turn). It is executable when a
@@ -227,14 +238,21 @@ pub fn decide(
     } else {
         selected
             .as_ref()
-            .is_some_and(|choice| Some(&choice.provider_id) == runnable_provider.as_ref())
+            .is_some_and(|choice| is_launchable(task, &choice.provider_id))
     };
     let execution_path = match task {
         TaskKind::Coding => coding_route_ready.then(|| {
             "code agent — reads project files, proposes edits, runs approved commands".to_string()
         }),
         TaskKind::Image if base_executable => {
-            Some("image job — local generation engine".to_string())
+            let cloud = selected.as_ref().is_some_and(|choice| {
+                choice.provider_id == crate::image_generation::CLOUD_PROVIDER_ID
+            });
+            Some(if cloud {
+                "image job — cloud Gemini (Nano Banana), billed per image".to_string()
+            } else {
+                "image job — local generation engine".to_string()
+            })
         }
         TaskKind::Video if base_executable => {
             Some("video job — local ComfyUI/Wan engine, started on demand when idle".to_string())
@@ -872,7 +890,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cloud_top_candidate_points_at_the_runnable_local_one() {
+    fn a_cloud_image_candidate_is_executable_from_the_card() {
         let decision = decide(
             "an image of a neon street",
             &offers(true, true, true),
@@ -884,18 +902,18 @@ mod tests {
             "cloud.gemini"
         );
         assert!(
-            !decision.executable,
-            "the cloud image path is not wired to this card"
+            decision.executable,
+            "the cloud image adapter has a real job path"
         );
-        assert_eq!(decision.executable_provider.as_deref(), Some("local.a1111"));
         assert!(
             decision
-                .unsupported_reason
+                .execution_path
                 .as_deref()
-                .is_some_and(|reason| reason.contains("local.a1111"))
+                .is_some_and(|path| path.contains("cloud Gemini"))
         );
+        assert_eq!(decision.unsupported_reason, None);
 
-        // The override the reason names really is accepted and executable.
+        // The local engine stays selectable and executable beside it.
         let overridden = decide(
             "an image of a neon street",
             &offers(true, true, true),
@@ -903,6 +921,12 @@ mod tests {
             None,
         );
         assert!(overridden.executable);
+        assert!(
+            overridden
+                .execution_path
+                .as_deref()
+                .is_some_and(|path| path.contains("local"))
+        );
     }
 
     #[test]

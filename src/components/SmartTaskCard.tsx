@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getJobDetails, requestJobCancellation } from "../services/jobs";
+import { getImageGenerationResult } from "../services/imageGeneration";
+import { getVideoGenerationResult } from "../services/videoGeneration";
+import { getHunyuanGenerationResult } from "../services/hunyuanGeneration";
+import { AssetThumbnail } from "./AssetThumbnail";
+import { AssetVideoPreview } from "./AssetVideoPreview";
+import { Model3dViewer } from "./Model3dViewer";
+import { navigateTo, studioRoutes } from "../pages/navigation";
 import type { JobInfo } from "../types/core";
 
 /** The routing decision the backend actually made. Nothing here is inferred. */
@@ -72,6 +79,7 @@ export function SmartTaskCard() {
   const [runStatus, setRunStatus] = useState<CodingRunStatus | null>(null);
   const [jobInfo, setJobInfo] = useState<JobInfo | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [resultAssetIds, setResultAssetIds] = useState<string[]>([]);
 
   const plan = useCallback(async () => {
     if (!goal.trim() || busy) return;
@@ -106,6 +114,7 @@ export function SmartTaskCard() {
       setStarted(task);
       setRunStatus(null);
       setJobInfo(null);
+      setResultAssetIds([]);
     } catch (runError) {
       setError(String(runError));
     } finally {
@@ -165,6 +174,37 @@ export function SmartTaskCard() {
       window.clearInterval(timer);
     };
   }, [started, jobInfo]);
+
+  // A finished media job keeps its outputs as asset rows. Load the ids the job
+  // itself recorded so the card can show the real result and where to take it
+  // next, instead of stopping at "completed".
+  useEffect(() => {
+    if (!started || started.taskKind === "coding") return;
+    if (jobInfo?.status !== "completed") return;
+    let cancelled = false;
+    const loadResult = (): Promise<{ assetIds: string[] }> => {
+      switch (started.taskKind) {
+        case "image":
+          return getImageGenerationResult(started.jobId);
+        case "video":
+          return getVideoGenerationResult(started.jobId);
+        // The Dashboard's 3D path starts the Hunyuan studio engine, so the
+        // result is the one that engine records (not the older model3d.generate).
+        default:
+          return getHunyuanGenerationResult(started.jobId);
+      }
+    };
+    loadResult()
+      .then((result) => {
+        if (!cancelled) setResultAssetIds(result.assetIds);
+      })
+      .catch(() => {
+        if (!cancelled) setResultAssetIds([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [started, jobInfo?.status]);
 
   const cancel = useCallback(async () => {
     if (!started || cancelling) return;
@@ -347,6 +387,53 @@ export function SmartTaskCard() {
             {started.errorMessage ? (
               <p data-error="true">{started.errorMessage}</p>
             ) : null}
+          </div>
+        ) : null}
+        {resultAssetIds.length > 0 ? (
+          <div className="smart-task-result" data-task-result={resultAssetIds.length}>
+            <div className="smart-task-result__grid">
+              {resultAssetIds.slice(0, 4).map((assetId) => (
+                <div className="smart-task-result__preview" key={assetId}>
+                  {started?.taskKind === "video" ? (
+                    <AssetVideoPreview key={assetId} assetId={assetId} />
+                  ) : started?.taskKind === "model3d" ? (
+                    <Model3dViewer key={assetId} assetId={assetId} presetView="perspective" />
+                  ) : (
+                    <AssetThumbnail
+                      assetId={assetId}
+                      mediaKind="image"
+                      alt="Generated image"
+                      glyph="IMG"
+                    />
+                  )}
+                </div>
+              ))}
+            </div>
+            <p className="smart-task-result__note">
+              {started?.taskKind === "image"
+                ? "Approve this image in Image Approval before it can feed the 3D pipeline."
+                : started?.taskKind === "model3d"
+                  ? "Send this mesh to 3D Review for Blender cleanup and approval."
+                  : "The clip is saved in the Asset Library with this run's details."}
+            </p>
+            <div className="smart-task-result__actions">
+              <button
+                type="button"
+                className="btn btn--secondary"
+                onClick={() => navigateTo(studioRoutes.assets)}
+              >
+                Open Asset Library
+              </button>
+              {started?.taskKind === "image" ? (
+                <button
+                  type="button"
+                  className="btn btn--secondary"
+                  onClick={() => navigateTo(studioRoutes.imageGeneration)}
+                >
+                  Open Image Studio
+                </button>
+              ) : null}
+            </div>
           </div>
         ) : null}
         {error ? (

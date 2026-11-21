@@ -118,3 +118,28 @@ export const formatTimestamp = (ms: number): string => {
 
 export const getAssetPreview = (assetId: string): Promise<string> =>
   invoke<string>("get_asset_preview", { assetId });
+
+/** A small cached PNG for one image asset, as a data URL. The backend keeps it
+ *  at `assets/thumbnails/<asset_id>.png` and only re-renders it when the master
+ *  is newer, so a row never decodes the full-resolution file. */
+export const getAssetThumbnail = (assetId: string): Promise<string> =>
+  invoke<string>("get_asset_thumbnail", { assetId });
+
+/** One recorded delivery of an asset to a game engine project. */
+export interface AssetDeliveryInfo {
+  deliveryId: string;
+  target: string;
+  projectRoot: string;
+  destinationFolder: string;
+  revision: number;
+  status: string;
+  importedAssetPath: string | null;
+  prefabPath: string | null;
+  errorMessage: string | null;
+  updatedAtMs: number;
+}
+
+/** Delivery history for one asset, newest revision first. Read-only: a row that
+ *  only exported its files keeps saying so. */
+export const listAssetDeliveries = (assetId: string): Promise<AssetDeliveryInfo[]> =>
+  invoke<AssetDeliveryInfo[]>("list_asset_deliveries", { assetId });

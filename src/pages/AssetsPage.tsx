@@ -1,13 +1,19 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import { ASSET_TABS, assetTabCounts, assetsForTab, type AssetTab } from "../services/assets";
-import { importAsset, listAssets, searchAssets, deleteAsset, deleteAssets, pickAssetFile, isDuplicateError, formatFileSize, formatTimestamp } from "../services/assets";
+import { importAsset, listAssets, searchAssets, deleteAsset, deleteAssets, pickAssetFile, isDuplicateError, formatFileSize, formatTimestamp, listAssetDeliveries } from "../services/assets";
+import type { AssetDeliveryInfo } from "../services/assets";
+import { AssetThumbnail } from "../components/AssetThumbnail";
+import { clearAssetThumbnailCache } from "../services/assetThumbnails";
+import { deliveryBadgeClass, describeDeliveryDestination, presentDeliveryStatus, summarizeLatestDelivery } from "../services/assetDelivery";
 import { classifyAssetPreview, getImagePreviewSource } from "../services/assetPreview";
 import { formatModel3dAssetFormat, formatModel3dBounds, formatModel3dCount, getSupportedModel3dMetadata } from "../services/assetModel3d";
 import { AssetVideoPreview } from "../components/AssetVideoPreview";
 import { Model3dViewer } from "../components/Model3dViewer";
 import type { AssetInfo } from "../types/core";
 import { AssetReviewBadge } from "../components/AssetReviewBadge";
-import { describeAssetOrigin, describeAssetReview, describeUnityDelivery } from "../services/assetReview";
+import { describeAssetOrigin, describeAssetReview } from "../services/assetReview";
+
+const ASSET_VIEW_STORAGE_KEY = "nexora.assets.view";
 
 export function AssetsPage() {
   const [assets, setAssets] = useState<AssetInfo[]>([]);
@@ -15,6 +21,10 @@ export function AssetsPage() {
   const [searchQuery, setSearchQuery] = useState("");
   /** Library tab: images, videos and 3D assets are shown separately. */
   const [activeTab, setActiveTab] = useState<AssetTab>("all");
+  /** Visual browsing: a thumbnail grid (default) or the compact row list. */
+  const [viewMode, setViewMode] = useState<"grid" | "list">(() =>
+    window.localStorage.getItem(ASSET_VIEW_STORAGE_KEY) === "list" ? "list" : "grid",
+  );
   const visibleAssets = assetsForTab(filteredAssets, activeTab);
   const tabCounts = assetTabCounts(filteredAssets);
   const activeTabLabel = ASSET_TABS.find((tab) => tab.id === activeTab)?.label ?? "assets";
@@ -32,6 +42,8 @@ export function AssetsPage() {
   const [bulkDeleting, setBulkDeleting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [previewData, setPreviewData] = useState<string | null>(null);
+  const [deliveries, setDeliveries] = useState<AssetDeliveryInfo[] | null>(null);
+  const [deliveriesError, setDeliveriesError] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const projectOpen = useRef(true);
   const previewRequestVersion = useRef(0);
@@ -64,6 +76,10 @@ export function AssetsPage() {
   useEffect(() => {
     loadAssets();
   }, [loadAssets]);
+
+  useEffect(() => {
+    window.localStorage.setItem(ASSET_VIEW_STORAGE_KEY, viewMode);
+  }, [viewMode]);
 
   useEffect(() => {
     const requestVersion = ++searchRequestVersion.current;
@@ -127,6 +143,7 @@ export function AssetsPage() {
     setDeleting(true);
     try {
       await deleteAsset(asset.assetId);
+      clearAssetThumbnailCache();
       setCheckedIds((current) => {
         const next = new Set(current);
         next.delete(asset.assetId);
@@ -164,6 +181,7 @@ export function AssetsPage() {
     setBulkDeleting(true);
     try {
       const result = await deleteAssets([...checkedIds]);
+      clearAssetThumbnailCache();
       const failedNote = result.failed.length
         ? ` Skipped ${result.failed.length}: ${result.failed
             .map((f) => `${f.assetId.slice(0, 8)} — ${f.error}`)
@@ -188,7 +206,7 @@ export function AssetsPage() {
   const selectedReview = selectedAsset
     ? describeAssetReview(selectedAsset)
     : { tone: "none" as const, label: "" };
-  const selectedDelivery = selectedAsset ? describeUnityDelivery(selectedAsset) : null;
+  const selectedDelivery = selectedAsset ? summarizeLatestDelivery(selectedAsset) : null;
 
   useEffect(() => {
     const requestVersion = ++previewRequestVersion.current;
@@ -216,6 +234,31 @@ export function AssetsPage() {
       if (previewRequestVersion.current === requestVersion) previewRequestVersion.current++;
     };
   }, [selectedAsset, selectedPreviewKind]);
+
+  // Delivery history is read per selected asset: it is the engine-facing half of
+  // an asset's story and only matters for the one being inspected.
+  useEffect(() => {
+    if (!selectedAssetId) {
+      setDeliveries(null);
+      setDeliveriesError(null);
+      return;
+    }
+    let cancelled = false;
+    setDeliveries(null);
+    setDeliveriesError(null);
+    listAssetDeliveries(selectedAssetId)
+      .then((rows) => {
+        if (!cancelled) setDeliveries(rows);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        setDeliveries([]);
+        setDeliveriesError(`Delivery history could not be read: ${String(error)}`);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedAssetId]);
 
   if (!projectOpen.current) {
     return (
@@ -248,6 +291,24 @@ export function AssetsPage() {
             onChange={(e) => setSearchQuery(e.target.value)}
             aria-label="Search assets"
           />
+          <div className="asset-view-toggle" role="group" aria-label="Library layout">
+            <button
+              type="button"
+              className={`asset-view-toggle__btn${viewMode === "grid" ? " asset-view-toggle__btn--active" : ""}`}
+              aria-pressed={viewMode === "grid"}
+              onClick={() => setViewMode("grid")}
+            >
+              Grid
+            </button>
+            <button
+              type="button"
+              className={`asset-view-toggle__btn${viewMode === "list" ? " asset-view-toggle__btn--active" : ""}`}
+              aria-pressed={viewMode === "list"}
+              onClick={() => setViewMode("list")}
+            >
+              List
+            </button>
+          </div>
           <button className="btn btn--primary" onClick={handleImport} disabled={importing}>
             {importing ? "Importing..." : "Import Asset"}
           </button>
@@ -288,74 +349,154 @@ export function AssetsPage() {
         </div>
       )}
 
-      <div className="assets-layout">
-        <aside className="assets-list" aria-label="Asset list">
-          {loading ? (
-            <div className="loading-placeholder">Loading assets...</div>
-          ) : visibleAssets.length === 0 ? (
-            <div className="empty-state empty-state--inline">
-              <div className="empty-state__glyph">IMG</div>
-              <p>{emptyStateText}</p>
-              {searchQuery && <button className="btn btn--secondary" onClick={() => setSearchQuery("")}>Clear search</button>}
-            </div>
-          ) : (
-            <ul className="asset-list" role="listbox">
-              {visibleAssets.map((asset) => (
-                <li
-                  key={asset.assetId}
-                  className={`asset-list-item ${selectedAssetId === asset.assetId ? "asset-list-item--selected" : ""}`}
-                  onClick={() => handleAssetSelect(asset)}
-                  role="option"
-                  aria-selected={selectedAssetId === asset.assetId}
-                >
-                  <input
-                    type="checkbox"
-                    className="asset-list-item__check"
-                    checked={checkedIds.has(asset.assetId)}
-                    onChange={() => toggleChecked(asset.assetId)}
-                    onClick={(event) => event.stopPropagation()}
-                    aria-label={`Select ${asset.originalFilename} for deletion`}
-                  />
-                  <div className="asset-list-item__preview">
-                    {asset.mediaKind === "model3d" ? (
-                      <div className="asset-preview-placeholder"><span className="preview-format preview-format--model3d">MODEL 3D</span></div>
-                    ) : asset.mediaKind === "video" ? (
-                      <div className="asset-preview-placeholder"><span className="preview-format">VIDEO</span></div>
-                    ) : asset.imageWidth && asset.imageHeight ? (
-                      <div className="asset-preview-placeholder" style={{ aspectRatio: `${asset.imageWidth} / ${asset.imageHeight}` }}>
-                        <span className="preview-format">{asset.imageFormat}</span>
-                      </div>
-                    ) : (
-                      <div className="asset-preview-placeholder"><span className="preview-format">?</span></div>
-                    )}
-                  </div>
-                  <div className="asset-list-item__info">
-                    <span className="asset-list-item__name" title={asset.originalFilename}>{asset.originalFilename}</span>
-                    <span className="asset-list-item__meta">
-                      {asset.mediaKind === "video" && "VIDEO • "}
-                      {asset.mediaKind === "model3d" && "MODEL 3D • "}
-                      {(asset.mediaWidth ?? asset.imageWidth) && (asset.mediaHeight ?? asset.imageHeight) && `${asset.mediaWidth ?? asset.imageWidth}×${asset.mediaHeight ?? asset.imageHeight} • `}
-                      {formatFileSize(asset.fileSize)}
-                      {asset.hasAlpha && " • α"}
-                    </span>
-                  </div>
-                  <div className="asset-list-item__badges">
-                    {asset.managedMasterExists === false && (
-                      <span
-                        className="status-badge status-badge--missing"
-                        title="The managed master file is missing from disk"
-                      >
-                        MISSING FILE
+      <div className={`assets-layout${viewMode === "grid" ? " assets-layout--grid" : ""}`}>
+        {viewMode === "grid" ? (
+          <div className="asset-grid-wrap" aria-label="Asset grid">
+            {loading ? (
+              <div className="loading-placeholder">Loading assets...</div>
+            ) : visibleAssets.length === 0 ? (
+              <div className="empty-state empty-state--inline">
+                <div className="empty-state__glyph">IMG</div>
+                <p>{emptyStateText}</p>
+                {searchQuery && (
+                  <button className="btn btn--secondary" onClick={() => setSearchQuery("")}>
+                    Clear search
+                  </button>
+                )}
+              </div>
+            ) : (
+              <ul className="asset-grid" aria-label="Assets">
+                {visibleAssets.map((asset) => (
+                  <li
+                    key={asset.assetId}
+                    className={`asset-grid-card${selectedAssetId === asset.assetId ? " asset-grid-card--selected" : ""}${asset.managedMasterExists === false ? " asset-grid-card--missing" : ""}`}
+                  >
+                    <button
+                      type="button"
+                      className="asset-grid-card__select"
+                      onClick={() => handleAssetSelect(asset)}
+                      aria-pressed={selectedAssetId === asset.assetId}
+                      title={asset.originalFilename}
+                    >
+                      <AssetThumbnail
+                        assetId={asset.assetId}
+                        mediaKind={asset.mediaKind}
+                        alt={asset.originalFilename}
+                        missing={asset.managedMasterExists === false}
+                        glyph={
+                          asset.mediaKind === "model3d"
+                            ? "3D"
+                            : asset.mediaKind === "video"
+                              ? "VIDEO"
+                              : asset.imageFormat ?? "IMG"
+                        }
+                        className="asset-grid-card__thumb"
+                      />
+                      <span className="asset-grid-card__name">{asset.originalFilename}</span>
+                    </button>
+                    <div className="asset-grid-card__footer">
+                      <AssetReviewBadge asset={asset} />
+                      <span className="asset-grid-card__meta">
+                        {(asset.mediaWidth ?? asset.imageWidth) &&
+                        (asset.mediaHeight ?? asset.imageHeight) &&
+                          `${asset.mediaWidth ?? asset.imageWidth}×${asset.mediaHeight ?? asset.imageHeight} · `}
+                        {formatFileSize(asset.fileSize)}
                       </span>
-                    )}
-                    <AssetReviewBadge asset={asset} />
-                    <span className={`status-badge status-badge--${asset.status}`}>{asset.status.toUpperCase()}</span>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </aside>
+                      <input
+                        type="checkbox"
+                        className="asset-grid-card__check"
+                        checked={checkedIds.has(asset.assetId)}
+                        onChange={() => toggleChecked(asset.assetId)}
+                        aria-label={`Select ${asset.originalFilename} for deletion`}
+                      />
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : (
+          <aside className="assets-list" aria-label="Asset list">
+            {loading ? (
+              <div className="loading-placeholder">Loading assets...</div>
+            ) : visibleAssets.length === 0 ? (
+              <div className="empty-state empty-state--inline">
+                <div className="empty-state__glyph">IMG</div>
+                <p>{emptyStateText}</p>
+                {searchQuery && (
+                  <button className="btn btn--secondary" onClick={() => setSearchQuery("")}>
+                    Clear search
+                  </button>
+                )}
+              </div>
+            ) : (
+              <ul className="asset-list" role="listbox">
+                {visibleAssets.map((asset) => (
+                  <li
+                    key={asset.assetId}
+                    className={`asset-list-item ${selectedAssetId === asset.assetId ? "asset-list-item--selected" : ""}`}
+                    onClick={() => handleAssetSelect(asset)}
+                    role="option"
+                    aria-selected={selectedAssetId === asset.assetId}
+                  >
+                    <input
+                      type="checkbox"
+                      className="asset-list-item__check"
+                      checked={checkedIds.has(asset.assetId)}
+                      onChange={() => toggleChecked(asset.assetId)}
+                      onClick={(event) => event.stopPropagation()}
+                      aria-label={`Select ${asset.originalFilename} for deletion`}
+                    />
+                    <div className="asset-list-item__preview">
+                      <AssetThumbnail
+                        assetId={asset.assetId}
+                        mediaKind={asset.mediaKind}
+                        alt={asset.originalFilename}
+                        missing={asset.managedMasterExists === false}
+                        glyph={
+                          asset.mediaKind === "model3d"
+                            ? "3D"
+                            : asset.mediaKind === "video"
+                              ? "VIDEO"
+                              : asset.imageFormat ?? "IMG"
+                        }
+                        className="asset-list-item__thumb"
+                      />
+                    </div>
+                    <div className="asset-list-item__info">
+                      <span className="asset-list-item__name" title={asset.originalFilename}>
+                        {asset.originalFilename}
+                      </span>
+                      <span className="asset-list-item__meta">
+                        {asset.mediaKind === "video" && "VIDEO • "}
+                        {asset.mediaKind === "model3d" && "MODEL 3D • "}
+                        {(asset.mediaWidth ?? asset.imageWidth) &&
+                          (asset.mediaHeight ?? asset.imageHeight) &&
+                          `${asset.mediaWidth ?? asset.imageWidth}×${asset.mediaHeight ?? asset.imageHeight} • `}
+                        {formatFileSize(asset.fileSize)}
+                        {asset.hasAlpha && " • α"}
+                      </span>
+                    </div>
+                    <div className="asset-list-item__badges">
+                      {asset.managedMasterExists === false && (
+                        <span
+                          className="status-badge status-badge--missing"
+                          title="The managed master file is missing from disk"
+                        >
+                          MISSING FILE
+                        </span>
+                      )}
+                      <AssetReviewBadge asset={asset} />
+                      <span className={`status-badge status-badge--${asset.status}`}>
+                        {asset.status.toUpperCase()}
+                      </span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </aside>
+        )}
 
         <div className="assets-detail">
           {selectedAsset ? (
@@ -491,11 +632,64 @@ export function AssetsPage() {
                 )}
                 {selectedDelivery && (
                   <div className="metadata-row">
-                    <dt>Unity Delivery</dt>
+                    <dt>Delivery</dt>
                     <dd>{selectedDelivery}</dd>
                   </div>
                 )}
               </dl>
+
+              <section className="asset-deliveries" aria-label="Engine delivery history">
+                <h4>Engine delivery</h4>
+                {deliveriesError ? (
+                  <p className="asset-deliveries__note">{deliveriesError}</p>
+                ) : deliveries === null ? (
+                  <p className="asset-deliveries__note">Reading delivery history…</p>
+                ) : deliveries.length === 0 ? (
+                  <p className="asset-deliveries__note">
+                    This asset has not been exported to a game engine. Approved 3D assets are
+                    delivered from the 3D review stage.
+                  </p>
+                ) : (
+                  <ul className="asset-deliveries__list">
+                    {deliveries.map((delivery) => {
+                      const presentation = presentDeliveryStatus(delivery.status);
+                      return (
+                        <li
+                          key={delivery.deliveryId}
+                          className={`asset-delivery asset-delivery--${presentation.tone}`}
+                        >
+                          <div className="asset-delivery__head">
+                            <span className="asset-delivery__target">{delivery.target}</span>
+                            <span
+                              className={`status-badge status-badge--${deliveryBadgeClass(presentation.tone)}`}
+                            >
+                              {presentation.label.toUpperCase()}
+                            </span>
+                            <span className="asset-delivery__revision">
+                              Revision {delivery.revision}
+                            </span>
+                          </div>
+                          <p className="asset-delivery__path" title={describeDeliveryDestination(delivery)}>
+                            {describeDeliveryDestination(delivery)}
+                          </p>
+                          <p className="asset-delivery__note">{presentation.detail}</p>
+                          {delivery.prefabPath && (
+                            <p className="asset-delivery__file">Prefab: {delivery.prefabPath}</p>
+                          )}
+                          {delivery.importedAssetPath && (
+                            <p className="asset-delivery__file">
+                              Imported file: {delivery.importedAssetPath}
+                            </p>
+                          )}
+                          {delivery.errorMessage && (
+                            <p className="asset-delivery__error">{delivery.errorMessage}</p>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
             </article>
           ) : (
             <div className="empty-state empty-state--detail">
