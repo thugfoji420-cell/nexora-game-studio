@@ -30,6 +30,7 @@ import {
   retryJob,
   retryLabel,
 } from "../services/jobs";
+import { ExecutionPlanPanel } from "../components/ExecutionPlanPanel";
 import {
   getMaterialTextureResult,
   listMaterialTextureJobs,
@@ -353,6 +354,7 @@ export function JobsPage() {
 
   return (
     <section className="jobs-page">
+      <ExecutionPlanPanel />
       <div className="jobs-toolbar">
         <div>
           <div className="panel-label">PERSISTENT JOB HISTORY</div>
