@@ -15,6 +15,7 @@ mod code_agent;
 mod code_agent_protocol;
 mod code_workspace;
 mod comfy_progress;
+mod blender_video;
 mod creation_factory;
 mod rematerialize;
 mod command_exec;
@@ -5616,6 +5617,50 @@ fn get_rematerialize_job_details(
     Ok(rematerialize::job_details(&project, &job_id))
 }
 
+/// Everything the video workspace needs to offer a real render: the modes, the
+/// real render presets, and whether Blender plus an encoder are present.
+#[tauri::command]
+fn blender_video_options() -> serde_json::Value {
+    let (blender_ready, blender_detail) = creation_factory::blender_ready();
+    let ffmpeg = blender_video::find_ffmpeg();
+    serde_json::json!({
+        "blenderReady": blender_ready,
+        "blenderDetail": blender_detail,
+        "encoderReady": ffmpeg.is_some(),
+        "encoderPath": ffmpeg.map(|path| path.to_string_lossy().to_string()),
+        "scriptReady": blender_video::resolve_script_path().is_ok(),
+        "modes": [
+            {"id": "turntable", "label": blender_video::VideoMode::Turntable.label()},
+            {"id": "orbit", "label": blender_video::VideoMode::Orbit.label()},
+            {"id": "dolly", "label": blender_video::VideoMode::Dolly.label()},
+            {"id": "flythrough", "label": blender_video::VideoMode::Flythrough.label()},
+            {"id": "static", "label": blender_video::VideoMode::Static.label()},
+        ],
+        "presets": blender_video::presets(),
+        "maxDurationMs": blender_video::MAX_DURATION_MS,
+        "maxFrames": blender_video::MAX_FRAMES,
+    })
+}
+
+#[tauri::command]
+fn create_video_render_job(
+    spec: blender_video::VideoSpec,
+    state: State<'_, AppState>,
+) -> Result<jobs::JobInfo, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    jobs::create_video_render(&project, spec)
+        .map_err(|error| command_error(&state, "video_render_job_create_failed", error))
+}
+
+#[tauri::command]
+fn get_blender_video_details(
+    job_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<blender_video::VideoJobDetails>, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    Ok(blender_video::job_details(&project, &job_id))
+}
+
 /// Which available method NEXORA would use for a prompt, and why.
 ///
 /// The method list is built from facts this build can inspect (Blender presence,
@@ -9546,6 +9591,9 @@ pub fn run() {
             procedural_asset_catalog,
             create_procedural_asset_job,
             create_rematerialize_job,
+            blender_video_options,
+            create_video_render_job,
+            get_blender_video_details,
             get_rematerialize_job_details,
             get_procedural_job_details,
             route_creation_request,

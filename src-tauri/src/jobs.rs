@@ -41,6 +41,7 @@ pub const MODEL3D_PROCESSING_JOB_TYPE: &str = "model3d.processing";
 pub const MATERIAL_TEXTURE_JOB_TYPE: &str = material_texture::MATERIAL_TEXTURE_JOB_TYPE;
 pub const PROCEDURAL_JOB_TYPE: &str = crate::creation_factory::PROCEDURAL_JOB_TYPE;
 pub const REMATERIALIZE_JOB_TYPE: &str = crate::rematerialize::REMATERIALIZE_JOB_TYPE;
+pub const VIDEO_RENDER_JOB_TYPE: &str = crate::blender_video::VIDEO_JOB_TYPE;
 const PROVIDER_PROTOCOL_VERSION: u32 = 1;
 const MIN_DURATION_MS: u64 = 10;
 const MAX_DURATION_MS: u64 = 60_000;
@@ -147,6 +148,7 @@ enum JobPayload {
     MaterialTexture(MaterialTextureJobPayload),
     Procedural(crate::creation_factory::ProceduralJobPayload),
     Rematerialize(crate::rematerialize::RematerializeSpec),
+    VideoRender(crate::blender_video::VideoSpec),
     Hunyuan(HunyuanJobPayload),
 }
 
@@ -160,7 +162,7 @@ impl JobPayload {
             Self::Model3d(payload) => Some(&payload.provider_id),
             Self::Model3dProcessing(payload) => Some(&payload.provider_id),
             Self::MaterialTexture(payload) => payload.texture_provider_id.as_deref(),
-            Self::Procedural(_) | Self::Rematerialize(_) => None,
+            Self::Procedural(_) | Self::Rematerialize(_) | Self::VideoRender(_) => None,
             Self::Hunyuan(payload) => Some(&payload.provider_id),
             Self::Delay(_) | Self::Provider(_) => None,
         }
@@ -177,6 +179,7 @@ impl JobPayload {
             | Self::MaterialTexture(_)
             | Self::Procedural(_)
             | Self::Rematerialize(_)
+            | Self::VideoRender(_)
             | Self::Hunyuan(_) => 0,
         }
     }
@@ -1145,6 +1148,53 @@ pub fn create_rematerialize(
                 spec.source_asset_id,
                 spec.material.preset.as_str(),
                 serde_json::to_string(&spec.material).ok(),
+                now,
+            ],
+        );
+    }
+    Ok(job)
+}
+
+/// Queue one Blender-rendered video of an existing model.
+///
+/// Free and local, so the job keeps two attempts. Blender, the bundled script and
+/// an ffmpeg encoder must all be genuinely present before a job exists, and the
+/// duration/frame budget is validated here so a render cannot run away.
+pub fn create_video_render(
+    project: &ProjectState,
+    spec: crate::blender_video::VideoSpec,
+) -> Result<JobInfo, JobError> {
+    crate::blender_video::validate_spec(&spec).map_err(JobError::InvalidInput)?;
+    crate::blender_video::source_path(project, &spec.source_asset_id)
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    let (blender_ok, detail) = crate::creation_factory::blender_ready();
+    if !blender_ok {
+        return Err(JobError::InvalidInput(format!("video rendering needs Blender: {detail}")));
+    }
+    crate::blender_video::resolve_script_path()
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    if crate::blender_video::find_ffmpeg().is_none() {
+        return Err(JobError::InvalidInput(
+            crate::blender_video::VideoError::EncoderMissing.to_string(),
+        ));
+    }
+    let job = insert_job(
+        project,
+        VIDEO_RENDER_JOB_TYPE,
+        serde_json::to_string(&spec)?,
+        2,
+    )?;
+    let now = now_ms();
+    {
+        let db = project.db.lock().unwrap();
+        let _ = db.execute(
+            "INSERT INTO blender_video_jobs (job_id, source_asset_id, mode, preset, stage, \
+                    created_at_ms, updated_at_ms) VALUES (?1,?2,?3,?4,'queued',?5,?5)",
+            rusqlite::params![
+                job.job_id,
+                spec.source_asset_id,
+                format!("{:?}", spec.mode).to_lowercase(),
+                format!("{:?}", spec.preset).to_lowercase(),
                 now,
             ],
         );
@@ -4255,6 +4305,41 @@ fn run_claimed_body(
                 }
             }
         }
+        JobPayload::VideoRender(spec) => {
+            update_image_progress(&mut db, &job, owner, 5, "starting video render")?;
+            drop(db);
+
+            let result = crate::blender_video::execute(project, &job.job_id, &spec);
+            if let Err(error) = &result {
+                crate::blender_video::record_failure(project, &job.job_id, error);
+            }
+
+            let mut db = project.db.lock().unwrap();
+            match result {
+                Ok(()) => {
+                    let tx = db.transaction()?;
+                    transition(&tx, &job.job_id, "running", "completed", "completed", None, None, Some(100))?;
+                    tx.commit()?;
+                    Ok(true)
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    let tx = db.transaction()?;
+                    transition(
+                        &tx,
+                        &job.job_id,
+                        "running",
+                        "failed",
+                        "failed",
+                        Some(&message),
+                        Some((error.code(), &message, error.retryable())),
+                        None,
+                    )?;
+                    tx.commit()?;
+                    Ok(true)
+                }
+            }
+        }
         JobPayload::Procedural(payload) => {
             update_image_progress(&mut db, &job, owner, 5, "starting procedural generation")?;
             drop(db);
@@ -5948,6 +6033,13 @@ fn parse_payload(
             material_texture::validate_request(&payload.request)
                 .map_err(|_| "invalid material texture payload".to_string())?;
             Ok(JobPayload::MaterialTexture(payload))
+        }
+        VIDEO_RENDER_JOB_TYPE => {
+            let spec: crate::blender_video::VideoSpec = serde_json::from_str(payload_json)
+                .map_err(|_| "invalid video render payload".to_string())?;
+            crate::blender_video::validate_spec(&spec)
+                .map_err(|_| "invalid video render payload".to_string())?;
+            Ok(JobPayload::VideoRender(spec))
         }
         REMATERIALIZE_JOB_TYPE => {
             let spec: crate::rematerialize::RematerializeSpec = serde_json::from_str(payload_json)
