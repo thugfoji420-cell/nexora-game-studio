@@ -592,6 +592,10 @@ async fn chat_inner(config: &LlmConfig, request: ChatRequest) -> Result<ChatResp
     result
 }
 
+/// One raw chat invocation against the configured key/endpoint. Chat has no
+/// execution probe: autonomous turns and the manual connection test share
+/// this path, and the manual test clears its cooldown afterwards so it never
+/// shapes later routing.
 async fn chat_inner_raw(
     config: &LlmConfig,
     request: ChatRequest,
@@ -4393,7 +4397,9 @@ pub async fn llm_test_connection(
         images: Vec::new(),
     };
 
-    let result = chat(&config, request).await;
+    // The Test button is explicit manual diagnostic traffic: it validates
+    // one key/endpoint and never admits later turns.
+    let result = chat_inner_raw(&config, request).await;
     // A manual test is not routing evidence: it must not leave a cooldown that
     // blocks the first real turn after the user fixes the key they just pasted.
     crate::chat_router::forget(

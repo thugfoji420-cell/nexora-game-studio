@@ -991,6 +991,24 @@ impl FailoverOutcome {
 /// Any other error is terminal for the chain and is returned unchanged when
 /// no failover happened, so single-command chains keep their exact error
 /// classification.
+/// Canonical admission for one failover leg. Video has no canonical execution
+/// probe, so every leg stays Unknown and ends the chain without a request.
+/// This also prevents one unavailable local leg from silently becoming the
+/// backup ComfyUI endpoint.
+fn admit_failover_leg(payload: &VideoJobPayload) -> Result<(), VideoError> {
+    let capability = match payload.request.mode {
+        VideoMode::TextToVideo => crate::providers::Capability::TextToVideo,
+        VideoMode::ImageToVideo => crate::providers::Capability::ImageToVideo,
+    };
+    let refusal =
+        crate::provider_readiness::unverified_capability_refusal(&payload.provider_id, capability);
+    Err(VideoError::Unavailable(format!(
+        "{}: {}",
+        refusal.code,
+        refusal.message()
+    )))
+}
+
 pub struct FailoverCommandExecutor {
     commands: Vec<FailoverCommand>,
     engine_healer: Option<std::sync::Arc<crate::providers::EngineHealer>>,
@@ -1023,7 +1041,9 @@ impl FailoverCommandExecutor {
     /// The manifest-driven video-job chain: the job's own provider first
     /// (its payload and endpoint config verbatim), then every `candidates`
     /// entry with an execution adapter AND a configured endpoint, in the
-    /// registry's chain order and de-duplicated against the primary.
+    /// registry's chain order and de-duplicated against the primary. Every
+    /// production leg must still pass its own canonical admission verdict
+    /// before it may execute; chain tests use the graph-only harness.
     /// Candidates come from
     /// `ProviderRegistry::failover_candidates(Capability::TextToVideo)`;
     /// each fallback leg carries its manifest's provenance metadata.
@@ -1078,6 +1098,27 @@ impl FailoverCommandExecutor {
         self,
         run: impl Fn(&VideoJobPayload, &VideoProviderConfig) -> Result<Vec<u8>, VideoError>,
     ) -> Result<FailoverOutcome, VideoError> {
+        self.execute_chain(run, true)
+    }
+
+    /// Test-only chain-state harness. It does not perform production
+    /// admission because fixture legs have no canonical video execution
+    /// evidence; chain ordering, healing, quota and trail behavior are
+    /// proved here, while production refusal is proved through job creation
+    /// and dispatch. It must never be used as execution authority.
+    #[cfg(test)]
+    fn execute_chain_graph_for_tests(
+        self,
+        run: impl Fn(&VideoJobPayload, &VideoProviderConfig) -> Result<Vec<u8>, VideoError>,
+    ) -> Result<FailoverOutcome, VideoError> {
+        self.execute_chain(run, false)
+    }
+
+    fn execute_chain(
+        self,
+        run: impl Fn(&VideoJobPayload, &VideoProviderConfig) -> Result<Vec<u8>, VideoError>,
+        admission: bool,
+    ) -> Result<FailoverOutcome, VideoError> {
         let healer = self.engine_healer.clone();
         let total = self.commands.len();
         let mut commands = self.commands.into_iter();
@@ -1091,6 +1132,18 @@ impl FailoverCommandExecutor {
         let mut healed_leg = false;
         loop {
             let last = failures.len() + 1 >= total;
+            if admission && let Err(error) = admit_failover_leg(&current.payload) {
+                // Canonical admission failure never fails over: an unverified
+                // provider is not an alternative route.
+                if failures.is_empty() {
+                    return Err(error);
+                }
+                failures.push(current.failure(ProviderFailureKind::Terminal, &error.to_string()));
+                return Err(VideoError::FailoverExhausted {
+                    failures,
+                    retry_after_seconds: quota_hint,
+                });
+            }
             let error = match run(&current.payload, &current.config) {
                 Ok(bytes) => {
                     return Ok(FailoverOutcome {
@@ -1902,7 +1955,7 @@ mod tests {
             true
         }));
         let outcome = chain
-            .execute_with(|_leg, _config| outcomes.borrow_mut().remove(0))
+            .execute_chain_graph_for_tests(|_leg, _config| outcomes.borrow_mut().remove(0))
             .expect("the healed leg must succeed");
         assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
         // Exactly one heal, on the retried leg's mapped runtime id.
@@ -1927,7 +1980,7 @@ mod tests {
                 &chain_candidates(),
                 &chain_config(),
             );
-            chain.execute_with(|leg, _config| {
+            chain.execute_chain_graph_for_tests(|leg, _config| {
                 calls.borrow_mut().push(leg.provider_id.clone());
                 outcomes.borrow_mut().remove(0)
             })
@@ -1986,7 +2039,7 @@ mod tests {
             .then(leg("two", 8189))
             .then(leg("three", 8190));
         let outcome = executor
-            .execute_with(|payload, config| {
+            .execute_chain_graph_for_tests(|payload, config| {
                 calls
                     .borrow_mut()
                     .push(format!("{}@{}", payload.provider_id, config.base_url));
@@ -2035,7 +2088,7 @@ mod tests {
         };
         let error = FailoverCommandExecutor::new(leg("one"))
             .then(leg("two"))
-            .execute_with(|_payload, _config| outcomes.borrow_mut().remove(0))
+            .execute_chain_graph_for_tests(|_payload, _config| outcomes.borrow_mut().remove(0))
             .unwrap_err();
         assert_eq!(error.retry_after_seconds(), Some(900));
         // The terminal error is the last leg, which may not be the limited one;
@@ -2104,7 +2157,7 @@ mod tests {
         let error = FailoverCommandExecutor::new(leg("one"))
             .then(leg("two"))
             .then(leg("three"))
-            .execute_with(|_payload, _config| outcomes.borrow_mut().remove(0))
+            .execute_chain_graph_for_tests(|_payload, _config| outcomes.borrow_mut().remove(0))
             .unwrap_err();
         let VideoError::FailoverExhausted { failures, .. } = &error else {
             panic!("unexpected error: {error:?}");
@@ -2374,17 +2427,14 @@ mod tests {
         server.join();
     }
 
-    /// End to end through the worker: the leg writes the asset rows and the
-    /// single `completed` transition in one transaction, and the worker's
-    /// dispatch must not report it again. A second `running -> completed` is an
-    /// illegal transition and would fail the tick after every success — the
-    /// shape the hunyuan module had before it stopped completing its own row.
+    /// End to end through the worker's claim boundary: a queued video payload
+    /// is refused before dispatch because there is no canonical ComfyUI
+    /// execution evidence. Configuration and procedural compatibility checks
+    /// remain diagnostic and cannot admit it.
     #[test]
-    fn the_worker_completes_a_promoted_video_job_exactly_once() {
-        const PROMPT_ID: &str = "6c6f528f-da84-4a47-a7d3-5c575b9dbc0a";
+    fn the_worker_refuses_video_without_canonical_execution_evidence() {
         let dir = tempfile::tempdir().unwrap();
         let project = ProjectState::create(&dir.path().join("project"), "Video").unwrap();
-        let video = crate::video_validation::structural_fixture();
         let job_id = uuid::Uuid::now_v7().to_string();
         let payload_json =
             serde_json::to_string(&payload(request(VideoMode::TextToVideo, None))).unwrap();
@@ -2398,51 +2448,18 @@ mod tests {
                 .map(|_| ())
             })
             .unwrap();
-        let expected_job_id = job_id.clone();
-        let expected_video = video.clone();
-        // Path-dispatched so the worker's WebSocket progress attempt and any
-        // preflight can land in any order without consuming a scripted slot.
-        let server = test_support::MockHttpServer::serve_with(12, move |_index, request| {
-            let line = request.request_line();
-            let body = if line.contains("system_stats") {
-                br#"{"system":{},"devices":[]}"#.to_vec()
-            } else if line.contains("object_info") {
-                serde_json::to_vec(&object_info_fixture()).unwrap()
-            } else if line.contains("/history") && !line.contains("/view") {
-                serde_json::to_vec(&serde_json::json!({
-                    (PROMPT_ID): {
-                        "prompt": [17, PROMPT_ID, {}, {"client_id": expected_job_id}, [OUTPUT_NODE_ID]],
-                        "status": {"completed": true, "status_str": "success"},
-                        "outputs": {"11": {"images": [{"filename": "clip.mp4", "subfolder": "", "type": "output"}]}}
-                    }
-                }))
-                .unwrap()
-            } else if line.contains("/view") {
-                expected_video.clone()
-            } else {
-                b"{}".to_vec()
-            };
-            test_support::ok_response(&body)
-        });
-        let config = VideoProviderConfig {
-            enabled: true,
-            base_url: server.base_url().to_string(),
-            timeout_seconds: 10,
-            ..VideoProviderConfig::default()
-        };
         let ran = crate::jobs::tick_with_configs(
             &project,
             "worker",
             crate::jobs::TickInputs {
-                video_config: Some(&config),
+                video_config: Some(&VideoProviderConfig::default()),
                 ..Default::default()
             },
         )
-        .expect("a promoted video job must not fail its tick");
-        assert!(ran, "the queued video job must be claimed and run");
-        drop(server);
+        .expect("an unadmitted video job must receive a mapped refusal");
+        assert!(ran, "the queued video job must be claimed and refused");
 
-        let (status, completions, error_code): (String, i64, Option<String>) = project
+        let (status, completions, error): (String, i64, Option<String>) = project
             .with_db(|db| {
                 Ok((
                     db.query_row(
@@ -2456,17 +2473,19 @@ mod tests {
                         |row| row.get(0),
                     )?,
                     db.query_row(
-                        "SELECT error_code FROM jobs WHERE job_id=?1",
+                        "SELECT error_code || ': ' || error_message FROM jobs WHERE job_id=?1",
                         [&job_id],
                         |row| row.get(0),
                     )?,
                 ))
             })
             .unwrap();
-        assert_eq!(
-            (status.as_str(), completions, error_code.is_none()),
-            ("completed", 1, true),
-            "a successful video generation is completed exactly once"
+        assert_eq!(status.as_str(), "failed");
+        assert_eq!(completions, 0);
+        let error = error.unwrap_or_default();
+        assert!(
+            error.contains("provider_readiness_unknown"),
+            "the worker refusal must stay canonical: {error}"
         );
     }
 

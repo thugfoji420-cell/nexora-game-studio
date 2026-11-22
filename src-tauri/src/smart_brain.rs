@@ -401,6 +401,104 @@ impl RoutingDecision {
     }
 }
 
+/// Bind a Smart Brain decision through canonical selection admission.
+///
+/// The planner's ordered candidates stay visible as planning context, but only
+/// an independently verified candidate remains in `selected`: the first gated
+/// choice that binds keeps its place, and every unadmitted candidate is
+/// removed from selection (not replaced by an unverified fallback). When the
+/// caller passed an explicit provider/model override, `allow_fallback` is
+/// false and only that choice is tested, so a refused override can never
+/// drift to another provider. The returned binding is the execution
+/// authority the plan must persist.
+///
+/// Chat/coding and the planning-family capabilities have no provider
+/// execution probe — they authenticate with keys/endpoints, not sealed
+/// evidence — so canonical gating would refuse every choice and disable
+/// them. The planner's choice stands for these, exactly as before
+/// selection admission existed; only the job engine's media capabilities
+/// (image, video, 3D, mesh, material) go through the gate.
+pub fn bind_canonical_model_selection(
+    decision: &mut RoutingDecision,
+    capability: crate::orchestrator::TaskCapability,
+    image_config: &crate::image_generation::ImageProviderConfig,
+    checkpoint: Option<&str>,
+    allow_fallback: bool,
+) -> crate::orchestrator::RouteBinding {
+    if matches!(
+        capability,
+        crate::orchestrator::TaskCapability::Code
+            | crate::orchestrator::TaskCapability::Planning
+            | crate::orchestrator::TaskCapability::Quality
+            | crate::orchestrator::TaskCapability::Delivery
+    ) {
+        if let Some(choice) = decision.selected.clone() {
+            decision.provider_id = Some(choice.provider_id.clone());
+            decision.model = Some(choice.model.clone());
+            decision.executable = true;
+            decision.executable_provider = Some(choice.provider_id.clone());
+            decision.unsupported_reason = None;
+            return crate::orchestrator::RouteBinding {
+                capability,
+                provider_id: Some(choice.provider_id.clone()),
+                model: Some(choice.model.clone()),
+                basis: crate::orchestrator::BindingBasis::ModelPlan,
+                reason: choice.reason.clone(),
+                alternatives: Vec::new(),
+                decision_authority: crate::orchestrator::DECISION_AUTHORITY.into(),
+                readiness: None,
+            };
+        }
+    }
+    let mut ordered = Vec::new();
+    if let Some(selected) = decision.selected.clone() {
+        ordered.push(selected);
+    }
+    if allow_fallback {
+        for candidate in &decision.candidates {
+            if !ordered.iter().any(|choice: &Choice| {
+                choice.provider_id == candidate.provider_id && choice.model == candidate.model
+            }) {
+                ordered.push(candidate.clone());
+            }
+        }
+    }
+
+    let mut refusal: Option<crate::orchestrator::RouteBinding> = None;
+    for choice in ordered {
+        let gate = crate::orchestrator::model_selection_gate(
+            capability,
+            Some(&choice),
+            image_config,
+            checkpoint,
+        );
+        let binding = crate::orchestrator::bind(capability, None, Some(&choice), gate);
+        if binding.provider_id.is_some() {
+            decision.selected = Some(choice.clone());
+            decision.provider_id = binding.provider_id.clone();
+            decision.model = binding.model.clone();
+            decision.executable = true;
+            decision.executable_provider = binding.provider_id.clone();
+            decision.unsupported_reason = None;
+            return binding;
+        }
+        refusal = Some(binding);
+    }
+
+    let binding = refusal.unwrap_or_else(|| {
+        let gate =
+            crate::orchestrator::model_selection_gate(capability, None, image_config, checkpoint);
+        crate::orchestrator::bind(capability, None, None, gate)
+    });
+    decision.selected = None;
+    decision.provider_id = None;
+    decision.model = None;
+    decision.executable = false;
+    decision.executable_provider = None;
+    decision.unsupported_reason = Some(binding.reason.clone());
+    binding
+}
+
 /// The Dashboard coding dispatch guard, shared with the code-agent entry point
 /// so the command and the agent cannot disagree about what is acceptable.
 ///

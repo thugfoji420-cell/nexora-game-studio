@@ -1,11 +1,7 @@
 mod agent;
 mod approval;
-mod orchestrator;
-mod provider_readiness;
 #[cfg(test)]
 mod approval_tests;
-#[cfg(test)]
-mod orchestrator_tests;
 mod asset_delete;
 mod asset_delivery;
 mod asset_index;
@@ -13,6 +9,7 @@ mod autopilot;
 mod batch_queue;
 mod blender;
 mod blender_adapter;
+mod blender_video;
 pub mod calibration_evidence;
 mod capability_registry;
 mod chat_attachments;
@@ -22,12 +19,10 @@ mod code_agent;
 mod code_agent_protocol;
 mod code_workspace;
 mod comfy_progress;
-mod blender_video;
-mod creation_factory;
-mod rematerialize;
 mod command_exec;
 mod connectivity;
 pub mod cost_evidence;
+mod creation_factory;
 mod diagnostics;
 mod ecosystem;
 mod engine_delivery;
@@ -43,6 +38,11 @@ mod jobs;
 pub mod latency_evidence;
 pub mod llama_local;
 mod logging;
+mod orchestrator;
+#[cfg(test)]
+mod orchestrator_tests;
+mod provider_readiness;
+mod rematerialize;
 mod remote_recovery;
 pub mod retry_evidence;
 
@@ -58,7 +58,6 @@ mod learning_readiness;
 pub mod llm;
 mod maintenance;
 mod material_texture;
-mod texture_providers;
 mod model3d_generation;
 mod model3d_import;
 mod model3d_processing;
@@ -71,6 +70,8 @@ mod project;
 mod provider_orchestrator;
 mod provider_probe;
 pub mod providers;
+#[cfg(test)]
+mod r9b_selection_admission_tests;
 mod rea_integration;
 mod research;
 pub mod resource_guard;
@@ -85,6 +86,7 @@ pub mod shadow_ranking;
 mod smart_brain;
 mod source_normalization;
 mod startup_policy;
+mod texture_providers;
 mod unity_scripts;
 mod video_generation;
 mod video_validation;
@@ -416,17 +418,16 @@ impl JobWorker {
                         // Mesh dispatch carries the currently configured manual
                         // Blender path, if any, so claim-time admission and the
                         // actual executable use the same production evidence.
-                        let blender_manual_executable = if job.job_type
-                            == jobs::MODEL3D_PROCESSING_JOB_TYPE
-                        {
-                            app_settings
-                                .lock()
-                                .ok()
-                                .and_then(|settings| settings.blender.executable_path.clone())
-                                .map(PathBuf::from)
-                        } else {
-                            None
-                        };
+                        let blender_manual_executable =
+                            if job.job_type == jobs::MODEL3D_PROCESSING_JOB_TYPE {
+                                app_settings
+                                    .lock()
+                                    .ok()
+                                    .and_then(|settings| settings.blender.executable_path.clone())
+                                    .map(PathBuf::from)
+                            } else {
+                                None
+                            };
                         // Only what this job type reads: an image job needs the
                         // image leg, a video job the video leg, and everything
                         // else (3D, code agent, diagnostics) needs neither, so
@@ -1184,10 +1185,8 @@ fn require_blender_model_processing(
     state: &State<'_, AppState>,
     operation: &str,
 ) -> Result<(), String> {
-    let readiness = blender_readiness_for(
-        state.inner(),
-        provider_readiness::BLENDER_MODEL_PROCESSING,
-    );
+    let readiness =
+        blender_readiness_for(state.inner(), provider_readiness::BLENDER_MODEL_PROCESSING);
     provider_readiness::admit_execution(&readiness).map_err(|refusal| {
         command_error(
             state,
@@ -4781,23 +4780,33 @@ async fn create_image_generation_job(
         }
         ensure_adapter_providers(&state);
         input.provider_id = Some(adapter.provider_id().to_string());
+        // Cloud adapters have execution adapters but no canonical execution
+        // probe. Setup and consent are checked above only to name the exact
+        // missing permission; Unknown still refuses admission.
+        let refusal = provider_readiness::unverified_capability_refusal(
+            adapter.provider_id(),
+            providers::Capability::TextToImage,
+        );
+        return Err(command_error(
+            &state,
+            "image_generation_provider_unavailable",
+            jobs::JobError::ProviderUnavailable(format!("{}: {}", refusal.code, refusal.message())),
+        ));
     }
-    if should_use_cloud(
-        requested.as_deref(),
-        config.enabled,
-        cloud_available,
-        cloud_consent,
-    ) {
+    // Only an explicitly named cloud provider reaches the cloud branch; the
+    // cloud queue has no canonical probe and fails closed there. Automatic
+    // fallback from an unadmitted local engine to an unverified cloud provider
+    // is forbidden.
+    if requested.as_deref() == Some(image_generation::CLOUD_PROVIDER_ID) {
         return create_cloud_image_job(&state, input).await;
     }
     let mut health = image_generation::health_for(&config, image_generation::PROVIDER_ID);
     if health.is_err()
         && config.enabled
-        // A job aimed at a cloud adapter must never wait for the local engine.
+        // A job aimed at another provider must never wait for the local engine.
         && requested
             .as_deref()
             .is_none_or(|provider_id| provider_id == image_generation::PROVIDER_ID)
-        && cold_engine_wait_is_worth_it(requested.as_deref(), cloud_available, cloud_consent)
     {
         // Cold or mid-restart engine: kick the runtime and wait for the health
         // probe instead of failing the generation outright ("kabhi image nahi
@@ -4818,64 +4827,59 @@ async fn create_image_generation_job(
             health = image_generation::health_for(&config, image_generation::PROVIDER_ID);
         }
     }
+    // Canonical selection admission happens before registry bookkeeping: any
+    // provider other than local.a1111 fails closed here, and the loopback
+    // health result above is only a cold-start wait trigger, never admission.
+    if requested
+        .as_deref()
+        .is_some_and(|provider_id| provider_id != image_generation::PROVIDER_ID)
+    {
+        let refusal = provider_readiness::unverified_capability_refusal(
+            requested
+                .as_deref()
+                .unwrap_or(image_generation::PROVIDER_ID),
+            providers::Capability::TextToImage,
+        );
+        return Err(command_error(
+            &state,
+            "image_generation_provider_unavailable",
+            jobs::JobError::ProviderUnavailable(format!("{}: {}", refusal.code, refusal.message())),
+        ));
+    }
+    // Pin the model for this job: the task's own selection wins; otherwise the
+    // provider's saved checkpoint is the documented fallback. Validation proves
+    // the checkpoint exists, so an unavailable model is a clear error (with the
+    // available list) rather than a silent substitution during generation.
+    // Evidence is bound to this pinned checkpoint below.
+    input.request.checkpoint =
+        image_generation::resolve_checkpoint(&config, input.request.checkpoint.as_deref())
+            .map_err(|error| {
+                command_error(&state, "image_generation_checkpoint_unavailable", error)
+            })?;
+    let evidence = provider_readiness::verify_a1111(&config, input.request.checkpoint.as_deref());
+    let admitted = evidence
+        .admit(&config, input.request.checkpoint.as_deref())
+        .map_err(|refusal| {
+            command_error(
+                &state,
+                "image_generation_provider_unavailable",
+                jobs::JobError::ProviderUnavailable(format!(
+                    "{}: {}",
+                    refusal.code,
+                    refusal.message()
+                )),
+            )
+        })?;
     state
         .provider_registry
         .lock()
         .unwrap()
         .set_local_a1111_state(
             config.enabled,
-            if health.is_ok() {
-                providers::HealthState::Healthy
-            } else {
-                providers::HealthState::Unavailable
-            },
-            Some(
-                health
-                    .as_ref()
-                    .err()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| {
-                        "API reachable — inference is proven only by a real generation".into()
-                    }),
-            ),
+            admitted.state.to_health(),
+            Some(admitted.detail.clone()),
         )
         .map_err(|error| error.to_string())?;
-    // Nothing was chosen and the local engine cannot run the job: the
-    // configured cloud key is the fallback. An explicitly chosen provider is
-    // never silently replaced.
-    if should_use_cloud(
-        requested.as_deref(),
-        health.is_ok(),
-        cloud_available,
-        cloud_consent,
-    ) {
-        return create_cloud_image_job(&state, input).await;
-    }
-    // The loopback probe only gates the local engine; a job aimed at another
-    // provider is validated by the registry below (with its own name in any
-    // error).
-    if requested
-        .as_deref()
-        .is_none_or(|provider_id| provider_id == image_generation::PROVIDER_ID)
-    {
-        health.map_err(|error| {
-            command_error(&state, "image_generation_provider_unavailable", error)
-        })?;
-    }
-    // Pin the model for this job: the task's own selection wins; otherwise the
-    // provider's saved checkpoint is the documented fallback. Validation proves
-    // the checkpoint exists, so an unavailable model is a clear error (with the
-    // available list) rather than a silent substitution during generation.
-    if requested
-        .as_deref()
-        .is_none_or(|provider_id| provider_id == image_generation::PROVIDER_ID)
-    {
-        input.request.checkpoint =
-            image_generation::resolve_checkpoint(&config, input.request.checkpoint.as_deref())
-                .map_err(|error| {
-                    command_error(&state, "image_generation_checkpoint_unavailable", error)
-                })?;
-    }
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
@@ -4891,9 +4895,17 @@ async fn create_image_generation_job(
     let admission_inputs = job_creation::image_inputs(&input.request);
     let worker_project = project.clone();
     // Blocking validation/DB work stays off the async runtime (same reason as
-    // the cloud branch above).
+    // the cloud branch above). The sealed evidence travels with the pinned
+    // checkpoint so creation admits the exact job it verified.
     let mut created = tauri::async_runtime::spawn_blocking(move || {
-        let created = jobs::create_image_generation(&worker_project, &registry, &snapshot, input);
+        let created = jobs::create_image_generation(
+            &worker_project,
+            &registry,
+            &snapshot,
+            input,
+            &evidence,
+            &config,
+        );
         if let (Ok(result), Some(configuration)) = (&created, test_configuration.as_ref()) {
             let _ =
                 jobs::record_job_configuration(&worker_project, &result.job.job_id, configuration);
@@ -4988,15 +5000,9 @@ async fn create_cloud_image_job(
             "cloud.gemini renders on a paid API; enable cloud execution consent in Settings first",
         ));
     }
-    // Mirror the key into the provider config: the job payload never persists
-    // it, so a payload recovered from the database reads it from there.
-    state.image_provider_config.lock().unwrap().gemini_api_key = Some(key.clone());
-    state
-        .provider_registry
-        .lock()
-        .unwrap()
-        .set_cloud_gemini_state(true, providers::HealthState::Healthy, None)
-        .map_err(|error| error.to_string())?;
+    // A configured key is setup context, not execution evidence: the cloud
+    // branch never marks the provider healthy and never persists the key for
+    // a job it will not create.
     input.provider_id = Some(image_generation::CLOUD_PROVIDER_ID.into());
     let snapshot = current_hardware_snapshot(state);
     let registry = state.provider_registry.lock().unwrap().clone();
@@ -5537,8 +5543,22 @@ async fn create_model3d_processing_job(
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(&state)?;
-    let mut created = jobs::create_model3d_processing(&project, &registry, &snapshot, input)
-        .map_err(|error| command_error(&state, "model3d_processing_job_create_failed", error))?;
+    let manual_executable = state
+        .settings
+        .lock()
+        .unwrap()
+        .blender
+        .executable_path
+        .clone()
+        .map(PathBuf::from);
+    let mut created = jobs::create_model3d_processing(
+        &project,
+        &registry,
+        &snapshot,
+        input,
+        manual_executable.as_deref(),
+    )
+    .map_err(|error| command_error(&state, "model3d_processing_job_create_failed", error))?;
     record_test_configuration(&state, &project, &created.job.job_id);
     let provider_id = jobs::stored_job_provider_id(&project, &created.job.job_id);
     attach_job_admission(
@@ -5697,8 +5717,8 @@ fn reveal_output_file(
 ) -> Result<(), String> {
     use tauri_plugin_shell::ShellExt;
     let project = ensure_project_for_jobs(&state)?;
-    let canonical = std::fs::canonicalize(&path)
-        .map_err(|_| "the output file no longer exists".to_string())?;
+    let canonical =
+        std::fs::canonicalize(&path).map_err(|_| "the output file no longer exists".to_string())?;
     let root = std::fs::canonicalize(&project.root).map_err(|error| error.to_string())?;
     if !canonical.starts_with(&root) {
         return Err("refusing to open a file outside the project".into());
@@ -5761,16 +5781,35 @@ fn get_blender_video_details(
 fn route_creation_request(
     prompt: String,
     policy: Option<creation_factory::FactoryPolicy>,
+    state: State<'_, AppState>,
 ) -> creation_factory::FactoryRoute {
-    let methods = creation_factory::available_methods(texture_providers::status().credential_configured);
+    let image_config = state.image_provider_config.lock().unwrap().clone();
+    let methods = creation_factory::available_methods(
+        texture_providers::status().credential_configured,
+        &image_config,
+        image_config.local_checkpoint.as_deref(),
+    );
     let mut route = creation_factory::route(&prompt, policy.unwrap_or_default(), &methods);
     // The factory produces the method candidates; the orchestrator is the
     // authority that confirms one. If it refuses, no method stays selectable:
     // a competing producer may never override the canonical decision.
     let capability = orchestrator::classify_goal(&prompt);
-    let readiness = (capability == orchestrator::TaskCapability::Image)
-        .then(provider_readiness::a1111_cached);
-    let binding = orchestrator::bind(capability, Some(&route), None, readiness);
+    let blender_manual = state
+        .settings
+        .lock()
+        .unwrap()
+        .blender
+        .executable_path
+        .clone()
+        .map(std::path::PathBuf::from);
+    let gate = orchestrator::factory_selection_gate(
+        capability,
+        Some(&route),
+        &image_config,
+        image_config.local_checkpoint.as_deref(),
+        blender_manual.as_deref(),
+    );
+    let binding = orchestrator::bind(capability, Some(&route), None, gate);
     if !binding.is_routable() {
         route.selected = None;
         if binding.reason.trim().is_empty() {
@@ -5797,14 +5836,29 @@ async fn create_image_from_smart_brain(
 ) -> Result<serde_json::Value, String> {
     let project = ensure_project_for_jobs(&state)?;
     let capability = orchestrator::classify_goal(&prompt);
-    let methods = creation_factory::available_methods(texture_providers::status().credential_configured);
+    let image_config = state.image_provider_config.lock().unwrap().clone();
+    let methods = creation_factory::available_methods(
+        texture_providers::status().credential_configured,
+        &image_config,
+        request.checkpoint.as_deref(),
+    );
     let route = creation_factory::route(&prompt, policy.unwrap_or_default(), &methods);
-    let binding = orchestrator::bind(
+    let blender_manual = state
+        .settings
+        .lock()
+        .unwrap()
+        .blender
+        .executable_path
+        .clone()
+        .map(std::path::PathBuf::from);
+    let gate = orchestrator::factory_selection_gate(
         capability,
         Some(&route),
-        None,
-        Some(provider_readiness::a1111_cached()),
+        &image_config,
+        request.checkpoint.as_deref(),
+        blender_manual.as_deref(),
     );
+    let binding = orchestrator::bind(capability, Some(&route), None, gate);
     // The plan is persisted before submission: if the process dies between
     // here and the job row, the intent and the refusal reason survive.
     let mut plan = orchestrator::build_plan(
@@ -5909,15 +5963,53 @@ async fn orchestrate_goal(
     }
     let project = ensure_project_for_jobs(&state)?;
     let capability = orchestrator::classify_goal(&goal);
-    let methods = creation_factory::available_methods(texture_providers::status().credential_configured);
+    let image_config = state.image_provider_config.lock().unwrap().clone();
+    let methods = creation_factory::available_methods(
+        texture_providers::status().credential_configured,
+        &image_config,
+        image_config.local_checkpoint.as_deref(),
+    );
     let route = creation_factory::route(&goal, policy.unwrap_or_default(), &methods);
     let offers = smart_brain_offers(&state).await;
     let choice = capability
         .smart_brain_kind()
         .and_then(|kind| model_strategy::plan(kind, &offers).into_iter().next());
-    let readiness = (capability == orchestrator::TaskCapability::Image)
-        .then(provider_readiness::a1111_cached);
-    let binding = orchestrator::bind(capability, Some(&route), choice.as_ref(), readiness);
+    let blender_manual = state
+        .settings
+        .lock()
+        .unwrap()
+        .blender
+        .executable_path
+        .clone()
+        .map(std::path::PathBuf::from);
+    let factory_gate = orchestrator::factory_selection_gate(
+        capability,
+        Some(&route),
+        &image_config,
+        image_config.local_checkpoint.as_deref(),
+        blender_manual.as_deref(),
+    );
+    let model_gate = orchestrator::model_selection_gate(
+        capability,
+        choice.as_ref(),
+        &image_config,
+        image_config.local_checkpoint.as_deref(),
+    );
+    // Factory preference is evaluated first, but a refused factory selection
+    // cannot suppress an independently verified model selection (or the other
+    // way around): the fallback binds only when its own gate verifies.
+    let (primary_gate, fallback_gate) = if route.selected.is_some() {
+        (factory_gate, model_gate)
+    } else {
+        (model_gate, factory_gate)
+    };
+    let binding = orchestrator::bind_with_verified_fallback(
+        capability,
+        Some(&route),
+        choice.as_ref(),
+        primary_gate,
+        fallback_gate,
+    );
     let plan = orchestrator::build_plan(
         &project.manifest.project_id,
         &goal,
@@ -5952,11 +6044,13 @@ fn authorize_validation_bypass(
 ) -> Result<orchestrator::BypassDecision, String> {
     let rule = orchestrator::ValidationRule::parse(&rule)
         .ok_or_else(|| format!("{rule} is not a validation rule"))?;
-    Ok(orchestrator::authorize_bypass(&orchestrator::BypassRequest {
-        rule,
-        reason,
-        actor,
-    }))
+    Ok(orchestrator::authorize_bypass(
+        &orchestrator::BypassRequest {
+            rule,
+            reason,
+            actor,
+        },
+    ))
 }
 
 /// Read the hardened approval state for one asset, including the reason an old
@@ -6207,6 +6301,14 @@ async fn reprocess_model3d_asset(
     require_blender_model_processing(&state, "model3d_asset_reprocess_failed")?;
     let registry = state.provider_registry.lock().unwrap().clone();
     let snapshot = current_hardware_snapshot(&state);
+    let manual_executable = state
+        .settings
+        .lock()
+        .unwrap()
+        .blender
+        .executable_path
+        .clone()
+        .map(PathBuf::from);
     let mut created = jobs::reprocess_model3d_asset(
         &project,
         &registry,
@@ -6215,6 +6317,7 @@ async fn reprocess_model3d_asset(
         &processing_job_id,
         profile,
         quality,
+        manual_executable.as_deref(),
     )
     .map_err(|error| command_error(&state, "model3d_asset_reprocess_failed", error))?;
     record_test_configuration(&state, &project, &created.job.job_id);
@@ -6424,23 +6527,28 @@ async fn plan_task(
     }
     let offers = smart_brain_offers(&state).await;
     let route = configured_coding_route(&state.llm_config.lock().unwrap().clone());
-    let mut decision = smart_brain::decide(&goal, &offers, provider_id.as_deref(), model.as_deref())
-        .with_execution_route(route);
+    let mut decision =
+        smart_brain::decide(&goal, &offers, provider_id.as_deref(), model.as_deref());
+    // Only an independently verified model choice remains selected. The
+    // execution-route wording is added afterwards so it cannot describe a
+    // route that canonical admission just refused.
+    let capability = orchestrator::classify_goal(&goal);
+    let image_config = state.image_provider_config.lock().unwrap().clone();
+    let binding = smart_brain::bind_canonical_model_selection(
+        &mut decision,
+        capability,
+        &image_config,
+        image_config.local_checkpoint.as_deref(),
+        provider_id.is_none() && model.is_none(),
+    );
+    decision = decision.with_execution_route(route);
     // Pre-flight is plan-backed too: the Dashboard gets the id of a persisted
     // plan (reused when one already exists for this goal), so Run cannot drift
     // to a different route after the user saw the preview.
     if let Ok(project) = ensure_project_for_jobs(&state) {
-        let capability = orchestrator::classify_goal(&goal);
         let plan = match orchestrator::reusable_plan(&project, &goal, capability) {
             Ok(Some(plan)) => Some(plan),
             _ => {
-                let binding = orchestrator::bind(
-                    capability,
-                    None,
-                    decision.selected.as_ref(),
-                    (capability == orchestrator::TaskCapability::Image)
-                        .then(provider_readiness::a1111_cached),
-                );
                 let plan = orchestrator::build_plan(
                     &project.manifest.project_id,
                     &goal,
@@ -6518,7 +6626,23 @@ async fn start_task(
         return Err("a goal is required".into());
     }
     let offers = smart_brain_offers(&state).await;
-    let decision = smart_brain::decide(&goal, &offers, provider_id.as_deref(), model.as_deref());
+    let mut decision =
+        smart_brain::decide(&goal, &offers, provider_id.as_deref(), model.as_deref());
+    // Selection admission happens before dispatch: an unadmitted Smart Brain
+    // choice cannot start a code-agent run or a media job, and an explicit
+    // override cannot fall back to another provider.
+    let capability = orchestrator::classify_goal(goal.trim());
+    let image_config = state.image_provider_config.lock().unwrap().clone();
+    let binding = smart_brain::bind_canonical_model_selection(
+        &mut decision,
+        capability,
+        &image_config,
+        image_checkpoint.as_deref(),
+        provider_id.is_none() && model.is_none(),
+    );
+    if binding.provider_id.is_none() {
+        return Err(binding.reason);
+    }
     if !decision.executable {
         return Err(decision
             .unsupported_reason
@@ -6561,28 +6685,20 @@ async fn start_task(
             goal: prompt,
             summary: None,
             files_written: Vec::new(),
-                    steps_used: None,
-        error_message: None,
-        plan_id: None,
-    });
+            steps_used: None,
+            error_message: None,
+            plan_id: None,
+        });
     }
     let project = ensure_project_for_jobs(&state)?;
     // Plan-backed entry point: reuse a live plan for the same goal, or create
     // and persist one before any job exists. The binding comes from the same
     // decision the user is about to run, through the canonical authority.
-    let capability = orchestrator::classify_goal(&prompt);
     let mut plan = match orchestrator::reusable_plan(&project, &prompt, capability)
         .map_err(|error| command_error(&state, "orchestration_plan_read_failed", error))?
     {
         Some(plan) => plan,
         None => {
-            let binding = orchestrator::bind(
-                capability,
-                None,
-                decision.selected.as_ref(),
-                (capability == orchestrator::TaskCapability::Image)
-                    .then(provider_readiness::a1111_cached),
-            );
             let plan = orchestrator::build_plan(
                 &project.manifest.project_id,
                 &prompt,
@@ -6613,56 +6729,20 @@ async fn start_task(
     if duplicate {
         return Err("an identical task is already queued or running".into());
     }
-    // A local image engine's registry health can be stale from before the
-    // engine came up (or from a previous session), while job creation refuses
-    // anything not marked healthy. Probe the engine the job will actually call
-    // and record that real answer, so a running A1111 is admitted on evidence
-    // instead of being rejected as "not healthy and compatible".
-    if provider == image_generation::PROVIDER_ID {
-        let config = state.image_provider_config.lock().unwrap().clone();
-        let probe = image_generation::health_for(&config, image_generation::PROVIDER_ID);
-        state
-            .provider_registry
-            .lock()
-            .unwrap()
-            .set_local_a1111_state(
-                config.enabled,
-                if probe.is_ok() {
-                    providers::HealthState::Healthy
-                } else {
-                    providers::HealthState::Unavailable
-                },
-                Some(
-                    probe
-                        .as_ref()
-                        .err()
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| {
-                            "API reachable — inference is proven only by a real generation".into()
-                        }),
-                ),
-            )
-            .map_err(|error| error.to_string())?;
-        if let Err(error) = probe {
-            return Err(format!(
-                "Automatic1111 is not answering at {}: {error}",
-                config.base_url
-            ));
-        }
-    }
+    // Canonical admission for the Smart Brain image path lives in
+    // `create_image_generation_job`: it verifies sealed A1111 evidence for the
+    // exact pinned checkpoint before touching the registry or database.
     let (job_id, status) = match decision.task_kind.as_str() {
         "image" => {
-            let registry = state.provider_registry.lock().unwrap().clone();
-            let snapshot = current_hardware_snapshot(&state);
             // The engine is chosen by the task; the model is resolved once, at
             // creation, and pinned into the payload. A saved setting can be a
             // default but can never override the task's model later, and an
             // unavailable model fails here instead of silently becoming another
             // one. Dashboard image tasks are general concept art, not 3D sources.
+            // This uses the Image Studio creation command, so canonical
+            // admission is enforced in exactly one place.
             let checkpoint = if provider == image_generation::PROVIDER_ID {
-                let config = state.image_provider_config.lock().unwrap().clone();
-                image_generation::resolve_checkpoint(&config, image_checkpoint.as_deref())
-                    .map_err(|error| error.to_string())?
+                image_checkpoint.clone()
             } else {
                 None
             };
@@ -6682,17 +6762,8 @@ async fn start_task(
                     intent: image_generation::ImageIntent::ConceptArt,
                 },
             };
-            if provider == image_generation::CLOUD_PROVIDER_ID {
-                // The cloud image adapter runs through the same create path the
-                // Image Studio uses, so its key, consent and provider gate are
-                // enforced once, in one place.
-                let created = create_cloud_image_job(&state, input).await?;
-                (created.job.job_id, created.job.status)
-            } else {
-                let created = jobs::create_image_generation(&project, &registry, &snapshot, input)
-                    .map_err(|error| error.to_string())?;
-                (created.job.job_id, created.job.status)
-            }
+            let created = create_image_generation_job(input, state.clone()).await?;
+            (created.job.job_id, created.job.status)
         }
         "video" => {
             // The same low-VRAM Wan defaults the Dashboard chat uses, so this
@@ -7314,12 +7385,47 @@ fn select_provider(
     state: State<'_, AppState>,
 ) -> Result<ProviderView, String> {
     let snapshot = current_hardware_snapshot(&state);
-    state
+    let view = state
         .provider_registry
         .lock()
         .unwrap()
         .select(capability, &snapshot)
-        .map_err(|error| command_error(&state, "provider_selection_failed", error))
+        .map_err(|error| command_error(&state, "provider_selection_failed", error))?;
+    // Canonical selection admission: the registry view is eligibility context
+    // only. Only sealed evidence may make the selected provider selectable;
+    // every other pair fails closed with Unknown.
+    let refusal = match capability {
+        Capability::TextToImage if view.manifest.provider_id == image_generation::PROVIDER_ID => {
+            let image_config = state.image_provider_config.lock().unwrap().clone();
+            provider_readiness::verify_a1111(
+                &image_config,
+                image_config.local_checkpoint.as_deref(),
+            )
+            .admit(&image_config, image_config.local_checkpoint.as_deref())
+            .err()
+        }
+        Capability::MeshProcessing
+            if view.manifest.provider_id == provider_readiness::BLENDER_PROVIDER_ID =>
+        {
+            provider_readiness::admit_execution(&blender_readiness_for(
+                state.inner(),
+                provider_readiness::BLENDER_MODEL_PROCESSING,
+            ))
+            .err()
+        }
+        _ => Some(provider_readiness::unverified_capability_refusal(
+            &view.manifest.provider_id,
+            capability,
+        )),
+    };
+    if let Some(refusal) = refusal {
+        return Err(command_error(
+            &state,
+            "provider_selection_failed",
+            format!("{}: {}", refusal.code, refusal.message()),
+        ));
+    }
+    Ok(view)
 }
 
 #[tauri::command]

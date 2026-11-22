@@ -109,7 +109,14 @@ pub fn classify(prompt: &str) -> Intent {
         AssetCategory::Video
     } else if has(&["texture", "material", "pbr", "shader"]) {
         AssetCategory::Material
-    } else if has(&["image", "concept", "artwork", "illustration", "icon", "portrait"]) {
+    } else if has(&[
+        "image",
+        "concept",
+        "artwork",
+        "illustration",
+        "icon",
+        "portrait",
+    ]) {
         AssetCategory::Image
     } else if let Some(concrete) = concrete_category(&tokens) {
         // A named object wins over the room it stands in: "a wooden crate for a
@@ -121,17 +128,54 @@ pub fn classify(prompt: &str) -> Intent {
         AssetCategory::Rock
     } else if has(&["terrain", "landscape", "mountain", "island", "hill"]) {
         AssetCategory::Terrain
-    } else if has(&["character", "hero", "npc", "creature", "human", "robot", "alien"]) {
+    } else if has(&[
+        "character",
+        "hero",
+        "npc",
+        "creature",
+        "human",
+        "robot",
+        "alien",
+    ]) {
         AssetCategory::Character
-    } else if has(&["vehicle", "car", "truck", "boat", "plane", "motorcycle", "ship"]) {
+    } else if has(&[
+        "vehicle",
+        "car",
+        "truck",
+        "boat",
+        "plane",
+        "motorcycle",
+        "ship",
+    ]) {
         AssetCategory::Vehicle
-    } else if has(&["house", "building", "tavern", "castle", "tower", "shop", "hut"]) {
+    } else if has(&[
+        "house", "building", "tavern", "castle", "tower", "shop", "hut",
+    ]) {
         AssetCategory::Building
-    } else if has(&["wall", "door", "window", "stairs", "stair", "fence", "floor", "roof", "modular", "kit"]) {
+    } else if has(&[
+        "wall", "door", "window", "stairs", "stair", "fence", "floor", "roof", "modular", "kit",
+    ]) {
         AssetCategory::Modular
-    } else if has(&["table", "chair", "shelf", "cabinet", "bench", "desk", "furniture"]) {
+    } else if has(&[
+        "table",
+        "chair",
+        "shelf",
+        "cabinet",
+        "bench",
+        "desk",
+        "furniture",
+    ]) {
         AssetCategory::Furniture
-    } else if has(&["crate", "barrel", "container", "pipe", "prop", "platform", "road", "sign"]) {
+    } else if has(&[
+        "crate",
+        "barrel",
+        "container",
+        "pipe",
+        "prop",
+        "platform",
+        "road",
+        "sign",
+    ]) {
         AssetCategory::Prop
     } else {
         AssetCategory::Unknown
@@ -240,10 +284,45 @@ pub struct FactoryRoute {
 fn concrete_category(tokens: &[String]) -> Option<AssetCategory> {
     let has = |needles: &[&str]| tokens.iter().any(|token| needles.contains(&token.as_str()));
     let table: &[(&[&str], AssetCategory)] = &[
-        (&["crate", "barrel", "keg", "container", "pipe", "platform", "road", "street", "sign"], AssetCategory::Prop),
-        (&["table", "desk", "chair", "stool", "bench", "shelf", "cabinet", "rack"], AssetCategory::Furniture),
-        (&["wall", "door", "gate", "window", "stair", "staircase", "fence", "railing", "floor", "roof"], AssetCategory::Modular),
-        (&["tree", "bush", "shrub", "grass", "flower", "plant"], AssetCategory::Vegetation),
+        (
+            &[
+                "crate",
+                "barrel",
+                "keg",
+                "container",
+                "pipe",
+                "platform",
+                "road",
+                "street",
+                "sign",
+            ],
+            AssetCategory::Prop,
+        ),
+        (
+            &[
+                "table", "desk", "chair", "stool", "bench", "shelf", "cabinet", "rack",
+            ],
+            AssetCategory::Furniture,
+        ),
+        (
+            &[
+                "wall",
+                "door",
+                "gate",
+                "window",
+                "stair",
+                "staircase",
+                "fence",
+                "railing",
+                "floor",
+                "roof",
+            ],
+            AssetCategory::Modular,
+        ),
+        (
+            &["tree", "bush", "shrub", "grass", "flower", "plant"],
+            AssetCategory::Vegetation,
+        ),
         (&["rock", "boulder", "stone"], AssetCategory::Rock),
     ];
     table
@@ -327,7 +406,9 @@ pub fn route(prompt: &str, policy: FactoryPolicy, methods: &[FactoryMethod]) -> 
     let reason = match &selected {
         Some(method) => {
             let why = match method.kind {
-                MethodKind::Procedural => "free and local: Blender generates it, no model or API key is needed",
+                MethodKind::Procedural => {
+                    "free and local: Blender generates it, no model or API key is needed"
+                }
                 MethodKind::LocalAi => "local AI: it runs on this machine and is already usable",
                 MethodKind::EngineNative => "native tool: the installed engine creates it locally",
                 MethodKind::FreeCloud => "free cloud method allowed by your settings",
@@ -342,7 +423,9 @@ pub fn route(prompt: &str, policy: FactoryPolicy, methods: &[FactoryMethod]) -> 
                 .map(|method| format!("{} — {}", method.label, method.detail))
                 .collect();
             if notes.is_empty() {
-                notes.push("no method on this machine advertises the capability this request needs".into());
+                notes.push(
+                    "no method on this machine advertises the capability this request needs".into(),
+                );
             }
             if paid_alternative.is_some() {
                 notes.push("a paid method could do this, but paid use is off (and needs its own authorization)".into());
@@ -467,7 +550,11 @@ impl AssetKind {
             }
             Self::Rock => category == AssetCategory::Rock,
             Self::Tree | Self::Bush => category == AssetCategory::Vegetation,
-            Self::Crate | Self::Barrel | Self::Container | Self::Pipe | Self::Platform
+            Self::Crate
+            | Self::Barrel
+            | Self::Container
+            | Self::Pipe
+            | Self::Platform
             | Self::RoadSegment => {
                 matches!(category, AssetCategory::Prop | AssetCategory::Terrain)
             }
@@ -496,7 +583,10 @@ pub fn procedural_kind_for(category: AssetCategory, prompt: &str) -> Option<Asse
         (AssetKind::RoadSegment, &["road", "street", "path"]),
         (AssetKind::Rock, &["rock", "boulder", "stone"]),
         (AssetKind::Tree, &["tree"]),
-        (AssetKind::Bush, &["bush", "shrub", "plant", "grass", "flower"]),
+        (
+            AssetKind::Bush,
+            &["bush", "shrub", "plant", "grass", "flower"],
+        ),
     ];
     for (kind, needles) in by_word {
         if kind.serves(category) && has(needles) {
@@ -839,7 +929,11 @@ fn run_blender(
                 return Err(FactoryError::BlenderFailed(if report.trim().is_empty() {
                     format!("Blender exited with {status:?}")
                 } else {
-                    report.lines().next().unwrap_or("Blender failed").to_string()
+                    report
+                        .lines()
+                        .next()
+                        .unwrap_or("Blender failed")
+                        .to_string()
                 }));
             }
             break;
@@ -935,10 +1029,7 @@ fn register(
     std::fs::rename(&temp, &master)?;
     let checksum = format!("{:x}", Sha256::digest(bytes));
     let now = crate::material_texture::now_ms();
-    let name = format!(
-        "{}.glb",
-        payload.spec.kind.as_str().replace('_', "-")
-    );
+    let name = format!("{}.glb", payload.spec.kind.as_str().replace('_', "-"));
     let settings = serde_json::json!({
         "schemaVersion": 1,
         "mode": "procedural_asset",
@@ -1006,10 +1097,10 @@ fn register(
                 job_id,
                 asset_id,
                 master.to_string_lossy(),
-                outcome
-                    .glb_path
-                    .parent()
-                    .map(|dir| dir.join("procedural_report.json").to_string_lossy().to_string()),
+                outcome.glb_path.parent().map(|dir| dir
+                    .join("procedural_report.json")
+                    .to_string_lossy()
+                    .to_string()),
                 outcome.log_path.to_string_lossy(),
                 outcome.triangles as i64,
                 outcome.vertices as i64,
@@ -1116,10 +1207,7 @@ pub fn material_presets() -> Vec<&'static str> {
 pub fn blender_ready() -> (bool, String) {
     let config = BlenderProcessingConfig::default();
     match blender_adapter::resolve_blender_executable(Some(&config.blender_executable)) {
-        Ok(path) => (
-            true,
-            format!("Blender found at {}", path.to_string_lossy()),
-        ),
+        Ok(path) => (true, format!("Blender found at {}", path.to_string_lossy())),
         Err(error) => (false, error.to_string()),
     }
 }
@@ -1151,13 +1239,20 @@ pub fn image_provider_for_route(route: &FactoryRoute) -> Result<String, String> 
     Ok(selected.id.clone())
 }
 
-pub fn available_methods(meshy_configured: bool) -> Vec<FactoryMethod> {
+pub fn available_methods(
+    meshy_configured: bool,
+    image_config: &crate::image_generation::ImageProviderConfig,
+    checkpoint: Option<&str>,
+) -> Vec<FactoryMethod> {
     // The router no longer decides image readiness from a TCP connect. It asks
-    // the capability-aware probe, which verifies the API answered and named a
-    // checkpoint (B-03). The probe is cached briefly; it starts nothing.
+    // the sealed A1111 probe, which verifies the configured API answered and
+    // named a checkpoint. The probe is cached briefly; it starts nothing.
+    // The returned record is planning context only: only VerifiedA1111::admit
+    // can authorize execution, and any endpoint/configuration change makes the
+    // diagnostic stale.
     available_methods_with(
         meshy_configured,
-        &crate::provider_readiness::a1111_cached(),
+        &crate::provider_readiness::verify_a1111(image_config, checkpoint).diagnostic(),
     )
 }
 
@@ -1183,7 +1278,8 @@ pub fn available_methods_with(
     let video_encoder = crate::blender_video::find_ffmpeg().is_some();
     let video_ready = blender_ok && video_script && video_encoder;
     let video_detail = if video_ready {
-        "Blender and an encoder are present; animates an existing model and renders an MP4 locally".to_string()
+        "Blender and an encoder are present; animates an existing model and renders an MP4 locally"
+            .to_string()
     } else if !blender_ok {
         blender_detail.clone()
     } else if !video_script {
@@ -1311,7 +1407,13 @@ pub fn script_relative_path() -> &'static Path {
 mod tests {
     use super::*;
 
-    fn method(id: &str, kind: MethodKind, caps: Vec<Capability>, state: MethodState, paid: bool) -> FactoryMethod {
+    fn method(
+        id: &str,
+        kind: MethodKind,
+        caps: Vec<Capability>,
+        state: MethodState,
+        paid: bool,
+    ) -> FactoryMethod {
         FactoryMethod {
             id: id.into(),
             label: id.into(),
@@ -1326,37 +1428,94 @@ mod tests {
 
     #[test]
     fn classifies_categories_and_styles_without_a_genre_bias() {
-        assert_eq!(classify("stylized low-poly alien tree").category, AssetCategory::Vegetation);
+        assert_eq!(
+            classify("stylized low-poly alien tree").category,
+            AssetCategory::Vegetation
+        );
         assert!(classify("stylized low-poly alien tree").low_poly);
-        assert_eq!(classify("stylized low-poly alien tree").style, ArtStyle::LowPoly);
-        assert_eq!(classify("realistic medieval wooden tavern").category, AssetCategory::Building);
-        assert_eq!(classify("realistic medieval wooden tavern").style, ArtStyle::Medieval);
-        assert_eq!(classify("sci-fi crate with glowing panels").category, AssetCategory::Prop);
-        assert_eq!(classify("weathered oak barrel").category, AssetCategory::Prop);
+        assert_eq!(
+            classify("stylized low-poly alien tree").style,
+            ArtStyle::LowPoly
+        );
+        assert_eq!(
+            classify("realistic medieval wooden tavern").category,
+            AssetCategory::Building
+        );
+        assert_eq!(
+            classify("realistic medieval wooden tavern").style,
+            ArtStyle::Medieval
+        );
+        assert_eq!(
+            classify("sci-fi crate with glowing panels").category,
+            AssetCategory::Prop
+        );
+        assert_eq!(
+            classify("weathered oak barrel").category,
+            AssetCategory::Prop
+        );
         // A named object wins over the place it belongs to.
         assert_eq!(
             classify("weathered wooden crate for a medieval tavern").category,
             AssetCategory::Prop
         );
         assert_eq!(
-            procedural_kind_for(AssetCategory::Prop, "weathered wooden crate for a medieval tavern"),
+            procedural_kind_for(
+                AssetCategory::Prop,
+                "weathered wooden crate for a medieval tavern"
+            ),
             Some(AssetKind::Crate)
         );
         assert_eq!(classify("wooden table").category, AssetCategory::Furniture);
-        assert_eq!(classify("modular wall segment").category, AssetCategory::Modular);
-        assert_eq!(classify("forest rock outcrop").category, AssetCategory::Rock);
-        assert_eq!(classify("PBR stone material").category, AssetCategory::Material);
-        assert_eq!(classify("concept art of a harbor").category, AssetCategory::Image);
-        assert_eq!(classify("short cinematic trailer").category, AssetCategory::Video);
-        assert_eq!(classify("a mysterious artifact").category, AssetCategory::Unknown);
+        assert_eq!(
+            classify("modular wall segment").category,
+            AssetCategory::Modular
+        );
+        assert_eq!(
+            classify("forest rock outcrop").category,
+            AssetCategory::Rock
+        );
+        assert_eq!(
+            classify("PBR stone material").category,
+            AssetCategory::Material
+        );
+        assert_eq!(
+            classify("concept art of a harbor").category,
+            AssetCategory::Image
+        );
+        assert_eq!(
+            classify("short cinematic trailer").category,
+            AssetCategory::Video
+        );
+        assert_eq!(
+            classify("a mysterious artifact").category,
+            AssetCategory::Unknown
+        );
     }
 
     #[test]
     fn free_local_is_chosen_before_paid_and_paid_is_never_auto_selected() {
         let methods = vec![
-            method("procedural", MethodKind::Procedural, vec![Capability::ProceduralAsset], MethodState::Ready, false),
-            method("meshy", MethodKind::PaidCloud, vec![Capability::ProceduralAsset], MethodState::Ready, true),
-            method("local-ai", MethodKind::LocalAi, vec![Capability::ProceduralAsset], MethodState::Ready, false),
+            method(
+                "procedural",
+                MethodKind::Procedural,
+                vec![Capability::ProceduralAsset],
+                MethodState::Ready,
+                false,
+            ),
+            method(
+                "meshy",
+                MethodKind::PaidCloud,
+                vec![Capability::ProceduralAsset],
+                MethodState::Ready,
+                true,
+            ),
+            method(
+                "local-ai",
+                MethodKind::LocalAi,
+                vec![Capability::ProceduralAsset],
+                MethodState::Ready,
+                false,
+            ),
         ];
         let routed = route("wooden crate", FactoryPolicy::default(), &methods);
         assert_eq!(routed.selected.unwrap().id, "local-ai");
@@ -1364,7 +1523,10 @@ mod tests {
         assert!(routed.reason.contains("local AI"));
 
         // With paid allowed it still ranks last.
-        let allowed = FactoryPolicy { allow_paid: true, ..FactoryPolicy::default() };
+        let allowed = FactoryPolicy {
+            allow_paid: true,
+            ..FactoryPolicy::default()
+        };
         let routed = route("wooden crate", allowed, &methods);
         assert_eq!(routed.selected.unwrap().id, "local-ai");
         assert!(routed.paid_alternative.is_none());
@@ -1373,8 +1535,20 @@ mod tests {
     #[test]
     fn a_configured_but_unready_method_is_never_selected() {
         let methods = vec![
-            method("needs-key", MethodKind::LocalAi, vec![Capability::ProceduralAsset], MethodState::RequiresConfiguration, false),
-            method("needs-model", MethodKind::LocalAi, vec![Capability::ProceduralAsset], MethodState::RequiresModelDownload, false),
+            method(
+                "needs-key",
+                MethodKind::LocalAi,
+                vec![Capability::ProceduralAsset],
+                MethodState::RequiresConfiguration,
+                false,
+            ),
+            method(
+                "needs-model",
+                MethodKind::LocalAi,
+                vec![Capability::ProceduralAsset],
+                MethodState::RequiresModelDownload,
+                false,
+            ),
         ];
         let routed = route("wooden crate", FactoryPolicy::default(), &methods);
         assert!(routed.selected.is_none());
@@ -1391,7 +1565,11 @@ mod tests {
             MethodState::ResourceBlocked,
             false,
         )];
-        let routed = route("stylized low-poly alien tree", FactoryPolicy::default(), &methods);
+        let routed = route(
+            "stylized low-poly alien tree",
+            FactoryPolicy::default(),
+            &methods,
+        );
         assert!(routed.selected.is_none());
         assert_eq!(routed.procedural_kind, Some(AssetKind::Tree));
         assert!(routed.reason.contains("procedural 'tree'"));
@@ -1425,9 +1603,16 @@ mod tests {
             MethodState::Ready,
             false,
         )];
-        let denied = FactoryPolicy { allow_cloud: false, ..FactoryPolicy::default() };
+        let denied = FactoryPolicy {
+            allow_cloud: false,
+            ..FactoryPolicy::default()
+        };
         assert!(route("wooden crate", denied, &methods).selected.is_none());
-        assert!(route("wooden crate", FactoryPolicy::default(), &methods).selected.is_some());
+        assert!(
+            route("wooden crate", FactoryPolicy::default(), &methods)
+                .selected
+                .is_some()
+        );
     }
 
     #[test]
@@ -1508,9 +1693,20 @@ mod tests {
 
     #[test]
     fn the_router_advertises_only_real_local_methods() {
-        let methods = available_methods(false);
-        assert!(methods.iter().any(|method| method.id == "nexora.procedural.asset"));
-        let meshy = methods.iter().find(|method| method.id == "cloud.meshy").unwrap();
+        let methods = available_methods(
+            false,
+            &crate::image_generation::ImageProviderConfig::default(),
+            None,
+        );
+        assert!(
+            methods
+                .iter()
+                .any(|method| method.id == "nexora.procedural.asset")
+        );
+        let meshy = methods
+            .iter()
+            .find(|method| method.id == "cloud.meshy")
+            .unwrap();
         assert!(meshy.paid);
         // Without a credential Meshy is configuration-dependent, never ready.
         assert_ne!(meshy.state, MethodState::Ready);
@@ -1522,7 +1718,15 @@ mod tests {
     #[test]
     fn material_presets_cover_the_free_recipes() {
         let presets = material_presets();
-        for expected in ["wood", "stone", "brick", "concrete", "metal", "rusted_metal", "fabric"] {
+        for expected in [
+            "wood",
+            "stone",
+            "brick",
+            "concrete",
+            "metal",
+            "rusted_metal",
+            "fabric",
+        ] {
             assert!(presets.contains(&expected), "{expected}");
         }
         assert_eq!(material_hint(AssetKind::Tree), MaterialPreset::Wood);
@@ -1583,47 +1787,64 @@ mod a1111_routing_tests {
     #[test]
     fn a_ready_a1111_serves_an_image_request() {
         let methods = vec![video(), a1111(MethodState::Ready)];
-        let routed = route("concept art of a harbour at dusk", FactoryPolicy::default(), &methods);
+        let routed = route(
+            "concept art of a harbour at dusk",
+            FactoryPolicy::default(),
+            &methods,
+        );
         assert_eq!(
             routed.selected.as_ref().map(|method| method.id.as_str()),
             Some("local.a1111")
         );
         // A video method must never be chosen for an image request.
-        assert!(routed
-            .alternatives
-            .iter()
-            .all(|method| method.capabilities.contains(&Capability::ImageGeneration)));
+        assert!(
+            routed
+                .alternatives
+                .iter()
+                .all(|method| method.capabilities.contains(&Capability::ImageGeneration))
+        );
     }
 
     #[test]
     fn an_unavailable_a1111_is_never_selected_and_explains_why() {
         let methods = vec![video(), a1111(MethodState::Unavailable)];
-        let routed = route("concept art of a harbour", FactoryPolicy::default(), &methods);
+        let routed = route(
+            "concept art of a harbour",
+            FactoryPolicy::default(),
+            &methods,
+        );
         assert!(routed.selected.is_none());
         assert_eq!(routed.capability, Some(Capability::ImageGeneration));
         assert!(!routed.reason.trim().is_empty());
-        assert!(routed
-            .reason
-            .to_lowercase()
-            .contains("automatic1111"));
+        assert!(routed.reason.to_lowercase().contains("automatic1111"));
     }
 
     #[test]
     fn a_paid_image_provider_is_never_auto_selected() {
         let methods = vec![a1111(MethodState::Unavailable), paid_image()];
-        let routed = route("concept art of a harbour", FactoryPolicy::default(), &methods);
+        let routed = route(
+            "concept art of a harbour",
+            FactoryPolicy::default(),
+            &methods,
+        );
         assert!(routed.selected.is_none());
-        assert!(routed
-            .selected
-            .as_ref()
-            .map(|method| method.paid)
-            .unwrap_or(false)
-            .eq(&false));
+        assert!(
+            routed
+                .selected
+                .as_ref()
+                .map(|method| method.paid)
+                .unwrap_or(false)
+                .eq(&false)
+        );
     }
 
     #[test]
     fn the_advertised_a1111_method_is_free_and_text_to_image_only() {
-        let methods = available_methods(false);
+        let methods = available_methods(
+            false,
+            &crate::image_generation::ImageProviderConfig::default(),
+            None,
+        );
         let method = methods
             .iter()
             .find(|method| method.id == "local.a1111")
@@ -1635,6 +1856,9 @@ mod a1111_routing_tests {
         match method.state {
             MethodState::Ready => assert!(method.detail.contains("answering")),
             MethodState::Unavailable => assert!(method.detail.contains("no Automatic1111 API")),
+            MethodState::RequiresConfiguration => {
+                assert!(method.detail.contains("disabled"))
+            }
             other => panic!("unexpected A1111 readiness state: {other:?}"),
         }
     }
@@ -1670,7 +1894,11 @@ mod image_execution_tests {
     #[test]
     fn a_ready_image_route_hands_back_its_provider_id() {
         let methods = vec![method("local.a1111", Capability::ImageGeneration, false)];
-        let routed = route("concept art of a harbour", FactoryPolicy::default(), &methods);
+        let routed = route(
+            "concept art of a harbour",
+            FactoryPolicy::default(),
+            &methods,
+        );
         assert_eq!(
             image_provider_for_route(&routed).as_deref(),
             Ok("local.a1111")
@@ -1682,15 +1910,27 @@ mod image_execution_tests {
         let mut unavailable = method("local.a1111", Capability::ImageGeneration, false);
         unavailable.state = MethodState::Unavailable;
         unavailable.detail = "no Automatic1111 API is listening yet".into();
-        let routed = route("concept art of a harbour", FactoryPolicy::default(), &[unavailable]);
+        let routed = route(
+            "concept art of a harbour",
+            FactoryPolicy::default(),
+            &[unavailable],
+        );
         let error = image_provider_for_route(&routed).expect_err("nothing can run");
         assert!(error.to_lowercase().contains("automatic1111"));
     }
 
     #[test]
     fn a_video_method_can_never_execute_an_image_request() {
-        let methods = vec![method("nexora.blender.video", Capability::VideoGeneration, false)];
-        let routed = route("concept art of a harbour", FactoryPolicy::default(), &methods);
+        let methods = vec![method(
+            "nexora.blender.video",
+            Capability::VideoGeneration,
+            false,
+        )];
+        let routed = route(
+            "concept art of a harbour",
+            FactoryPolicy::default(),
+            &methods,
+        );
         // Nothing eligible was selected, and the helper reports the blocker
         // rather than borrowing the video method.
         assert!(routed.selected.is_none());
@@ -1699,7 +1939,11 @@ mod image_execution_tests {
 
     #[test]
     fn a_paid_image_method_is_refused_by_the_hand_off() {
-        let methods = vec![method("cloud.paid.image", Capability::ImageGeneration, true)];
+        let methods = vec![method(
+            "cloud.paid.image",
+            Capability::ImageGeneration,
+            true,
+        )];
         let policy = FactoryPolicy {
             allow_paid: true,
             ..FactoryPolicy::default()

@@ -151,6 +151,33 @@ pub fn find_and_validate_blender(manual_path: Option<&Path>) -> BlenderInfo {
     }
 }
 
+/// Test-only Blender version fixture.
+///
+/// The script answers the same `--version` query production discovery runs,
+/// so callers exercise real executable discovery and version parsing. It is
+/// only a stand-in for a local Blender installation in tests that do not own
+/// the machine's Blender setup; it must never be used as execution evidence
+/// outside tests.
+#[cfg(test)]
+pub fn version_fixture_for_tests(directory: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = directory.join("mock-blender.bat");
+        fs::write(&path, "@echo Blender 4.2.0\r\n").unwrap();
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = directory.join("mock-blender");
+        fs::write(&path, "#!/bin/sh\n echo 'Blender 4.2.0'\n").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

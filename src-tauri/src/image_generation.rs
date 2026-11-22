@@ -263,6 +263,40 @@ impl ImageProviderConfig {
     }
 }
 
+/// Test-only access to a genuine sealed Automatic1111 probe.
+///
+/// The helper starts a mock options endpoint and runs [`verify_a1111`]
+/// against it, so callers receive evidence that really answered. Nothing here
+/// manufactures admission from configuration or a health enum; the mock server
+/// owns the only evidence the function can observe.
+#[cfg(test)]
+pub(crate) fn verified_local_probe_for_tests(
+    checkpoint: Option<&str>,
+) -> (
+    test_support::MockHttpServer,
+    ImageProviderConfig,
+    crate::provider_readiness::VerifiedA1111,
+) {
+    let answer = test_support::ok_response(
+        &serde_json::to_vec(&serde_json::json!({
+            "sd_model_checkpoint": "fixture.safetensors",
+            "sd_models": [],
+        }))
+        .unwrap(),
+    );
+    // A caller may re-verify the same endpoint while building a gate, then use
+    // the sealed evidence for admission; serve that shape twice.
+    let server = test_support::MockHttpServer::serve(vec![answer.clone(), answer]);
+    let config = ImageProviderConfig {
+        enabled: true,
+        base_url: server.base_url().to_string(),
+        timeout_seconds: 5,
+        ..ImageProviderConfig::default()
+    };
+    let evidence = crate::provider_readiness::verify_a1111(&config, checkpoint);
+    (server, config, evidence)
+}
+
 pub fn load_config(path: &Path) -> Result<ImageProviderConfig, ImageError> {
     if !path.exists() {
         let config = ImageProviderConfig::default();
@@ -1106,6 +1140,35 @@ fn fallback_label(manifest: &ProviderManifest) -> String {
 /// events). Re-exported here so image-side call sites read naturally.
 pub use crate::providers::{ProviderFailure, ProviderFailureKind, recovery_hint, render_trail};
 
+/// Canonical admission for one failover leg. Only a verified A1111 leg may
+/// execute, under the exact endpoint/configuration and pinned checkpoint it
+/// will use. Every adapter and cloud leg stays Unknown, even when configured,
+/// and ends the chain without a request.
+fn admit_failover_leg(
+    payload: &ImageJobPayload,
+    config: &ImageProviderConfig,
+) -> Result<(), ImageError> {
+    if payload.provider_id != PROVIDER_ID {
+        let refusal = crate::provider_readiness::unverified_capability_refusal(
+            &payload.provider_id,
+            crate::providers::Capability::TextToImage,
+        );
+        return Err(ImageError::Unavailable(format!(
+            "{}: {}",
+            refusal.code,
+            refusal.message()
+        )));
+    }
+    let evidence =
+        crate::provider_readiness::verify_a1111(config, payload.request.checkpoint.as_deref());
+    evidence
+        .admit(config, payload.request.checkpoint.as_deref())
+        .map_err(|refusal| {
+            ImageError::Unavailable(format!("{}: {}", refusal.code, refusal.message()))
+        })?;
+    Ok(())
+}
+
 /// One provider attempt in a failover chain: `label` names the provider in
 /// the failover trail, `payload` is the command the provider executes.
 #[derive(Clone, Debug)]
@@ -1226,18 +1289,32 @@ impl FailoverCommandExecutor {
     }
 
     pub fn execute(self, config: &ImageProviderConfig) -> Result<FailoverOutcome, ImageError> {
-        self.execute_with_probe(config, execute_http, probe_checkpoint)
+        self.execute_with_probe(config, execute_http, probe_checkpoint, true)
     }
 
     /// Test seam: `run` replaces the HTTP adapter and the checkpoint probe
-    /// is inert, so tests execute legs exactly as submitted.
+    /// is inert, while every leg still passes production canonical admission.
     #[cfg(test)]
     fn execute_with(
         self,
         config: &ImageProviderConfig,
         run: impl Fn(&ImageJobPayload, &ImageProviderConfig) -> Result<Vec<u8>, ImageError>,
     ) -> Result<FailoverOutcome, ImageError> {
-        self.execute_with_probe(config, run, |_| None)
+        self.execute_with_probe(config, run, |_| None, true)
+    }
+
+    /// Test-only chain-state harness. This intentionally does not perform
+    /// production admission: the leg labels and provider IDs below are chain
+    /// fixtures for ordering, healing, quota and trail behavior, not evidence
+    /// that unverified providers may execute in production. Production uses
+    /// [`Self::execute`] or [`Self::execute_with`], both of which admit legs.
+    #[cfg(test)]
+    fn execute_chain_graph_for_tests(
+        self,
+        config: &ImageProviderConfig,
+        run: impl Fn(&ImageJobPayload, &ImageProviderConfig) -> Result<Vec<u8>, ImageError>,
+    ) -> Result<FailoverOutcome, ImageError> {
+        self.execute_with_probe(config, run, |_| None, false)
     }
 
     fn execute_with_probe(
@@ -1245,6 +1322,7 @@ impl FailoverCommandExecutor {
         config: &ImageProviderConfig,
         run: impl Fn(&ImageJobPayload, &ImageProviderConfig) -> Result<Vec<u8>, ImageError>,
         probe: impl Fn(&ImageProviderConfig) -> Option<String>,
+        admission: bool,
     ) -> Result<FailoverOutcome, ImageError> {
         let healer = self.engine_healer.clone();
         let total = self.commands.len();
@@ -1259,6 +1337,18 @@ impl FailoverCommandExecutor {
         let mut healed_leg = false;
         loop {
             let last = failures.len() + 1 >= total;
+            if admission && let Err(error) = admit_failover_leg(&current.payload, config) {
+                // Canonical admission failure never fails over: an unverified
+                // provider is not an alternative route.
+                if failures.is_empty() {
+                    return Err(error);
+                }
+                failures.push(current.failure(ProviderFailureKind::Terminal, &error.to_string()));
+                return Err(ImageError::FailoverExhausted {
+                    failures,
+                    retry_after_seconds: quota_hint,
+                });
+            }
             // SD1.x checkpoints melt above their native 512px (wheels inside
             // body panels, subjects cut mid-frame) — adapt the leg's request
             // to the loaded checkpoint before executing it. The mutated
@@ -2649,11 +2739,14 @@ mod tests {
     }
 
     // ---- auto provider fallback (failover command executor) ----------------
-    // Contract: a 429 (rate limit) on a chain leg runs the next manifest-
-    // declared provider in the SAME attempt and returns ITS payload so
-    // promotion records the provider that actually generated the output;
-    // any other error stops the chain with the provider error unchanged.
-    // Chain membership and order come from the provider manifest registry.
+    // Contract: production admits each leg independently before any request.
+    // A 429 on an admitted chain leg runs the next manifest-declared and
+    // independently admitted provider in the SAME attempt and returns ITS
+    // payload, while any other error stops the chain with the provider error
+    // unchanged. `execute_chain_graph_for_tests` exercises the ordering,
+    // healing, quota and trail state machine with fixture legs that have no
+    // production evidence; it must never be confused with production
+    // admission. Chain membership and order come from the manifest registry.
 
     fn cloud_payload() -> ImageJobPayload {
         let mut payload = payload();
@@ -2776,7 +2869,7 @@ mod tests {
             true
         }));
         let outcome = executor
-            .execute_with(&ImageProviderConfig::default(), |_command, _config| {
+            .execute_chain_graph_for_tests(&ImageProviderConfig::default(), |_command, _config| {
                 outcomes.borrow_mut().remove(0)
             })
             .expect("the healed leg must succeed");
@@ -2803,7 +2896,7 @@ mod tests {
             false
         }));
         let error = executor
-            .execute_with(&ImageProviderConfig::default(), |_command, _config| {
+            .execute_chain_graph_for_tests(&ImageProviderConfig::default(), |_command, _config| {
                 Err(ImageError::Unavailable(
                     "error sending request for url".into(),
                 ))
@@ -2815,7 +2908,9 @@ mod tests {
 
     #[test]
     fn remote_legs_are_never_healed() {
-        // Cloud providers have no engine to start — the healer must not run.
+        // Cloud providers have no engine to start — and, separately, an
+        // unverified cloud leg is refused before it can execute, so the
+        // healer must not run.
         let heal_calls = std::sync::Arc::new(std::sync::Mutex::new(0u32));
         let recorder = heal_calls.clone();
         let executor =
@@ -2826,7 +2921,7 @@ mod tests {
                 }));
         let error = executor
             .execute_with(&ImageProviderConfig::default(), |_command, _config| {
-                Err(ImageError::Unavailable("connection refused".into()))
+                panic!("an unverified cloud leg must not reach its adapter")
             })
             .unwrap_err();
         assert!(matches!(error, ImageError::Unavailable(_)));
@@ -2852,7 +2947,7 @@ mod tests {
         let executor =
             FailoverCommandExecutor::for_payload(&cloud_payload(), &standard_candidates());
         let outcome = executor
-            .execute_with(&ImageProviderConfig::default(), |command, _config| {
+            .execute_chain_graph_for_tests(&ImageProviderConfig::default(), |command, _config| {
                 calls.borrow_mut().push(command.provider_id.clone());
                 outcomes.borrow_mut().remove(0)
             })
@@ -2877,7 +2972,7 @@ mod tests {
         let executor =
             FailoverCommandExecutor::for_payload(&cloud_payload(), &standard_candidates());
         let error = executor
-            .execute_with(&ImageProviderConfig::default(), |command, _config| {
+            .execute_chain_graph_for_tests(&ImageProviderConfig::default(), |command, _config| {
                 calls.borrow_mut().push(command.provider_id.clone());
                 Err(ImageError::Rejected(403))
             })
@@ -2895,7 +2990,7 @@ mod tests {
             Err(ImageError::Unavailable("provider is disabled".into())),
         ]);
         let error = executor
-            .execute_with(&ImageProviderConfig::default(), |_command, _config| {
+            .execute_chain_graph_for_tests(&ImageProviderConfig::default(), |_command, _config| {
                 outcomes.borrow_mut().remove(0)
             })
             .unwrap_err();
@@ -2918,7 +3013,7 @@ mod tests {
         let outcomes =
             std::cell::RefCell::new(vec![Err(ImageError::Malformed("bad image".into()))]);
         let error = FailoverCommandExecutor::for_payload(&payload(), &[])
-            .execute_with(&ImageProviderConfig::default(), |_command, _config| {
+            .execute_chain_graph_for_tests(&ImageProviderConfig::default(), |_command, _config| {
                 outcomes.borrow_mut().remove(0)
             })
             .unwrap_err();
@@ -2954,7 +3049,7 @@ mod tests {
             payload: third,
         });
         let outcome = executor
-            .execute_with(&ImageProviderConfig::default(), |command, _config| {
+            .execute_chain_graph_for_tests(&ImageProviderConfig::default(), |command, _config| {
                 calls.borrow_mut().push(command.provider_version.clone());
                 outcomes.borrow_mut().remove(0)
             })
@@ -2992,7 +3087,7 @@ mod tests {
         })
         .with_closed_providers(vec![("local.a1111".into(), 600)]);
         let error = executor
-            .execute_with(&ImageProviderConfig::default(), |command, _config| {
+            .execute_chain_graph_for_tests(&ImageProviderConfig::default(), |command, _config| {
                 calls.borrow_mut().push(command.provider_id.clone());
                 // The cloud leg is the only one that may run, and it 429s.
                 Err(ImageError::QuotaExhausted {
@@ -3047,7 +3142,7 @@ mod tests {
             payload: payload(),
         });
         let error = executor
-            .execute_with(&ImageProviderConfig::default(), |_command, _config| {
+            .execute_chain_graph_for_tests(&ImageProviderConfig::default(), |_command, _config| {
                 outcomes.borrow_mut().remove(0)
             })
             .unwrap_err();
@@ -3086,7 +3181,7 @@ mod tests {
             payload: payload(),
         });
         let error = executor
-            .execute_with(&ImageProviderConfig::default(), |_command, _config| {
+            .execute_chain_graph_for_tests(&ImageProviderConfig::default(), |_command, _config| {
                 outcomes.borrow_mut().remove(0)
             })
             .unwrap_err();
@@ -3130,7 +3225,7 @@ mod tests {
             },
         });
         let error = executor
-            .execute_with(&ImageProviderConfig::default(), |_command, _config| {
+            .execute_chain_graph_for_tests(&ImageProviderConfig::default(), |_command, _config| {
                 outcomes.borrow_mut().remove(0)
             })
             .unwrap_err();
@@ -3189,9 +3284,10 @@ mod tests {
         ]);
         let outcome =
             FailoverCommandExecutor::for_payload(&cloud_payload(), &standard_candidates())
-                .execute_with(&ImageProviderConfig::default(), |_command, _config| {
-                    outcomes.borrow_mut().remove(0)
-                })
+                .execute_chain_graph_for_tests(
+                    &ImageProviderConfig::default(),
+                    |_command, _config| outcomes.borrow_mut().remove(0),
+                )
                 .unwrap();
         assert_eq!(
             outcome.failures,
@@ -3575,6 +3671,7 @@ mod tests {
 
     #[test]
     fn sd1_legs_run_with_a_native_sized_request() {
+        let (_server, config, _evidence) = verified_local_probe_for_tests(None);
         let mut source = payload();
         source.request.width = 768;
         source.request.height = 768;
@@ -3582,12 +3679,13 @@ mod tests {
         let ran = std::cell::RefCell::new(None);
         let outcome = chain
             .execute_with_probe(
-                &ImageProviderConfig::default(),
+                &config,
                 |leg, _config| {
                     *ran.borrow_mut() = Some(leg.request.clone());
                     Ok(Vec::new())
                 },
                 |_| Some("v1-5-pruned-emaonly".into()),
+                true,
             )
             .unwrap();
         let ran = ran.into_inner().expect("adapter must run");
@@ -3635,6 +3733,7 @@ mod tests {
         registry
             .set_local_a1111_state(true, crate::providers::HealthState::Healthy, None)
             .unwrap();
+        let (_probe_server, probe_config, probe_evidence) = verified_local_probe_for_tests(None);
         let created = crate::jobs::create_image_generation(
             &project,
             &registry,
@@ -3643,6 +3742,8 @@ mod tests {
                 request: request(1),
                 provider_id: None,
             },
+            &probe_evidence,
+            &probe_config,
         )
         .unwrap();
         let job_id = created.job.job_id;
@@ -3651,11 +3752,19 @@ mod tests {
             "info": {"all_seeds": [7]}
         }))
         .unwrap();
-        // Any preflight the leg makes before txt2img gets an empty JSON answer;
-        // the generation request itself gets the fixture.
+        let options = serde_json::to_vec(&serde_json::json!({
+            "sd_model_checkpoint": "fixture.safetensors",
+            "sd_models": [],
+        }))
+        .unwrap();
+        // The execution-claim probe revalidates the local endpoint before the
+        // adapter runs, so it gets options evidence; any other preflight gets
+        // an empty JSON answer, while generation itself gets the fixture.
         let server = MockHttpServer::serve_with(4, move |_index, request| {
             if request.request_line().contains("txt2img") {
                 ok_response(&body)
+            } else if request.request_line().contains("options") {
+                ok_response(&options)
             } else {
                 ok_response(b"{}")
             }
@@ -3754,13 +3863,11 @@ mod tests {
     fn jobs_pinned_checkpoint_wins_over_the_saved_setting() {
         // The job's own model is authoritative. A stale provider setting is a
         // default for NEW jobs only; it must never redirect an existing one.
-        let config = ImageProviderConfig {
-            enabled: true,
-            local_checkpoint: Some("Juggernaut-XI-byRunDiffusion-Lightning".into()),
-            ..ImageProviderConfig::default()
-        };
+        let job_checkpoint = "v1-5-pruned-emaonly.safetensors";
+        let (_server, mut config, _evidence) = verified_local_probe_for_tests(Some(job_checkpoint));
+        config.local_checkpoint = Some("Juggernaut-XI-byRunDiffusion-Lightning".into());
         let mut command = payload();
-        command.request.checkpoint = Some("v1-5-pruned-emaonly.safetensors".into());
+        command.request.checkpoint = Some(job_checkpoint.into());
         let outcome = FailoverCommandExecutor::new(FailoverCommand {
             label: PROVIDER_ID.into(),
             payload: command,
@@ -3834,11 +3941,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // 429 belongs to the provider failover chain: retrying another
         // checkpoint inside the leg would hide the quota signal.
-        let config = ImageProviderConfig {
-            enabled: true,
-            local_checkpoint: Some("Juggernaut-XI-byRunDiffusion-Lightning".into()),
-            ..ImageProviderConfig::default()
-        };
+        let (_server, config, _evidence) = verified_local_probe_for_tests(None);
         let calls = AtomicUsize::new(0);
         let error = FailoverCommandExecutor::new(FailoverCommand {
             label: PROVIDER_ID.into(),
@@ -3949,6 +4052,7 @@ mod tests {
         registry
             .set_local_a1111_state(true, crate::providers::HealthState::Healthy, None)
             .unwrap();
+        let (_probe_server, probe_config, probe_evidence) = verified_local_probe_for_tests(None);
         let created = crate::jobs::create_image_generation(
             &project,
             &registry,
@@ -3957,6 +4061,8 @@ mod tests {
                 request: request(1),
                 provider_id: None,
             },
+            &probe_evidence,
+            &probe_config,
         )
         .unwrap();
         let job_id = created.job.job_id;
@@ -4034,6 +4140,7 @@ mod tests {
         registry
             .set_local_a1111_state(true, crate::providers::HealthState::Healthy, None)
             .unwrap();
+        let (_probe_server, probe_config, probe_evidence) = verified_local_probe_for_tests(None);
         let created = crate::jobs::create_image_generation(
             &project,
             &registry,
@@ -4042,6 +4149,8 @@ mod tests {
                 request: request(1),
                 provider_id: None,
             },
+            &probe_evidence,
+            &probe_config,
         )
         .unwrap();
         let command_result = serde_json::to_value(&created).unwrap();

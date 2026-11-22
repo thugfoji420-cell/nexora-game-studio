@@ -2646,6 +2646,8 @@ mod tests {
 
     fn image_job(project: &ProjectState) -> JobInfo {
         use crate::image_generation::ImageGenerationRequest;
+        let (_probe_server, probe_config, probe_evidence) =
+            crate::image_generation::verified_local_probe_for_tests(None);
         jobs::create_image_generation(
             project,
             &image_registry(),
@@ -2666,6 +2668,8 @@ mod tests {
                 },
                 provider_id: Some("local.a1111".into()),
             },
+            &probe_evidence,
+            &probe_config,
         )
         .unwrap()
         .job

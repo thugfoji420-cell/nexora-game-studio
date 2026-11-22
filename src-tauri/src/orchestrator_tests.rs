@@ -6,8 +6,8 @@
 //! without losing its assets or approvals.
 
 use crate::orchestrator::{
-    self, AgentRole, BindingBasis, ExecutionPlan, FailureKind, PlanTask, RouteBinding, TaskCapability,
-    TaskState,
+    self, AgentRole, BindingBasis, ExecutionPlan, FailureKind, PlanTask, RouteBinding,
+    TaskCapability, TaskState,
 };
 use crate::project::ProjectState;
 
@@ -36,7 +36,8 @@ fn sample_plan(project: &ProjectState, goal: &str, capability: TaskCapability) -
 #[test]
 fn a_plan_and_its_task_graph_survive_a_round_trip() {
     let directory = tempfile::tempdir().unwrap();
-    let project = ProjectState::create(&directory.path().join("Orchestration"), "Orchestration").unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("Orchestration"), "Orchestration").unwrap();
     let plan = sample_plan(
         &project,
         "create a 3d model from this concept image",
@@ -67,77 +68,43 @@ fn a_plan_and_its_task_graph_survive_a_round_trip() {
 }
 
 #[test]
-fn readiness_denies_binding_for_every_non_selectable_state() {
-    use crate::provider_readiness::{capability_readiness, ReadinessState};
-    use crate::providers::HealthState;
+fn selection_refuses_every_unproven_provider_capability_pair() {
+    use crate::provider_readiness::SelectionGate;
 
-    for (state, provider_id, capability, health, blocked, expected) in [
-        (
-            "offline",
-            "local.a1111",
-            "text_to_image",
-            HealthState::Unavailable,
-            false,
-            ReadinessState::Unavailable,
-        ),
-        (
-            "misconfigured",
-            "local.a1111",
-            "text_to_image",
-            HealthState::Misconfigured,
-            false,
-            ReadinessState::Misconfigured,
-        ),
-        (
-            "blocked",
-            "local.a1111",
-            "text_to_image",
-            HealthState::Healthy,
-            true,
-            ReadinessState::ResourceBlocked,
-        ),
-        (
-            "unknown",
-            "cloud.meshy",
-            "texture_generation",
-            HealthState::Healthy,
-            false,
-            ReadinessState::Unknown,
-        ),
-        (
-            "unsupported",
-            "local.a1111",
-            "image_to_image",
-            HealthState::Healthy,
-            false,
-            ReadinessState::Unknown,
-        ),
+    for (state, provider_id, capability) in [
+        ("offline-local-image", "local.a1111", "text_to_image"),
+        ("misconfigured-local-image", "local.a1111", "text_to_image"),
+        ("blocked-local-image", "local.a1111", "text_to_image"),
+        ("unknown-cloud-texture", "cloud.meshy", "texture_generation"),
+        ("unsupported-local-image", "local.a1111", "image_to_image"),
     ] {
-        let readiness = capability_readiness(
-            provider_id,
-            capability,
-            health,
-            blocked,
+        let binding = orchestrator::bind(
+            TaskCapability::Image,
             None,
-            "probe detail",
+            None,
+            SelectionGate::unproven_provider(provider_id, capability),
         );
-        assert_eq!(readiness.state, expected, "{state}");
-        let binding = orchestrator::bind(TaskCapability::Image, None, None, Some(readiness));
         assert_eq!(
             binding.provider_id, None,
             "{state} must not bind a provider"
         );
+        assert_eq!(binding.basis, BindingBasis::None);
         assert!(
-            binding.reason.contains("cannot execute image"),
-            "{state} refusal must explain itself: {}",
+            binding.reason.contains("provider_readiness_unknown"),
+            "{state} refusal must keep the canonical code: {}",
             binding.reason
         );
+        let bound = binding
+            .readiness
+            .expect("selection must retain the Unknown record");
+        assert_eq!(bound.provider_id, provider_id);
+        assert_eq!(bound.capability, capability);
     }
 }
 
 #[test]
 fn an_unprobed_canonical_record_cannot_bind_a_provider() {
-    use crate::provider_readiness::{admit_execution, capability_readiness};
+    use crate::provider_readiness::{SelectionGate, admit_execution, capability_readiness};
     use crate::providers::{AvailabilityStage, HealthState};
 
     let provider_id = crate::texture_providers::MESHY_PROVIDER_ID;
@@ -160,7 +127,7 @@ fn an_unprobed_canonical_record_cannot_bind_a_provider() {
         TaskCapability::Material,
         None,
         None,
-        Some(readiness.clone()),
+        SelectionGate::unproven_provider(provider_id, "texture_generation"),
     );
     assert_eq!(binding.provider_id, None);
     assert_eq!(binding.basis, BindingBasis::None);
@@ -175,38 +142,39 @@ fn an_unprobed_canonical_record_cannot_bind_a_provider() {
         .expect("binding must retain the Unknown record");
     assert_eq!(bound.provider_id, provider_id);
     assert_eq!(bound.capability, "texture_generation");
-    assert!(bound
-        .detail
-        .contains("availability stage tested is diagnostic"));
 }
 
 #[test]
-fn readiness_never_turns_degrades_into_an_implicit_ready() {
-    use crate::provider_readiness::capability_readiness;
-    use crate::providers::HealthState;
+fn an_unproven_image_route_cannot_be_selected_without_probe_evidence() {
+    use crate::provider_readiness::SelectionGate;
 
-    let degraded = capability_readiness(
-        "local.a1111",
-        "text_to_image",
-        HealthState::Degraded,
-        false,
+    // A refined A1111 refusal carries the generic Unknown refusal code even
+    // when the candidate has configuration context but no sealed evidence.
+    let binding = orchestrator::bind(
+        TaskCapability::Image,
         None,
-        "slow but answering",
+        None,
+        SelectionGate::unproven_none("text_to_image"),
     );
-    // Degraded keeps its own state and detail: it is selectable by explicit
-    // policy, never silently promoted to Ready.
-    assert_eq!(degraded.state, crate::provider_readiness::ReadinessState::Degraded);
-    assert!(degraded.is_selectable());
-    let binding = orchestrator::bind(TaskCapability::Image, None, None, Some(degraded));
-    assert!(binding.provider_id.is_none(), "no offer was made, so none is bound");
-    assert!(binding.readiness.is_some());
+    assert!(
+        binding.provider_id.is_none(),
+        "no offer was made, so none is bound"
+    );
+    let bound = binding
+        .readiness
+        .expect("selection must retain the Unknown record");
+    assert_eq!(bound.capability, "text_to_image");
 }
 
 #[test]
 fn a_repeated_request_reuses_its_live_plan_but_never_a_terminal_one() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("Reuse"), "Reuse").unwrap();
-    let plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
+    let plan = sample_plan(
+        &project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
     orchestrator::save_plan(&project, &plan).unwrap();
 
     let reused = orchestrator::reusable_plan(
@@ -220,9 +188,13 @@ fn a_repeated_request_reuses_its_live_plan_but_never_a_terminal_one() {
 
     // A different goal is not the same request.
     assert!(
-        orchestrator::reusable_plan(&project, "generate an image of a barrel", TaskCapability::Image)
-            .unwrap()
-            .is_none()
+        orchestrator::reusable_plan(
+            &project,
+            "generate an image of a barrel",
+            TaskCapability::Image
+        )
+        .unwrap()
+        .is_none()
     );
 
     // A finished plan must never be reused: a new request is new work.
@@ -230,9 +202,13 @@ fn a_repeated_request_reuses_its_live_plan_but_never_a_terminal_one() {
     finished.tasks[0].state = TaskState::Completed;
     orchestrator::save_plan(&project, &finished).unwrap();
     assert!(
-        orchestrator::reusable_plan(&project, "generate an image of a crate", TaskCapability::Image)
-            .unwrap()
-            .is_none()
+        orchestrator::reusable_plan(
+            &project,
+            "generate an image of a crate",
+            TaskCapability::Image
+        )
+        .unwrap()
+        .is_none()
     );
 }
 
@@ -240,7 +216,11 @@ fn a_repeated_request_reuses_its_live_plan_but_never_a_terminal_one() {
 fn a_submitted_job_and_its_state_persist_without_claiming_completion() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("Jobs"), "Jobs").unwrap();
-    let mut plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
+    let mut plan = sample_plan(
+        &project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
     orchestrator::save_plan(&project, &plan).unwrap();
 
     let mut task = plan.tasks[0].clone();
@@ -267,7 +247,10 @@ fn a_submitted_job_and_its_state_persist_without_claiming_completion() {
     let loaded = orchestrator::load_plan(&project, &plan.plan_id)
         .unwrap()
         .unwrap();
-    assert_eq!(loaded.tasks[0].error_kind, Some(FailureKind::ProviderUnavailable));
+    assert_eq!(
+        loaded.tasks[0].error_kind,
+        Some(FailureKind::ProviderUnavailable)
+    );
     assert_eq!(loaded.state, TaskState::Failed);
 }
 
@@ -275,9 +258,17 @@ fn a_submitted_job_and_its_state_persist_without_claiming_completion() {
 fn plans_are_listed_newest_first_and_are_project_scoped() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("Order"), "Order").unwrap();
-    let first = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
+    let first = sample_plan(
+        &project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
     orchestrator::save_plan(&project, &first).unwrap();
-    let mut second = sample_plan(&project, "generate an image of a barrel", TaskCapability::Image);
+    let mut second = sample_plan(
+        &project,
+        "generate an image of a barrel",
+        TaskCapability::Image,
+    );
     second.created_at_ms = first.created_at_ms + 10;
     orchestrator::save_plan(&project, &second).unwrap();
 
@@ -339,16 +330,28 @@ fn an_existing_v33_project_upgrades_additively_and_keeps_its_records() {
     assert_eq!(tables, 2);
 
     // And the upgraded project can persist a plan immediately.
-    let plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
+    let plan = sample_plan(
+        &project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
     orchestrator::save_plan(&project, &plan).unwrap();
-    assert!(orchestrator::load_plan(&project, &plan.plan_id).unwrap().is_some());
+    assert!(
+        orchestrator::load_plan(&project, &plan.plan_id)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
 fn an_unknown_task_in_a_stored_plan_is_read_as_planned_not_invented() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("Unknown"), "Unknown").unwrap();
-    let plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
+    let plan = sample_plan(
+        &project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
     orchestrator::save_plan(&project, &plan).unwrap();
     project
         .with_db(|db| {
@@ -370,7 +373,11 @@ fn an_unknown_task_in_a_stored_plan_is_read_as_planned_not_invented() {
 fn plan_tasks_carry_the_job_type_they_can_actually_run() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("Jobs2"), "Jobs2").unwrap();
-    let plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
+    let plan = sample_plan(
+        &project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
     orchestrator::save_plan(&project, &plan).unwrap();
     let loaded = orchestrator::load_plan(&project, &plan.plan_id)
         .unwrap()

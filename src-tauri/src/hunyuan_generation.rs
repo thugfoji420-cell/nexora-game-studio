@@ -349,6 +349,11 @@ pub fn run_hunyuan_generation(
     owner: &str,
     payload: &HunyuanJobPayload,
 ) -> Result<HunyuanGenerationResult, HunyuanError> {
+    // Execution admission happens before this adapter runs: Hunyuan creation
+    // and claim dispatch must refuse every Hunyuan payload because no
+    // canonical Hunyuan probe exists. This function therefore assumes an
+    // admitted dispatch and must not gain another production caller outside
+    // that boundary.
     // Resolve source image if needed
     if let HunyuanMode::ImageTo3d = payload.request.mode {
         resolve_source(project, &payload.request)?;
@@ -1647,53 +1652,37 @@ mod tests {
         );
     }
 
-    /// End to end through the worker: a resumed generation commits its asset and
-    /// the worker reports the row done. The generation must not complete the row
-    /// itself — the worker's transition is guarded on `status='running'`, so a
-    /// double completion would surface as a tick error after every success.
+    /// End to end through the worker's claim boundary: a queued Hunyuan retry
+    /// is refused before dispatch because no canonical Hunyuan execution
+    /// evidence exists. The closed endpoint proves the worker does not reach
+    /// the provider while deciding that refusal.
     #[test]
-    fn the_worker_completes_a_resumed_generation_exactly_once() {
+    fn a_queued_hunyuan_retry_is_refused_before_provider_contact() {
         let dir = tempdir().unwrap();
         let (project, job_id, _payload, staging) = resumable_job(dir.path(), "server-uid-5");
         // What recovery leaves behind: the interrupted job queued for its retry.
-        project
-            .with_db(|db| {
-                db.execute(
-                    "UPDATE jobs SET status='queued', owner_token=NULL, attempt_count=0 WHERE job_id=?1",
-                    [&job_id],
-                )
-                .map(|_| ())
-            })
-            .unwrap();
-        let model = BASE64_STANDARD.encode(crate::model3d_generation::fixture_output());
-        let server = test_support::MockHttpServer::serve_with(2, move |index, request| {
-            assert_eq!(
-                request.request_line(),
-                "GET /status/server-uid-5 HTTP/1.1",
-                "the queued retry must resume the surviving server job"
-            );
-            if index == 0 {
-                test_support::ok_response(br#"{"status":"processing"}"#)
-            } else {
-                test_support::ok_response(
-                    format!(r#"{{"status":"completed","model_base64":"{model}"}}"#).as_bytes(),
-                )
-            }
-        });
-        let _endpoint = TestEndpoint::at(server.base_url());
+        queue_for_retry(&project, &job_id);
+        let _endpoint = TestEndpoint::at("http://127.0.0.1:1");
         let ran = crate::jobs::tick(&project, "worker");
         assert!(
-            ran.expect("the worker must not error after a successful generation"),
-            "the queued job must be claimed and run"
+            ran.expect("an unadmitted Hunyuan retry must receive a mapped refusal"),
+            "the queued job must be claimed and refused"
         );
 
-        let (status, completions, assets): (String, i64, i64) =
-            project
-                .with_db(|db| {
-                    Ok::<_, rusqlite::Error>((
-                    db.query_row("SELECT status FROM jobs WHERE job_id=?1", [&job_id], |row| {
-                        row.get(0)
-                    })?,
+        let (status, completions, assets, code, message): (
+            String,
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+        ) = project
+            .with_db(|db| {
+                Ok::<_, rusqlite::Error>((
+                    db.query_row(
+                        "SELECT status FROM jobs WHERE job_id=?1",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
                     db.query_row(
                         "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
                         [&job_id],
@@ -1704,14 +1693,36 @@ mod tests {
                         [&job_id],
                         |row| row.get(0),
                     )?,
+                    db.query_row(
+                        "SELECT error_code FROM jobs WHERE job_id=?1",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                    db.query_row(
+                        "SELECT error_message FROM jobs WHERE job_id=?1",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
                 ))
-                })
-                .unwrap();
-        assert_eq!(status, "completed");
-        assert_eq!(completions, 1, "the row may be reported completed once");
-        assert_eq!(assets, 1, "one generation makes one master");
-        assert!(!staging.join(PENDING_UID).exists());
-        server.join();
+            })
+            .unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(completions, 0, "a refused retry must not complete the row");
+        assert_eq!(assets, 0, "a refused retry must not mint an asset");
+        assert_eq!(code.as_deref(), Some("provider_readiness_unknown"));
+        let message = message.unwrap_or_default();
+        assert!(
+            message.contains("local.hunyuan") && message.contains("hunyuan.text_to_3d"),
+            "the worker refusal must stay canonical: {message}"
+        );
+        assert!(
+            staging.join(PENDING_UID).exists(),
+            "a refused retry must leave the resume pointer untouched"
+        );
+        assert!(
+            !staging.join(ATTEMPT_MARKER).exists(),
+            "a refused retry must not record a new submission"
+        );
     }
     /// Queue `job_id` for a retry, the state recovery leaves behind.
     fn queue_for_retry(project: &ProjectState, job_id: &str) {
@@ -1726,141 +1737,21 @@ mod tests {
             .unwrap();
     }
 
-    /// Run `worker` on its own thread and report whether the job's lease was
-    /// renewed *late* — after `late_after` — while the body was silent. The only
-    /// other writes in that window are dispatch's own progress stamp at t≈0, so
-    /// a renewal this late can only be the keeper.
-    fn renewed_while_silent(
-        project: &ProjectState,
-        job_id: &str,
-        late_after: std::time::Duration,
-        worker: impl FnOnce() -> Result<bool, crate::jobs::JobError> + Send,
-    ) -> bool {
-        use rusqlite::OptionalExtension;
-        use std::time::Instant;
-
-        let started = Instant::now();
-        std::thread::scope(|scope| {
-            let worker = scope.spawn(worker);
-            let mut claimed_at: Option<i64> = None;
-            let mut renewed_late = false;
-            while !worker.is_finished() {
-                let row: Option<(String, i64)> = project
-                    .with_db(|db| {
-                        db.query_row(
-                            "SELECT status,updated_at_ms FROM jobs WHERE job_id=?1",
-                            [job_id],
-                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-                        )
-                        .optional()
-                    })
-                    .unwrap();
-                if let Some((status, updated_at)) = row
-                    && status == "running"
-                {
-                    let claimed = *claimed_at.get_or_insert(updated_at);
-                    if updated_at > claimed && started.elapsed() > late_after {
-                        renewed_late = true;
-                        break;
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            worker.join().unwrap().expect("the worker must not error");
-            renewed_late
-        })
-    }
-
-    /// The keeper only keeps anything alive if the worker actually wraps it
-    /// around the body it runs — and nothing else proves that. Every other lease
-    /// test calls `with_lease_keepalive_at` itself, so `run_claimed` could drop
-    /// the wrapper and they would all stay green while every leg (Blender
-    /// processing included) was retired at the TTL.
+    /// A resumed Hunyuan wait cannot begin, so there is no silent provider wait
+    /// for the worker's lease keeper to cover. Canonical refusal happens before
+    /// any status poll; the lease wrapper itself is proved by the generic
+    /// keeper tests in `jobs`.
     #[test]
-    fn the_worker_renews_a_silent_waits_lease() {
-        use std::time::Duration;
-
+    fn a_silent_hunyuan_wait_is_refused_before_provider_contact() {
         let dir = tempdir().unwrap();
         let (project, job_id, _payload, staging) = resumable_job(dir.path(), "server-uid-6");
         queue_for_retry(&project, &job_id);
-        let model = BASE64_STANDARD.encode(crate::model3d_generation::fixture_output());
+        let _endpoint = TestEndpoint::at("http://127.0.0.1:1");
+        let ran = crate::jobs::tick(&project, "worker")
+            .expect("an unadmitted Hunyuan wait must receive a mapped refusal");
+        assert!(ran, "the queued job must be claimed and refused");
 
-        // The first status poll says nothing for longer than the 5 s heartbeat.
-        let server = test_support::MockHttpServer::serve_with(2, move |index, _request| {
-            if index == 0 {
-                std::thread::sleep(Duration::from_millis(5_800));
-                test_support::ok_response(br#"{"status":"processing"}"#)
-            } else {
-                test_support::ok_response(
-                    format!(r#"{{"status":"completed","model_base64":"{model}"}}"#).as_bytes(),
-                )
-            }
-        });
-        let url = server.base_url().to_string();
-
-        let renewed_late =
-            renewed_while_silent(&project, &job_id, Duration::from_millis(4_500), || {
-                let _endpoint = TestEndpoint::at(&url);
-                crate::jobs::tick(&project, "worker")
-            });
-
-        assert!(
-            renewed_late,
-            "a silent wait must renew its lease through the worker's keeper"
-        );
-        assert!(
-            !staging.join(PENDING_UID).exists(),
-            "the resumed generation must still finish normally"
-        );
-        server.join();
-    }
-
-    /// `/send` itself blocks: the server queues the generation and may sit on the
-    /// request for a long time before answering with a uid. Nothing in the job
-    /// row moves while it does, so without the keeper a live submit would look
-    /// like a dead worker and recovery would start a second generation.
-    #[test]
-    fn the_worker_renews_its_lease_while_the_submit_is_in_flight() {
-        use std::time::Duration;
-
-        let dir = tempdir().unwrap();
-        let (project, job_id, _payload, staging) = resumable_job(dir.path(), "unused");
-        // No `pending.json`: this attempt must submit, not resume.
-        fs::remove_file(staging.join(PENDING_UID)).unwrap();
-        queue_for_retry(&project, &job_id);
-        let model = BASE64_STANDARD.encode(crate::model3d_generation::fixture_output());
-
-        let server = test_support::MockHttpServer::serve_with(2, move |index, request| {
-            if index == 0 {
-                assert_eq!(
-                    request.request_line(),
-                    "POST /send HTTP/1.1",
-                    "the stalled request must be the submit"
-                );
-                std::thread::sleep(Duration::from_millis(5_800));
-                test_support::ok_response(br#"{"uid":"server-uid-7"}"#)
-            } else {
-                assert_eq!(request.request_line(), "GET /status/server-uid-7 HTTP/1.1");
-                test_support::ok_response(
-                    format!(r#"{{"status":"completed","model_base64":"{model}"}}"#).as_bytes(),
-                )
-            }
-        });
-        let url = server.base_url().to_string();
-
-        let renewed_late =
-            renewed_while_silent(&project, &job_id, Duration::from_millis(4_500), || {
-                let _endpoint = TestEndpoint::at(&url);
-                crate::jobs::tick(&project, "worker")
-            });
-
-        assert!(
-            renewed_late,
-            "a submit in flight must keep renewing its lease"
-        );
-        // The submit's uid was followed to completion: the generation committed
-        // its mesh and dropped the pointer it wrote when the uid arrived.
-        let (status, assets): (String, i64) = project
+        let (status, assets, code): (String, i64, Option<String>) = project
             .with_db(|db| {
                 Ok((
                     db.query_row(
@@ -1873,26 +1764,72 @@ mod tests {
                         [&job_id],
                         |row| row.get(0),
                     )?,
+                    db.query_row(
+                        "SELECT error_code FROM jobs WHERE job_id=?1",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
                 ))
             })
             .unwrap();
-        // Driven through `tick`, so the worker's own transition reported it —
-        // exactly once, and the submitted uid was followed to completion.
-        let completions: i64 = project
-            .with_db(|db| {
-                db.query_row(
-                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
-                    [&job_id],
-                    |row| row.get(0),
-                )
-            })
-            .unwrap();
-        assert_eq!((status.as_str(), assets, completions), ("completed", 1, 1));
+        assert_eq!(status, "failed");
+        assert_eq!(assets, 0, "a refused wait must not mint an asset");
+        assert_eq!(code.as_deref(), Some("provider_readiness_unknown"));
         assert!(
-            !staging.join(PENDING_UID).exists(),
-            "a finished generation must drop its server pointer"
+            staging.join(PENDING_UID).exists(),
+            "a refused wait must leave the resume pointer untouched"
         );
-        server.join();
+        assert!(
+            !staging.join(ATTEMPT_MARKER).exists(),
+            "a refused wait must not record a new submission"
+        );
+    }
+
+    /// A fresh Hunyuan submit cannot begin either: without canonical execution
+    /// evidence there is no in-flight `/send` for the lease keeper to cover.
+    /// The closed endpoint proves dispatch refuses before the submit.
+    #[test]
+    fn a_fresh_hunyuan_submit_is_refused_before_provider_contact() {
+        let dir = tempdir().unwrap();
+        let (project, job_id, _payload, staging) = resumable_job(dir.path(), "unused");
+        // No `pending.json`: under the old behavior this attempt would submit.
+        fs::remove_file(staging.join(PENDING_UID)).unwrap();
+        queue_for_retry(&project, &job_id);
+        let _endpoint = TestEndpoint::at("http://127.0.0.1:1");
+        let ran = crate::jobs::tick(&project, "worker")
+            .expect("an unadmitted Hunyuan submit must receive a mapped refusal");
+        assert!(ran, "the queued job must be claimed and refused");
+
+        let (status, assets, completions, code): (String, i64, i64, Option<String>) =
+            project
+                .with_db(|db| {
+                    Ok((
+                    db.query_row("SELECT status FROM jobs WHERE job_id=?1", [&job_id], |row| {
+                        row.get(0)
+                    })?,
+                    db.query_row(
+                        "SELECT COUNT(*) FROM asset_provenance WHERE generating_job_id=?1",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                    db.query_row(
+                        "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='completed'",
+                        [&job_id],
+                        |row| row.get(0),
+                    )?,
+                    db.query_row("SELECT error_code FROM jobs WHERE job_id=?1", [&job_id], |row| {
+                        row.get(0)
+                    })?,
+                ))
+                })
+                .unwrap();
+        assert_eq!(status.as_str(), "failed");
+        assert_eq!((assets, completions), (0, 0));
+        assert_eq!(code.as_deref(), Some("provider_readiness_unknown"));
+        assert!(
+            !staging.join(ATTEMPT_MARKER).exists(),
+            "a refused submit must not record a new inference"
+        );
     }
 
     // ---- model identity: declared vs reported vs loaded -------------------

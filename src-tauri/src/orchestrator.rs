@@ -47,7 +47,7 @@ use std::fmt;
 use crate::creation_factory::{self, FactoryRoute};
 use crate::model_strategy::{self, Choice};
 use crate::project::ProjectState;
-use crate::provider_readiness::ProviderReadiness;
+use crate::provider_readiness::{ProviderReadiness, SelectionGate};
 
 pub const ORCHESTRATION_SCHEMA_VERSION: u32 = 1;
 
@@ -210,9 +210,7 @@ impl AgentRole {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|agent| agent.as_str() == value)
+        Self::ALL.into_iter().find(|agent| agent.as_str() == value)
     }
 
     pub const ALL: [AgentRole; 10] = [
@@ -268,9 +266,7 @@ impl TaskState {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|state| state.as_str() == value)
+        Self::ALL.into_iter().find(|state| state.as_str() == value)
     }
 
     pub const ALL: [TaskState; 9] = [
@@ -361,6 +357,157 @@ pub fn needs_concept_image(goal: &str) -> bool {
 
 // ── Routing binding ────────────────────────────────────────────────────────
 
+/// Whether sealed selection evidence covers exactly this task. A verified
+/// Automatic1111 gate is text-to-image evidence only, and a verified Blender
+/// gate is mesh evidence only. Identity alone is not enough: evidence for one
+/// capability must fail closed for another.
+fn selection_evidence_matches_capability(
+    capability: TaskCapability,
+    provider_id: &str,
+    admission_capability: &str,
+) -> bool {
+    matches!(
+        (capability, provider_id, admission_capability),
+        (
+            TaskCapability::Image,
+            crate::image_generation::PROVIDER_ID,
+            crate::provider_readiness::TEXT_TO_IMAGE,
+        ) | (
+            TaskCapability::Mesh,
+            crate::provider_readiness::BLENDER_PROVIDER_ID,
+            crate::provider_readiness::BLENDER_MODEL_PROCESSING,
+        )
+    )
+}
+
+/// Map a factory selector to the actual provider it would submit to. Most
+/// selectors already use registry identifiers; the Blender mesh builder is
+/// the alias that must resolve to `local.blender` instead of its factory id.
+fn factory_method_provider_id(method_id: &str) -> &str {
+    if method_id == "nexora.blender.mesh" {
+        crate::provider_readiness::BLENDER_PROVIDER_ID
+    } else {
+        method_id
+    }
+}
+
+/// The exact registry capability a Smart Brain model choice would need. These
+/// names are the production job-mode defaults, not a substitute for probe
+/// evidence: every such pair still fails closed as canonical Unknown.
+fn registry_capability_name(capability: TaskCapability) -> Option<&'static str> {
+    match capability {
+        TaskCapability::Image => Some("text_to_image"),
+        TaskCapability::Video => Some("text_to_video"),
+        TaskCapability::Model3d => Some("hunyuan.text_to_3d"),
+        TaskCapability::Mesh => Some("model_processing"),
+        TaskCapability::Material => Some("texture_generation"),
+        TaskCapability::Code => Some("prompt_generation"),
+        TaskCapability::Planning | TaskCapability::Quality | TaskCapability::Delivery => None,
+    }
+}
+
+/// Map a Smart Brain model provider to the registry chat provider that would
+/// actually have to execute a coding task. Non-registry runtimes keep their
+/// offered identifier so the refusal still names the attempted path.
+fn code_provider_id(provider_id: &str) -> &str {
+    match provider_id {
+        "cloud.gemini" => crate::llm::GEMINI_CHAT_PROVIDER_ID,
+        "cloud.openai" => crate::llm::OPENAI_CHAT_PROVIDER_ID,
+        "cloud.anthropic" => crate::llm::ANTHROPIC_CHAT_PROVIDER_ID,
+        other => other,
+    }
+}
+
+/// Build the mandatory selection gate for a Smart Brain model choice. Only the
+/// exact verified Automatic1111 route probes the backend; every other choice
+/// is represented by its exact registry provider/capability and fails closed.
+pub fn model_selection_gate(
+    capability: TaskCapability,
+    choice: Option<&Choice>,
+    image_config: &crate::image_generation::ImageProviderConfig,
+    checkpoint: Option<&str>,
+) -> SelectionGate {
+    let Some(choice) = choice else {
+        return match capability {
+            TaskCapability::Image => SelectionGate::image(image_config, checkpoint),
+            _ => match registry_capability_name(capability) {
+                Some(name) => SelectionGate::unproven_none(name),
+                None => SelectionGate::NoProvider,
+            },
+        };
+    };
+    match (capability, choice.provider_id.as_str()) {
+        (TaskCapability::Image, crate::image_generation::PROVIDER_ID) => {
+            SelectionGate::image(image_config, checkpoint)
+        }
+        (TaskCapability::Image, provider_id) => {
+            SelectionGate::unproven_provider(provider_id, "text_to_image")
+        }
+        (TaskCapability::Video, provider_id) => {
+            SelectionGate::unproven_provider(provider_id, "text_to_video")
+        }
+        (TaskCapability::Model3d, provider_id) => {
+            SelectionGate::unproven_provider(provider_id, "hunyuan.text_to_3d")
+        }
+        (TaskCapability::Code, provider_id) => {
+            SelectionGate::unproven_provider(code_provider_id(provider_id), "prompt_generation")
+        }
+        _ => match registry_capability_name(capability) {
+            Some(name) => SelectionGate::unproven_none(name),
+            None => SelectionGate::NoProvider,
+        },
+    }
+}
+
+/// Build the mandatory selection gate for a creation-factory route. The two
+/// factory selectors with real verified probes run them; every other selector
+/// is named exactly and fails closed, including non-registry procedural and
+/// engine-native selectors.
+pub fn factory_selection_gate(
+    capability: TaskCapability,
+    route: Option<&FactoryRoute>,
+    image_config: &crate::image_generation::ImageProviderConfig,
+    checkpoint: Option<&str>,
+    manual_executable: Option<&std::path::Path>,
+) -> SelectionGate {
+    let Some(route) = route else {
+        return match capability {
+            TaskCapability::Image => SelectionGate::image(image_config, checkpoint),
+            TaskCapability::Mesh => SelectionGate::mesh(manual_executable),
+            _ => match registry_capability_name(capability) {
+                Some(name) => SelectionGate::unproven_none(name),
+                None => SelectionGate::NoProvider,
+            },
+        };
+    };
+    let Some(selected) = route.selected.as_ref() else {
+        return match capability {
+            TaskCapability::Image => SelectionGate::image(image_config, checkpoint),
+            TaskCapability::Mesh => SelectionGate::mesh(manual_executable),
+            _ => match registry_capability_name(capability) {
+                Some(name) => SelectionGate::unproven_none(name),
+                None => SelectionGate::NoProvider,
+            },
+        };
+    };
+    let factory_capability = route
+        .capability
+        .map(|route_capability| {
+            serde_json::to_value(route_capability)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_else(|| capability.as_str().to_string())
+        })
+        .unwrap_or_else(|| capability.as_str().to_string());
+    match (capability, selected.id.as_str()) {
+        (TaskCapability::Image, crate::image_generation::PROVIDER_ID) => {
+            SelectionGate::image(image_config, checkpoint)
+        }
+        (TaskCapability::Mesh, "nexora.blender.mesh") => SelectionGate::mesh(manual_executable),
+        _ => SelectionGate::unproven_provider(&selected.id, &factory_capability),
+    }
+}
+
 /// Where a binding's answer came from. `none` means no producer had a
 /// candidate, which is a refusal, not a default.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -424,57 +571,90 @@ pub fn bind(
     capability: TaskCapability,
     factory: Option<&FactoryRoute>,
     model: Option<&Choice>,
-    readiness: Option<ProviderReadiness>,
+    gate: SelectionGate,
 ) -> RouteBinding {
-    // Eligibility is decided here, once: a provider that readiness has not
-    // cleared (offline, starting, misconfigured, resource-blocked, unsupported
-    // capability, unknown) cannot be bound, even if routing or a factory
-    // ranked it first. Ranking is a preference; this is the gate.
-    if let Some(blocked) = readiness
-        .as_ref()
-        .filter(|readiness| !readiness.is_selectable())
+    // Eligibility is decided here, once: only a consumed canonical selection
+    // gate may bind a provider. Ranking is a preference; this is the gate.
+    // A refused gate cannot bind, substitute or fall back, and a verified gate
+    // cannot bind a producer choice that names a different provider.
+    let (admitted_provider, admitted_capability, readiness) = match gate.validate() {
+        Ok(validated) => validated,
+        Err((record, refusal)) => {
+            return RouteBinding {
+                capability,
+                provider_id: None,
+                model: None,
+                basis: BindingBasis::None,
+                reason: format!("{}: {}", refusal.code, refusal.message()),
+                alternatives: Vec::new(),
+                decision_authority: DECISION_AUTHORITY.into(),
+                readiness: Some(record),
+            };
+        }
+    };
+    if !selection_evidence_matches_capability(capability, &admitted_provider, &admitted_capability)
     {
+        // Sealed evidence cannot cross providers or capabilities. This is the
+        // binding's second gate: even a genuine A1111 or Blender probe must
+        // fail closed when it is offered for the wrong execution.
         return RouteBinding {
             capability,
             provider_id: None,
             model: None,
             basis: BindingBasis::None,
             reason: format!(
-                "{}: {} cannot execute {}: {}",
-                blocked.state.refusal_code(),
-                blocked.provider_id,
-                capability.as_str(),
-                blocked.detail
+                "{}: sealed selection admission for {admitted_provider} {admitted_capability} does not cover {}; refusing rather than reusing evidence",
+                crate::provider_readiness::ReadinessState::Unknown.refusal_code(),
+                capability.as_str()
             ),
             alternatives: Vec::new(),
             decision_authority: DECISION_AUTHORITY.into(),
-            readiness,
+            readiness: Some(readiness),
         };
     }
-    let factory_governs = capability.job_type().is_some() && capability.smart_brain_kind().is_some();
+    let factory_governs = capability.factory_capability().is_some();
     if factory_governs && let Some(route) = factory {
         if let Some(selected) = route.selected.as_ref() {
+            let selected_provider = factory_method_provider_id(&selected.id);
+            if selected_provider == admitted_provider {
+                return RouteBinding {
+                    capability,
+                    provider_id: Some(admitted_provider),
+                    model: None,
+                    basis: BindingBasis::FactoryMethod,
+                    reason: route.reason.clone(),
+                    alternatives: route
+                        .alternatives
+                        .iter()
+                        .map(|method| method.id.clone())
+                        .collect(),
+                    decision_authority: DECISION_AUTHORITY.into(),
+                    readiness: Some(readiness),
+                };
+            }
+            // An admitted gate cannot be rebound to a different producer
+            // choice. Refuse rather than substitute or fall back.
             return RouteBinding {
                 capability,
-                provider_id: Some(selected.id.clone()),
+                provider_id: None,
                 model: None,
-                basis: BindingBasis::FactoryMethod,
-                reason: route.reason.clone(),
-                alternatives: route
-                    .alternatives
-                    .iter()
-                    .map(|method| method.id.clone())
-                    .collect(),
+                basis: BindingBasis::None,
+                reason: format!(
+                    "{}: {selected_provider} does not match sealed selection admission for {admitted_provider} {admitted_capability}; refusing rather than substituting",
+                    crate::provider_readiness::ReadinessState::Unknown.refusal_code()
+                ),
+                alternatives: Vec::new(),
                 decision_authority: DECISION_AUTHORITY.into(),
-                readiness,
+                readiness: Some(readiness),
             };
         }
-        // A factory with no ready method is a refusal with its own explanation.
+        // A verified gate with no selection stays unbound, but it preserves
+        // its probe evidence for the UI instead of discarding it.
         return RouteBinding {
             capability,
             provider_id: None,
             model: None,
-            basis: BindingBasis::FactoryMethod,
+            basis: BindingBasis::None,
             reason: route.reason.clone(),
             alternatives: route
                 .alternatives
@@ -482,19 +662,35 @@ pub fn bind(
                 .map(|method| method.id.clone())
                 .collect(),
             decision_authority: DECISION_AUTHORITY.into(),
-            readiness,
+            readiness: Some(readiness),
         };
     }
     if let Some(choice) = model {
+        if choice.provider_id == admitted_provider {
+            return RouteBinding {
+                capability,
+                provider_id: Some(admitted_provider),
+                model: Some(choice.model.clone()),
+                basis: BindingBasis::ModelPlan,
+                reason: choice.reason.clone(),
+                alternatives: Vec::new(),
+                decision_authority: DECISION_AUTHORITY.into(),
+                readiness: Some(readiness),
+            };
+        }
         return RouteBinding {
             capability,
-            provider_id: Some(choice.provider_id.clone()),
-            model: Some(choice.model.clone()),
-            basis: BindingBasis::ModelPlan,
-            reason: choice.reason.clone(),
+            provider_id: None,
+            model: None,
+            basis: BindingBasis::None,
+            reason: format!(
+                "{}: {} does not match sealed selection admission for {admitted_provider} {admitted_capability}; refusing rather than substituting",
+                crate::provider_readiness::ReadinessState::Unknown.refusal_code(),
+                choice.provider_id
+            ),
             alternatives: Vec::new(),
             decision_authority: DECISION_AUTHORITY.into(),
-            readiness,
+            readiness: Some(readiness),
         };
     }
     RouteBinding {
@@ -505,8 +701,32 @@ pub fn bind(
         reason: "no producer offered a provider for this capability right now".into(),
         alternatives: Vec::new(),
         decision_authority: DECISION_AUTHORITY.into(),
-        readiness,
+        readiness: Some(readiness),
     }
+}
+
+/// Bind two independently constructed selection gates in producer order.
+///
+/// The first binding that names a verified provider wins. A refused primary
+/// never silently becomes a fallback: the fallback wins only when its own
+/// gate independently verifies its provider and capability. When neither
+/// gate verifies, the primary refusal is the execution authority.
+pub fn bind_with_verified_fallback(
+    capability: TaskCapability,
+    factory: Option<&FactoryRoute>,
+    model: Option<&Choice>,
+    primary: SelectionGate,
+    fallback: SelectionGate,
+) -> RouteBinding {
+    let primary_binding = bind(capability, factory, model, primary);
+    if primary_binding.provider_id.is_some() {
+        return primary_binding;
+    }
+    let fallback_binding = bind(capability, factory, model, fallback);
+    if fallback_binding.provider_id.is_some() {
+        return fallback_binding;
+    }
+    primary_binding
 }
 
 // ── Plan ───────────────────────────────────────────────────────────────────
@@ -545,7 +765,10 @@ impl PlanTask {
     pub fn can_complete(&self) -> bool {
         matches!(
             self.state,
-            TaskState::Running | TaskState::WaitingForApproval | TaskState::Retrying | TaskState::Queued
+            TaskState::Running
+                | TaskState::WaitingForApproval
+                | TaskState::Retrying
+                | TaskState::Queued
         )
     }
 }
@@ -620,12 +843,7 @@ fn make_task(
 /// Only stages a real path exists for are included with a job type; the
 /// approval and delivery stages are present as `WaitingForApproval`/`Planned`
 /// because they are genuine gates, not work the orchestrator may skip.
-pub fn build_plan(
-    project_id: &str,
-    goal: &str,
-    binding: &RouteBinding,
-    now: i64,
-) -> ExecutionPlan {
+pub fn build_plan(project_id: &str, goal: &str, binding: &RouteBinding, now: i64) -> ExecutionPlan {
     let plan_id = uuid::Uuid::now_v7().to_string();
     let trimmed = goal.trim().to_string();
     let capability = binding.capability;
@@ -637,13 +855,7 @@ pub fn build_plan(
                     input_refs: Vec<String>| {
         let position = tasks.len() as i64;
         let task = make_task(
-            &plan_id,
-            position,
-            capability,
-            depends_on,
-            binding,
-            state,
-            input_refs,
+            &plan_id, position, capability, depends_on, binding, state, input_refs,
         );
         let id = task.task_id.clone();
         tasks.push(task);
@@ -748,8 +960,11 @@ impl ExecutionPlan {
     /// Stable topological order. A cycle yields the remaining tasks in position
     /// order so a malformed plan is visible instead of silently dropped.
     pub fn order(&self) -> Vec<&PlanTask> {
-        let by_id: BTreeMap<&str, &PlanTask> =
-            self.tasks.iter().map(|task| (task.task_id.as_str(), task)).collect();
+        let by_id: BTreeMap<&str, &PlanTask> = self
+            .tasks
+            .iter()
+            .map(|task| (task.task_id.as_str(), task))
+            .collect();
         let mut visited: BTreeSet<&str> = BTreeSet::new();
         let mut ordered: Vec<&PlanTask> = Vec::new();
         fn visit<'a>(
@@ -809,9 +1024,9 @@ impl ExecutionPlan {
             .filter(|task| task.state == TaskState::Planned)
             .filter(|task| {
                 task.depends_on.iter().all(|dependency| {
-                    self.tasks
-                        .iter()
-                        .any(|other| &other.task_id == dependency && other.state == TaskState::Completed)
+                    self.tasks.iter().any(|other| {
+                        &other.task_id == dependency && other.state == TaskState::Completed
+                    })
                 })
             })
             .collect()
@@ -848,9 +1063,7 @@ impl ExecutionPlan {
             let failed: Vec<String> = self
                 .tasks
                 .iter()
-                .filter(|task| {
-                    matches!(task.state, TaskState::Failed | TaskState::Cancelled)
-                })
+                .filter(|task| matches!(task.state, TaskState::Failed | TaskState::Cancelled))
                 .map(|task| task.task_id.clone())
                 .collect();
             let blocked: Vec<usize> = self
@@ -935,7 +1148,10 @@ impl ExecutionPlan {
             TaskState::Failed
         } else if !states.is_empty() && states.iter().all(|state| *state == TaskState::Completed) {
             TaskState::Completed
-        } else if states.iter().any(|state| *state == TaskState::WaitingForApproval) {
+        } else if states
+            .iter()
+            .any(|state| *state == TaskState::WaitingForApproval)
+        {
             TaskState::WaitingForApproval
         } else if states.iter().any(|state| *state == TaskState::Cancelled) {
             TaskState::Cancelled
@@ -979,9 +1195,7 @@ impl FailureKind {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|kind| kind.as_str() == value)
+        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
     }
 
     pub const ALL: [FailureKind; 10] = [
@@ -1019,7 +1233,9 @@ impl FailureKind {
                 "wait for the GPU/RAM budget to free up; the task stays queued rather than overcommitting"
             }
             FailureKind::InvalidInput => "correct the request, then create a new plan",
-            FailureKind::ValidationFailed => "fix the reported field; this check cannot be bypassed",
+            FailureKind::ValidationFailed => {
+                "fix the reported field; this check cannot be bypassed"
+            }
             FailureKind::PermissionDenied => {
                 "grant the required approval or paid consent explicitly, then retry"
             }
@@ -1036,16 +1252,44 @@ impl FailureKind {
 pub fn classify_failure(message: &str) -> FailureKind {
     let lowered = message.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| lowered.contains(needle));
-    if has(&["approval", "approve", "consent", "not authorised", "not authorized", "permission"]) {
+    if has(&[
+        "approval",
+        "approve",
+        "consent",
+        "not authorised",
+        "not authorized",
+        "permission",
+    ]) {
         return FailureKind::PermissionDenied;
     }
-    if has(&["resource", "vram", "out of memory", "admission", "budget", "too many"]) {
+    if has(&[
+        "resource",
+        "vram",
+        "out of memory",
+        "admission",
+        "budget",
+        "too many",
+    ]) {
         return FailureKind::ResourceDenied;
     }
-    if has(&["checkpoint", "api key", "misconfigur", "--api", "not configured", "configuration"]) {
+    if has(&[
+        "checkpoint",
+        "api key",
+        "misconfigur",
+        "--api",
+        "not configured",
+        "configuration",
+    ]) {
         return FailureKind::ProviderMisconfigured;
     }
-    if has(&["refused", "not listening", "unavailable", "not running", "offline", "connection refused"]) {
+    if has(&[
+        "refused",
+        "not listening",
+        "unavailable",
+        "not running",
+        "offline",
+        "connection refused",
+    ]) {
         return FailureKind::ProviderUnavailable;
     }
     if has(&["timed out", "timeout", "deadline"]) {
@@ -1075,11 +1319,7 @@ pub fn retry_decision(kind: FailureKind, attempts: u32, max_attempts: u32) -> Re
     if !kind.is_retryable() {
         return RetryDecision {
             allowed: false,
-            reason: format!(
-                "{} is not retryable: {}",
-                kind.as_str(),
-                kind.guidance()
-            ),
+            reason: format!("{} is not retryable: {}", kind.as_str(), kind.guidance()),
         };
     }
     if attempts >= max_attempts {
@@ -1140,9 +1380,7 @@ impl ValidationRule {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|rule| rule.as_str() == value)
+        Self::ALL.into_iter().find(|rule| rule.as_str() == value)
     }
 
     pub const ALL: [ValidationRule; 7] = [
@@ -1311,10 +1549,7 @@ fn parse_list(value: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(value).unwrap_or_default()
 }
 
-pub fn save_plan(
-    project: &ProjectState,
-    plan: &ExecutionPlan,
-) -> Result<(), OrchestrationError> {
+pub fn save_plan(project: &ProjectState, plan: &ExecutionPlan) -> Result<(), OrchestrationError> {
     // Persist a snapshot whose plan state is derived from its tasks, so the
     // stored state can never contradict the rows it summarizes.
     let mut plan = plan.clone();
@@ -1406,8 +1641,17 @@ pub fn save_task(project: &ProjectState, task: &PlanTask) -> Result<(), Orchestr
                     finished_at_ms=?10, updated_at_ms=?11
              WHERE task_id=?1",
             rusqlite::params![
-                task_id, state, attempts, job_id, provider, model, error_kind, error_detail,
-                started, finished, now
+                task_id,
+                state,
+                attempts,
+                job_id,
+                provider,
+                model,
+                error_kind,
+                error_detail,
+                started,
+                finished,
+                now
             ],
         )?;
         Ok(())
@@ -1454,9 +1698,7 @@ pub fn load_plan(
 ) -> Result<Option<ExecutionPlan>, OrchestrationError> {
     let plan_id = plan_id.to_string();
     let loaded = project.with_db(|db| {
-        let mut statement = db.prepare(
-            "SELECT * FROM orchestration_plans WHERE plan_id=?1",
-        )?;
+        let mut statement = db.prepare("SELECT * FROM orchestration_plans WHERE plan_id=?1")?;
         let mut rows = statement.query(rusqlite::params![plan_id])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
@@ -1486,9 +1728,8 @@ pub fn load_plan(
             created_at_ms: row.get("created_at_ms")?,
             updated_at_ms: row.get("updated_at_ms")?,
         };
-        let mut tasks_statement = db.prepare(
-            "SELECT * FROM orchestration_tasks WHERE plan_id=?1 ORDER BY position ASC",
-        )?;
+        let mut tasks_statement =
+            db.prepare("SELECT * FROM orchestration_tasks WHERE plan_id=?1 ORDER BY position ASC")?;
         let mut task_rows = tasks_statement.query(rusqlite::params![plan.plan_id])?;
         let mut tasks = Vec::new();
         while let Some(task_row) = task_rows.next()? {
@@ -1556,10 +1797,7 @@ pub fn reusable_plan(
         if summary.goal.trim() != goal || summary.task_kind != capability.as_str() {
             continue;
         }
-        if matches!(
-            summary.state.as_str(),
-            "completed" | "failed" | "cancelled"
-        ) {
+        if matches!(summary.state.as_str(), "completed" | "failed" | "cancelled") {
             continue;
         }
         if let Some(plan) = load_plan(project, &summary.plan_id)? {
@@ -1671,7 +1909,12 @@ mod tests {
 
     #[test]
     fn a_retryable_failure_is_retried_within_its_budget_and_a_permanent_one_is_not() {
-        let mut plan = build_plan("p", "generate an image of a crate", &binding(TaskCapability::Image), 1);
+        let mut plan = build_plan(
+            "p",
+            "generate an image of a crate",
+            &binding(TaskCapability::Image),
+            1,
+        );
         let task_id = plan.tasks[0].task_id.clone();
         plan.record_failure(&task_id, FailureKind::Timeout, "generation timed out");
         assert!(plan.retry(&task_id).is_ok());
@@ -1684,7 +1927,12 @@ mod tests {
         plan.task_mut(&task_id).unwrap().error_kind = Some(FailureKind::Timeout);
         assert!(plan.retry(&task_id).is_err());
 
-        let mut plan = build_plan("p", "generate an image of a crate", &binding(TaskCapability::Image), 1);
+        let mut plan = build_plan(
+            "p",
+            "generate an image of a crate",
+            &binding(TaskCapability::Image),
+            1,
+        );
         let task_id = plan.tasks[0].task_id.clone();
         plan.record_failure(&task_id, FailureKind::PermissionDenied, "approval required");
         assert!(plan.retry(&task_id).is_err());
@@ -1720,16 +1968,16 @@ mod tests {
 
     #[test]
     fn mandatory_checks_can_never_be_bypassed() {
-        for rule in ValidationRule::ALL.into_iter().filter(|rule| rule.is_mandatory()) {
+        for rule in ValidationRule::ALL
+            .into_iter()
+            .filter(|rule| rule.is_mandatory())
+        {
             let decision = authorize_bypass(&BypassRequest {
                 rule,
                 reason: "convenience".into(),
                 actor: "ui".into(),
             });
-            assert!(matches!(
-                decision,
-                BypassDecision::Denied { .. }
-            ));
+            assert!(matches!(decision, BypassDecision::Denied { .. }));
         }
     }
 
@@ -1752,21 +2000,38 @@ mod tests {
                 assert_eq!(record.rule, "preferred_model");
                 assert_eq!(record.actor, "local-user");
             }
-            BypassDecision::Denied { .. } => panic!("an optional bypass with a reason must be allowed"),
+            BypassDecision::Denied { .. } => {
+                panic!("an optional bypass with a reason must be allowed")
+            }
         }
     }
 
     #[test]
-    fn the_factory_governs_media_and_the_model_plan_governs_coding() {
+    fn selection_gates_refuse_factory_and_model_candidates_without_evidence() {
         let factory = crate::creation_factory::route(
             "generate an image of a crate",
             crate::creation_factory::FactoryPolicy::default(),
             &[],
         );
-        let binding = bind(TaskCapability::Image, Some(&factory), None, None);
-        assert_eq!(binding.basis, BindingBasis::FactoryMethod);
+        let image_config = crate::image_generation::ImageProviderConfig::default();
+        let binding = bind(
+            TaskCapability::Image,
+            Some(&factory),
+            None,
+            factory_selection_gate(
+                TaskCapability::Image,
+                Some(&factory),
+                &image_config,
+                None,
+                None,
+            ),
+        );
+        // A disabled Automatic1111 endpoint has diagnostic status, not sealed
+        // evidence, so the factory selection cannot bind.
+        assert_eq!(binding.basis, BindingBasis::None);
         assert!(binding.provider_id.is_none());
         assert_eq!(binding.decision_authority, DECISION_AUTHORITY);
+        assert!(binding.reason.contains("provider_misconfigured"));
 
         let choice = Choice {
             source: model_strategy::Source::Local,
@@ -1775,9 +2040,17 @@ mod tests {
             label: "Local Ollama coder".into(),
             reason: "offline fallback".into(),
         };
-        let binding = bind(TaskCapability::Code, None, Some(&choice), None);
-        assert_eq!(binding.basis, BindingBasis::ModelPlan);
-        assert_eq!(binding.provider_id.as_deref(), Some("local.ollama"));
+        let binding = bind(
+            TaskCapability::Code,
+            None,
+            Some(&choice),
+            model_selection_gate(TaskCapability::Code, Some(&choice), &image_config, None),
+        );
+        // Prompt generation has no probe, so even an offered model plan is an
+        // explicit canonical refusal rather than a fallback assignment.
+        assert_eq!(binding.basis, BindingBasis::None);
+        assert!(binding.provider_id.is_none());
+        assert!(binding.reason.contains("provider_readiness_unknown"));
     }
 
     #[test]
@@ -1795,7 +2068,12 @@ mod tests {
 
     #[test]
     fn only_a_real_job_status_advances_a_task() {
-        let mut plan = build_plan("p", "generate an image of a crate", &binding(TaskCapability::Image), 1);
+        let mut plan = build_plan(
+            "p",
+            "generate an image of a crate",
+            &binding(TaskCapability::Image),
+            1,
+        );
         let task = &mut plan.tasks[0];
         assert!(!apply_job_status(task, "mystery", None));
         assert_eq!(task.state, TaskState::Planned);
@@ -1815,9 +2093,18 @@ mod tests {
 
     #[test]
     fn a_failed_job_is_classified_and_a_failed_task_needs_an_explicit_retry() {
-        let mut plan = build_plan("p", "generate an image of a crate", &binding(TaskCapability::Image), 1);
+        let mut plan = build_plan(
+            "p",
+            "generate an image of a crate",
+            &binding(TaskCapability::Image),
+            1,
+        );
         let task = &mut plan.tasks[0];
-        assert!(apply_job_status(task, "failed", Some("Automatic1111 is not listening")));
+        assert!(apply_job_status(
+            task,
+            "failed",
+            Some("Automatic1111 is not listening")
+        ));
         assert_eq!(task.state, TaskState::Failed);
         assert_eq!(task.error_kind, Some(FailureKind::ProviderUnavailable));
         // A later poll saying it finished must not turn a failure into success.
@@ -1827,7 +2114,12 @@ mod tests {
 
     #[test]
     fn submission_alone_never_completes_a_task() {
-        let plan = build_plan("p", "generate an image of a crate", &binding(TaskCapability::Image), 1);
+        let plan = build_plan(
+            "p",
+            "generate an image of a crate",
+            &binding(TaskCapability::Image),
+            1,
+        );
         assert_eq!(plan.tasks[0].state, TaskState::Planned);
         assert_ne!(plan.tasks[0].state, TaskState::Completed);
     }

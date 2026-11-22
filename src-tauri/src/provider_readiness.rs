@@ -23,6 +23,7 @@
 //! never starts an engine.
 
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -31,12 +32,7 @@ pub const READINESS_SCHEMA_VERSION: u32 = 1;
 
 /// The A1111 capability this module proves. Kept as the serde name of
 /// `providers::Capability::TextToImage` so a reader can join the two.
-pub const TEXT_TO_IMAGE: &str = "text_to_image";
-
-/// The default local API address (`ImageProviderConfig::default().base_url`).
-const A1111_BASE_URL: &str = "http://127.0.0.1:7860";
-const A1111_HOST: &str = "127.0.0.1";
-const A1111_PORT: u16 = 7860;
+pub(crate) const TEXT_TO_IMAGE: &str = "text_to_image";
 
 /// How long a probe result is reused. The router is called from UI actions, so
 /// a few seconds keeps it fresh without probing once per keystroke.
@@ -76,19 +72,10 @@ impl ReadinessState {
         }
     }
 
-    /// The canonical mapping from the legacy provider health vocabulary, so a
-    /// caller never has to invent its own translation.
-    pub fn from_health(state: crate::providers::HealthState) -> Self {
-        use crate::providers::HealthState;
-        match state {
-            HealthState::Healthy => ReadinessState::Ready,
-            HealthState::Degraded => ReadinessState::Degraded,
-            HealthState::Misconfigured => ReadinessState::Misconfigured,
-            HealthState::Unavailable => ReadinessState::Unavailable,
-            // Unknown never counts as readiness.
-            HealthState::Unknown => ReadinessState::Unavailable,
-        }
-    }
+    /// There is deliberately no mapping from legacy provider health into
+    /// readiness. A caller-supplied health enum is diagnostic status, not
+    /// probe evidence, so ordinary callers cannot turn it into admission.
+    /// Verified providers expose sealed evidence objects instead.
 
     /// Whether this state may proceed to provider submission.
     ///
@@ -276,7 +263,12 @@ pub fn blender_readiness_from_info(
     info: &crate::blender::BlenderInfo,
     capability: &str,
 ) -> ProviderReadiness {
-    if info.valid && info.version.as_deref().is_none_or(|version| version.trim().is_empty()) {
+    if info.valid
+        && info
+            .version
+            .as_deref()
+            .is_none_or(|version| version.trim().is_empty())
+    {
         return ProviderReadiness::unknown(
             BLENDER_PROVIDER_ID,
             capability,
@@ -482,6 +474,165 @@ pub fn unsupported_reason(provider_id: &str, capability: &str) -> Option<&'stati
         .map(|entry| entry.reason)
 }
 
+/// Sealed Automatic1111 evidence plus the exact configuration it was
+/// collected under. The gate is consumed by selection: it cannot be cloned
+/// and held across a configuration change, and binding revalidates the
+/// embedded fingerprint before it names a provider.
+pub struct ImageSelectionGate {
+    evidence: VerifiedA1111,
+    config: crate::image_generation::ImageProviderConfig,
+    checkpoint: Option<String>,
+}
+
+impl ImageSelectionGate {
+    fn verify(
+        config: &crate::image_generation::ImageProviderConfig,
+        checkpoint: Option<&str>,
+    ) -> Self {
+        Self {
+            evidence: verify_a1111(config, checkpoint),
+            config: config.clone(),
+            checkpoint: checkpoint
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string),
+        }
+    }
+
+    fn admit(self) -> Result<(String, String, ProviderReadiness), ExecutionRefusal> {
+        let readiness = self
+            .evidence
+            .admit(&self.config, self.checkpoint.as_deref())?;
+        Ok((
+            crate::image_generation::PROVIDER_ID.to_string(),
+            TEXT_TO_IMAGE.to_string(),
+            readiness,
+        ))
+    }
+}
+
+/// Sealed Blender mesh evidence plus the manual executable path it was
+/// collected under. Binding revalidates that path before it names Blender.
+pub struct MeshSelectionGate {
+    manual_executable: Option<std::path::PathBuf>,
+}
+
+impl MeshSelectionGate {
+    fn verify(manual_executable: Option<&Path>) -> Self {
+        Self {
+            manual_executable: manual_executable.map(std::path::Path::to_path_buf),
+        }
+    }
+
+    fn admit(self) -> Result<(String, String, ProviderReadiness), ExecutionRefusal> {
+        let readiness =
+            blender_mesh_readiness(self.manual_executable.as_deref(), BLENDER_MODEL_PROCESSING);
+        admit_execution(&readiness)?;
+        Ok((
+            BLENDER_PROVIDER_ID.to_string(),
+            BLENDER_MODEL_PROCESSING.to_string(),
+            readiness,
+        ))
+    }
+}
+
+/// The only selection input the orchestrator accepts. Ordinary callers cannot
+/// construct an admitted variant: image and mesh gates run their real probes
+/// from the supplied configuration, while every other provider/capability is
+/// represented by an explicit canonical Unknown record. The gate is consumed
+/// when validated, so one probe cannot be held and rebound after a change.
+pub enum SelectionGate {
+    Image(ImageSelectionGate),
+    Mesh(MeshSelectionGate),
+    Refused {
+        record: ProviderReadiness,
+    },
+    /// A capability with no provider execution path (planning, quality and
+    /// delivery gates). It can never bind a provider.
+    NoProvider,
+}
+
+impl SelectionGate {
+    /// Verified Automatic1111 text-to-image selection for the exact endpoint,
+    /// configuration and pinned checkpoint supplied. Binding admits this gate
+    /// only when that fingerprint still matches.
+    pub fn image(
+        config: &crate::image_generation::ImageProviderConfig,
+        checkpoint: Option<&str>,
+    ) -> Self {
+        Self::Image(ImageSelectionGate::verify(config, checkpoint))
+    }
+
+    /// Verified Blender mesh selection for the supplied manual executable
+    /// path. Binding admits this gate only after revalidating that evidence.
+    pub fn mesh(manual_executable: Option<&Path>) -> Self {
+        Self::Mesh(MeshSelectionGate::verify(manual_executable))
+    }
+
+    /// An explicitly refused provider/capability selection. The record names
+    /// the missing canonical evidence and always fails closed.
+    pub fn unproven_provider(provider_id: &str, capability: &str) -> Self {
+        Self::Refused {
+            record: ProviderReadiness::unknown(
+                provider_id,
+                capability,
+                &diagnostic_detail(
+                    &format!("{provider_id} has no canonical readiness probe for {capability}"),
+                    "none",
+                    "execution admission requires canonical probe evidence",
+                ),
+            ),
+        }
+    }
+
+    /// An explicitly refused selection with no provider or credential.
+    pub fn unproven_none(capability: &str) -> Self {
+        Self::unproven_provider("none", capability)
+    }
+
+    pub(crate) fn validate(
+        self,
+    ) -> Result<(String, String, ProviderReadiness), (ProviderReadiness, ExecutionRefusal)> {
+        match self {
+            Self::Image(gate) => gate.admit().map_err(|refusal| {
+                let record = ProviderReadiness::unknown(
+                    crate::image_generation::PROVIDER_ID,
+                    TEXT_TO_IMAGE,
+                    &refusal.detail,
+                );
+                (record, refusal)
+            }),
+            Self::Mesh(gate) => gate.admit().map_err(|refusal| {
+                let record = ProviderReadiness::unknown(
+                    BLENDER_PROVIDER_ID,
+                    BLENDER_MODEL_PROCESSING,
+                    &refusal.detail,
+                );
+                (record, refusal)
+            }),
+            Self::Refused { record } => {
+                let refusal = admit_execution(&record)
+                    .err()
+                    .expect("refused selection must fail closed");
+                Err((record, refusal))
+            }
+            Self::NoProvider => Err((
+                ProviderReadiness::unknown(
+                    "none",
+                    "no_provider_capability",
+                    "this capability has no provider execution path",
+                ),
+                ExecutionRefusal {
+                    code: ReadinessState::Unknown.refusal_code(),
+                    provider_id: "none".to_string(),
+                    capability: "no_provider_capability".to_string(),
+                    detail: "this capability has no provider execution path".to_string(),
+                },
+            )),
+        }
+    }
+}
+
 /// A refusal to let a provider execute, with a code a caller can branch on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -512,6 +663,39 @@ pub fn admit_execution(readiness: &ProviderReadiness) -> Result<(), ExecutionRef
         capability: readiness.capability.clone(),
         detail: readiness.detail.clone(),
     })
+}
+
+/// The canonical refusal for an execution path with no sealed probe evidence.
+/// Configuration, health, reachability, compatibility, installed models and
+/// `AvailabilityStage` are ignored here because the generic resolver already
+/// treats them as diagnostic-only context. Supported, unsupported and
+/// unrecognized pairs all fail closed with Unknown.
+/// Canonical refusal for an inventoried registry capability with no sealed
+/// execution evidence. Serializing `Capability` here keeps the refusal bound
+/// to the registry's actual capability vocabulary.
+pub fn unverified_capability_refusal(
+    provider_id: &str,
+    capability: crate::providers::Capability,
+) -> ExecutionRefusal {
+    let capability = serde_json::to_value(capability)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown_capability".to_string());
+    unverified_execution_refusal(provider_id, &capability)
+}
+
+pub fn unverified_execution_refusal(provider_id: &str, capability: &str) -> ExecutionRefusal {
+    let readiness = capability_readiness(
+        provider_id,
+        capability,
+        crate::providers::HealthState::Unknown,
+        false,
+        None,
+        "execution admission requires canonical probe evidence",
+    );
+    admit_execution(&readiness)
+        .err()
+        .expect("an unproven provider/capability must refuse")
 }
 
 /// Facts observed from Automatic1111's own options endpoint.
@@ -597,7 +781,7 @@ pub fn classify_a1111(facts: &A1111Options) -> ReadinessState {
 pub fn capability_readiness(
     provider_id: &str,
     capability: &str,
-    health: crate::providers::HealthState,
+    _health: crate::providers::HealthState,
     admission_blocked: bool,
     availability: Option<crate::providers::AvailabilityStage>,
     detail: &str,
@@ -627,18 +811,14 @@ pub fn capability_readiness(
         );
     }
     if provider_id == crate::image_generation::PROVIDER_ID && capability == TEXT_TO_IMAGE {
-        let state = ReadinessState::from_health(health);
-        let detail = if detail.trim().is_empty() {
-            a1111_detail(state).to_string()
-        } else {
-            detail.to_string()
-        };
-        return ProviderReadiness::new(
+        return ProviderReadiness::unknown(
             provider_id,
             capability,
-            state,
-            detail,
-            ProbeKind::Credential,
+            &diagnostic_detail(
+                "Automatic1111 text-to-image admission requires sealed evidence from verify_a1111 under the current endpoint, configuration and checkpoint; caller-supplied health is diagnostic status, not probe evidence",
+                availability,
+                detail,
+            ),
         );
     }
     if provider_id == BLENDER_PROVIDER_ID && capability == BLENDER_MODEL_PROCESSING {
@@ -669,7 +849,9 @@ pub fn capability_readiness(
 /// capability proof.
 fn diagnostic_detail(missing_evidence: &str, availability: &str, detail: &str) -> String {
     if detail.trim().is_empty() {
-        format!("{missing_evidence}; availability stage {availability} is diagnostic, not capability evidence")
+        format!(
+            "{missing_evidence}; availability stage {availability} is diagnostic, not capability evidence"
+        )
     } else {
         format!(
             "{missing_evidence}; availability stage {availability} is diagnostic, not capability evidence; reported context: {}",
@@ -689,9 +871,7 @@ pub fn a1111_detail(state: ReadinessState) -> &'static str {
         ReadinessState::Offline => {
             "no Automatic1111 API is listening; start the local server to generate images"
         }
-        ReadinessState::Unknown => {
-            "no Automatic1111 readiness evidence has been collected yet"
-        }
+        ReadinessState::Unknown => "no Automatic1111 readiness evidence has been collected yet",
         ReadinessState::Starting => {
             "Automatic1111's port is open but its API has not answered yet; it is probably still starting"
         }
@@ -714,8 +894,93 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn cache() -> &'static Mutex<Option<(Instant, ProviderReadiness)>> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, ProviderReadiness)>>> = OnceLock::new();
+/// The probe identity A1111 admission is bound to. Endpoint, enablement,
+/// timeout, provider identity and pinned checkpoint are all part of the
+/// evidence: changing any of them makes prior evidence stale rather than
+/// reusable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct A1111ProbeIdentity {
+    enabled: bool,
+    provider_id: String,
+    base_url: String,
+    timeout_seconds: u64,
+    checkpoint: Option<String>,
+}
+
+impl A1111ProbeIdentity {
+    fn for_evidence(
+        config: &crate::image_generation::ImageProviderConfig,
+        checkpoint: Option<&str>,
+    ) -> Self {
+        Self {
+            enabled: config.enabled,
+            provider_id: config.provider_id.clone(),
+            base_url: config.base_url.trim().to_string(),
+            timeout_seconds: config.timeout_seconds,
+            checkpoint: checkpoint
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string),
+        }
+    }
+}
+
+/// Sealed Automatic1111 text-to-image evidence.
+///
+/// There is intentionally no public constructor and no `Clone` implementation.
+/// Ordinary callers cannot invent this value from a health enum, Ready state,
+/// configuration flag, port answer, compatibility report or availability rung.
+/// The only way to obtain it is [`verify_a1111`], which runs the real
+/// `/sdapi/v1/options` probe under the supplied configuration.
+///
+/// The evidence is also bound to the provider, capability, endpoint,
+/// enablement, timeout and pinned checkpoint used for that probe. Admission
+/// must go through [`VerifiedA1111::admit`], which rejects evidence supplied
+/// with a different provider/capability or a changed configuration.
+#[derive(Debug)]
+pub struct VerifiedA1111 {
+    readiness: ProviderReadiness,
+    identity: A1111ProbeIdentity,
+}
+
+impl VerifiedA1111 {
+    /// Admit text-to-image execution only when this evidence was collected
+    /// under the configuration now being used. A stale endpoint, timeout,
+    /// provider identity or checkpoint fails closed with Unknown.
+    pub fn admit(
+        &self,
+        config: &crate::image_generation::ImageProviderConfig,
+        checkpoint: Option<&str>,
+    ) -> Result<ProviderReadiness, ExecutionRefusal> {
+        let expected = A1111ProbeIdentity::for_evidence(config, checkpoint);
+        if self.identity != expected {
+            return Err(ExecutionRefusal {
+                code: ReadinessState::Unknown.refusal_code(),
+                provider_id: crate::image_generation::PROVIDER_ID.to_string(),
+                capability: TEXT_TO_IMAGE.to_string(),
+                detail: format!(
+                    "sealed Automatic1111 evidence no longer matches the current endpoint, configuration or checkpoint; collected under {} with checkpoint {:?}, now {} with checkpoint {:?}",
+                    self.identity.base_url,
+                    self.identity.checkpoint,
+                    expected.base_url,
+                    expected.checkpoint
+                ),
+            });
+        }
+        admit_execution(&self.readiness).map(|()| self.readiness.clone())
+    }
+
+    /// The diagnostic snapshot for planning, method lists and status views.
+    /// It is intentionally returned separately from admission: keeping or
+    /// copying this record does not preserve validity after the underlying
+    /// configuration changes. Only `admit` can authorize execution.
+    pub fn diagnostic(&self) -> ProviderReadiness {
+        self.readiness.clone()
+    }
+}
+
+fn cache() -> &'static Mutex<Option<(Instant, VerifiedA1111)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, VerifiedA1111)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
@@ -727,35 +992,67 @@ pub fn invalidate_cache() {
     }
 }
 
-/// The current Automatic1111 text-to-image readiness, cached briefly.
+/// Run the real Automatic1111 readiness probe and seal its result.
 ///
-/// The probe connects to the local API and asks its options endpoint. It never
-/// starts the server, loads a checkpoint or downloads anything.
-pub fn a1111_cached() -> ProviderReadiness {
+/// The probe connects to the configured local API and asks its options
+/// endpoint. It never starts the server, loads a checkpoint or downloads
+/// anything.
+pub fn verify_a1111(
+    config: &crate::image_generation::ImageProviderConfig,
+    checkpoint: Option<&str>,
+) -> VerifiedA1111 {
+    let identity = A1111ProbeIdentity::for_evidence(config, checkpoint);
     if let Ok(guard) = cache().lock()
-        && let Some((at, readiness)) = guard.as_ref()
+        && let Some((at, cached)) = guard.as_ref()
         && at.elapsed() < CACHE_TTL
+        && cached.identity == identity
     {
-        return readiness.clone();
+        return VerifiedA1111 {
+            readiness: cached.readiness.clone(),
+            identity: cached.identity.clone(),
+        };
     }
-    // `reqwest::blocking` owns a runtime that panics when dropped inside an
-    // async runtime, so the probe runs on its own OS thread (the same reason
-    // `image_generation::health_for` does).
-    let readiness = std::thread::spawn(probe_a1111)
-        .join()
-        .unwrap_or_else(|_| {
-            ProviderReadiness::new(
+
+    let readiness = match config.validate() {
+        Err(error) => ProviderReadiness::new(
+            crate::image_generation::PROVIDER_ID,
+            TEXT_TO_IMAGE,
+            ReadinessState::Misconfigured,
+            format!("Automatic1111 provider configuration is invalid: {error}"),
+            ProbeKind::ApiOptions,
+        ),
+        Ok(url) if !config.enabled => ProviderReadiness::new(
+            crate::image_generation::PROVIDER_ID,
+            TEXT_TO_IMAGE,
+            ReadinessState::Misconfigured,
+            "Automatic1111 image generation is disabled in provider configuration",
+            ProbeKind::ApiOptions,
+        ),
+        Ok(url) => match a1111_socket_address(&url) {
+            Ok(socket) => probe_a1111_for(&identity.base_url, socket),
+            Err(detail) => ProviderReadiness::new(
                 crate::image_generation::PROVIDER_ID,
                 TEXT_TO_IMAGE,
-                ReadinessState::Unavailable,
-                "the Automatic1111 readiness probe failed unexpectedly",
+                ReadinessState::Misconfigured,
+                detail,
                 ProbeKind::ApiOptions,
-            )
-        });
+            ),
+        },
+    };
+    let evidence = VerifiedA1111 {
+        readiness,
+        identity,
+    };
     if let Ok(mut guard) = cache().lock() {
-        *guard = Some((Instant::now(), readiness.clone()));
+        *guard = Some((
+            Instant::now(),
+            VerifiedA1111 {
+                readiness: evidence.readiness.clone(),
+                identity: evidence.identity.clone(),
+            },
+        ));
     }
-    readiness
+    evidence
 }
 
 /// Test hook: forget the cached probe so the next call observes again.
@@ -766,8 +1063,22 @@ pub fn clear_cache() {
     }
 }
 
-fn probe_a1111() -> ProviderReadiness {
-    let facts = a1111_facts(A1111_BASE_URL);
+fn a1111_socket_address(url: &reqwest::Url) -> Result<SocketAddr, String> {
+    let port = url.port().ok_or_else(|| {
+        "Automatic1111 provider configuration must name an explicit loopback port".to_string()
+    })?;
+    match url.host_str() {
+        Some("127.0.0.1") => Ok(SocketAddr::from(([127, 0, 0, 1], port))),
+        Some("::1") => Ok(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))),
+        _ => Err(
+            "Automatic1111 provider configuration must use a loopback host with an explicit port"
+                .to_string(),
+        ),
+    }
+}
+
+fn probe_a1111_for(base_url: &str, address: SocketAddr) -> ProviderReadiness {
+    let facts = a1111_facts(base_url, address);
     let state = classify_a1111(&facts);
     ProviderReadiness::new(
         crate::image_generation::PROVIDER_ID,
@@ -778,32 +1089,21 @@ fn probe_a1111() -> ProviderReadiness {
     )
 }
 
-fn a1111_facts(base_url: &str) -> A1111Options {
-    use std::net::{TcpStream, ToSocketAddrs};
-    let address = format!("{A1111_HOST}:{A1111_PORT}");
+fn a1111_facts(base_url: &str, address: SocketAddr) -> A1111Options {
+    use std::net::TcpStream;
     let mut facts = A1111Options::default();
-    let connected = address
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut iter| iter.next())
-        .is_some_and(|socket| TcpStream::connect_timeout(&socket, CONNECT_TIMEOUT).is_ok());
-    if !connected {
+    if TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).is_err() {
         facts.port_closed = true;
         return facts;
     }
     facts.port_open = true;
-    let url = format!("{base_url}/sdapi/v1/options");
+    let url = format!("{}/{}", base_url.trim_end_matches('/'), "sdapi/v1/options");
     let result = reqwest::blocking::Client::builder()
         .no_proxy()
         .timeout(READ_TIMEOUT)
         .build()
         .map_err(|error| error.to_string())
-        .and_then(|client| {
-            client
-                .get(&url)
-                .send()
-                .map_err(|error| error.to_string())
-        });
+        .and_then(|client| client.get(&url).send().map_err(|error| error.to_string()));
     match result {
         Ok(response) => {
             facts.status = Some(response.status().as_u16());
@@ -816,10 +1116,9 @@ fn a1111_facts(base_url: &str) -> A1111Options {
                             .map(str::trim)
                             .filter(|name| !name.is_empty())
                             .map(str::to_string);
-                        facts.api_available = value
-                            .get("sd_models")
-                            .is_some_and(|entry| entry.is_array())
-                            || checkpoint.is_some();
+                        facts.api_available =
+                            value.get("sd_models").is_some_and(|entry| entry.is_array())
+                                || checkpoint.is_some();
                         facts.checkpoint = checkpoint;
                     }
                     Err(_) => {
@@ -856,7 +1155,10 @@ mod tests {
         });
         assert_eq!(state, ReadinessState::Offline);
         assert!(!state.is_selectable());
-        assert_eq!(state.method_state(), crate::creation_factory::MethodState::Unavailable);
+        assert_eq!(
+            state.method_state(),
+            crate::creation_factory::MethodState::Unavailable
+        );
     }
 
     #[test]
@@ -909,7 +1211,10 @@ mod tests {
         });
         assert_eq!(state, ReadinessState::Ready);
         assert!(state.is_selectable());
-        assert_eq!(state.method_state(), crate::creation_factory::MethodState::Ready);
+        assert_eq!(
+            state.method_state(),
+            crate::creation_factory::MethodState::Ready
+        );
     }
 
     #[test]
@@ -942,9 +1247,7 @@ mod tests {
         let missing = blender_readiness(None, BLENDER_MODEL_PROCESSING, |_| unreachable!());
         assert_eq!(missing.state, ReadinessState::Unavailable);
 
-        let ready = blender_readiness(Some(path), BLENDER_MODEL_PROCESSING, |_| {
-            Ok("4.2.1".into())
-        });
+        let ready = blender_readiness(Some(path), BLENDER_MODEL_PROCESSING, |_| Ok("4.2.1".into()));
         assert_eq!(ready.state, ReadinessState::Ready);
         assert!(ready.detail.contains("4.2.1"));
         assert!(admit_execution(&ready).is_ok());
@@ -959,9 +1262,8 @@ mod tests {
         assert_eq!(broken.state, ReadinessState::Misconfigured);
         assert!(broken.detail.contains("not a usable Blender executable"));
 
-        let unproven = blender_readiness(Some(path), "cleanup_optimization", |_| {
-            Ok("4.2.1".into())
-        });
+        let unproven =
+            blender_readiness(Some(path), "cleanup_optimization", |_| Ok("4.2.1".into()));
         assert_eq!(unproven.state, ReadinessState::Unknown);
         assert!(
             admit_execution(&unproven).is_err(),
@@ -983,10 +1285,42 @@ mod tests {
             }
         }
         let cases = [
-            ("valid Blender", Some("4.2.1"), true, None, BLENDER_MODEL_PROCESSING, true, "provider_admitted"),
-            ("invalid Blender", None, false, Some("Configured Blender executable not found"), BLENDER_MODEL_PROCESSING, false, "provider_misconfigured"),
-            ("versionless Blender", None, true, None, BLENDER_MODEL_PROCESSING, false, "provider_readiness_unknown"),
-            ("unproven capability", Some("4.2.1"), true, None, "cleanup_optimization", false, "provider_readiness_unknown"),
+            (
+                "valid Blender",
+                Some("4.2.1"),
+                true,
+                None,
+                BLENDER_MODEL_PROCESSING,
+                true,
+                "provider_admitted",
+            ),
+            (
+                "invalid Blender",
+                None,
+                false,
+                Some("Configured Blender executable not found"),
+                BLENDER_MODEL_PROCESSING,
+                false,
+                "provider_misconfigured",
+            ),
+            (
+                "versionless Blender",
+                None,
+                true,
+                None,
+                BLENDER_MODEL_PROCESSING,
+                false,
+                "provider_readiness_unknown",
+            ),
+            (
+                "unproven capability",
+                Some("4.2.1"),
+                true,
+                None,
+                "cleanup_optimization",
+                false,
+                "provider_readiness_unknown",
+            ),
         ];
         for (name, version, valid, error, capability, admitted, code) in cases {
             let info = blender_info(version, valid, error);
@@ -1017,55 +1351,73 @@ mod tests {
         }
 
         let cases = [
-            (crate::video_generation::PROVIDER_ID, Capability::TextToVideo),
+            (
+                crate::video_generation::PROVIDER_ID,
+                Capability::TextToVideo,
+            ),
             (
                 crate::video_generation::BACKUP_PROVIDER_ID,
-                Capability::TextToVideo
-            ),
-            (crate::video_generation::PROVIDER_ID, Capability::ImageToVideo),
-            (crate::video_generation::BACKUP_PROVIDER_ID, Capability::ImageToVideo),
-            (
-                crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
-                Capability::HunyuanTextTo3d
+                Capability::TextToVideo,
             ),
             (
-                crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
-                Capability::HunyuanImageTo3d
+                crate::video_generation::PROVIDER_ID,
+                Capability::ImageToVideo,
+            ),
+            (
+                crate::video_generation::BACKUP_PROVIDER_ID,
+                Capability::ImageToVideo,
             ),
             (
                 crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
-                Capability::Model3dTextTo3d
+                Capability::HunyuanTextTo3d,
             ),
             (
                 crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
-                Capability::Model3dImageTo3d
+                Capability::HunyuanImageTo3d,
             ),
             (
                 crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
-                Capability::TextureGeneration
+                Capability::Model3dTextTo3d,
+            ),
+            (
+                crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
+                Capability::Model3dImageTo3d,
+            ),
+            (
+                crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
+                Capability::TextureGeneration,
             ),
             (
                 crate::image_generation::CLOUD_PROVIDER_ID,
-                Capability::TextToImage
+                Capability::TextToImage,
             ),
             (
                 crate::image_adapters::OPENAI_PROVIDER_ID,
-                Capability::TextToImage
+                Capability::TextToImage,
             ),
-            (crate::image_adapters::FAL_PROVIDER_ID, Capability::TextToImage),
+            (
+                crate::image_adapters::FAL_PROVIDER_ID,
+                Capability::TextToImage,
+            ),
             (
                 crate::image_adapters::REPLICATE_PROVIDER_ID,
-                Capability::TextToImage
+                Capability::TextToImage,
             ),
             (
                 crate::texture_providers::MESHY_PROVIDER_ID,
-                Capability::TextureGeneration
+                Capability::TextureGeneration,
             ),
-            (crate::llm::GEMINI_CHAT_PROVIDER_ID, Capability::PromptGeneration),
-            (crate::llm::OPENAI_CHAT_PROVIDER_ID, Capability::PromptGeneration),
+            (
+                crate::llm::GEMINI_CHAT_PROVIDER_ID,
+                Capability::PromptGeneration,
+            ),
+            (
+                crate::llm::OPENAI_CHAT_PROVIDER_ID,
+                Capability::PromptGeneration,
+            ),
             (
                 crate::llm::ANTHROPIC_CHAT_PROVIDER_ID,
-                Capability::PromptGeneration
+                Capability::PromptGeneration,
             ),
         ];
         assert_eq!(
@@ -1095,15 +1447,14 @@ mod tests {
             );
             // A healthy provider with the strongest diagnostic availability rung is
             // still only configured/reachable: it must not become Ready.
-            let readiness =
-                capability_readiness(
-                    provider_id,
-                    &capability,
-                    HealthState::Healthy,
-                    false,
-                    Some(AvailabilityStage::Tested),
-                    "provider is configured, reachable and compatible",
-                );
+            let readiness = capability_readiness(
+                provider_id,
+                &capability,
+                HealthState::Healthy,
+                false,
+                Some(AvailabilityStage::Tested),
+                "provider is configured, reachable and compatible",
+            );
             assert_eq!(
                 readiness.state,
                 ReadinessState::Unknown,
@@ -1146,13 +1497,19 @@ mod tests {
         use crate::providers::{AvailabilityStage, Capability, HealthState};
 
         let cases = [
-            (crate::image_generation::PROVIDER_ID, Capability::ImageToImage),
+            (
+                crate::image_generation::PROVIDER_ID,
+                Capability::ImageToImage,
+            ),
             (crate::image_generation::PROVIDER_ID, Capability::Inpainting),
             (crate::image_generation::PROVIDER_ID, Capability::Upscaling),
-            (crate::video_generation::PROVIDER_ID, Capability::TextToImage),
+            (
+                crate::video_generation::PROVIDER_ID,
+                Capability::TextToImage,
+            ),
             (
                 crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
-                Capability::MeshProcessing
+                Capability::MeshProcessing,
             ),
             (BLENDER_PROVIDER_ID, Capability::MaterialGeneration),
             (BLENDER_PROVIDER_ID, Capability::TextureGeneration),
@@ -1167,15 +1524,14 @@ mod tests {
                 .to_string();
             let reason = unsupported_reason(provider_id, &capability)
                 .unwrap_or_else(|| panic!("R9-A2 must inventory {provider_id}/{capability}"));
-            let readiness =
-                capability_readiness(
-                    provider_id,
-                    &capability,
-                    HealthState::Healthy,
-                    false,
-                    Some(AvailabilityStage::Tested),
-                    "provider is healthy and available",
-                );
+            let readiness = capability_readiness(
+                provider_id,
+                &capability,
+                HealthState::Healthy,
+                false,
+                Some(AvailabilityStage::Tested),
+                "provider is healthy and available",
+            );
             assert_eq!(
                 readiness.state,
                 ReadinessState::Unknown,
@@ -1200,17 +1556,28 @@ mod tests {
 
     #[test]
     fn only_ready_and_degraded_admit_execution() {
-        use crate::providers::HealthState;
         let states = [
-            (HealthState::Healthy, ReadinessState::Ready, true, "provider_admitted"),
-            (HealthState::Degraded, ReadinessState::Degraded, true, "provider_admitted"),
-            (HealthState::Unavailable, ReadinessState::Unavailable, false, "provider_unavailable"),
-            (HealthState::Misconfigured, ReadinessState::Misconfigured, false, "provider_misconfigured"),
-            (HealthState::Unknown, ReadinessState::Unavailable, false, "provider_unavailable"),
+            (ReadinessState::Ready, true, "provider_admitted"),
+            (ReadinessState::Degraded, true, "provider_admitted"),
+            (ReadinessState::Offline, false, "provider_unavailable"),
+            (ReadinessState::Starting, false, "provider_starting"),
+            (ReadinessState::Unavailable, false, "provider_unavailable"),
+            (
+                ReadinessState::Misconfigured,
+                false,
+                "provider_misconfigured",
+            ),
+            (ReadinessState::ResourceBlocked, false, "resource_blocked"),
+            (ReadinessState::Unknown, false, "provider_readiness_unknown"),
         ];
-        for (health, expected, admitted, code) in states {
-            let readiness = capability_readiness("local.a1111", "text_to_image", health, false, None, "");
-            assert_eq!(readiness.state, expected);
+        for (expected, admitted, code) in states {
+            let readiness = ProviderReadiness::new(
+                "local.a1111",
+                "text_to_image",
+                expected,
+                "candidate record",
+                ProbeKind::ApiOptions,
+            );
             assert_eq!(readiness.state.admits_execution(), admitted);
             assert_eq!(readiness.state.refusal_code(), code);
             let decision = admit_execution(&readiness);
@@ -1236,7 +1603,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_a1111_health_is_not_promoted_by_availability() {
+    fn caller_supplied_a1111_health_is_not_promoted_by_availability() {
         use crate::providers::{AvailabilityStage, HealthState};
         let stages = [
             None,
@@ -1246,62 +1613,46 @@ mod tests {
             Some(AvailabilityStage::Tested),
         ];
         for availability in stages {
-            let ready = capability_readiness(
-                "local.a1111",
-                "text_to_image",
-                HealthState::Healthy,
-                false,
-                availability,
-                "",
-            );
-            assert_eq!(ready.state, ReadinessState::Ready);
-            assert!(admit_execution(&ready).is_ok());
-
-            let degraded = capability_readiness(
-                "local.a1111",
-                "text_to_image",
-                HealthState::Degraded,
-                false,
-                availability,
-                "",
-            );
-            assert_eq!(degraded.state, ReadinessState::Degraded);
-            assert!(admit_execution(&degraded).is_ok());
+            for health in [HealthState::Healthy, HealthState::Degraded] {
+                let readiness = capability_readiness(
+                    "local.a1111",
+                    "text_to_image",
+                    health,
+                    false,
+                    availability,
+                    "",
+                );
+                assert_eq!(readiness.state, ReadinessState::Unknown);
+                let refusal =
+                    admit_execution(&readiness).expect_err("caller health is never executable");
+                assert_eq!(refusal.code, "provider_readiness_unknown");
+            }
         }
     }
 
     #[test]
     fn invalidating_the_cache_drops_a_previous_decision() {
-        if let Ok(mut guard) = cache().lock() {
-            *guard = Some((Instant::now(), a1111_unreachable_fixture()));
-        }
+        // A disabled configuration cannot authorize execution, but sealing it
+        // still populates the probe cache with evidence to invalidate.
+        let config = crate::image_generation::ImageProviderConfig::default();
+        verify_a1111(&config, None);
         assert!(cache().lock().unwrap().is_some());
         invalidate_cache();
         assert!(cache().lock().unwrap().is_none());
-    }
-
-    fn a1111_unreachable_fixture() -> ProviderReadiness {
-        ProviderReadiness::new(
-            crate::image_generation::PROVIDER_ID,
-            TEXT_TO_IMAGE,
-            ReadinessState::Offline,
-            "nothing is listening",
-            ProbeKind::ApiOptions,
-        )
+        clear_cache();
     }
 
     #[test]
     fn generic_blender_resolution_needs_version_evidence() {
         use crate::providers::{AvailabilityStage, HealthState};
-        let readiness =
-            capability_readiness(
-                BLENDER_PROVIDER_ID,
-                BLENDER_MODEL_PROCESSING,
-                HealthState::Healthy,
-                false,
-                Some(AvailabilityStage::Tested),
-                "a Blender executable is configured",
-            );
+        let readiness = capability_readiness(
+            BLENDER_PROVIDER_ID,
+            BLENDER_MODEL_PROCESSING,
+            HealthState::Healthy,
+            false,
+            Some(AvailabilityStage::Tested),
+            "a Blender executable is configured",
+        );
         assert_eq!(readiness.state, ReadinessState::Unknown);
         assert_eq!(readiness.probe, ProbeKind::Unprobed);
         assert!(readiness.detail.contains("blender_mesh_readiness"));
@@ -1339,32 +1690,40 @@ mod tests {
         assert_eq!(readiness.state, ReadinessState::Unknown);
         assert_eq!(readiness.probe, ProbeKind::Unprobed);
         assert!(!readiness.is_selectable());
-        assert!(readiness.detail.contains("availability stage tested is diagnostic"));
+        assert!(
+            readiness
+                .detail
+                .contains("availability stage tested is diagnostic")
+        );
     }
 
     #[test]
-    fn the_legacy_health_vocabulary_maps_into_the_canonical_model() {
+    fn caller_supplied_health_is_diagnostic_not_admission() {
         use crate::providers::HealthState;
-        assert_eq!(ReadinessState::from_health(HealthState::Healthy), ReadinessState::Ready);
-        assert_eq!(ReadinessState::from_health(HealthState::Degraded), ReadinessState::Degraded);
-        assert_eq!(
-            ReadinessState::from_health(HealthState::Misconfigured),
-            ReadinessState::Misconfigured
-        );
-        // Unknown is never readiness.
-        assert_eq!(
-            ReadinessState::from_health(HealthState::Unknown),
-            ReadinessState::Unavailable
-        );
-        assert_eq!(ReadinessState::Ready.to_health(), HealthState::Healthy);
-        assert_eq!(ReadinessState::Offline.to_health(), HealthState::Unavailable);
-        // A resource block is a machine condition, not a provider fault.
-        assert_eq!(ReadinessState::ResourceBlocked.to_health(), HealthState::Healthy);
-        assert_eq!(
-            ReadinessState::ResourceBlocked.method_state(),
-            crate::creation_factory::MethodState::ResourceBlocked
-        );
-        assert!(!ReadinessState::ResourceBlocked.is_selectable());
+        // The generic resolver cannot turn any caller-supplied health value
+        // into executable readiness, including Healthy or Degraded. Only the
+        // sealed Automatic1111 probe produces admission evidence.
+        for health in [
+            HealthState::Healthy,
+            HealthState::Degraded,
+            HealthState::Unavailable,
+            HealthState::Misconfigured,
+            HealthState::Unknown,
+        ] {
+            let readiness = capability_readiness(
+                crate::image_generation::PROVIDER_ID,
+                TEXT_TO_IMAGE,
+                health,
+                false,
+                None,
+                "caller-supplied health",
+            );
+            assert_eq!(readiness.state, ReadinessState::Unknown, "{health:?}");
+            assert!(!readiness.is_selectable());
+            let refusal =
+                admit_execution(&readiness).expect_err("generic health is never admitted");
+            assert_eq!(refusal.code, "provider_readiness_unknown");
+        }
     }
 
     #[test]

@@ -135,16 +135,24 @@ impl MockHttpServer {
         let (sender, requests) = mpsc::channel();
         let handle = thread::spawn(move || {
             let mut handler = handler;
-            for index in 0..count {
+            let mut served = 0;
+            while served < count {
                 let mut stream = accept_with_deadline(&listener, ACCEPT_DEADLINE);
                 // Accepted sockets inherit the listener's non-blocking mode.
                 stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
-                let request = MockRequest {
-                    raw: read_request(&mut stream),
+                // A bare port check opens and closes a connection without
+                // sending a request. Those dials are endpoint behavior under
+                // test, not mock exchanges, so they do not consume a canned
+                // response.
+                let Some(raw) = read_request(&mut stream) else {
+                    continue;
                 };
+                let request = MockRequest { raw };
+                let index = served;
+                served += 1;
                 let response = handler(index, &request);
                 // Capture is best-effort: dropping the server must not stop
                 // the remaining canned responses from being served.
@@ -214,12 +222,17 @@ fn accept_with_deadline(listener: &TcpListener, deadline: Duration) -> TcpStream
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+fn read_request(stream: &mut TcpStream) -> Option<Vec<u8>> {
     let mut request = Vec::new();
     let mut buffer = [0_u8; 4096];
     loop {
         let count = stream.read(&mut buffer).expect("mock request read failed");
-        assert!(count > 0, "connection closed before a full request arrived");
+        if count == 0 {
+            if request.is_empty() {
+                return None;
+            }
+            panic!("connection closed before a full request arrived");
+        }
         request.extend_from_slice(&buffer[..count]);
         if let Some(header_end) = request.windows(4).position(|value| value == b"\r\n\r\n") {
             let content_length = String::from_utf8_lossy(&request[..header_end])
@@ -232,7 +245,7 @@ fn read_request(stream: &mut TcpStream) -> Vec<u8> {
                 })
                 .unwrap_or(0);
             if request.len() >= header_end + 4 + content_length {
-                return request;
+                return Some(request);
             }
         }
     }

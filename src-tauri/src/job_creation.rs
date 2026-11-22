@@ -563,6 +563,39 @@ mod tests {
         }
     }
 
+    /// A canonical refusal must fail before persistence: no job row exists and
+    /// the refusal names the exact provider/capability that lacked verified
+    /// execution evidence.
+    fn assert_canonical_refusal_creates_no_jobs<T, E>(
+        project: &ProjectState,
+        result: Result<T, E>,
+        provider_id: &str,
+        capability: &str,
+    ) where
+        T: std::fmt::Debug,
+        E: std::fmt::Display,
+    {
+        let error = result
+            .expect_err("an unverified provider/capability must not create a job")
+            .to_string();
+        assert!(
+            error.contains("provider_readiness_unknown"),
+            "refusal must use the canonical code: {error}"
+        );
+        assert!(
+            error.contains(provider_id),
+            "refusal must name {provider_id}: {error}"
+        );
+        assert!(
+            error.contains(capability),
+            "refusal must name {capability}: {error}"
+        );
+        let count: i64 = project
+            .with_db(|db| db.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0)))
+            .unwrap();
+        assert_eq!(count, 0, "a refused creation must persist no job row");
+    }
+
     fn attach_new(
         project: &ProjectState,
         job: &mut JobInfo,
@@ -758,6 +791,8 @@ mod tests {
         registry
             .set_local_a1111_state(true, HealthState::Healthy, None)
             .unwrap();
+        let (_probe_server, probe_config, probe_evidence) =
+            image_generation::verified_local_probe_for_tests(None);
         let created = jobs::create_image_generation(
             &project,
             &registry,
@@ -766,6 +801,8 @@ mod tests {
                 request: image_request(),
                 provider_id: Some(image_generation::PROVIDER_ID.into()),
             },
+            &probe_evidence,
+            &probe_config,
         )
         .unwrap();
         let mut job = created.job;
@@ -797,13 +834,13 @@ mod tests {
     }
 
     #[test]
-    fn cloud_image_job_creation_records_the_configured_gemini_model() {
+    fn cloud_image_job_creation_without_execution_evidence_is_refused() {
         let (_dir, project) = project();
         let mut registry = ProviderRegistry::phase8(false, false).unwrap();
         registry
             .set_cloud_gemini_state(true, HealthState::Healthy, None)
             .unwrap();
-        let created = jobs::create_image_generation_with_key(
+        let result = jobs::create_image_generation_with_key(
             &project,
             &registry,
             &HardwareSnapshot::unknown(),
@@ -812,37 +849,23 @@ mod tests {
                 provider_id: Some(image_generation::CLOUD_PROVIDER_ID.into()),
             },
             "fixture-key".to_string(),
-        )
-        .unwrap();
-        let mut job = created.job;
-        let model = model_identity(
-            image_generation::CLOUD_PROVIDER_ID,
-            None,
-            Some("gemini-custom"),
         );
-        let outcome = attach_new(
+        assert_canonical_refusal_creates_no_jobs(
             &project,
-            &mut job,
-            &image_inputs(&image_request()),
+            result,
             image_generation::CLOUD_PROVIDER_ID,
-            model.as_deref(),
-            &facts(),
+            "text_to_image",
         );
-        assert_eq!(outcome, AttachOutcome::Attached);
-        let stored = jobs::resource_admission(&project, &job.job_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.model_id.as_deref(), Some("gemini-custom"));
     }
 
     #[test]
-    fn video_job_creation_records_the_pinned_diffusion_model() {
+    fn video_job_creation_without_execution_evidence_is_refused() {
         let (_dir, project) = project();
         let mut registry = ProviderRegistry::phase7(false, true).unwrap();
         registry
             .set_local_comfyui_state(true, true, true, None)
             .unwrap();
-        let created = jobs::create_video_generation(
+        let result = jobs::create_video_generation(
             &project,
             &registry,
             &HardwareSnapshot::unknown(),
@@ -850,34 +873,20 @@ mod tests {
                 request: video_request(VideoMode::TextToVideo),
                 provider_id: Some(video_generation::PROVIDER_ID.into()),
             },
-        )
-        .unwrap();
-        let mut job = created.job;
-        let outcome = attach_new(
+        );
+        assert_canonical_refusal_creates_no_jobs(
             &project,
-            &mut job,
-            &video_inputs(&video_request(VideoMode::TextToVideo)),
+            result,
             video_generation::PROVIDER_ID,
-            model_identity(video_generation::PROVIDER_ID, None, None).as_deref(),
-            &facts(),
+            "text_to_video",
         );
-        assert_eq!(outcome, AttachOutcome::Attached);
-        let stored = jobs::resource_admission(&project, &job.job_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.task, resource_pressure::JobTask::TextToVideo);
-        assert_eq!(
-            stored.model_id.as_deref(),
-            Some(video_generation::DIFFUSION_MODEL)
-        );
-        assert_eq!(stored.scale.frames, Some(9));
     }
 
     #[test]
-    fn hunyuan_job_creation_records_unknown_model_but_real_parameters() {
+    fn hunyuan_job_creation_without_execution_evidence_is_refused() {
         let (_dir, project) = project();
         let registry = ProviderRegistry::phase8(false, true).unwrap();
-        let created = jobs::create_hunyuan_generation(
+        let result = jobs::create_hunyuan_generation(
             &project,
             &registry,
             &HardwareSnapshot::unknown(),
@@ -885,23 +894,13 @@ mod tests {
                 request: hunyuan_request(),
                 provider_id: Some("local.hunyuan".into()),
             },
-        )
-        .unwrap();
-        let mut job = created.job;
-        let outcome = attach_new(
-            &project,
-            &mut job,
-            &hunyuan_inputs(&hunyuan_request()),
-            "local.hunyuan",
-            model_identity("local.hunyuan", None, None).as_deref(),
-            &facts(),
         );
-        assert_eq!(outcome, AttachOutcome::Attached);
-        let stored = jobs::resource_admission(&project, &job.job_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.model_id, None);
-        assert_eq!(stored.parameters[0].value, "draft");
+        assert_canonical_refusal_creates_no_jobs(
+            &project,
+            result,
+            "local.hunyuan",
+            "hunyuan.text_to_3d",
+        );
     }
 
     #[test]
@@ -1217,20 +1216,31 @@ mod tests {
         let registry = ProviderRegistry::phase8(false, true).unwrap();
         let id = "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e63";
         seed_hunyuan_image(&project, id, Some("approved"));
-
-        let created = create_image_to_3d(&project, &registry, id).unwrap();
-        let payload_json: String = project
+        // The approved image passes the source lockout, proving the duplicate
+        // guard is evaluated before canonical Hunyuan refusal for this fixture.
+        let request = hunyuan_image_request_for(id).normalize().unwrap();
+        jobs::ensure_hunyuan_source_available(&project, &request).unwrap();
+        let payload = crate::hunyuan_generation::HunyuanJobPayload {
+            provider_id: "local.hunyuan".into(),
+            provider_version: "1.0.0".into(),
+            model_identifier: None,
+            request,
+        };
+        let payload_json = serde_json::to_string(&payload).unwrap();
+        assert_eq!(payload.request.source_asset_id.as_deref(), Some(id));
+        project
             .with_db(|db| {
-                db.query_row(
-                    "SELECT payload_json FROM jobs WHERE job_id=?1",
-                    [&created.job.job_id],
-                    |row| row.get(0),
-                )
+                db.execute(
+                    "INSERT INTO jobs (job_id, job_type, status, payload_json, payload_version, created_at_ms, updated_at_ms, max_attempts) VALUES (?1, ?2, 'queued', ?3, 1, 1, 1, 1)",
+                    rusqlite::params![
+                        "active-hunyuan-seed",
+                        crate::hunyuan_generation::HUNYUAN_JOB_TYPE,
+                        payload_json,
+                    ],
+                )?;
+                Ok(())
             })
             .unwrap();
-        let payload: crate::hunyuan_generation::HunyuanJobPayload =
-            serde_json::from_str(&payload_json).unwrap();
-        assert_eq!(payload.request.source_asset_id.as_deref(), Some(id));
 
         let error = create_image_to_3d(&project, &registry, id)
             .expect_err("a second active 3D job for one image must be refused")
@@ -1246,11 +1256,11 @@ mod tests {
     }
 
     #[test]
-    fn hunyuan_image_to_3d_creation_attaches_its_own_evidence() {
+    fn hunyuan_image_to_3d_creation_without_execution_evidence_is_refused() {
         let (_dir, project) = project();
         seed_approved_hunyuan_source(&project);
         let registry = ProviderRegistry::phase8(false, true).unwrap();
-        let created = jobs::create_hunyuan_generation(
+        let result = jobs::create_hunyuan_generation(
             &project,
             &registry,
             &HardwareSnapshot::unknown(),
@@ -1258,46 +1268,21 @@ mod tests {
                 request: hunyuan_image_request(),
                 provider_id: Some("local.hunyuan".into()),
             },
-        )
-        .unwrap();
-        let mut job = created.job;
-        let inputs = hunyuan_inputs(&hunyuan_image_request());
-        assert_eq!(inputs.task, resource_pressure::JobTask::ImageTo3d);
-        let outcome = attach_new(
+        );
+        assert_canonical_refusal_creates_no_jobs(
             &project,
-            &mut job,
-            &inputs,
+            result,
             "local.hunyuan",
-            model_identity("local.hunyuan", None, None).as_deref(),
-            &facts(),
-        );
-        assert_eq!(outcome, AttachOutcome::Attached);
-        let stored = jobs::resource_admission(&project, &job.job_id)
-            .unwrap()
-            .expect("image-to-3d evidence recorded");
-        assert_eq!(stored.job_type, "hunyuan.generate");
-        assert_eq!(stored.task, resource_pressure::JobTask::ImageTo3d);
-        assert_eq!(stored.provider_id.as_deref(), Some("local.hunyuan"));
-        assert_eq!(stored.model_id, None);
-        assert_eq!(
-            stored.parameters,
-            vec![
-                job_admission_param("quality", "draft"),
-                job_admission_param("texture", "true"),
-            ]
-        );
-        assert_eq!(
-            jobs::get(&project, &job.job_id).unwrap().resource_admission,
-            Some(stored)
+            "hunyuan.image_to_3d",
         );
     }
 
     #[test]
-    fn hunyuan_image_to_3d_refusal_is_recorded_as_blocked() {
+    fn hunyuan_image_to_3d_resource_blocking_is_not_reached_without_evidence() {
         let (_dir, project) = project();
         seed_approved_hunyuan_source(&project);
         let registry = ProviderRegistry::phase8(false, true).unwrap();
-        let created = jobs::create_hunyuan_generation(
+        let result = jobs::create_hunyuan_generation(
             &project,
             &registry,
             &HardwareSnapshot::unknown(),
@@ -1305,34 +1290,21 @@ mod tests {
                 request: hunyuan_image_request(),
                 provider_id: Some("local.hunyuan".into()),
             },
-        )
-        .unwrap();
-        let mut job = created.job;
-        let starved = facts_with(snapshot(64, 64), memory(64));
-        attach_new(
+        );
+        assert_canonical_refusal_creates_no_jobs(
             &project,
-            &mut job,
-            &hunyuan_inputs(&hunyuan_image_request()),
+            result,
             "local.hunyuan",
-            None,
-            &starved,
+            "hunyuan.image_to_3d",
         );
-        let stored = jobs::resource_admission(&project, &job.job_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            stored.admission.state,
-            resource_pressure::AdmissionState::Blocked
-        );
-        assert!(!stored.admission.blockers.is_empty());
     }
 
     #[test]
-    fn hunyuan_image_to_3d_without_provider_facts_records_nothing() {
+    fn hunyuan_image_to_3d_without_provider_facts_is_refused() {
         let (_dir, project) = project();
         seed_approved_hunyuan_source(&project);
         let registry = ProviderRegistry::phase8(false, true).unwrap();
-        let created = jobs::create_hunyuan_generation(
+        let result = jobs::create_hunyuan_generation(
             &project,
             &registry,
             &HardwareSnapshot::unknown(),
@@ -1340,28 +1312,13 @@ mod tests {
                 request: hunyuan_image_request(),
                 provider_id: Some("local.hunyuan".into()),
             },
-        )
-        .unwrap();
-        let mut job = created.job;
-        let mut facts = facts();
-        facts
-            .providers
-            .retain(|view| view.provider_id != "local.hunyuan");
-        let outcome = attach_new(
+        );
+        assert_canonical_refusal_creates_no_jobs(
             &project,
-            &mut job,
-            &hunyuan_inputs(&hunyuan_image_request()),
+            result,
             "local.hunyuan",
-            None,
-            &facts,
+            "hunyuan.image_to_3d",
         );
-        assert!(matches!(outcome, AttachOutcome::Skipped(_)));
-        assert!(
-            jobs::resource_admission(&project, &job.job_id)
-                .unwrap()
-                .is_none()
-        );
-        assert!(jobs::get(&project, &job.job_id).is_ok());
     }
 
     // --- Phase 2A.12.2: Blender processing and reprocessing ---------------
@@ -1397,6 +1354,9 @@ mod tests {
         profile: &str,
         quality: &str,
     ) -> JobInfo {
+        // The fixture exercises real executable discovery and version parsing
+        // for the test machine without depending on its Blender installation.
+        let blender = crate::blender::version_fixture_for_tests(&project.root);
         jobs::create_model3d_processing(
             project,
             &processing_registry(),
@@ -1408,6 +1368,7 @@ mod tests {
                 quality: quality.into(),
                 provider_id: None,
             },
+            Some(blender.as_path()),
         )
         .unwrap()
         .job
@@ -1551,6 +1512,7 @@ mod tests {
 
         // What the reprocess command does: reuse the original's quality, take
         // the new profile, then attach to the newly created job only.
+        let blender = crate::blender::version_fixture_for_tests(&project.root);
         let mut reprocessed = jobs::reprocess_model3d_asset(
             &project,
             &processing_registry(),
@@ -1559,6 +1521,7 @@ mod tests {
             &original.job_id,
             Some("generic".into()),
             None,
+            Some(blender.as_path()),
         )
         .unwrap()
         .job;
@@ -1603,6 +1566,7 @@ mod tests {
         let asset_id = "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e75";
         model3d_asset(&project, asset_id);
         let original = create_processing(&project, asset_id, "vehicle", "master");
+        let blender = crate::blender::version_fixture_for_tests(&project.root);
         let jobs_before = jobs::list(&project).unwrap().len();
         let error = jobs::reprocess_model3d_asset(
             &project,
@@ -1612,6 +1576,7 @@ mod tests {
             &original.job_id,
             None,
             None,
+            Some(blender.as_path()),
         )
         .unwrap_err();
         assert!(error.to_string().contains("asset not found"));
@@ -1625,6 +1590,7 @@ mod tests {
             "0192f1c9-3a2b-7c8d-9e0f-1a2b3c4d5e98",
             None,
             None,
+            Some(blender.as_path()),
         )
         .unwrap_err();
         assert!(error.to_string().contains("processing job not found"));

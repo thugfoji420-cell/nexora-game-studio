@@ -556,11 +556,33 @@ pub fn create_image_generation(
     registry: &ProviderRegistry,
     snapshot: &HardwareSnapshot,
     input: CreateImageGenerationJobInput,
+    evidence: &crate::provider_readiness::VerifiedA1111,
+    image_config: &image_generation::ImageProviderConfig,
 ) -> Result<CreateImageGenerationJobResult, JobError> {
     let provider_id = input
         .provider_id
         .as_deref()
         .unwrap_or(image_generation::PROVIDER_ID);
+    let request = input
+        .request
+        .normalize()
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    if provider_id != image_generation::PROVIDER_ID {
+        let refusal = crate::provider_readiness::unverified_capability_refusal(
+            provider_id,
+            Capability::TextToImage,
+        );
+        return Err(JobError::ProviderUnavailable(format!(
+            "{}: {}",
+            refusal.code,
+            refusal.message()
+        )));
+    }
+    evidence
+        .admit(image_config, request.checkpoint.as_deref())
+        .map_err(|refusal| {
+            JobError::ProviderUnavailable(format!("{}: {}", refusal.code, refusal.message()))
+        })?;
     let provider = registry
         .validate_image_generation(provider_id, snapshot)
         .map_err(|_| {
@@ -568,10 +590,6 @@ pub fn create_image_generation(
                 "image provider {provider_id} is not enabled, healthy and compatible"
             ))
         })?;
-    let request = input
-        .request
-        .normalize()
-        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
     let payload = ImageJobPayload {
         provider_id: provider.manifest.provider_id,
         provider_version: provider.manifest.version,
@@ -595,49 +613,29 @@ pub fn create_image_generation(
 /// provider must be `cloud.gemini` and the API key travels in the persisted
 /// payload so the worker thread never needs the LLM config.
 pub fn create_image_generation_with_key(
-    project: &ProjectState,
-    registry: &ProviderRegistry,
-    snapshot: &HardwareSnapshot,
-    mut input: CreateImageGenerationJobInput,
-    api_key: String,
+    _project: &ProjectState,
+    _registry: &ProviderRegistry,
+    _snapshot: &HardwareSnapshot,
+    _input: CreateImageGenerationJobInput,
+    _api_key: String,
 ) -> Result<CreateImageGenerationJobResult, JobError> {
-    // The credential is persisted alongside the request; add it via a
-    // License-adjacent hook below instead of touching the request model.
-    input.provider_id = Some(image_generation::CLOUD_PROVIDER_ID.into());
-    let provider = registry
-        .validate_image_generation(image_generation::CLOUD_PROVIDER_ID, snapshot)
-        .map_err(|_| {
-            JobError::ProviderUnavailable("enabled, healthy cloud.gemini is required".into())
-        })?;
-    let request = input
-        .request
-        .normalize()
-        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
-    let payload = ImageJobPayload {
-        provider_id: provider.manifest.provider_id,
-        provider_version: provider.manifest.version,
-        provider_license: provider.license,
-        request,
-        gemini_api_key: None,
-    };
-    let mut payload = payload;
-    payload.gemini_api_key = Some(api_key);
-    image_generation::validate_payload(&payload)
-        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
-    let compatibility = provider.fit;
-    let job = insert_job(
-        project,
-        IMAGE_GENERATION_JOB_TYPE,
-        serde_json::to_string(&payload)?,
-        IMAGE_AUTOMATIC_ATTEMPTS,
-    )?;
-    Ok(CreateImageGenerationJobResult { job, compatibility })
+    // Cloud image execution has no canonical probe: a configured credential
+    // is setup context, not execution evidence. It stays unadmitted.
+    let refusal = crate::provider_readiness::unverified_capability_refusal(
+        image_generation::CLOUD_PROVIDER_ID,
+        Capability::TextToImage,
+    );
+    Err(JobError::ProviderUnavailable(format!(
+        "{}: {}",
+        refusal.code,
+        refusal.message()
+    )))
 }
 
 pub fn create_video_generation(
-    project: &ProjectState,
-    registry: &ProviderRegistry,
-    snapshot: &HardwareSnapshot,
+    _project: &ProjectState,
+    _registry: &ProviderRegistry,
+    _snapshot: &HardwareSnapshot,
     input: CreateVideoGenerationJobInput,
 ) -> Result<CreateVideoGenerationJobResult, JobError> {
     let provider_id = input
@@ -652,37 +650,18 @@ pub fn create_video_generation(
         video_generation::VideoMode::TextToVideo => Capability::TextToVideo,
         video_generation::VideoMode::ImageToVideo => Capability::ImageToVideo,
     };
-    let provider = registry
-        .validate_video_generation(provider_id, capability, snapshot)
-        .map_err(|_| {
-            JobError::ProviderUnavailable(
-                "enabled, reachable, compatible local.comfyui is required".into(),
-            )
-        })?;
-    video_generation::validate_source(project, &request)
-        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
-    let payload = VideoJobPayload {
-        provider_id: provider.manifest.provider_id,
-        provider_version: provider.manifest.version,
-        provider_license: provider.license,
-        request,
-    };
-    video_generation::validate_payload(&payload)
-        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
-    let compatibility = provider.fit;
-    let job = insert_job(
-        project,
-        VIDEO_GENERATION_JOB_TYPE,
-        serde_json::to_string(&payload)?,
-        1,
-    )?;
-    Ok(CreateVideoGenerationJobResult { job, compatibility })
+    let refusal = crate::provider_readiness::unverified_capability_refusal(provider_id, capability);
+    Err(JobError::ProviderUnavailable(format!(
+        "{}: {}",
+        refusal.code,
+        refusal.message()
+    )))
 }
 
 pub fn create_model3d_generation(
     project: &ProjectState,
-    registry: &ProviderRegistry,
-    snapshot: &HardwareSnapshot,
+    _registry: &ProviderRegistry,
+    _snapshot: &HardwareSnapshot,
     input: CreateModel3dGenerationJobInput,
 ) -> Result<CreateModel3dGenerationJobResult, JobError> {
     let request = input
@@ -695,35 +674,13 @@ pub fn create_model3d_generation(
         model3d_generation::Model3dMode::TextTo3d => Capability::Model3dTextTo3d,
         model3d_generation::Model3dMode::ImageTo3d => Capability::Model3dImageTo3d,
     };
-    let provider = input
-        .provider_id
-        .as_deref()
-        .map_or_else(
-            || registry.select(capability, snapshot),
-            |provider_id| registry.validate_selection(provider_id, capability, snapshot),
-        )
-        .map_err(|_| {
-            JobError::Model3dUnavailable(
-                "no compatible 3D generation provider is configured".into(),
-            )
-        })?;
-    let payload = Model3dJobPayload {
-        provider_id: provider.manifest.provider_id,
-        provider_version: provider.manifest.version,
-        request,
-    };
-    model3d_generation::validate_payload(&payload)
-        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
-    let compatibility = provider.fit;
-    // Two attempts: an interruption (process death, lease expiry) is not a
-    // verdict on the work — see `interruption_is_resumable`.
-    let job = insert_job(
-        project,
-        MODEL3D_GENERATION_JOB_TYPE,
-        serde_json::to_string(&payload)?,
-        2,
-    )?;
-    Ok(CreateModel3dGenerationJobResult { job, compatibility })
+    let provider_id = input.provider_id.as_deref().unwrap_or("unselected");
+    let refusal = crate::provider_readiness::unverified_capability_refusal(provider_id, capability);
+    Err(JobError::Model3dUnavailable(format!(
+        "{}: {}",
+        refusal.code,
+        refusal.message()
+    )))
 }
 
 /// Minimum free VRAM (MiB) required before accepting a Hunyuan `high` (AAA)
@@ -819,8 +776,8 @@ fn active_hunyuan_job_for_source(
 
 pub fn create_hunyuan_generation(
     project: &ProjectState,
-    registry: &ProviderRegistry,
-    snapshot: &HardwareSnapshot,
+    _registry: &ProviderRegistry,
+    _snapshot: &HardwareSnapshot,
     input: CreateHunyuanGenerationJobInput,
 ) -> Result<CreateHunyuanGenerationJobResult, JobError> {
     let request = input
@@ -828,60 +785,20 @@ pub fn create_hunyuan_generation(
         .normalize()
         .map_err(|error| JobError::InvalidInput(error.to_string()))?;
     ensure_hunyuan_source_available(project, &request)?;
-    hunyuan_vram_preflight(&request, snapshot).map_err(JobError::InvalidInput)?;
     let capability = match request.mode {
         HunyuanMode::TextTo3d => Capability::HunyuanTextTo3d,
         HunyuanMode::ImageTo3d => Capability::HunyuanImageTo3d,
     };
-    let provider = input
+    let provider_id = input
         .provider_id
         .as_deref()
-        .map_or_else(
-            || registry.select(capability, snapshot),
-            |provider_id| registry.validate_selection(provider_id, capability, snapshot),
-        )
-        .map_err(|_| {
-            JobError::Model3dProcessingUnavailable(
-                "no compatible Hunyuan generation provider is configured".into(),
-            )
-        })?;
-    let duplicate_source = if request.mode == HunyuanMode::ImageTo3d {
-        request.source_asset_id.clone()
-    } else {
-        None
-    };
-    let payload = HunyuanJobPayload {
-        provider_id: provider.manifest.provider_id.clone(),
-        provider_version: provider.manifest.version.clone(),
-        model_identifier: Some(crate::hunyuan_generation::HUNYUAN_MODEL_IDENTIFIER.to_string()),
-        request,
-    };
-    let compatibility = provider.fit;
-    // One attempt: a 3D generation costs tens of minutes of GPU time, so the
-    // budget is a promise about GPU runs, not a retry count. An interrupted
-    // attempt is still recoverable — the server's uid and any downloaded mesh
-    // survive in the job's staging directory, and the next attempt resumes or
-    // adopts them — but it can never submit a second generation on its own.
-    // Starting over is a new, explicit request. The duplicate check runs inside
-    // the insert transaction so two simultaneous clicks cannot both queue a GPU
-    // run for the same source.
-    let job = insert_job_guarded(
-        project,
-        HUNYUAN_JOB_TYPE,
-        serde_json::to_string(&payload)?,
-        1,
-        |tx| {
-            if let Some(source) = duplicate_source.as_deref()
-                && let Some(active) = active_hunyuan_job_for_source(tx, source)?
-            {
-                return Err(JobError::ActiveJob(format!(
-                    "a 3D generation for this approved image is already queued or running (job {active})"
-                )));
-            }
-            Ok(())
-        },
-    )?;
-    Ok(CreateHunyuanGenerationJobResult { job, compatibility })
+        .unwrap_or(crate::hunyuan_generation::HUNYUAN_PROVIDER_ID);
+    let refusal = crate::provider_readiness::unverified_capability_refusal(provider_id, capability);
+    Err(JobError::Model3dProcessingUnavailable(format!(
+        "{}: {}",
+        refusal.code,
+        refusal.message()
+    )))
 }
 
 pub fn create_model3d_processing(
@@ -889,6 +806,7 @@ pub fn create_model3d_processing(
     registry: &ProviderRegistry,
     snapshot: &HardwareSnapshot,
     input: CreateModel3dProcessingJobInput,
+    manual_executable: Option<&Path>,
 ) -> Result<CreateModel3dProcessingJobResult, JobError> {
     if input.schema_version != 1 {
         return Err(JobError::InvalidInput(
@@ -914,6 +832,28 @@ pub fn create_model3d_processing(
         ));
     }
 
+    let provider_id = input
+        .provider_id
+        .as_deref()
+        .unwrap_or(crate::provider_readiness::BLENDER_PROVIDER_ID);
+    if provider_id != crate::provider_readiness::BLENDER_PROVIDER_ID {
+        let refusal = crate::provider_readiness::unverified_execution_refusal(
+            provider_id,
+            crate::provider_readiness::BLENDER_MODEL_PROCESSING,
+        );
+        return Err(JobError::Model3dProcessingUnavailable(format!(
+            "{}: {}",
+            refusal.code,
+            refusal.message()
+        )));
+    }
+    let readiness = crate::provider_readiness::blender_mesh_readiness(
+        manual_executable,
+        crate::provider_readiness::BLENDER_MODEL_PROCESSING,
+    );
+    crate::provider_readiness::admit_execution(&readiness).map_err(|refusal| {
+        JobError::Model3dProcessingUnavailable(format!("{}: {}", refusal.code, refusal.message()))
+    })?;
     let capability = Capability::MeshProcessing;
     let provider = input
         .provider_id
@@ -1001,21 +941,33 @@ pub fn create_material_texture(
     material_texture::validate_request(&input.request)
         .map_err(|error| JobError::InvalidInput(error.to_string()))?;
     let mode = material_texture::request_mode(&input.request);
-    let mut selection = serde_json::Value::Null;
+    let selection = serde_json::Value::Null;
     let texture_provider_id = if mode == "ai_generate" {
-        let report = material_texture::capability_report(registry, snapshot, input.request.resolution);
+        let report =
+            material_texture::capability_report(registry, snapshot, input.request.resolution);
         let Some(provider_id) = report.decision.selected_provider_id.clone() else {
-            return Err(JobError::InvalidInput(report.decision.blocked_reason.clone().unwrap_or_else(
-                || "no texture provider is configured for this resolution".into(),
+            let refusal = crate::provider_readiness::unverified_capability_refusal(
+                "unselected",
+                Capability::TextureGeneration,
+            );
+            return Err(JobError::InvalidInput(format!(
+                "{}: {}; {}",
+                refusal.code,
+                refusal.message(),
+                report.decision.blocked_reason.clone().unwrap_or_else(|| {
+                    "no texture provider is configured for this resolution".into()
+                },)
             )));
         };
-        selection = serde_json::json!({
-            "selectedProviderId": provider_id,
-            "selectedKind": report.decision.selected_kind,
-            "resolution": input.request.resolution,
-            "providers": report.options,
-        });
-        Some(provider_id)
+        let refusal = crate::provider_readiness::unverified_capability_refusal(
+            &provider_id,
+            Capability::TextureGeneration,
+        );
+        return Err(JobError::InvalidInput(format!(
+            "{}: {}",
+            refusal.code,
+            refusal.message()
+        )));
     } else {
         None
     };
@@ -1169,7 +1121,9 @@ pub fn create_video_render(
         .map_err(|error| JobError::InvalidInput(error.to_string()))?;
     let (blender_ok, detail) = crate::creation_factory::blender_ready();
     if !blender_ok {
-        return Err(JobError::InvalidInput(format!("video rendering needs Blender: {detail}")));
+        return Err(JobError::InvalidInput(format!(
+            "video rendering needs Blender: {detail}"
+        )));
     }
     crate::blender_video::resolve_script_path()
         .map_err(|error| JobError::InvalidInput(error.to_string()))?;
@@ -3295,6 +3249,77 @@ fn with_lease_keepalive_at<T>(
     })
 }
 
+/// Canonical execution refusal for a claimed payload that names a registered
+/// provider/capability without sealed evidence. Local A1111 image payloads and
+/// exact Blender mesh payloads return `None` because their dedicated admission
+/// checks run separately with live probe evidence; every other provider leg
+/// fails closed with Unknown before it can execute, fail over or retry.
+fn canonical_claim_refusal(
+    payload: &JobPayload,
+) -> Option<crate::provider_readiness::ExecutionRefusal> {
+    use crate::provider_readiness::unverified_capability_refusal;
+    // Test-only durable-queue fixture (see `create_model3d_fixture_job`).
+    // The id can never reach a worker through production creation — every
+    // Model3d creation is refused — so skipping the gate here changes no
+    // production admission; it only keeps the queue-mechanic coverage
+    // executable in test builds.
+    #[cfg(test)]
+    if payload.provider_id() == Some("test.fixture.model3d") {
+        return None;
+    }
+    match payload {
+        JobPayload::Image(payload) if payload.provider_id != image_generation::PROVIDER_ID => Some(
+            unverified_capability_refusal(&payload.provider_id, Capability::TextToImage),
+        ),
+        JobPayload::Image(_) => None,
+        JobPayload::Model3dProcessing(payload)
+            if payload.provider_id != crate::provider_readiness::BLENDER_PROVIDER_ID =>
+        {
+            Some(unverified_capability_refusal(
+                &payload.provider_id,
+                Capability::MeshProcessing,
+            ))
+        }
+        JobPayload::Model3dProcessing(_) => None,
+        JobPayload::Video(payload) => {
+            let capability = match payload.request.mode {
+                video_generation::VideoMode::TextToVideo => Capability::TextToVideo,
+                video_generation::VideoMode::ImageToVideo => Capability::ImageToVideo,
+            };
+            Some(unverified_capability_refusal(
+                &payload.provider_id,
+                capability,
+            ))
+        }
+        JobPayload::Model3d(payload) => {
+            let capability = match payload.request.mode {
+                model3d_generation::Model3dMode::TextTo3d => Capability::Model3dTextTo3d,
+                model3d_generation::Model3dMode::ImageTo3d => Capability::Model3dImageTo3d,
+            };
+            Some(unverified_capability_refusal(
+                &payload.provider_id,
+                capability,
+            ))
+        }
+        JobPayload::MaterialTexture(payload) => {
+            payload.texture_provider_id.as_deref().map(|provider_id| {
+                unverified_capability_refusal(provider_id, Capability::TextureGeneration)
+            })
+        }
+        JobPayload::Hunyuan(payload) => {
+            let capability = match payload.request.mode {
+                hunyuan_generation::HunyuanMode::TextTo3d => Capability::HunyuanTextTo3d,
+                hunyuan_generation::HunyuanMode::ImageTo3d => Capability::HunyuanImageTo3d,
+            };
+            Some(unverified_capability_refusal(
+                &payload.provider_id,
+                capability,
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Execute a job `claim_job` already claimed, with the snapshots the caller
 /// took for it.
 fn run_claimed_body(
@@ -3359,6 +3384,115 @@ fn run_claimed_body(
         }
     };
 
+    // A queued provider job does not inherit queue-time eligibility: only
+    // sealed evidence for the payload's exact provider/capability may start it.
+    // This stops legacy or foreign queued payloads — including image failover
+    // legs aimed at unverified providers — before any provider request.
+    let refusal = canonical_claim_refusal(&payload);
+    match (&payload, refusal) {
+        (JobPayload::Image(payload), Some(refusal))
+            if payload.provider_id != image_generation::PROVIDER_ID =>
+        {
+            drop(db);
+            finish_image_error(
+                project,
+                &job,
+                &image_generation::ImageError::Unavailable(format!(
+                    "{}: {}",
+                    refusal.code,
+                    refusal.message()
+                )),
+            )?;
+            return Ok(true);
+        }
+        (JobPayload::Video(_), Some(refusal)) => {
+            drop(db);
+            finish_video_error(
+                project,
+                &job,
+                &video_generation::VideoError::Unavailable(format!(
+                    "{}: {}",
+                    refusal.code,
+                    refusal.message()
+                )),
+            )?;
+            return Ok(true);
+        }
+        (JobPayload::Model3d(_), Some(refusal)) => {
+            drop(db);
+            finish_model3d_error(
+                project,
+                &job,
+                &model3d_generation::Model3dError::Unavailable(format!(
+                    "{}: {}",
+                    refusal.code,
+                    refusal.message()
+                )),
+            )?;
+            return Ok(true);
+        }
+        (JobPayload::Model3dProcessing(_), Some(refusal)) => {
+            drop(db);
+            let message = format!("{}: {}", refusal.code, refusal.message());
+            let mut db = project.db.lock().unwrap();
+            let tx = db.transaction()?;
+            transition(
+                &tx,
+                &job.job_id,
+                "running",
+                "failed",
+                "failed",
+                Some(&message),
+                Some((refusal.code, &message, false)),
+                None,
+            )?;
+            tx.commit()?;
+            return Ok(true);
+        }
+        (JobPayload::MaterialTexture(_), Some(refusal)) => {
+            drop(db);
+            let message = format!("{}: {}", refusal.code, refusal.message());
+            material_texture::record_failure(
+                project,
+                &job.job_id,
+                &material_texture::MaterialTextureError::ProviderNotConfigured(message.clone()),
+            );
+            let mut db = project.db.lock().unwrap();
+            let tx = db.transaction()?;
+            transition(
+                &tx,
+                &job.job_id,
+                "running",
+                "failed",
+                "failed",
+                Some(&message),
+                Some((refusal.code, &message, false)),
+                None,
+            )?;
+            tx.commit()?;
+            return Ok(true);
+        }
+        (JobPayload::Hunyuan(_), Some(refusal)) => {
+            drop(db);
+            let message = format!("{}: {}", refusal.code, refusal.message());
+            let mut db = project.db.lock().unwrap();
+            let tx = db.transaction()?;
+            transition(
+                &tx,
+                &job.job_id,
+                "running",
+                "failed",
+                "failed",
+                Some(&message),
+                Some((refusal.code, &message, false)),
+                None,
+            )?;
+            tx.commit()?;
+            return Ok(true);
+        }
+        _ => {}
+    }
+
     // A queued mesh job does not inherit the verdict from queue time: Blender
     // may have been uninstalled, its configured path changed, or its version
     // query broken since the job was created or retried. Revalidate here and
@@ -3398,6 +3532,22 @@ fn run_claimed_body(
             finish_image_error(project, &job, &error)?;
             return Ok(true);
         };
+        // A local image payload is admitted only by sealed evidence for the
+        // exact endpoint/configuration and pinned checkpoint it will use.
+        let evidence =
+            crate::provider_readiness::verify_a1111(&config, payload.request.checkpoint.as_deref());
+        if let Err(refusal) = evidence.admit(&config, payload.request.checkpoint.as_deref()) {
+            finish_image_error(
+                project,
+                &job,
+                &image_generation::ImageError::Unavailable(format!(
+                    "{}: {}",
+                    refusal.code,
+                    refusal.message()
+                )),
+            )?;
+            return Ok(true);
+        }
         let thread_payload = payload.clone();
         let fallbacks = image_failover.unwrap_or(&[]).to_vec();
         let healer = engine_healer.cloned();
@@ -4355,7 +4505,16 @@ fn run_claimed_body(
             match result {
                 Ok(()) => {
                     let tx = db.transaction()?;
-                    transition(&tx, &job.job_id, "running", "completed", "completed", None, None, Some(100))?;
+                    transition(
+                        &tx,
+                        &job.job_id,
+                        "running",
+                        "completed",
+                        "completed",
+                        None,
+                        None,
+                        Some(100),
+                    )?;
                     tx.commit()?;
                     Ok(true)
                 }
@@ -5614,7 +5773,8 @@ fn resolve_provenance(
             consent_id,
             plan_ref,
         } => {
-            let stored = crate::approval::consent_in_tx(tx, consent_id).map_err(JobError::Database)?;
+            let stored =
+                crate::approval::consent_in_tx(tx, consent_id).map_err(JobError::Database)?;
             crate::approval::validate_consent(
                 stored.as_ref(),
                 crate::approval::AUTONOMY_SCOPE_ASSET_PIPELINE,
@@ -5624,9 +5784,7 @@ fn resolve_provenance(
             )
             .map_err(|error| JobError::InvalidInput(error.to_string()))?;
             Ok(crate::approval::DecisionProvenance::system(
-                stage,
-                consent_id,
-                plan_ref,
+                stage, consent_id, plan_ref,
             ))
         }
     }
@@ -5638,12 +5796,7 @@ pub fn approve_model3d_asset(
     asset_id: &str,
     processing_job_id: &str,
 ) -> Result<(), JobError> {
-    approve_model3d_asset_with(
-        project,
-        asset_id,
-        processing_job_id,
-        ApprovalRequest::User,
-    )
+    approve_model3d_asset_with(project, asset_id, processing_job_id, ApprovalRequest::User)
 }
 
 /// Approve the final 3D asset as a system decision inside a recorded consent.
@@ -5822,12 +5975,7 @@ pub fn approve_image_asset(
     asset_id: &str,
     generation_job_id: Option<&str>,
 ) -> Result<(), JobError> {
-    approve_image_asset_with(
-        project,
-        asset_id,
-        generation_job_id,
-        ApprovalRequest::User,
-    )
+    approve_image_asset_with(project, asset_id, generation_job_id, ApprovalRequest::User)
 }
 
 /// Approve a generated image as a system decision inside a recorded consent.
@@ -6128,6 +6276,7 @@ pub fn reprocess_model3d_asset(
     processing_job_id: &str,
     profile: Option<String>,
     quality: Option<String>,
+    manual_executable: Option<&Path>,
 ) -> Result<CreateModel3dProcessingJobResult, JobError> {
     // All lookups happen inside a scoped block: the db guard MUST be dropped
     // before create_model3d_processing runs below - it re-locks project.db,
@@ -6196,7 +6345,7 @@ pub fn reprocess_model3d_asset(
         provider_id: None,
     };
 
-    create_model3d_processing(project, registry, snapshot, input)
+    create_model3d_processing(project, registry, snapshot, input, manual_executable)
 }
 
 fn parse_payload(
@@ -6531,7 +6680,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(claimed, "the queued mesh job must be claimed and dispatched");
+        assert!(
+            claimed,
+            "the queued mesh job must be claimed and dispatched"
+        );
 
         let finished = get(&project, &job_id).unwrap();
         assert_eq!(finished.status, "failed");
@@ -6548,6 +6700,57 @@ mod tests {
             "{finished:?}"
         );
         assert!(finished.retryable);
+    }
+
+    #[test]
+    fn mesh_dispatch_refuses_a_foreign_provider_before_any_pass() {
+        let (dir, project) = project();
+        let job_id = Uuid::now_v7().to_string();
+        let payload = serde_json::json!({
+            "providerId": "local.hunyuan",
+            "providerVersion": "1",
+            "request": {
+                "schemaVersion": 1,
+                "sourceAssetId": Uuid::now_v7().to_string(),
+                "profile": "generic",
+                "quality": "master"
+            }
+        })
+        .to_string();
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts) VALUES (?1,'model3d.processing','queued',?2,1,1,1,1)",
+                    params![job_id, payload],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let blender = crate::blender::version_fixture_for_tests(dir.path());
+        let claimed = tick_with_configs(
+            &project,
+            "mesh-dispatch-owner",
+            TickInputs {
+                blender_manual_executable: Some(blender),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(claimed, "the queued mesh job must be claimed and refused");
+
+        let finished = get(&project, &job_id).unwrap();
+        assert_eq!(finished.status, "failed");
+        assert_eq!(
+            finished.error_code.as_deref(),
+            Some("provider_readiness_unknown")
+        );
+        let message = finished.error_message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains("local.hunyuan") && message.contains("mesh_processing"),
+            "{finished:?}"
+        );
+        assert!(!finished.retryable);
     }
 
     #[test]
@@ -7295,10 +7498,13 @@ mod tests {
         id
     }
 
-    /// Retrying a 3D job is a NEW request: new id, its own one-attempt budget,
-    /// and the failed row left exactly as it was.
+    /// Retrying a 3D job is a NEW request, and a new request needs canonical
+    /// execution evidence: with no Hunyuan probe, the retry is refused at
+    /// creation with the canonical code — no new job row — and the failed
+    /// row is left exactly as it was. The spent attempt stays behind;
+    /// nothing is re-queued.
     #[test]
-    fn a_3d_retry_starts_a_new_generation_with_a_fresh_budget() {
+    fn a_3d_retry_is_refused_at_creation_without_a_new_job() {
         let (_dir, project) = project();
         let failed_id = failed_hunyuan_job(&project, hunyuan_request(None));
         let registry = ProviderRegistry::phase8(true, true).unwrap();
@@ -7307,36 +7513,40 @@ mod tests {
         assert_eq!(input.request.prompt, "wooden crate");
         assert_eq!(input.request.quality, "draft");
         assert_eq!(input.provider_id.as_deref(), Some("local.hunyuan"));
-        let created =
-            create_hunyuan_generation(&project, &registry, &HardwareSnapshot::unknown(), input)
-                .unwrap();
-        assert_ne!(created.job.job_id, failed_id);
-        assert_eq!(created.job.status, "queued");
-        assert_eq!(created.job.max_attempts, 1, "its own one-attempt budget");
-        assert_eq!(
-            created.job.attempt_count, 0,
-            "the spent attempt stays behind"
+        let error = create_hunyuan_generation(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            input,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, JobError::Model3dProcessingUnavailable(_)),
+            "unexpected retry outcome: {error:?}"
         );
-        record_retry_lineage(&project, &created.job.job_id, &failed_id).unwrap();
+        let message = error.to_string();
+        assert!(
+            message.contains("provider_readiness_unknown"),
+            "the retry must use the canonical refusal code: {message}"
+        );
+        assert!(
+            message.contains("local.hunyuan") && message.contains("hunyuan.text_to_3d"),
+            "the retry refusal must stay canonical: {message}"
+        );
 
         let old = get(&project, &failed_id).unwrap();
         assert_eq!(old.status, "failed", "the old row is history");
         assert_eq!(old.attempt_count, 1);
         assert_eq!(old.max_attempts, 1);
         assert_eq!(old.error_code.as_deref(), Some("HUNYUAN_ADAPTER_ERROR"));
-
-        let lineage: i64 = project
-            .with_db(|db| {
-                db.query_row(
-                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND event_type='generation_retry'",
-                    [&created.job.job_id],
-                    |row| row.get(0),
-                )
-            })
-            .unwrap();
         assert_eq!(
-            lineage, 1,
-            "the new job must say which request it continues"
+            list(&project)
+                .unwrap()
+                .iter()
+                .filter(|job| job.job_type == HUNYUAN_JOB_TYPE)
+                .count(),
+            1,
+            "a refused retry must not queue a job"
         );
     }
 
@@ -7370,33 +7580,42 @@ mod tests {
         );
     }
 
-    /// A double click cannot buy two GPU runs for the same approved image: the
-    /// same in-transaction duplicate guard a fresh Create uses refuses the
-    /// second request.
+    /// The duplicate guard runs before canonical refusal: when another
+    /// generation for the same approved image is already queued, the retry
+    /// names that in-flight job instead of falling through to the refusal —
+    /// a double click still cannot buy two GPU runs for one image.
     #[test]
     fn a_3d_retry_cannot_queue_a_duplicate_for_the_same_source() {
         let (_dir, project) = project();
         let source = source_image(&project, true);
-        let failed_id = failed_hunyuan_job(&project, hunyuan_request(Some(source)));
+        let failed_id = failed_hunyuan_job(&project, hunyuan_request(Some(source.clone())));
+        // Another queued generation for the same source, as a second click
+        // would leave behind.
+        let queued = insert_job(
+            &project,
+            HUNYUAN_JOB_TYPE,
+            serde_json::to_string(&HunyuanJobPayload {
+                provider_id: "local.hunyuan".into(),
+                provider_version: "1.0.0".into(),
+                model_identifier: None,
+                request: hunyuan_request(Some(source)),
+            })
+            .unwrap(),
+            1,
+        )
+        .unwrap();
         let registry = ProviderRegistry::phase8(true, true).unwrap();
-        let first = create_hunyuan_generation(
+        let error = create_hunyuan_generation(
             &project,
             &registry,
             &HardwareSnapshot::unknown(),
             hunyuan_retry_input(&project, &failed_id).unwrap(),
         )
-        .unwrap();
-        let second = create_hunyuan_generation(
-            &project,
-            &registry,
-            &HardwareSnapshot::unknown(),
-            hunyuan_retry_input(&project, &failed_id).unwrap(),
-        );
+        .unwrap_err();
         assert!(
-            matches!(second, Err(JobError::ActiveJob(_))),
-            "unexpected second outcome: {second:?}"
+            matches!(error, JobError::ActiveJob(_)),
+            "unexpected retry outcome: {error:?}"
         );
-        assert_eq!(first.job.status, "queued");
         assert_eq!(
             list(&project)
                 .unwrap()
@@ -7404,8 +7623,9 @@ mod tests {
                 .filter(|job| job.job_type == HUNYUAN_JOB_TYPE)
                 .count(),
             2,
-            "the failed request plus exactly one new generation"
+            "a refused retry must not queue a job"
         );
+        assert_eq!(queued.status, "queued");
     }
 
     #[test]
@@ -7604,9 +7824,17 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "no compatible 3D generation provider is configured"
+        // Model3d execution has no canonical probe, so creation fails closed
+        // with the canonical code instead of the old compatibility message.
+        // The refusal still persists nothing.
+        let message = error.to_string();
+        assert!(
+            message.contains("provider_readiness_unknown"),
+            "creation must use the canonical refusal code: {message}"
+        );
+        assert!(
+            message.contains("unselected") && message.contains("model3d.text_to_3d"),
+            "the refusal must stay canonical: {message}"
         );
         assert_eq!(
             project
@@ -7629,9 +7857,14 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert_eq!(
-            requested.to_string(),
-            "no compatible 3D generation provider is configured"
+        let message = requested.to_string();
+        assert!(
+            message.contains("provider_readiness_unknown"),
+            "creation must use the canonical refusal code: {message}"
+        );
+        assert!(
+            message.contains("mock.image.basic") && message.contains("model3d.text_to_3d"),
+            "the refusal must stay canonical: {message}"
         );
         assert_eq!(
             project
@@ -8016,6 +8249,8 @@ mod tests {
         registry
             .set_local_a1111_state(true, crate::providers::HealthState::Healthy, None)
             .unwrap();
+        let (_probe_server, probe_config, probe_evidence) =
+            image_generation::verified_local_probe_for_tests(None);
         create_image_generation(
             project,
             &registry,
@@ -8036,6 +8271,8 @@ mod tests {
                 },
                 provider_id: None,
             },
+            &probe_evidence,
+            &probe_config,
         )
         .unwrap()
         .job
@@ -8048,6 +8285,10 @@ mod tests {
         registry
             .set_local_a1111_state(true, crate::providers::HealthState::Healthy, None)
             .unwrap();
+        let (_probe_server, probe_config, probe_evidence) =
+            image_generation::verified_local_probe_for_tests(Some(
+                "v1-5-pruned-emaonly.safetensors",
+            ));
         let created = create_image_generation(
             &project,
             &registry,
@@ -8068,6 +8309,8 @@ mod tests {
                 },
                 provider_id: None,
             },
+            &probe_evidence,
+            &probe_config,
         )
         .unwrap();
         assert_eq!(
@@ -8143,33 +8386,42 @@ mod tests {
     }
 
     fn video_job(project: &ProjectState) -> JobInfo {
-        let mut registry = ProviderRegistry::phase7(false, true).unwrap();
-        registry
-            .set_local_comfyui_state(true, true, true, None)
-            .unwrap();
-        create_video_generation(
-            project,
-            &registry,
-            &HardwareSnapshot::unknown(),
-            CreateVideoGenerationJobInput {
-                request: VideoGenerationRequest {
-                    schema_version: 1,
-                    mode: video_generation::VideoMode::TextToVideo,
-                    prompt: "fixture".into(),
-                    negative_prompt: None,
-                    width: 320,
-                    height: 192,
-                    frame_count: 9,
-                    fps: 8,
-                    seed: Some(7),
-                    profile: video_generation::PROFILE_ID.into(),
-                    source_asset_id: None,
-                },
-                provider_id: None,
+        // Creation admission refuses unprobed video providers, which the
+        // dedicated creation-boundary tests prove. These worker-mechanic
+        // tests exercise the finish/progress machinery that runs after a
+        // claim, so they insert the row directly instead of going through
+        // the refused creation path.
+        let payload = video_generation::VideoJobPayload {
+            provider_id: video_generation::PROVIDER_ID.into(),
+            provider_version: "1.0.0".into(),
+            provider_license: crate::providers::LicenseMetadata {
+                status: crate::providers::LicenseStatus::Unknown,
+                name: None,
+                model_license: None,
+                commercial_use_allowed: None,
+                source_reference: None,
             },
+            request: VideoGenerationRequest {
+                schema_version: 1,
+                mode: video_generation::VideoMode::TextToVideo,
+                prompt: "fixture".into(),
+                negative_prompt: None,
+                width: 320,
+                height: 192,
+                frame_count: 9,
+                fps: 8,
+                seed: Some(7),
+                profile: video_generation::PROFILE_ID.into(),
+                source_asset_id: None,
+            },
+        };
+        insert_job(
+            project,
+            video_generation::VIDEO_JOB_TYPE,
+            serde_json::to_string(&payload).unwrap(),
+            1,
         )
         .unwrap()
-        .job
     }
 
     #[test]
@@ -8189,14 +8441,20 @@ mod tests {
             timeout_seconds: 300,
             ..image_generation::ImageProviderConfig::default()
         };
-        image_generation::health_for(&config, image_generation::PROVIDER_ID)
-            .expect("A1111 health validation failed");
+        let evidence = crate::provider_readiness::verify_a1111(&config, None);
+        let admitted = evidence
+            .admit(&config, None)
+            .expect("A1111 readiness validation failed");
 
         let project = ProjectState::create(&project_root, "Phase 6 Real Provider Evidence")
             .expect("evidence project creation failed");
         let mut registry = ProviderRegistry::phase6(true).unwrap();
         registry
-            .set_local_a1111_state(true, crate::providers::HealthState::Healthy, None)
+            .set_local_a1111_state(
+                config.enabled,
+                admitted.state.to_health(),
+                Some(admitted.detail.clone()),
+            )
             .unwrap();
         let created = create_image_generation(
             &project,
@@ -8220,6 +8478,8 @@ mod tests {
                 },
                 provider_id: Some(image_generation::PROVIDER_ID.into()),
             },
+            &evidence,
+            &config,
         )
         .expect("durable image job creation failed")
         .job;
@@ -10171,7 +10431,7 @@ mod tests {
         });
         let (_dir, project) = project();
         let project = Arc::new(project);
-        image_job(&project);
+        let started_job = image_job(&project);
         let config = image_generation::ImageProviderConfig {
             enabled: true,
             base_url: server.base_url().to_string(),
@@ -10206,19 +10466,33 @@ mod tests {
             holding.load(Ordering::SeqCst),
             "stop must detach the stalled request, not wait it out"
         );
-        // Promptness: the 50ms cancellation poll must dominate. The 1s bound
-        // tolerates OS scheduling/IO stalls on a loaded machine (the old 500ms
-        // class of bound conflated those with product latency); a poll-cadence
+        // Promptness: the 50ms cancellation poll must dominate once the worker
+        // is past admission. The stalled request is now the sealed admission
+        // probe, whose read timeout is a bounded 1.2s, so the 2s bound covers
+        // one probe timeout plus the poll. It still tolerates OS
+        // scheduling/IO stalls on a loaded machine, and a poll-cadence
         // regression still lands far above it. `elapsed` is reported so any
         // future failure states its own magnitude.
         assert!(
-            elapsed < Duration::from_secs(1),
-            "stop must detach the blocked request within 1s, took {elapsed:?}"
+            elapsed < Duration::from_secs(2),
+            "stop must detach the blocked request within 2s, took {elapsed:?}"
         );
         released.store(true, Ordering::SeqCst);
         server.join();
         project.disable_execution();
-        assert_eq!(recover(&project).unwrap(), 1);
+        // The stall hit the sealed admission probe, not the render: with no
+        // readable options answer the worker fails the job with the canonical
+        // refusal instead of abandoning it mid-run, so recovery has nothing
+        // to retire. (Retiring abandoned runs stays covered by the recovery
+        // tests that leave rows running.)
+        let done = get(&project, &started_job.job_id).unwrap();
+        assert_eq!(done.status, "failed");
+        let message = done.error_message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains("local.a1111") && message.contains("text_to_image"),
+            "a stalled probe must fail closed, not hang: {message}"
+        );
+        assert_eq!(recover(&project).unwrap(), 0);
     }
 
     #[test]
@@ -10711,7 +10985,15 @@ mod tests {
             quality: "master".into(),
             provider_id: None,
         };
-        let created = create_model3d_processing(&project, &registry, &snapshot, input).unwrap();
+        let blender = crate::blender::version_fixture_for_tests(&project.root);
+        let created = create_model3d_processing(
+            &project,
+            &registry,
+            &snapshot,
+            input,
+            Some(blender.as_path()),
+        )
+        .unwrap();
 
         // The result row must exist from the moment the job is created.
         let seeded = project
@@ -10839,6 +11121,7 @@ mod tests {
 
         let registry = ProviderRegistry::phase8(false, false).unwrap();
         let snapshot = crate::providers::tests::snapshot(Some(16_000), Some(50_000), None);
+        let blender = crate::blender::version_fixture_for_tests(&project.root);
         let created = create_model3d_processing(
             &project,
             &registry,
@@ -10850,6 +11133,7 @@ mod tests {
                 quality: "master".into(),
                 provider_id: None,
             },
+            Some(blender.as_path()),
         )
         .unwrap();
         let job_id = created.job.job_id.clone();
@@ -12313,10 +12597,20 @@ mod retry_success_tests {
             "images": [png_base64()],
             "info": "{\"sd_model_name\":\"mock-engine\"}"
         });
-        // The run may probe the engine before the real call, so the mock serves
-        // the same successful answer twice.
+        // Admission verifies the engine (one options probe), the chain
+        // re-reads the loaded checkpoint for size adaptation (a second
+        // options probe), and then the run makes its single authorized
+        // txt2img call — so the mock serves the probe shape twice, then the
+        // generation answer.
+        let probe = ok_response(
+            &serde_json::to_vec(&serde_json::json!({
+                "sd_model_checkpoint": "mock-engine",
+                "sd_models": [],
+            }))
+            .unwrap(),
+        );
         let answer = ok_response(&serde_json::to_vec(&body).unwrap());
-        let server = MockHttpServer::serve(vec![answer.clone(), answer]);
+        let server = MockHttpServer::serve(vec![probe.clone(), probe, answer]);
         let config = provider(server.base_url());
         let ticked = tick_with_configs(
             &project,
