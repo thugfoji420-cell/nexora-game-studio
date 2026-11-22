@@ -1136,7 +1136,35 @@ pub fn available_methods(meshy_configured: bool) -> Vec<FactoryMethod> {
         blender_detail.clone()
     };
     let procedural_ready = blender_ok && resolve_script_path().is_ok();
+    // Video is a real method only when the whole chain is present: Blender, the
+    // bundled render script and an encoder for the rendered frames.
+    let video_script = crate::blender_video::resolve_script_path().is_ok();
+    let video_encoder = crate::blender_video::find_ffmpeg().is_some();
+    let video_ready = blender_ok && video_script && video_encoder;
+    let video_detail = if video_ready {
+        "Blender and an encoder are present; animates an existing model and renders an MP4 locally".to_string()
+    } else if !blender_ok {
+        blender_detail.clone()
+    } else if !video_script {
+        "the bundled video render script is missing".to_string()
+    } else {
+        "ffmpeg is required to encode the rendered frames and was not found".to_string()
+    };
     vec![
+        FactoryMethod {
+            id: "nexora.blender.video".into(),
+            label: "Blender video studio".into(),
+            kind: MethodKind::Procedural,
+            capabilities: vec![Capability::VideoGeneration],
+            state: if video_ready {
+                MethodState::Ready
+            } else {
+                MethodState::Unavailable
+            },
+            detail: video_detail,
+            paid: false,
+            requires_model: None,
+        },
         FactoryMethod {
             id: "nexora.procedural.asset".into(),
             label: "Blender procedural asset generator".into(),

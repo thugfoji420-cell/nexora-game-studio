@@ -12,6 +12,7 @@ const CATEGORY_BY_JOB_TYPE: Record<string, JobCategory> = {
   "material.texture": "material",
   "procedural.asset": "model3d",
   "material.rematerialize": "material",
+  "blender.video": "video",
   "diagnostic.delay": "diagnostic",
   "provider.diagnostic": "diagnostic",
 };
@@ -39,6 +40,7 @@ const JOB_TYPE_LABELS: Record<string, string> = {
   "material.texture": "Material & texture",
   "procedural.asset": "Procedural 3D asset",
   "material.rematerialize": "Re-materialize existing model",
+  "blender.video": "Blender video render",
 };
 
 export const jobTypeLabel = (jobType: string): string => JOB_TYPE_LABELS[jobType] ?? jobType;

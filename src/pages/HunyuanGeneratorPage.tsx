@@ -4,6 +4,7 @@ import { formatFileSize, listAssets, pickAssetFile, importAsset, getAssetPreview
 import { formatJobProgress, getJobDetails, listJobs, renderJobStatus, requestJobCancellation, retryJob } from "../services/jobs";
 import { JobWait } from "../components/JobWait";
 import { ProceduralAssetPanel } from "../components/ProceduralAssetPanel";
+import { BlenderVideoPanel } from "../components/BlenderVideoPanel";
 import {
   completedHunyuanAssetIds,
   createHunyuanGenerationJob,
@@ -1488,6 +1489,9 @@ export function HunyuanGeneratorPage({
 
       {/* Free procedural creation: real Blender geometry, no provider needed */}
       <ProceduralAssetPanel />
+
+      {/* Free local video: real Blender animation rendered to MP4 */}
+      <BlenderVideoPanel />
 
       {/* Main Studio Grid */}
       <div className="studio-main-grid">
