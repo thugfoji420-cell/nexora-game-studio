@@ -5704,6 +5704,39 @@ fn route_creation_request(
     )
 }
 
+/// Execute a Smart Brain image request through the existing image job pipeline.
+///
+/// Routing decides the provider first. When the eligible method is not a real
+/// local image generator the request is refused with the router's own
+/// explanation, so nothing silently falls back to a paid provider. When it is
+/// the local A1111 generator, the job is created by `create_image_generation_job`,
+/// which keeps provider validation, the health probe, checkpoint checks and the
+/// approval workflow in exactly one place.
+#[tauri::command]
+async fn create_image_from_smart_brain(
+    prompt: String,
+    request: image_generation::ImageGenerationRequest,
+    policy: Option<creation_factory::FactoryPolicy>,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let route = route_creation_request(prompt, policy);
+    let provider_id = creation_factory::image_provider_for_route(&route)?;
+    let created = create_image_generation_job(
+        jobs::CreateImageGenerationJobInput {
+            request,
+            provider_id: Some(provider_id.clone()),
+        },
+        state,
+    )
+    .await?;
+    Ok(serde_json::json!({
+        "methodId": provider_id,
+        "reason": route.reason,
+        "job": created.job,
+        "compatibility": created.compatibility,
+    }))
+}
+
 /// Reattach an interrupted material job to the Meshy task it already paid for.
 /// Reads the persisted task; never creates a new one.
 #[tauri::command]
@@ -9623,6 +9656,7 @@ pub fn run() {
             get_rematerialize_job_details,
             get_procedural_job_details,
             route_creation_request,
+            create_image_from_smart_brain,
             texture_provider_status,
             get_material_texture_result,
             recover_material_texture_job,

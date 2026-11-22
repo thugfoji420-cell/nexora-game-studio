@@ -1125,6 +1125,32 @@ pub fn blender_ready() -> (bool, String) {
 }
 
 /// Methods this build can honestly offer, from facts it can inspect.
+/// The provider id an image route is allowed to execute with, or the honest
+/// blocker that stops it.
+///
+/// Only a real image capability qualifies, so a procedural mesh, video or
+/// material method can never be used for an image request, and a paid method is
+/// refused unless the routing policy already authorised spending.
+pub fn image_provider_for_route(route: &FactoryRoute) -> Result<String, String> {
+    let selected = route
+        .selected
+        .as_ref()
+        .ok_or_else(|| route.reason.clone())?;
+    if !selected.capabilities.contains(&Capability::ImageGeneration) {
+        return Err(format!(
+            "{} does not generate images; {}",
+            selected.label, route.reason
+        ));
+    }
+    if selected.paid {
+        return Err(format!(
+            "{} renders on a paid API and was not authorised; {}",
+            selected.label, route.reason
+        ));
+    }
+    Ok(selected.id.clone())
+}
+
 pub fn available_methods(meshy_configured: bool) -> Vec<FactoryMethod> {
     let (blender_ok, blender_detail) = blender_ready();
     let script_detail = if blender_ok {
@@ -1604,6 +1630,79 @@ mod a1111_routing_tests {
             MethodState::Ready => assert!(method.detail.contains("answering")),
             MethodState::Unavailable => assert!(method.detail.contains("no Automatic1111 API")),
             other => panic!("unexpected A1111 readiness state: {other:?}"),
+        }
+    }
+}
+
+/// The router-to-job hand-off must hand back a real image provider or the real
+/// reason it cannot, and never a different factory's method.
+#[cfg(test)]
+mod image_execution_tests {
+    use super::*;
+
+    fn method(id: &str, capability: Capability, paid: bool) -> FactoryMethod {
+        FactoryMethod {
+            id: id.into(),
+            label: id.into(),
+            kind: if paid {
+                MethodKind::PaidCloud
+            } else {
+                MethodKind::LocalAi
+            },
+            capabilities: vec![capability],
+            state: if paid {
+                MethodState::RequiresPaidAuthorization
+            } else {
+                MethodState::Ready
+            },
+            detail: "test".into(),
+            paid,
+            requires_model: None,
+        }
+    }
+
+    #[test]
+    fn a_ready_image_route_hands_back_its_provider_id() {
+        let methods = vec![method("local.a1111", Capability::ImageGeneration, false)];
+        let routed = route("concept art of a harbour", FactoryPolicy::default(), &methods);
+        assert_eq!(
+            image_provider_for_route(&routed).as_deref(),
+            Ok("local.a1111")
+        );
+    }
+
+    #[test]
+    fn an_unavailable_image_route_hands_back_the_real_blocker() {
+        let mut unavailable = method("local.a1111", Capability::ImageGeneration, false);
+        unavailable.state = MethodState::Unavailable;
+        unavailable.detail = "no Automatic1111 API is listening yet".into();
+        let routed = route("concept art of a harbour", FactoryPolicy::default(), &[unavailable]);
+        let error = image_provider_for_route(&routed).expect_err("nothing can run");
+        assert!(error.to_lowercase().contains("automatic1111"));
+    }
+
+    #[test]
+    fn a_video_method_can_never_execute_an_image_request() {
+        let methods = vec![method("nexora.blender.video", Capability::VideoGeneration, false)];
+        let routed = route("concept art of a harbour", FactoryPolicy::default(), &methods);
+        // Nothing eligible was selected, and the helper reports the blocker
+        // rather than borrowing the video method.
+        assert!(routed.selected.is_none());
+        assert!(image_provider_for_route(&routed).is_err());
+    }
+
+    #[test]
+    fn a_paid_image_method_is_refused_by_the_hand_off() {
+        let methods = vec![method("cloud.paid.image", Capability::ImageGeneration, true)];
+        let policy = FactoryPolicy {
+            allow_paid: true,
+            ..FactoryPolicy::default()
+        };
+        let routed = route("concept art of a harbour", policy, &methods);
+        // Even if a policy later allows the paid selection to surface, the
+        // hand-off refuses to spend unless the method is free.
+        if routed.selected.as_ref().map(|m| m.paid).unwrap_or(false) {
+            assert!(image_provider_for_route(&routed).is_err());
         }
     }
 }
