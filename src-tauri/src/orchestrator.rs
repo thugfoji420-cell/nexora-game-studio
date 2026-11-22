@@ -426,6 +426,30 @@ pub fn bind(
     model: Option<&Choice>,
     readiness: Option<ProviderReadiness>,
 ) -> RouteBinding {
+    // Eligibility is decided here, once: a provider that readiness has not
+    // cleared (offline, starting, misconfigured, resource-blocked, unsupported
+    // capability, unknown) cannot be bound, even if routing or a factory
+    // ranked it first. Ranking is a preference; this is the gate.
+    if let Some(blocked) = readiness
+        .as_ref()
+        .filter(|readiness| !readiness.is_selectable())
+    {
+        return RouteBinding {
+            capability,
+            provider_id: None,
+            model: None,
+            basis: BindingBasis::None,
+            reason: format!(
+                "{} cannot execute {}: {}",
+                blocked.provider_id,
+                capability.as_str(),
+                blocked.detail
+            ),
+            alternatives: Vec::new(),
+            decision_authority: DECISION_AUTHORITY.into(),
+            readiness,
+        };
+    }
     let factory_governs = capability.job_type().is_some() && capability.smart_brain_kind().is_some();
     if factory_governs && let Some(route) = factory {
         if let Some(selected) = route.selected.as_ref() {

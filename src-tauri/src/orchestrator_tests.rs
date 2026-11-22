@@ -67,6 +67,64 @@ fn a_plan_and_its_task_graph_survive_a_round_trip() {
 }
 
 #[test]
+fn readiness_denies_binding_for_every_non_selectable_state() {
+    use crate::provider_readiness::{capability_readiness, ReadinessState};
+    use crate::providers::HealthState;
+
+    for (state, health, supported, blocked, expected) in [
+        ("offline", HealthState::Unavailable, true, false, ReadinessState::Unavailable),
+        ("misconfigured", HealthState::Misconfigured, true, false, ReadinessState::Misconfigured),
+        ("blocked", HealthState::Healthy, true, true, ReadinessState::ResourceBlocked),
+        ("unknown", HealthState::Unknown, true, false, ReadinessState::Unavailable),
+        ("unsupported", HealthState::Healthy, false, false, ReadinessState::Unavailable),
+    ] {
+        let readiness = capability_readiness(
+            "local.a1111",
+            "image",
+            supported,
+            health,
+            blocked,
+            "probe detail",
+        );
+        assert_eq!(readiness.state, expected, "{state}");
+        let binding = orchestrator::bind(
+            TaskCapability::Image,
+            None,
+            None,
+            Some(readiness),
+        );
+        assert_eq!(binding.provider_id, None, "{state} must not bind a provider");
+        assert!(
+            binding.reason.contains("cannot execute image"),
+            "{state} refusal must explain itself: {}",
+            binding.reason
+        );
+    }
+}
+
+#[test]
+fn readiness_never_turns_degrades_into_an_implicit_ready() {
+    use crate::provider_readiness::capability_readiness;
+    use crate::providers::HealthState;
+
+    let degraded = capability_readiness(
+        "local.a1111",
+        "image",
+        true,
+        HealthState::Degraded,
+        false,
+        "slow but answering",
+    );
+    // Degraded keeps its own state and detail: it is selectable by explicit
+    // policy, never silently promoted to Ready.
+    assert_eq!(degraded.state, crate::provider_readiness::ReadinessState::Degraded);
+    assert!(degraded.is_selectable());
+    let binding = orchestrator::bind(TaskCapability::Image, None, None, Some(degraded));
+    assert!(binding.provider_id.is_none(), "no offer was made, so none is bound");
+    assert!(binding.readiness.is_some());
+}
+
+#[test]
 fn a_repeated_request_reuses_its_live_plan_but_never_a_terminal_one() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("Reuse"), "Reuse").unwrap();
