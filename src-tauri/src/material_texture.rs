@@ -1103,6 +1103,16 @@ pub struct MaterialTextureResult {
     pub remote_state: Option<String>,
     pub cancel_state: Option<String>,
     pub recovery_state: Option<String>,
+    /// How the output was produced, from the job's own provider record:
+    /// `local` (library image applied in Blender), `paid_cloud` (Meshy) or
+    /// `unknown` for a row that never recorded a provider.
+    pub provider_category: String,
+    pub provider_is_paid: bool,
+    /// True only when the job owns a remote task that never produced an asset,
+    /// so reattaching to that task is the correct next action.
+    pub recovery_available: bool,
+    /// Provider files already staged on disk for this job (GLB and maps).
+    pub staged_files: Vec<String>,
     pub geometry_check: Option<GeometryCheck>,
     pub uv: Option<UvInspection>,
     pub uv_method: Option<String>,
@@ -1125,6 +1135,23 @@ pub struct MaterialTextureJobSummary {
     pub style: String,
     pub resolution: u32,
     pub created_at_ms: i64,
+    /// Provider task this job owns, when one was persisted. The history list
+    /// uses it to offer recovery for a job the queue can no longer run.
+    pub provider_task_id: Option<String>,
+    pub processing_stage: Option<String>,
+    /// True when reattaching to that task is possible and no asset exists yet.
+    pub recovery_available: bool,
+}
+
+/// Classify a material job by how it produces its output. Only a recorded
+/// provider earns a category, and only Meshy is classified as paid here.
+pub fn provider_billing(provider_id: Option<&str>, mode: &str) -> (&'static str, bool) {
+    match provider_id.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(texture_providers::MESHY_PROVIDER_ID) => ("paid_cloud", true),
+        Some(_) => ("unknown", false),
+        None if mode == "texture_apply" => ("local", false),
+        None => ("unknown", false),
+    }
 }
 
 pub fn get_result(
@@ -1232,13 +1259,22 @@ pub fn get_result(
             },
         )
         .ok();
+    let provider_id = provider.as_ref().and_then(|row| row.0.clone());
+    let provider_task_id = provider.as_ref().and_then(|row| row.2.clone());
+    let output_asset_id = row.5.clone();
+    let (provider_category, provider_is_paid) = provider_billing(provider_id.as_deref(), &row.6);
+    // A job with no recorded provider is not classified as free: only a recorded
+    // local workflow earns that label.
+    let recovery_available = provider_task_id.is_some() && output_asset_id.is_none();
+    let staged_files = staged_provider_files(project, job_id);
+
     Ok(MaterialTextureResult {
         job_id: row.0,
         status: row.1,
         processing_stage: row.2,
         source_asset_id: row.3,
         texture_asset_id: row.4,
-        output_asset_id: row.5,
+        output_asset_id,
         mode: row.6,
         prompt: row.7,
         style: row.8,
@@ -1272,6 +1308,10 @@ pub fn get_result(
         remote_state: lifecycle.as_ref().and_then(|row| row.2.clone()),
         cancel_state: lifecycle.as_ref().and_then(|row| row.3.clone()),
         recovery_state: lifecycle.as_ref().and_then(|row| row.4.clone()),
+        provider_category: provider_category.to_string(),
+        provider_is_paid,
+        recovery_available,
+        staged_files,
         created_at_ms: row.20,
         completed_at_ms: row.21,
     })
@@ -1283,19 +1323,24 @@ pub fn list_jobs(
     let db = project.db.lock().unwrap();
     let mut statement = db.prepare(
         "SELECT m.job_id, COALESCE(j.status,'completed'), m.source_asset_id, m.output_asset_id, \
-                m.style, m.resolution, m.created_at_ms \
+                m.style, m.resolution, m.created_at_ms, m.provider_task_id, m.processing_stage \
          FROM material_texture_jobs m LEFT JOIN jobs j ON j.job_id = m.job_id \
-         ORDER BY m.created_at_ms DESC, m.job_id DESC LIMIT 50",
+         ORDER BY m.created_at_ms DESC, m.job_id DESC LIMIT 200",
     )?;
     let rows = statement.query_map([], |row| {
+        let output_asset_id: Option<String> = row.get(3)?;
+        let provider_task_id: Option<String> = row.get(7)?;
         Ok(MaterialTextureJobSummary {
             job_id: row.get(0)?,
             status: row.get(1)?,
             source_asset_id: row.get(2)?,
-            output_asset_id: row.get(3)?,
+            recovery_available: provider_task_id.is_some() && output_asset_id.is_none(),
+            output_asset_id,
             style: row.get(4)?,
             resolution: row.get(5)?,
             created_at_ms: row.get(6)?,
+            provider_task_id,
+            processing_stage: row.get(8)?,
         })
     })?;
     let mut jobs = Vec::new();
@@ -1968,21 +2013,45 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), MaterialTextureError> {
     Ok(())
 }
 
+fn provider_staging_path(project: &ProjectState, job_id: &str) -> Option<PathBuf> {
+    let job = Uuid::parse_str(job_id).ok()?;
+    Some(
+        project
+            .root
+            .join(".nexora")
+            .join("jobs")
+            .join(job.to_string())
+            .join("material_texture")
+            .join("provider"),
+    )
+}
+
 fn provider_staging_dir(
     project: &ProjectState,
     job_id: &str,
 ) -> Result<PathBuf, MaterialTextureError> {
-    let job = Uuid::parse_str(job_id)
-        .map_err(|_| MaterialTextureError::InvalidInput("invalid job id".into()))?;
-    let dir = project
-        .root
-        .join(".nexora")
-        .join("jobs")
-        .join(job.to_string())
-        .join("material_texture")
-        .join("provider");
+    let dir = provider_staging_path(project, job_id)
+        .ok_or_else(|| MaterialTextureError::InvalidInput("invalid job id".into()))?;
     fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// Provider files this job already staged. Read without creating the directory:
+/// opening an old job must not write anything into the project.
+fn staged_provider_files(project: &ProjectState, job_id: &str) -> Vec<String> {
+    let Some(dir) = provider_staging_path(project, job_id) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .collect();
+    files.sort();
+    files
 }
 
 /// Paint an existing model with a real AI texture provider.
@@ -2935,6 +3004,64 @@ mod tests {
         let record = provider_record(&project, &submitted).unwrap();
         assert_eq!(record.task_id.as_deref(), Some("task-1"));
         assert!(!record.submission_is_ambiguous());
+    }
+
+    #[test]
+    fn billing_and_recovery_flags_follow_the_recorded_provider() {
+        assert_eq!(
+            provider_billing(Some("cloud.meshy"), "ai_generate"),
+            ("paid_cloud", true)
+        );
+        assert_eq!(provider_billing(Some("  "), "texture_apply"), ("local", false));
+        assert_eq!(provider_billing(None, "texture_apply"), ("local", false));
+        // No provider and no local workflow is not assumed to be free.
+        assert_eq!(provider_billing(None, "ai_generate"), ("unknown", false));
+        assert_eq!(provider_billing(Some("other"), "ai_generate"), ("unknown", false));
+    }
+
+    #[test]
+    fn staged_provider_files_are_read_without_writing_to_the_project() {
+        let (_dir, project) = lifecycle_project();
+        let job_id = insert_material_job(&project, Some("accepted"), Some("task-1"));
+        assert!(staged_provider_files(&project, &job_id).is_empty());
+        let dir = provider_staging_path(&project, &job_id).unwrap();
+        assert!(
+            !dir.exists(),
+            "inspecting an old job must not create project files"
+        );
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("provider_model.glb"), b"glTF").unwrap();
+        fs::write(dir.join("base_color.png"), b"png").unwrap();
+        assert_eq!(
+            staged_provider_files(&project, &job_id),
+            vec!["base_color.png".to_string(), "provider_model.glb".to_string()]
+        );
+        assert!(staged_provider_files(&project, "not-a-uuid").is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_paid_job_reports_recovery_availability_from_persisted_state() {
+        let (_dir, project) = lifecycle_project();
+        let job_id = insert_material_job(&project, Some("accepted"), Some("task-7"));
+        {
+            let db = project.db.lock().unwrap();
+            db.execute(
+                "UPDATE material_texture_jobs SET provider_id='cloud.meshy' WHERE job_id=?1",
+                rusqlite::params![job_id],
+            )
+            .unwrap();
+        }
+        let result = get_result(&project, &job_id).unwrap();
+        assert!(result.recovery_available);
+        assert_eq!(result.provider_category, "paid_cloud");
+        assert!(result.provider_is_paid);
+        assert_eq!(result.provider_task_id.as_deref(), Some("task-7"));
+        assert_eq!(result.submission_state.as_deref(), Some("accepted"));
+        // The history list carries the same facts without opening each job.
+        let listed = list_jobs(&project).unwrap();
+        let row = listed.iter().find(|row| row.job_id == job_id).unwrap();
+        assert!(row.recovery_available);
+        assert_eq!(row.provider_task_id.as_deref(), Some("task-7"));
     }
 
     #[test]

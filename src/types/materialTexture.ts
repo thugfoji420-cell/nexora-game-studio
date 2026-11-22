@@ -141,6 +141,14 @@ export interface MaterialTextureResult {
   providerId: string | null;
   providerModel: string | null;
   providerTaskId: string | null;
+  /** How this output was produced, from the job's recorded provider. */
+  providerCategory: "local" | "paid_cloud" | "unknown";
+  providerIsPaid: boolean;
+  /** True when the job owns a remote task that never produced an asset, so
+   * reattaching to it is the right action. */
+  recoveryAvailable: boolean;
+  /** Provider files already staged on disk (GLB and maps). */
+  stagedFiles: string[];
   providerResolution: number | null;
   deliveredResolution: number | null;
   consumedCredits: number | null;
@@ -180,4 +188,9 @@ export interface MaterialTextureJobSummary {
   style: string;
   resolution: number;
   createdAtMs: number;
+  /** Persisted remote task, when the job owns one. */
+  providerTaskId: string | null;
+  processingStage: string | null;
+  /** True when reattaching to that task is possible and no asset exists yet. */
+  recoveryAvailable: boolean;
 }
