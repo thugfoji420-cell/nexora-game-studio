@@ -194,6 +194,66 @@ impl ProviderReadiness {
     }
 }
 
+/// The Blender capability the adapter can prove from a version answer: the
+/// headless model-processing pipeline NEXORA already drives. No other Blender
+/// capability has evidence yet.
+pub const BLENDER_MODEL_PROCESSING: &str = "model_processing";
+pub const BLENDER_PROVIDER_ID: &str = "local.blender";
+
+/// Convert verified Blender evidence into canonical readiness.
+///
+/// Discovery stays in `blender::discover`; this adapter only classifies its
+/// result together with the version answer. A configured path alone is not
+/// readiness, and a capability without evidence stays Unknown.
+pub fn blender_readiness(
+    executable: Option<&std::path::Path>,
+    capability: &str,
+    validate: impl FnOnce(&std::path::Path) -> Result<String, String>,
+) -> ProviderReadiness {
+    let Some(executable) = executable else {
+        return ProviderReadiness::new(
+            BLENDER_PROVIDER_ID,
+            capability,
+            ReadinessState::Unavailable,
+            "no Blender executable was found; install Blender or configure its path",
+            ProbeKind::Credential,
+        );
+    };
+    if capability != BLENDER_MODEL_PROCESSING {
+        return ProviderReadiness::unknown(
+            BLENDER_PROVIDER_ID,
+            capability,
+            "Blender evidence only covers headless model processing; this capability has no probe",
+        );
+    }
+    match validate(executable) {
+        Ok(version) if !version.trim().is_empty() => ProviderReadiness::new(
+            BLENDER_PROVIDER_ID,
+            capability,
+            ReadinessState::Ready,
+            format!(
+                "Blender {version} answered its version query; headless processing is available"
+            ),
+            ProbeKind::Credential,
+        ),
+        Ok(_) => ProviderReadiness::unknown(
+            BLENDER_PROVIDER_ID,
+            capability,
+            "the Blender version query returned no version, so headless processing is unproven",
+        ),
+        Err(error) => ProviderReadiness::new(
+            BLENDER_PROVIDER_ID,
+            capability,
+            ReadinessState::Misconfigured,
+            format!(
+                "{} is not a usable Blender executable: {error}",
+                executable.display()
+            ),
+            ProbeKind::Credential,
+        ),
+    }
+}
+
 impl ProviderReadiness {
     /// A capability no probe can prove yet. The detail names the missing
     /// evidence so a later probe replaces this record instead of guessing.
@@ -600,6 +660,42 @@ mod tests {
         });
         assert_eq!(state, ReadinessState::Unavailable);
         assert!(!state.is_selectable());
+    }
+
+    #[test]
+    fn blender_readiness_is_evidence_based_and_capability_specific() {
+        use std::path::Path;
+        let path = Path::new("C:/Blender/blender.exe");
+
+        let missing = blender_readiness(None, BLENDER_MODEL_PROCESSING, |_| unreachable!());
+        assert_eq!(missing.state, ReadinessState::Unavailable);
+
+        let ready = blender_readiness(Some(path), BLENDER_MODEL_PROCESSING, |_| {
+            Ok("4.2.1".into())
+        });
+        assert_eq!(ready.state, ReadinessState::Ready);
+        assert!(ready.detail.contains("4.2.1"));
+        assert!(admit_execution(&ready).is_ok());
+
+        let empty = blender_readiness(Some(path), BLENDER_MODEL_PROCESSING, |_| Ok("  ".into()));
+        assert_eq!(empty.state, ReadinessState::Unknown);
+        assert!(!empty.state.admits_execution());
+
+        let broken = blender_readiness(Some(path), BLENDER_MODEL_PROCESSING, |_| {
+            Err("exit code 3221225781".into())
+        });
+        assert_eq!(broken.state, ReadinessState::Misconfigured);
+        assert!(broken.detail.contains("not a usable Blender executable"));
+
+        let unproven = blender_readiness(Some(path), "cleanup_optimization", |_| {
+            Ok("4.2.1".into())
+        });
+        assert_eq!(unproven.state, ReadinessState::Unknown);
+        assert!(
+            admit_execution(&unproven).is_err(),
+            "an unproven Blender capability must not be admitted"
+        );
+        assert_eq!(unproven.provider_id, BLENDER_PROVIDER_ID);
     }
 
     #[test]
