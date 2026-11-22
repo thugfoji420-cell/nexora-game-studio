@@ -1,8 +1,8 @@
 # HANDOFF — Image factory + Smart Brain image routing
 
 Status: **routing implemented in `local.a1111`** (readiness probe + capability
-registration + image intent routing + tests). Remaining: submitting a job
-directly from the router result (the workspace still owns submission).
+registration + image intent routing + tests). Remaining: **no UI mounts it yet** — `create_image_from_smart_brain` is reachable
+only through `src/services/smartBrainImage.ts`, and no page calls that service.
 
 Previous note:
 
@@ -42,3 +42,35 @@ The working tree is identical to `a05f1d0` except for this note.
    `cargo test --lib creation_factory::`, `cargo test --lib image_generation::`,
    `npx tsc --noEmit`, `npx vitest run`; then `npx tauri build --no-bundle`.
 5. Do not run a heavy generation; A1111 is not started automatically.
+
+
+## Smart Brain image UI — remaining work (exact)
+
+The backend path is complete: `route_creation_request` → `image_provider_for_route`
+→ `create_image_generation_job`, exposed as `create_image_from_smart_brain` and
+wrapped for the frontend by `src/services/smartBrainImage.ts`
+(`createImageFromSmartBrain`, tested in `smartBrainImage.test.ts`).
+
+Nothing mounts it. There is no dedicated Smart Brain page; the closest surface is
+`src/pages/StudioChatPage.tsx` (4608 lines, already owns the chat pipeline,
+model picker and StudioOperationsPanel). To finish:
+
+1. Add a `SmartBrainImagePanel` component modelled on `BlenderVideoPanel`
+   (`.blender-video*` styles in `src/styles.css` are the template to mirror):
+   prompt textarea, reuse the Image Generator's request defaults, a submit button
+   disabled while a submission is active (duplicate protection), the returned
+   `methodId` + `reason`, then the real job status polled with
+   `getJobDetails(jobId)` until `completed`/`failed`.
+2. Preview with `getImageGenerationResult(jobId)` (same call the Image Generator
+   uses) — never assume success from a queued job.
+3. Approval must call the existing approve command used by the Image Generator;
+   do not add a second approval path, and do not auto-approve or auto-start 3D.
+4. Mount the panel inside `StudioChatPage` next to `StudioOperationsPanel`, then
+   run `npx tsc --noEmit`, `npx vitest run`, and a Tauri build, and verify by
+   launching that binary.
+
+Checkpoint-aware readiness is still a job-time validation (the image job rejects a
+missing checkpoint through `validate_image_generation`); the router state remains
+"API listening / not listening" because checkpoint identity must come from
+`model_registry::a1111_inventory`, which needs provider facts gathered over HTTP
+by the caller that owns the A1111 client.
