@@ -55,6 +55,10 @@ pub enum ReadinessState {
     /// The provider is healthy but the machine cannot admit this work now
     /// (GPU/RAM budget). Distinct from a provider fault.
     ResourceBlocked,
+    /// No canonical evidence exists yet for this provider/capability. It is
+    /// not a fault and not health: the probe that would prove the capability
+    /// has not been built. Unknown never admits execution.
+    Unknown,
 }
 
 impl ReadinessState {
@@ -67,6 +71,7 @@ impl ReadinessState {
             ReadinessState::Unavailable => "unavailable",
             ReadinessState::Misconfigured => "misconfigured",
             ReadinessState::ResourceBlocked => "resource_blocked",
+            ReadinessState::Unknown => "unknown",
         }
     }
 
@@ -102,6 +107,7 @@ impl ReadinessState {
             ReadinessState::Starting => "provider_starting",
             ReadinessState::Misconfigured => "provider_misconfigured",
             ReadinessState::ResourceBlocked => "resource_blocked",
+            ReadinessState::Unknown => "provider_readiness_unknown",
         }
     }
 
@@ -116,7 +122,8 @@ impl ReadinessState {
             ReadinessState::Misconfigured => HealthState::Misconfigured,
             ReadinessState::Offline
             | ReadinessState::Starting
-            | ReadinessState::Unavailable => HealthState::Unavailable,
+            | ReadinessState::Unavailable
+            | ReadinessState::Unknown => HealthState::Unavailable,
         }
     }
 
@@ -136,7 +143,8 @@ impl ReadinessState {
             ReadinessState::ResourceBlocked => MethodState::ResourceBlocked,
             ReadinessState::Offline
             | ReadinessState::Starting
-            | ReadinessState::Unavailable => MethodState::Unavailable,
+            | ReadinessState::Unavailable
+            | ReadinessState::Unknown => MethodState::Unavailable,
         }
     }
 }
@@ -183,6 +191,20 @@ impl ProviderReadiness {
 
     pub fn is_selectable(&self) -> bool {
         self.state.is_selectable()
+    }
+}
+
+impl ProviderReadiness {
+    /// A capability no probe can prove yet. The detail names the missing
+    /// evidence so a later probe replaces this record instead of guessing.
+    pub fn unknown(provider_id: &str, capability: &str, missing_evidence: &str) -> Self {
+        Self::new(
+            provider_id,
+            capability,
+            ReadinessState::Unknown,
+            missing_evidence,
+            ProbeKind::Credential,
+        )
     }
 }
 
@@ -334,6 +356,9 @@ pub fn a1111_detail(state: ReadinessState) -> &'static str {
         }
         ReadinessState::Offline => {
             "no Automatic1111 API is listening; start the local server to generate images"
+        }
+        ReadinessState::Unknown => {
+            "no Automatic1111 readiness evidence has been collected yet"
         }
         ReadinessState::Starting => {
             "Automatic1111's port is open but its API has not answered yet; it is probably still starting"
@@ -575,6 +600,22 @@ mod tests {
         });
         assert_eq!(state, ReadinessState::Unavailable);
         assert!(!state.is_selectable());
+    }
+
+    #[test]
+    fn an_unprobed_capability_is_explicitly_unknown_and_denied() {
+        let readiness = ProviderReadiness::unknown(
+            "local.hunyuan3d",
+            "text_to_3d",
+            "no canonical capability probe exists for Hunyuan3D yet",
+        );
+        assert_eq!(readiness.state, ReadinessState::Unknown);
+        assert!(!readiness.state.admits_execution());
+        assert!(!readiness.is_selectable());
+        assert_eq!(readiness.state.refusal_code(), "provider_readiness_unknown");
+        let refusal = admit_execution(&readiness).expect_err("unknown is never admitted");
+        assert_eq!(refusal.code, "provider_readiness_unknown");
+        assert!(refusal.detail.contains("no canonical capability probe"));
     }
 
     #[test]
