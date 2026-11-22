@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { formatFileSize, listAssets, pickAssetFile, importAsset, getAssetPreview } from "../services/assets";
 import { formatJobProgress, getJobDetails, listJobs, renderJobStatus, requestJobCancellation, retryJob } from "../services/jobs";
 import { JobWait } from "../components/JobWait";
+import { ProceduralAssetPanel } from "../components/ProceduralAssetPanel";
 import {
   completedHunyuanAssetIds,
   createHunyuanGenerationJob,
@@ -1484,6 +1485,9 @@ export function HunyuanGeneratorPage({
            </button>
          </div>
        </section>
+
+      {/* Free procedural creation: real Blender geometry, no provider needed */}
+      <ProceduralAssetPanel />
 
       {/* Main Studio Grid */}
       <div className="studio-main-grid">

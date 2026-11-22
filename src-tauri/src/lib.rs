@@ -15,6 +15,7 @@ mod code_agent;
 mod code_agent_protocol;
 mod code_workspace;
 mod comfy_progress;
+mod creation_factory;
 mod command_exec;
 mod connectivity;
 pub mod cost_evidence;
@@ -5557,6 +5558,58 @@ fn get_material_texture_result(
         .map_err(|error| command_error(&state, error.code(), error))
 }
 
+/// The free procedural catalog: every generator, its defaults and its workload
+/// estimate. Read from the module, never from a mock.
+#[tauri::command]
+fn procedural_asset_catalog() -> serde_json::Value {
+    let (blender_ready, blender_detail) = creation_factory::blender_ready();
+    serde_json::json!({
+        "blenderReady": blender_ready,
+        "blenderDetail": blender_detail,
+        "generators": creation_factory::catalog(),
+        "materials": creation_factory::material_presets(),
+        "maxDimensionMeters": creation_factory::MAX_DIMENSION_M,
+        "maxSegments": creation_factory::MAX_SEGMENTS,
+    })
+}
+
+#[tauri::command]
+fn create_procedural_asset_job(
+    spec: creation_factory::AssetSpec,
+    state: State<'_, AppState>,
+) -> Result<jobs::JobInfo, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    jobs::create_procedural_asset(&project, spec)
+        .map_err(|error| command_error(&state, "procedural_job_create_failed", error))
+}
+
+#[tauri::command]
+fn get_procedural_job_details(
+    job_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<creation_factory::ProceduralJobDetails>, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    Ok(creation_factory::job_details(&project, &job_id))
+}
+
+/// Which available method NEXORA would use for a prompt, and why.
+///
+/// The method list is built from facts this build can inspect (Blender presence,
+/// the bundled generator, the Meshy credential). Paid methods are reported, never
+/// selected without permission.
+#[tauri::command]
+fn route_creation_request(
+    prompt: String,
+    policy: Option<creation_factory::FactoryPolicy>,
+) -> creation_factory::FactoryRoute {
+    let methods = creation_factory::available_methods(texture_providers::status().credential_configured);
+    creation_factory::route(
+        &prompt,
+        policy.unwrap_or_default(),
+        &methods,
+    )
+}
+
 /// Reattach an interrupted material job to the Meshy task it already paid for.
 /// Reads the persisted task; never creates a new one.
 #[tauri::command]
@@ -9466,6 +9519,10 @@ pub fn run() {
             inspect_material_source,
             material_texture_capabilities,
             create_material_texture_job,
+            procedural_asset_catalog,
+            create_procedural_asset_job,
+            get_procedural_job_details,
+            route_creation_request,
             texture_provider_status,
             get_material_texture_result,
             recover_material_texture_job,

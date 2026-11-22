@@ -39,6 +39,7 @@ pub const VIDEO_GENERATION_JOB_TYPE: &str = video_generation::VIDEO_JOB_TYPE;
 pub const MODEL3D_GENERATION_JOB_TYPE: &str = model3d_generation::MODEL3D_JOB_TYPE;
 pub const MODEL3D_PROCESSING_JOB_TYPE: &str = "model3d.processing";
 pub const MATERIAL_TEXTURE_JOB_TYPE: &str = material_texture::MATERIAL_TEXTURE_JOB_TYPE;
+pub const PROCEDURAL_JOB_TYPE: &str = crate::creation_factory::PROCEDURAL_JOB_TYPE;
 const PROVIDER_PROTOCOL_VERSION: u32 = 1;
 const MIN_DURATION_MS: u64 = 10;
 const MAX_DURATION_MS: u64 = 60_000;
@@ -143,6 +144,7 @@ enum JobPayload {
     Model3d(Model3dJobPayload),
     Model3dProcessing(Model3dProcessingJobPayload),
     MaterialTexture(MaterialTextureJobPayload),
+    Procedural(crate::creation_factory::ProceduralJobPayload),
     Hunyuan(HunyuanJobPayload),
 }
 
@@ -156,6 +158,7 @@ impl JobPayload {
             Self::Model3d(payload) => Some(&payload.provider_id),
             Self::Model3dProcessing(payload) => Some(&payload.provider_id),
             Self::MaterialTexture(payload) => payload.texture_provider_id.as_deref(),
+            Self::Procedural(_) => None,
             Self::Hunyuan(payload) => Some(&payload.provider_id),
             Self::Delay(_) | Self::Provider(_) => None,
         }
@@ -170,6 +173,7 @@ impl JobPayload {
             | Self::Model3d(_)
             | Self::Model3dProcessing(_)
             | Self::MaterialTexture(_)
+            | Self::Procedural(_)
             | Self::Hunyuan(_) => 0,
         }
     }
@@ -1059,6 +1063,49 @@ pub fn create_material_texture(
         job,
         uv: inspection.uv,
     })
+}
+
+/// Queue one free procedural asset.
+///
+/// There is no provider and no paid operation: the spec is validated here so a
+/// nonsense request fails before a job exists, and the job is created with two
+/// attempts because a Blender crash is safe to retry. The Blender availability
+/// check is real (the executable is resolved), never assumed.
+pub fn create_procedural_asset(
+    project: &ProjectState,
+    spec: crate::creation_factory::AssetSpec,
+) -> Result<JobInfo, JobError> {
+    crate::creation_factory::validate_spec(&spec).map_err(JobError::InvalidInput)?;
+    let (blender_ok, detail) = crate::creation_factory::blender_ready();
+    if !blender_ok {
+        return Err(JobError::InvalidInput(format!(
+            "procedural generation needs Blender: {detail}"
+        )));
+    }
+    crate::creation_factory::resolve_script_path()
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    let payload = crate::creation_factory::ProceduralJobPayload { spec: spec.clone() };
+    let job = insert_job(
+        project,
+        PROCEDURAL_JOB_TYPE,
+        serde_json::to_string(&payload)?,
+        2,
+    )?;
+    let now = now_ms();
+    {
+        let db = project.db.lock().unwrap();
+        let _ = db.execute(
+            "INSERT INTO procedural_asset_jobs (job_id, kind, spec_json, stage, created_at_ms, updated_at_ms) \
+             VALUES (?1,?2,?3,'queued',?4,?4)",
+            rusqlite::params![
+                job.job_id,
+                spec.kind.as_str(),
+                serde_json::to_string(&spec).ok(),
+                now,
+            ],
+        );
+    }
+    Ok(job)
 }
 
 /// Persist the outcome of a Blender processing run into model3d_processing_jobs and
@@ -4120,6 +4167,50 @@ fn run_claimed_body(
                 }
             }
         }
+        JobPayload::Procedural(payload) => {
+            update_image_progress(&mut db, &job, owner, 5, "starting procedural generation")?;
+            drop(db);
+
+            let result = crate::creation_factory::execute(project, &job.job_id, &payload);
+            if let Err(error) = &result {
+                crate::creation_factory::record_failure(project, &job.job_id, error);
+            }
+
+            let mut db = project.db.lock().unwrap();
+            match result {
+                Ok(()) => {
+                    let tx = db.transaction()?;
+                    transition(
+                        &tx,
+                        &job.job_id,
+                        "running",
+                        "completed",
+                        "completed",
+                        None,
+                        None,
+                        Some(100),
+                    )?;
+                    tx.commit()?;
+                    Ok(true)
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    let tx = db.transaction()?;
+                    transition(
+                        &tx,
+                        &job.job_id,
+                        "running",
+                        "failed",
+                        "failed",
+                        Some(&message),
+                        Some((error.code(), &message, error.retryable())),
+                        None,
+                    )?;
+                    tx.commit()?;
+                    Ok(true)
+                }
+            }
+        }
         JobPayload::Hunyuan(payload) => {
             update_image_progress(&mut db, &job, owner, 5, "starting hunyuan generation")?;
             drop(db);
@@ -5769,6 +5860,14 @@ fn parse_payload(
             material_texture::validate_request(&payload.request)
                 .map_err(|_| "invalid material texture payload".to_string())?;
             Ok(JobPayload::MaterialTexture(payload))
+        }
+        PROCEDURAL_JOB_TYPE => {
+            let payload: crate::creation_factory::ProceduralJobPayload =
+                serde_json::from_str(payload_json)
+                    .map_err(|_| "invalid procedural asset payload".to_string())?;
+            crate::creation_factory::validate_spec(&payload.spec)
+                .map_err(|_| "invalid procedural asset payload".to_string())?;
+            Ok(JobPayload::Procedural(payload))
         }
         hunyuan_generation::HUNYUAN_JOB_TYPE => {
             let payload: HunyuanJobPayload = serde_json::from_str(payload_json)

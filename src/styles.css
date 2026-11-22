@@ -13318,3 +13318,61 @@ textarea:focus,
   cursor: not-allowed;
 }
 .material-studio__capabilities dl div { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 8px; }
+
+/* ── Procedural asset factory (free, local) ─────────────────────────────── */
+.procedural-factory {
+  margin: 18px 0 8px;
+  padding: 18px 20px;
+  border-radius: 14px;
+  border: 1px solid rgba(0, 240, 255, 0.22);
+  background: linear-gradient(160deg, rgba(8, 18, 30, 0.96), rgba(6, 12, 22, 0.92));
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+}
+.procedural-factory__head { display: flex; gap: 18px; align-items: flex-start; justify-content: space-between; }
+.procedural-factory__head h3 { margin: 4px 0 6px; font-size: 18px; color: #e6f7ff; }
+.procedural-factory__head p { margin: 0; max-width: 72ch; font-size: 13px; color: #93a7bd; line-height: 1.5; }
+.procedural-factory__status {
+  flex-shrink: 0; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+  padding: 6px 10px; border-radius: 999px; border: 1px solid rgba(148, 163, 184, 0.4); color: #cbd5e1;
+}
+.procedural-factory__status.is-ready { border-color: rgba(52, 211, 153, 0.6); color: #6ee7b7; }
+.procedural-factory__status.is-blocked { border-color: rgba(248, 113, 113, 0.6); color: #fca5a5; }
+.procedural-factory__notice {
+  margin: 12px 0 0; padding: 10px 12px; border-radius: 10px; font-size: 12px;
+  background: rgba(250, 204, 21, 0.08); border: 1px solid rgba(250, 204, 21, 0.28); color: #fde68a;
+}
+.procedural-factory__route { display: flex; gap: 10px; margin-top: 16px; }
+.procedural-factory__prompt {
+  flex: 1; min-width: 0; padding: 10px 12px; border-radius: 10px; font-size: 13px;
+  background: rgba(2, 8, 16, 0.85); border: 1px solid rgba(148, 163, 184, 0.28); color: #e2e8f0;
+}
+.procedural-factory__decision {
+  margin-top: 12px; display: grid; gap: 4px; padding: 12px 14px; border-radius: 10px;
+  background: rgba(0, 240, 255, 0.05); border: 1px solid rgba(0, 240, 255, 0.18);
+}
+.procedural-factory__decision strong { color: #a5f3fc; font-size: 13px; }
+.procedural-factory__decision span, .procedural-factory__decision small { color: #93a7bd; font-size: 12px; line-height: 1.5; }
+.procedural-factory__grid {
+  margin-top: 16px; display: grid; gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+.procedural-factory__grid label { display: grid; gap: 6px; font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; color: #7f93a9; }
+.procedural-factory__grid select, .procedural-factory__grid input[type="number"] {
+  padding: 8px 10px; border-radius: 9px; font-size: 13px;
+  background: rgba(2, 8, 16, 0.85); border: 1px solid rgba(148, 163, 184, 0.28); color: #e2e8f0;
+}
+.procedural-factory__grid input[type="color"] { height: 34px; padding: 2px; border-radius: 9px; background: rgba(2, 8, 16, 0.85); border: 1px solid rgba(148, 163, 184, 0.28); }
+.procedural-factory__check { display: flex; align-items: center; gap: 8px; text-transform: none; font-size: 12px; color: #cbd5e1; }
+.procedural-factory__summary { margin: 14px 0 0; font-size: 12px; color: #94a3b8; }
+.procedural-factory__actions { margin-top: 14px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.procedural-factory__actions small { color: #64748b; font-size: 11px; }
+.procedural-factory__outcome {
+  margin-top: 14px; padding: 12px 14px; border-radius: 10px; display: grid; gap: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.25); background: rgba(15, 23, 42, 0.6);
+}
+.procedural-factory__outcome strong { font-size: 13px; color: #e2e8f0; }
+.procedural-factory__outcome small { font-size: 11px; color: #94a3b8; word-break: break-all; }
+.procedural-factory__outcome.is-completed { border-color: rgba(52, 211, 153, 0.45); }
+.procedural-factory__outcome.is-completed strong { color: #6ee7b7; }
+.procedural-factory__outcome.is-failed { border-color: rgba(248, 113, 113, 0.45); }
+.procedural-factory__outcome.is-failed strong { color: #fca5a5; }
