@@ -158,6 +158,9 @@ pub enum ProbeKind {
     Tcp,
     ApiOptions,
     Credential,
+    /// No probe ran. This is the only honest probe marker for an Unknown
+    /// record: it must never claim TCP, API or credential evidence.
+    Unprobed,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -298,7 +301,7 @@ pub fn blender_readiness_from_info(
 }
 
 impl ProviderReadiness {
-    /// A capability no probe can prove yet. The detail names the missing
+    /// A capability no probe has proven yet. The detail names the missing
     /// evidence so a later probe replaces this record instead of guessing.
     pub fn unknown(provider_id: &str, capability: &str, missing_evidence: &str) -> Self {
         Self::new(
@@ -306,9 +309,177 @@ impl ProviderReadiness {
             capability,
             ReadinessState::Unknown,
             missing_evidence,
-            ProbeKind::Credential,
+            ProbeKind::Unprobed,
         )
     }
+}
+
+/// A supported provider/capability pair with no canonical execution probe.
+/// The `missing_evidence` text is the production refusal detail: it must name
+/// the capability-specific execution evidence that is absent, not merely say
+/// that a provider is configured, reachable or available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnprobedCapability {
+    pub provider_id: &'static str,
+    pub capability: &'static str,
+    pub missing_evidence: &'static str,
+}
+
+/// Every inventoried supported pair without a canonical readiness probe.
+/// Capability names use the serialized `providers::Capability` vocabulary so
+/// the table cannot drift from the registry's identifiers.
+pub const UNPROBED_CAPABILITIES: &[UnprobedCapability] = &[
+    UnprobedCapability {
+        provider_id: "local.comfyui",
+        capability: "text_to_video",
+        missing_evidence: "no completed text-to-video execution under the configured ComfyUI endpoint and model set; reachability, hardware compatibility and model files are not generation evidence",
+    },
+    UnprobedCapability {
+        provider_id: "local.comfyui.backup",
+        capability: "text_to_video",
+        missing_evidence: "no completed text-to-video execution through the backup ComfyUI endpoint and model set; backup configuration and reachability are not generation evidence",
+    },
+    UnprobedCapability {
+        provider_id: "local.comfyui",
+        capability: "image_to_video",
+        missing_evidence: "no completed image-to-video execution through the ComfyUI workflow; the active manifest registers only text_to_video, and reachability is not generation evidence",
+    },
+    UnprobedCapability {
+        provider_id: "local.comfyui.backup",
+        capability: "image_to_video",
+        missing_evidence: "no completed image-to-video execution through the backup ComfyUI workflow; the active manifest registers only text_to_video, and reachability is not generation evidence",
+    },
+    UnprobedCapability {
+        provider_id: "local.hunyuan",
+        capability: "hunyuan.text_to_3d",
+        missing_evidence: "no completed Hunyuan text-to-3D execution under the active provider version, model and endpoint; server reachability is not model execution",
+    },
+    UnprobedCapability {
+        provider_id: "local.hunyuan",
+        capability: "hunyuan.image_to_3d",
+        missing_evidence: "no completed Hunyuan image-to-3D execution under the active provider version, model and endpoint; server reachability is not model execution",
+    },
+    UnprobedCapability {
+        provider_id: "local.hunyuan",
+        capability: "model3d.text_to_3d",
+        missing_evidence: "no completed pipeline-level text-to-3D execution backed by Hunyuan3D; server reachability is not model execution",
+    },
+    UnprobedCapability {
+        provider_id: "local.hunyuan",
+        capability: "model3d.image_to_3d",
+        missing_evidence: "no completed pipeline-level image-to-3D execution backed by Hunyuan3D; server reachability is not model execution",
+    },
+    UnprobedCapability {
+        provider_id: "local.hunyuan",
+        capability: "texture_generation",
+        missing_evidence: "no completed Hunyuan textured generation with the texture addon enabled; the addon flag and server reachability are not texture-generation evidence",
+    },
+    UnprobedCapability {
+        provider_id: "cloud.gemini",
+        capability: "text_to_image",
+        missing_evidence: "no completed Gemini text-to-image execution under the configured credential and model; a configured key or model-list answer is not image-generation evidence",
+    },
+    UnprobedCapability {
+        provider_id: "cloud.openai",
+        capability: "text_to_image",
+        missing_evidence: "no completed OpenAI text-to-image execution through this adapter; a configured credential and adapter contract are not image-generation evidence",
+    },
+    UnprobedCapability {
+        provider_id: "cloud.fal",
+        capability: "text_to_image",
+        missing_evidence: "no completed fal text-to-image execution through this adapter; a configured credential and adapter contract are not image-generation evidence",
+    },
+    UnprobedCapability {
+        provider_id: "cloud.replicate",
+        capability: "text_to_image",
+        missing_evidence: "no completed Replicate text-to-image execution through this adapter; a configured credential and adapter contract are not image-generation evidence",
+    },
+    UnprobedCapability {
+        provider_id: "cloud.meshy",
+        capability: "texture_generation",
+        missing_evidence: "no completed Meshy retexture execution under the configured credential; a configured key or status report is not texture-generation evidence",
+    },
+    UnprobedCapability {
+        provider_id: "cloud.gemini.chat",
+        capability: "prompt_generation",
+        missing_evidence: "no completed Gemini prompt execution; a configured key or model-list answer is not prompt-generation evidence",
+    },
+    UnprobedCapability {
+        provider_id: "cloud.openai.chat",
+        capability: "prompt_generation",
+        missing_evidence: "no completed OpenAI prompt execution; a configured key or model-list answer is not prompt-generation evidence",
+    },
+    UnprobedCapability {
+        provider_id: "cloud.anthropic.chat",
+        capability: "prompt_generation",
+        missing_evidence: "no completed Anthropic prompt execution; a configured key or model-list answer is not prompt-generation evidence",
+    },
+];
+
+/// A provider/capability pair the integration does not implement. These are
+/// Unknown rather than Ready, and they stay Unknown even when the provider is
+/// otherwise verified for another capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnsupportedCapability {
+    pub provider_id: &'static str,
+    pub capability: &'static str,
+    pub reason: &'static str,
+}
+
+pub const UNSUPPORTED_CAPABILITIES: &[UnsupportedCapability] = &[
+    UnsupportedCapability {
+        provider_id: "local.a1111",
+        capability: "image_to_image",
+        reason: "the A1111 integration submits only text-to-image requests; image-to-image is not implemented",
+    },
+    UnsupportedCapability {
+        provider_id: "local.a1111",
+        capability: "inpainting",
+        reason: "the A1111 integration does not implement inpainting masks or the inpaint endpoint",
+    },
+    UnsupportedCapability {
+        provider_id: "local.a1111",
+        capability: "upscaling",
+        reason: "the A1111 integration submits no upscale pass and does not use its upscale endpoints",
+    },
+    UnsupportedCapability {
+        provider_id: "local.comfyui",
+        capability: "text_to_image",
+        reason: "the shipped ComfyUI workflow is the Wan video graph; no image graph is implemented",
+    },
+    UnsupportedCapability {
+        provider_id: "local.hunyuan",
+        capability: "mesh_processing",
+        reason: "Hunyuan3D produces meshes; cleanup and optimisation run in Blender",
+    },
+    UnsupportedCapability {
+        provider_id: "local.blender",
+        capability: "material_generation",
+        reason: "the Blender integration cleans existing materials; it does not synthesise new ones",
+    },
+    UnsupportedCapability {
+        provider_id: "local.blender",
+        capability: "texture_generation",
+        reason: "the Blender integration contains no texture-synthesis step",
+    },
+];
+
+/// Look up the missing execution evidence for a supported but unprobed pair.
+/// `None` means either the pair has a dedicated verified probe or it is not
+/// an inventoried supported capability.
+pub fn unprobed_missing_evidence(provider_id: &str, capability: &str) -> Option<&'static str> {
+    UNPROBED_CAPABILITIES
+        .iter()
+        .find(|entry| entry.provider_id == provider_id && entry.capability == capability)
+        .map(|entry| entry.missing_evidence)
+}
+
+/// Look up the reason a provider/capability pair is not implemented.
+pub fn unsupported_reason(provider_id: &str, capability: &str) -> Option<&'static str> {
+    UNSUPPORTED_CAPABILITIES
+        .iter()
+        .find(|entry| entry.provider_id == provider_id && entry.capability == capability)
+        .map(|entry| entry.reason)
 }
 
 /// A refusal to let a provider execute, with a code a caller can branch on.
@@ -413,40 +584,98 @@ pub fn classify_a1111(facts: &A1111Options) -> ReadinessState {
 
 /// The canonical answer for "can this provider run this capability now?".
 ///
-/// It refuses to collapse the questions the old code mixed: capability support,
-/// provider health and machine admission are separate facts, and the weakest
-/// one decides. `Unknown`/unsupported never becomes Ready.
+/// Only two pairs have dedicated verified probes: Automatic1111
+/// text-to-image, resolved here from probe-derived health, and Blender model
+/// processing, resolved through `blender_mesh_readiness`. The A1111 `health`
+/// argument must already be the outcome of that API probe; it is not a place
+/// to pass configuration, reachability, compatibility, model inventory or an
+/// `AvailabilityStage`. Every inventoried supported-but-unprobed pair resolves
+/// to an explicit Unknown record, as does every unsupported or unrecognized
+/// pair. Configuration, installation, reachability, compatibility, model files
+/// and `AvailabilityStage` are diagnostic context only and can never promote
+/// Unknown to Ready.
 pub fn capability_readiness(
     provider_id: &str,
     capability: &str,
-    supported: bool,
     health: crate::providers::HealthState,
     admission_blocked: bool,
+    availability: Option<crate::providers::AvailabilityStage>,
     detail: &str,
 ) -> ProviderReadiness {
-    let state = if !supported {
-        ReadinessState::Unavailable
-    } else if admission_blocked {
-        ReadinessState::ResourceBlocked
-    } else {
-        ReadinessState::from_health(health)
-    };
-    let detail = if !supported {
-        format!("{provider_id} does not implement {capability}")
-    } else if admission_blocked {
-        a1111_detail(ReadinessState::ResourceBlocked).to_string()
-    } else if detail.trim().is_empty() {
-        a1111_detail(state).to_string()
-    } else {
-        detail.to_string()
-    };
-    ProviderReadiness::new(
+    if admission_blocked {
+        return ProviderReadiness::new(
+            provider_id,
+            capability,
+            ReadinessState::ResourceBlocked,
+            a1111_detail(ReadinessState::ResourceBlocked),
+            ProbeKind::Credential,
+        );
+    }
+    let availability = availability.map(|stage| stage.as_str()).unwrap_or("none");
+    if let Some(missing_evidence) = unprobed_missing_evidence(provider_id, capability) {
+        return ProviderReadiness::unknown(
+            provider_id,
+            capability,
+            &diagnostic_detail(missing_evidence, availability, detail),
+        );
+    }
+    if let Some(reason) = unsupported_reason(provider_id, capability) {
+        return ProviderReadiness::unknown(
+            provider_id,
+            capability,
+            &diagnostic_detail(reason, availability, detail),
+        );
+    }
+    if provider_id == crate::image_generation::PROVIDER_ID && capability == TEXT_TO_IMAGE {
+        let state = ReadinessState::from_health(health);
+        let detail = if detail.trim().is_empty() {
+            a1111_detail(state).to_string()
+        } else {
+            detail.to_string()
+        };
+        return ProviderReadiness::new(
+            provider_id,
+            capability,
+            state,
+            detail,
+            ProbeKind::Credential,
+        );
+    }
+    if provider_id == BLENDER_PROVIDER_ID && capability == BLENDER_MODEL_PROCESSING {
+        return ProviderReadiness::unknown(
+            provider_id,
+            capability,
+            &diagnostic_detail(
+                "Blender model processing must be classified by blender_mesh_readiness with version evidence; this generic resolver has none",
+                availability,
+                detail,
+            ),
+        );
+    }
+    ProviderReadiness::unknown(
         provider_id,
         capability,
-        state,
-        detail,
-        ProbeKind::Credential,
+        &diagnostic_detail(
+            &format!("{provider_id} has no canonical readiness probe for {capability}"),
+            availability,
+            detail,
+        ),
     )
+}
+
+/// Keep caller-supplied diagnostic context on an Unknown record without
+/// letting it become readiness evidence. The availability stage is named
+/// explicitly so a Tested/Reachable/Configured rung cannot be mistaken for a
+/// capability proof.
+fn diagnostic_detail(missing_evidence: &str, availability: &str, detail: &str) -> String {
+    if detail.trim().is_empty() {
+        format!("{missing_evidence}; availability stage {availability} is diagnostic, not capability evidence")
+    } else {
+        format!(
+            "{missing_evidence}; availability stage {availability} is diagnostic, not capability evidence; reported context: {}",
+            detail.trim()
+        )
+    }
 }
 
 pub fn a1111_detail(state: ReadinessState) -> &'static str {
@@ -775,19 +1004,198 @@ mod tests {
     }
 
     #[test]
-    fn an_unprobed_capability_is_explicitly_unknown_and_denied() {
-        let readiness = ProviderReadiness::unknown(
-            "local.hunyuan3d",
-            "text_to_3d",
-            "no canonical capability probe exists for Hunyuan3D yet",
+    fn production_capability_resolution_records_every_unprobed_pair_as_unknown() {
+        use crate::providers::{AvailabilityStage, Capability, HealthState};
+        use std::collections::BTreeSet;
+
+        fn serialized_capability(capability: Capability) -> String {
+            serde_json::to_value(capability)
+                .expect("capability must serialize")
+                .as_str()
+                .expect("capability must serialize as a string")
+                .to_string()
+        }
+
+        let cases = [
+            (crate::video_generation::PROVIDER_ID, Capability::TextToVideo),
+            (
+                crate::video_generation::BACKUP_PROVIDER_ID,
+                Capability::TextToVideo
+            ),
+            (crate::video_generation::PROVIDER_ID, Capability::ImageToVideo),
+            (crate::video_generation::BACKUP_PROVIDER_ID, Capability::ImageToVideo),
+            (
+                crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
+                Capability::HunyuanTextTo3d
+            ),
+            (
+                crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
+                Capability::HunyuanImageTo3d
+            ),
+            (
+                crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
+                Capability::Model3dTextTo3d
+            ),
+            (
+                crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
+                Capability::Model3dImageTo3d
+            ),
+            (
+                crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
+                Capability::TextureGeneration
+            ),
+            (
+                crate::image_generation::CLOUD_PROVIDER_ID,
+                Capability::TextToImage
+            ),
+            (
+                crate::image_adapters::OPENAI_PROVIDER_ID,
+                Capability::TextToImage
+            ),
+            (crate::image_adapters::FAL_PROVIDER_ID, Capability::TextToImage),
+            (
+                crate::image_adapters::REPLICATE_PROVIDER_ID,
+                Capability::TextToImage
+            ),
+            (
+                crate::texture_providers::MESHY_PROVIDER_ID,
+                Capability::TextureGeneration
+            ),
+            (crate::llm::GEMINI_CHAT_PROVIDER_ID, Capability::PromptGeneration),
+            (crate::llm::OPENAI_CHAT_PROVIDER_ID, Capability::PromptGeneration),
+            (
+                crate::llm::ANTHROPIC_CHAT_PROVIDER_ID,
+                Capability::PromptGeneration
+            ),
+        ];
+        assert_eq!(
+            UNPROBED_CAPABILITIES.len(),
+            cases.len(),
+            "the inventory test and resolver table must cover the same pairs"
         );
-        assert_eq!(readiness.state, ReadinessState::Unknown);
-        assert!(!readiness.state.admits_execution());
-        assert!(!readiness.is_selectable());
-        assert_eq!(readiness.state.refusal_code(), "provider_readiness_unknown");
-        let refusal = admit_execution(&readiness).expect_err("unknown is never admitted");
-        assert_eq!(refusal.code, "provider_readiness_unknown");
-        assert!(refusal.detail.contains("no canonical capability probe"));
+
+        let mut inventoried = BTreeSet::new();
+        for entry in UNPROBED_CAPABILITIES {
+            assert!(
+                inventoried.insert((entry.provider_id, entry.capability)),
+                "unprobed inventory must not repeat {}/{}",
+                entry.provider_id,
+                entry.capability
+            );
+            assert!(!entry.missing_evidence.is_empty());
+        }
+
+        for (provider_id, capability) in cases {
+            let capability = serialized_capability(capability);
+            let missing_evidence = unprobed_missing_evidence(provider_id, &capability)
+                .unwrap_or_else(|| panic!("R9-A2 must inventory {provider_id}/{capability}"));
+            assert!(
+                inventoried.contains(&(provider_id, capability.as_str())),
+                "resolver table must use the actual {provider_id}/{capability} pair"
+            );
+            // A healthy provider with the strongest diagnostic availability rung is
+            // still only configured/reachable: it must not become Ready.
+            let readiness =
+                capability_readiness(
+                    provider_id,
+                    &capability,
+                    HealthState::Healthy,
+                    false,
+                    Some(AvailabilityStage::Tested),
+                    "provider is configured, reachable and compatible",
+                );
+            assert_eq!(
+                readiness.state,
+                ReadinessState::Unknown,
+                "{provider_id}/{capability}"
+            );
+            assert_eq!(readiness.provider_id, provider_id, "{capability}");
+            assert_eq!(readiness.capability, capability, "{provider_id}");
+            assert_eq!(
+                readiness.probe,
+                ProbeKind::Unprobed,
+                "{provider_id}/{capability}"
+            );
+            assert!(!readiness.is_selectable(), "{provider_id}/{capability}");
+            assert!(
+                readiness.detail.contains(missing_evidence),
+                "{provider_id}/{capability}"
+            );
+            assert!(
+                readiness
+                    .detail
+                    .contains("availability stage tested is diagnostic"),
+                "{provider_id}/{capability}"
+            );
+            let refusal = admit_execution(&readiness).expect_err("unknown is never admitted");
+            assert_eq!(
+                refusal.code, "provider_readiness_unknown",
+                "{provider_id}/{capability}"
+            );
+            assert_eq!(refusal.provider_id, provider_id, "{capability}");
+            assert_eq!(refusal.capability, capability, "{provider_id}");
+            assert!(
+                refusal.detail.contains(missing_evidence),
+                "{provider_id}/{capability}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_pairs_are_unknown_even_when_the_provider_is_otherwise_ready() {
+        use crate::providers::{AvailabilityStage, Capability, HealthState};
+
+        let cases = [
+            (crate::image_generation::PROVIDER_ID, Capability::ImageToImage),
+            (crate::image_generation::PROVIDER_ID, Capability::Inpainting),
+            (crate::image_generation::PROVIDER_ID, Capability::Upscaling),
+            (crate::video_generation::PROVIDER_ID, Capability::TextToImage),
+            (
+                crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
+                Capability::MeshProcessing
+            ),
+            (BLENDER_PROVIDER_ID, Capability::MaterialGeneration),
+            (BLENDER_PROVIDER_ID, Capability::TextureGeneration),
+        ];
+        assert_eq!(UNSUPPORTED_CAPABILITIES.len(), cases.len());
+
+        for (provider_id, capability) in cases {
+            let capability = serde_json::to_value(capability)
+                .expect("capability must serialize")
+                .as_str()
+                .expect("capability must serialize as a string")
+                .to_string();
+            let reason = unsupported_reason(provider_id, &capability)
+                .unwrap_or_else(|| panic!("R9-A2 must inventory {provider_id}/{capability}"));
+            let readiness =
+                capability_readiness(
+                    provider_id,
+                    &capability,
+                    HealthState::Healthy,
+                    false,
+                    Some(AvailabilityStage::Tested),
+                    "provider is healthy and available",
+                );
+            assert_eq!(
+                readiness.state,
+                ReadinessState::Unknown,
+                "{provider_id}/{capability}"
+            );
+            assert_eq!(
+                readiness.probe,
+                ProbeKind::Unprobed,
+                "{provider_id}/{capability}"
+            );
+            assert!(
+                readiness.detail.contains(reason),
+                "{provider_id}/{capability}"
+            );
+            let refusal = admit_execution(&readiness).expect_err("unsupported is never admitted");
+            assert_eq!(
+                refusal.code, "provider_readiness_unknown",
+                "{provider_id}/{capability}"
+            );
+        }
     }
 
     #[test]
@@ -801,7 +1209,7 @@ mod tests {
             (HealthState::Unknown, ReadinessState::Unavailable, false, "provider_unavailable"),
         ];
         for (health, expected, admitted, code) in states {
-            let readiness = capability_readiness("local.a1111", "text_to_image", true, health, false, "");
+            let readiness = capability_readiness("local.a1111", "text_to_image", health, false, None, "");
             assert_eq!(readiness.state, expected);
             assert_eq!(readiness.state.admits_execution(), admitted);
             assert_eq!(readiness.state.refusal_code(), code);
@@ -828,6 +1236,41 @@ mod tests {
     }
 
     #[test]
+    fn verified_a1111_health_is_not_promoted_by_availability() {
+        use crate::providers::{AvailabilityStage, HealthState};
+        let stages = [
+            None,
+            Some(AvailabilityStage::Configured),
+            Some(AvailabilityStage::Reachable),
+            Some(AvailabilityStage::Authenticated),
+            Some(AvailabilityStage::Tested),
+        ];
+        for availability in stages {
+            let ready = capability_readiness(
+                "local.a1111",
+                "text_to_image",
+                HealthState::Healthy,
+                false,
+                availability,
+                "",
+            );
+            assert_eq!(ready.state, ReadinessState::Ready);
+            assert!(admit_execution(&ready).is_ok());
+
+            let degraded = capability_readiness(
+                "local.a1111",
+                "text_to_image",
+                HealthState::Degraded,
+                false,
+                availability,
+                "",
+            );
+            assert_eq!(degraded.state, ReadinessState::Degraded);
+            assert!(admit_execution(&degraded).is_ok());
+        }
+    }
+
+    #[test]
     fn invalidating_the_cache_drops_a_previous_decision() {
         if let Ok(mut guard) = cache().lock() {
             *guard = Some((Instant::now(), a1111_unreachable_fixture()));
@@ -848,30 +1291,34 @@ mod tests {
     }
 
     #[test]
-    fn an_unsupported_capability_is_never_ready() {
-        use crate::providers::HealthState;
-        let readiness = capability_readiness(
-            "local.a1111",
-            "text_to_3d",
-            false,
-            HealthState::Healthy,
-            false,
-            "",
-        );
-        assert_eq!(readiness.state, ReadinessState::Unavailable);
-        assert!(!readiness.is_selectable());
-        assert!(readiness.detail.contains("does not implement"));
+    fn generic_blender_resolution_needs_version_evidence() {
+        use crate::providers::{AvailabilityStage, HealthState};
+        let readiness =
+            capability_readiness(
+                BLENDER_PROVIDER_ID,
+                BLENDER_MODEL_PROCESSING,
+                HealthState::Healthy,
+                false,
+                Some(AvailabilityStage::Tested),
+                "a Blender executable is configured",
+            );
+        assert_eq!(readiness.state, ReadinessState::Unknown);
+        assert_eq!(readiness.probe, ProbeKind::Unprobed);
+        assert!(readiness.detail.contains("blender_mesh_readiness"));
+        let refusal =
+            admit_execution(&readiness).expect_err("generic Blender state is never admitted");
+        assert_eq!(refusal.code, "provider_readiness_unknown");
     }
 
     #[test]
     fn machine_admission_outranks_provider_health() {
-        use crate::providers::HealthState;
+        use crate::providers::{AvailabilityStage, HealthState};
         let readiness = capability_readiness(
             "local.a1111",
             "text_to_image",
-            true,
             HealthState::Healthy,
             true,
+            Some(AvailabilityStage::Tested),
             "",
         );
         assert_eq!(readiness.state, ReadinessState::ResourceBlocked);
@@ -880,17 +1327,19 @@ mod tests {
 
     #[test]
     fn unknown_health_never_becomes_ready() {
-        use crate::providers::HealthState;
+        use crate::providers::{AvailabilityStage, HealthState};
         let readiness = capability_readiness(
-            "cloud.gemini",
+            "cloud.alpha",
             "text_to_image",
-            true,
             HealthState::Unknown,
             false,
-            "",
+            Some(AvailabilityStage::Tested),
+            "provider is configured",
         );
-        assert_eq!(readiness.state, ReadinessState::Unavailable);
+        assert_eq!(readiness.state, ReadinessState::Unknown);
+        assert_eq!(readiness.probe, ProbeKind::Unprobed);
         assert!(!readiness.is_selectable());
+        assert!(readiness.detail.contains("availability stage tested is diagnostic"));
     }
 
     #[test]

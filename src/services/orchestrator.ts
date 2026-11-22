@@ -59,9 +59,17 @@ export type FailureKind =
 export interface ProviderReadiness {
   providerId: string;
   capability: string;
-  state: "offline" | "starting" | "ready" | "degraded" | "unavailable" | "misconfigured";
+  state:
+    | "offline"
+    | "starting"
+    | "ready"
+    | "degraded"
+    | "unavailable"
+    | "misconfigured"
+    | "resource_blocked"
+    | "unknown";
   detail: string;
-  probe: "tcp" | "api_options" | "credential";
+  probe: "tcp" | "api_options" | "credential" | "unprobed";
   checkedAtMs: number;
 }
 

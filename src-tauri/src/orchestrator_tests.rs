@@ -71,29 +71,62 @@ fn readiness_denies_binding_for_every_non_selectable_state() {
     use crate::provider_readiness::{capability_readiness, ReadinessState};
     use crate::providers::HealthState;
 
-    for (state, health, supported, blocked, expected) in [
-        ("offline", HealthState::Unavailable, true, false, ReadinessState::Unavailable),
-        ("misconfigured", HealthState::Misconfigured, true, false, ReadinessState::Misconfigured),
-        ("blocked", HealthState::Healthy, true, true, ReadinessState::ResourceBlocked),
-        ("unknown", HealthState::Unknown, true, false, ReadinessState::Unavailable),
-        ("unsupported", HealthState::Healthy, false, false, ReadinessState::Unavailable),
+    for (state, provider_id, capability, health, blocked, expected) in [
+        (
+            "offline",
+            "local.a1111",
+            "text_to_image",
+            HealthState::Unavailable,
+            false,
+            ReadinessState::Unavailable,
+        ),
+        (
+            "misconfigured",
+            "local.a1111",
+            "text_to_image",
+            HealthState::Misconfigured,
+            false,
+            ReadinessState::Misconfigured,
+        ),
+        (
+            "blocked",
+            "local.a1111",
+            "text_to_image",
+            HealthState::Healthy,
+            true,
+            ReadinessState::ResourceBlocked,
+        ),
+        (
+            "unknown",
+            "cloud.meshy",
+            "texture_generation",
+            HealthState::Healthy,
+            false,
+            ReadinessState::Unknown,
+        ),
+        (
+            "unsupported",
+            "local.a1111",
+            "image_to_image",
+            HealthState::Healthy,
+            false,
+            ReadinessState::Unknown,
+        ),
     ] {
         let readiness = capability_readiness(
-            "local.a1111",
-            "image",
-            supported,
+            provider_id,
+            capability,
             health,
             blocked,
+            None,
             "probe detail",
         );
         assert_eq!(readiness.state, expected, "{state}");
-        let binding = orchestrator::bind(
-            TaskCapability::Image,
-            None,
-            None,
-            Some(readiness),
+        let binding = orchestrator::bind(TaskCapability::Image, None, None, Some(readiness));
+        assert_eq!(
+            binding.provider_id, None,
+            "{state} must not bind a provider"
         );
-        assert_eq!(binding.provider_id, None, "{state} must not bind a provider");
         assert!(
             binding.reason.contains("cannot execute image"),
             "{state} refusal must explain itself: {}",
@@ -103,16 +136,61 @@ fn readiness_denies_binding_for_every_non_selectable_state() {
 }
 
 #[test]
+fn an_unprobed_canonical_record_cannot_bind_a_provider() {
+    use crate::provider_readiness::{admit_execution, capability_readiness};
+    use crate::providers::{AvailabilityStage, HealthState};
+
+    let provider_id = crate::texture_providers::MESHY_PROVIDER_ID;
+    let readiness = capability_readiness(
+        provider_id,
+        "texture_generation",
+        HealthState::Healthy,
+        false,
+        Some(AvailabilityStage::Tested),
+        "MESHY_API_KEY is configured",
+    );
+    assert_eq!(
+        readiness.state,
+        crate::provider_readiness::ReadinessState::Unknown
+    );
+    let refusal = admit_execution(&readiness).expect_err("unknown must not admit execution");
+    assert_eq!(refusal.code, "provider_readiness_unknown");
+
+    let binding = orchestrator::bind(
+        TaskCapability::Material,
+        None,
+        None,
+        Some(readiness.clone()),
+    );
+    assert_eq!(binding.provider_id, None);
+    assert_eq!(binding.basis, BindingBasis::None);
+    assert!(
+        binding.reason.contains("provider_readiness_unknown"),
+        "selection must keep the canonical refusal code: {}",
+        binding.reason
+    );
+    assert!(binding.reason.contains(provider_id));
+    let bound = binding
+        .readiness
+        .expect("binding must retain the Unknown record");
+    assert_eq!(bound.provider_id, provider_id);
+    assert_eq!(bound.capability, "texture_generation");
+    assert!(bound
+        .detail
+        .contains("availability stage tested is diagnostic"));
+}
+
+#[test]
 fn readiness_never_turns_degrades_into_an_implicit_ready() {
     use crate::provider_readiness::capability_readiness;
     use crate::providers::HealthState;
 
     let degraded = capability_readiness(
         "local.a1111",
-        "image",
-        true,
+        "text_to_image",
         HealthState::Degraded,
         false,
+        None,
         "slow but answering",
     );
     // Degraded keeps its own state and detail: it is selectable by explicit
