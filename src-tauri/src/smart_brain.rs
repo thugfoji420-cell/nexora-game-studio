@@ -39,6 +39,11 @@ pub struct RoutingDecision {
     pub execution_route: Option<String>,
     pub unsupported_reason: Option<String>,
     pub override_applied: bool,
+    /// The persisted plan this preview belongs to, when the backend could
+    /// create or reuse one. The Dashboard reads that plan instead of inventing
+    /// its own task list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
 }
 
 /// Deterministic goal → task family, matched on whole words.
@@ -339,6 +344,7 @@ pub fn decide(
         execution_route: None,
         unsupported_reason,
         override_applied,
+        plan_id: None,
     }
     .with_selection()
 }
@@ -369,6 +375,11 @@ pub struct StartedTask {
     pub files_written: Vec<String>,
     pub steps_used: Option<u32>,
     pub error_message: Option<String>,
+    /// The persisted execution plan this start belongs to. Present when the
+    /// entry point created or reused a plan, so the Dashboard reads the same
+    /// record the backend will advance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
 }
 
 impl RoutingDecision {
@@ -437,6 +448,7 @@ pub fn coding_started_task(
             .collect(),
         steps_used: Some(result.steps_used),
         error_message: result.error_message,
+        plan_id: None,
     }
 }
 

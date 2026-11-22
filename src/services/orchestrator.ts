@@ -147,6 +147,34 @@ export const listExecutionPlans = (limit?: number): Promise<PlanSummary[]> =>
   invoke<PlanSummary[]>("list_execution_plans", { limit: limit ?? null });
 
 /**
+ * Bring the plan up to date from the real job records it references.
+ *
+ * Observation only: a task can become `completed` here because its job did,
+ * never because the UI asked. Calling this repeatedly creates no jobs.
+ */
+export const syncExecutionPlan = (planId: string): Promise<ExecutionPlan> =>
+  invoke<ExecutionPlan>("sync_execution_plan", { planId });
+
+/** The hardened approval state, including why an old approval needs re-approval. */
+export interface AssetApprovalState {
+  assetId: string;
+  stage: string;
+  state:
+    | "approved"
+    | "pending"
+    | "rejected"
+    | "revoked"
+    | "invalid_consent"
+    | "legacy_requires_reapproval";
+  reason: string;
+}
+
+export const getAssetApprovalState = (
+  assetId: string,
+): Promise<AssetApprovalState | null> =>
+  invoke<AssetApprovalState | null>("get_asset_approval_state", { assetId });
+
+/**
  * Ask whether an optional check may be skipped. Mandatory checks come back
  * `Denied`; the UI shows that detail and must not proceed as if it were allowed.
  */

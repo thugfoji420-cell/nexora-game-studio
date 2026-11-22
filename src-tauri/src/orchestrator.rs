@@ -1518,6 +1518,32 @@ pub fn list_plans(
     Ok(plans)
 }
 
+/// Find a live plan for the same goal and capability, so a repeated request
+/// (a double click, a retry after restart) reuses the plan instead of creating
+/// a second one. Terminal plans are never reused.
+pub fn reusable_plan(
+    project: &ProjectState,
+    goal: &str,
+    capability: TaskCapability,
+) -> Result<Option<ExecutionPlan>, OrchestrationError> {
+    let goal = goal.trim();
+    for summary in list_plans(project, 25)? {
+        if summary.goal.trim() != goal || summary.task_kind != capability.as_str() {
+            continue;
+        }
+        if matches!(
+            summary.state.as_str(),
+            "completed" | "failed" | "cancelled"
+        ) {
+            continue;
+        }
+        if let Some(plan) = load_plan(project, &summary.plan_id)? {
+            return Ok(Some(plan));
+        }
+    }
+    Ok(None)
+}
+
 /// The first task in this plan that a real job can execute.
 pub fn first_job_task(plan: &ExecutionPlan) -> Option<&PlanTask> {
     plan.order()

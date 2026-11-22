@@ -26,6 +26,15 @@ residual with evidence and disposition.
 | R11 | UI | **High** (residual) | The persisted task graph is not rendered; service commands exist | Not implemented. The Dashboard redesign is out of scope, and an unmounted panel would not be truthful observability | Residual |
 | R12 | Execution | **High** (residual) | Only image submits a job through the orchestrator; 3D/video/material still submit via their own commands | Blocked by R10; `sync_execution_plan` can observe those jobs once a plan references them | Residual |
 
+## Phase 2 completion pass (same day)
+
+| ID | Change | Evidence | Status |
+|---|---|---|---|
+| R9 | Canonical `capability_readiness` (support → health → admission, weakest decides); unsupported/unknown never Ready; `ResourceBlocked` from real admission | `provider_readiness` 12 tests | **Complete for the orchestrator/factory path**; legacy `AvailabilityStage` remains a scoring rung |
+| R10 | `plan_task` and `start_task` now create/reuse a persisted plan (`reusable_plan`), and `start_task` links the real job id to its task; `planId` returned | `orchestrator` 32 tests, idempotent reuse test | **Partial**: the Dashboard asset-pack chain still runs in the component |
+| R11 | `ExecutionPlanGraph` renders persisted plans/tasks/dependencies/job ids/failures with loading, empty and error states | `ExecutionPlanGraph.test.tsx` 6 tests | **Partial**: component is not mounted in the Dashboard yet |
+| R12 | Image, 3D and video started from the Dashboard are now plan-linked; `sync_execution_plan` observes their jobs | as above | **Partial**: material/mesh submission commands and asset-pack remain outside the orchestrator |
+
 ## Residual risk disposition
 
 | Risk | Impact | Mitigation | Disposition |

@@ -1,6 +1,22 @@
 # HANDOFF — combined Phase 1+2 remediation, then Phase 2, Phase 1, image factory
 
-## Combined Phase 1 + Phase 2 remediation (latest)
+## Phase 2 completion pass (latest)
+
+- `plan_task`/`start_task` are plan-backed: they reuse a live plan for the same
+goal (`orchestrator::reusable_plan`) or create and persist one, and `start_task`
+links the real job id (image/3D/video) to its task and returns `planId`.
+- Canonical `capability_readiness`: capability support, provider health and
+machine admission are separate, the weakest decides, and unsupported/unknown
+never becomes Ready.
+- `ExecutionPlanGraph` renders persisted plans (states, dependencies, agent,
+provider, job id, failures) with truthful loading/empty/error states — component
+and tests exist; it is **not mounted** in the Dashboard yet.
+- Still open: Dashboard asset-pack is component-owned, material/mesh submission
+bypasses the orchestrator, and the graph is unrendered. Phase 2 stays open.
+
+---
+
+## Combined Phase 1 + Phase 2 remediation
 
 Security remediation rather than new features:
 

@@ -6362,10 +6362,38 @@ async fn plan_task(
     }
     let offers = smart_brain_offers(&state).await;
     let route = configured_coding_route(&state.llm_config.lock().unwrap().clone());
-    Ok(
-        smart_brain::decide(&goal, &offers, provider_id.as_deref(), model.as_deref())
-            .with_execution_route(route),
-    )
+    let mut decision = smart_brain::decide(&goal, &offers, provider_id.as_deref(), model.as_deref())
+        .with_execution_route(route);
+    // Pre-flight is plan-backed too: the Dashboard gets the id of a persisted
+    // plan (reused when one already exists for this goal), so Run cannot drift
+    // to a different route after the user saw the preview.
+    if let Ok(project) = ensure_project_for_jobs(&state) {
+        let capability = orchestrator::classify_goal(&goal);
+        let plan = match orchestrator::reusable_plan(&project, &goal, capability) {
+            Ok(Some(plan)) => Some(plan),
+            _ => {
+                let binding = orchestrator::bind(
+                    capability,
+                    None,
+                    decision.selected.as_ref(),
+                    (capability == orchestrator::TaskCapability::Image)
+                        .then(provider_readiness::a1111_cached),
+                );
+                let plan = orchestrator::build_plan(
+                    &project.manifest.project_id,
+                    &goal,
+                    &binding,
+                    orchestrator::now_ms(),
+                );
+                match orchestrator::save_plan(&project, &plan) {
+                    Ok(()) => Some(plan),
+                    Err(_) => None,
+                }
+            }
+        };
+        decision.plan_id = plan.map(|plan| plan.plan_id);
+    }
+    Ok(decision)
 }
 
 /// The models the planner can genuinely offer right now, per task family.
@@ -6471,11 +6499,39 @@ async fn start_task(
             goal: prompt,
             summary: None,
             files_written: Vec::new(),
-            steps_used: None,
-            error_message: None,
-        });
+                    steps_used: None,
+        error_message: None,
+        plan_id: None,
+    });
     }
     let project = ensure_project_for_jobs(&state)?;
+    // Plan-backed entry point: reuse a live plan for the same goal, or create
+    // and persist one before any job exists. The binding comes from the same
+    // decision the user is about to run, through the canonical authority.
+    let capability = orchestrator::classify_goal(&prompt);
+    let mut plan = match orchestrator::reusable_plan(&project, &prompt, capability)
+        .map_err(|error| command_error(&state, "orchestration_plan_read_failed", error))?
+    {
+        Some(plan) => plan,
+        None => {
+            let binding = orchestrator::bind(
+                capability,
+                None,
+                decision.selected.as_ref(),
+                (capability == orchestrator::TaskCapability::Image)
+                    .then(provider_readiness::a1111_cached),
+            );
+            let plan = orchestrator::build_plan(
+                &project.manifest.project_id,
+                &prompt,
+                &binding,
+                orchestrator::now_ms(),
+            );
+            orchestrator::save_plan(&project, &plan)
+                .map_err(|error| command_error(&state, "orchestration_plan_save_failed", error))?;
+            plan
+        }
+    };
     let provider = decision
         .provider_id
         .clone()
@@ -6626,6 +6682,22 @@ async fn start_task(
             (created.job.job_id, created.job.status)
         }
     };
+    // Link the real job to its planned task. A job that was only submitted is
+    // `queued`; completion is observed from the job record by
+    // `sync_execution_plan`, never asserted here.
+    if let Some(task) = plan
+        .tasks
+        .iter_mut()
+        .find(|task| task.capability == capability)
+    {
+        task.job_id = Some(job_id.clone());
+        task.state = orchestrator::TaskState::Queued;
+        task.provider_id = Some(provider.clone());
+        task.started_at_ms = Some(orchestrator::now_ms());
+        let _ = orchestrator::save_task(&project, task);
+    }
+    plan.recompute_state();
+    let _ = orchestrator::save_plan(&project, &plan);
     Ok(smart_brain::StartedTask {
         job_id,
         status,
@@ -6637,6 +6709,7 @@ async fn start_task(
         files_written: Vec::new(),
         steps_used: None,
         error_message: None,
+        plan_id: Some(plan.plan_id.clone()),
     })
 }
 

@@ -233,6 +233,44 @@ pub fn classify_a1111(facts: &A1111Options) -> ReadinessState {
     }
 }
 
+/// The canonical answer for "can this provider run this capability now?".
+///
+/// It refuses to collapse the questions the old code mixed: capability support,
+/// provider health and machine admission are separate facts, and the weakest
+/// one decides. `Unknown`/unsupported never becomes Ready.
+pub fn capability_readiness(
+    provider_id: &str,
+    capability: &str,
+    supported: bool,
+    health: crate::providers::HealthState,
+    admission_blocked: bool,
+    detail: &str,
+) -> ProviderReadiness {
+    let state = if !supported {
+        ReadinessState::Unavailable
+    } else if admission_blocked {
+        ReadinessState::ResourceBlocked
+    } else {
+        ReadinessState::from_health(health)
+    };
+    let detail = if !supported {
+        format!("{provider_id} does not implement {capability}")
+    } else if admission_blocked {
+        a1111_detail(ReadinessState::ResourceBlocked).to_string()
+    } else if detail.trim().is_empty() {
+        a1111_detail(state).to_string()
+    } else {
+        detail.to_string()
+    };
+    ProviderReadiness::new(
+        provider_id,
+        capability,
+        state,
+        detail,
+        ProbeKind::Credential,
+    )
+}
+
 pub fn a1111_detail(state: ReadinessState) -> &'static str {
     match state {
         ReadinessState::Ready => {
@@ -476,6 +514,52 @@ mod tests {
         });
         assert_eq!(state, ReadinessState::Unavailable);
         assert!(!state.is_selectable());
+    }
+
+    #[test]
+    fn an_unsupported_capability_is_never_ready() {
+        use crate::providers::HealthState;
+        let readiness = capability_readiness(
+            "local.a1111",
+            "text_to_3d",
+            false,
+            HealthState::Healthy,
+            false,
+            "",
+        );
+        assert_eq!(readiness.state, ReadinessState::Unavailable);
+        assert!(!readiness.is_selectable());
+        assert!(readiness.detail.contains("does not implement"));
+    }
+
+    #[test]
+    fn machine_admission_outranks_provider_health() {
+        use crate::providers::HealthState;
+        let readiness = capability_readiness(
+            "local.a1111",
+            "text_to_image",
+            true,
+            HealthState::Healthy,
+            true,
+            "",
+        );
+        assert_eq!(readiness.state, ReadinessState::ResourceBlocked);
+        assert!(!readiness.is_selectable(), "admission blocked is not ready");
+    }
+
+    #[test]
+    fn unknown_health_never_becomes_ready() {
+        use crate::providers::HealthState;
+        let readiness = capability_readiness(
+            "cloud.gemini",
+            "text_to_image",
+            true,
+            HealthState::Unknown,
+            false,
+            "",
+        );
+        assert_eq!(readiness.state, ReadinessState::Unavailable);
+        assert!(!readiness.is_selectable());
     }
 
     #[test]

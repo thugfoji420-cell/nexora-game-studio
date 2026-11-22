@@ -67,6 +67,40 @@ fn a_plan_and_its_task_graph_survive_a_round_trip() {
 }
 
 #[test]
+fn a_repeated_request_reuses_its_live_plan_but_never_a_terminal_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("Reuse"), "Reuse").unwrap();
+    let plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
+    orchestrator::save_plan(&project, &plan).unwrap();
+
+    let reused = orchestrator::reusable_plan(
+        &project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    )
+    .unwrap()
+    .expect("an identical live request must reuse its plan");
+    assert_eq!(reused.plan_id, plan.plan_id);
+
+    // A different goal is not the same request.
+    assert!(
+        orchestrator::reusable_plan(&project, "generate an image of a barrel", TaskCapability::Image)
+            .unwrap()
+            .is_none()
+    );
+
+    // A finished plan must never be reused: a new request is new work.
+    let mut finished = plan.clone();
+    finished.tasks[0].state = TaskState::Completed;
+    orchestrator::save_plan(&project, &finished).unwrap();
+    assert!(
+        orchestrator::reusable_plan(&project, "generate an image of a crate", TaskCapability::Image)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn a_submitted_job_and_its_state_persist_without_claiming_completion() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("Jobs"), "Jobs").unwrap();
