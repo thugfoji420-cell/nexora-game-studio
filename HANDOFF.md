@@ -1,8 +1,9 @@
 # HANDOFF — Image factory + Smart Brain image routing
 
 Status: **routing implemented in `local.a1111`** (readiness probe + capability
-registration + image intent routing + tests). Remaining: **no UI mounts it yet** — `create_image_from_smart_brain` is reachable
-only through `src/services/smartBrainImage.ts`, and no page calls that service.
+registration + image intent routing + tests). UI: mounted as `SmartBrainImagePanel` in `StudioChatPage` beside
+`StudioOperationsPanel`; it submits through `smartBrainImage.ts`, polls the real
+job, shows the generated assets and approves through `approveImageAsset`.
 
 Previous note:
 
@@ -74,3 +75,16 @@ missing checkpoint through `validate_image_generation`); the router state remain
 "API listening / not listening" because checkpoint identity must come from
 `model_registry::a1111_inventory`, which needs provider facts gathered over HTTP
 by the caller that owns the A1111 client.
+
+
+## Smart Brain image panel — shipped state
+
+Mounted, built and live-verified on the 16:21 binary: the panel renders in Studio
+Chat, submits to `create_image_from_smart_brain`, and with A1111 not running it
+shows the router's blocker ("no Automatic1111 API is listening yet…") and the
+FAILED stage, then re-enables the button. No console errors.
+
+Not yet verified live: a successful generation run (A1111 was not running and was
+not started), the completed-image preview path, and the approval click against a
+real generated asset. Checkpoint-level readiness (API up, checkpoint missing) is
+still evaluated by the image job, not by the router.

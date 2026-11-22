@@ -13461,3 +13461,24 @@ textarea:focus,
 
 /* Video job detail: the real rendered file, shown in the Jobs panel */
 .jobs-detail__video { width: 100%; max-height: 320px; margin-top: 12px; border-radius: 10px; background: #000; }
+
+/* Smart Brain image workflow, mounted in the studio chat surface */
+.smart-brain { display: grid; gap: 12px; }
+.smart-brain__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.smart-brain__head h3 { margin: 0 0 4px; }
+.smart-brain__head p { margin: 0; color: var(--muted, #9aa4b2); font-size: 0.86rem; }
+.smart-brain__status { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border, #2b3240); font-size: 0.75rem; letter-spacing: 0.04em; text-transform: uppercase; }
+.smart-brain__status.is-ready { border-color: #2f9e6b; color: #63d69b; }
+.smart-brain__status.is-blocked { border-color: #b4474a; color: #ef8b8d; }
+.smart-brain__field { display: grid; gap: 6px; font-size: 0.85rem; }
+.smart-brain__field textarea { width: 100%; resize: vertical; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border, #2b3240); background: rgba(255, 255, 255, 0.02); color: inherit; font: inherit; }
+.smart-brain__actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.smart-brain__job { font-size: 0.72rem; opacity: 0.7; }
+.smart-brain__reason { margin: 0; font-size: 0.82rem; color: var(--muted, #9aa4b2); }
+.smart-brain__notice { margin: 0; font-size: 0.82rem; color: #63d69b; }
+.smart-brain__warnings { margin: 0; padding-left: 18px; font-size: 0.8rem; color: #e0b96b; }
+.smart-brain__previews { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
+.smart-brain__preview { margin: 0; display: grid; gap: 8px; border: 1px solid var(--border, #2b3240); border-radius: 12px; overflow: hidden; background: rgba(255, 255, 255, 0.02); }
+.smart-brain__preview img { width: 100%; display: block; aspect-ratio: 1; object-fit: cover; }
+.smart-brain__preview figcaption { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 10px 10px; font-size: 0.72rem; }
+.smart-brain__approved { color: #63d69b; text-transform: uppercase; letter-spacing: 0.05em; }
