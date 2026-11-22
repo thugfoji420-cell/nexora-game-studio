@@ -4052,11 +4052,20 @@ fn run_claimed_body(
             drop(db);
 
             let result = material_texture::execute(project, &job.job_id, &payload);
-            // Record the failure on the material row before taking the database
-            // lock the queue transition needs (the recorder locks it itself).
-            if let Err(error) = &result {
+            // A cancelled job is not a failure. Both recorders lock the database
+            // themselves, so they run before the queue transition takes the lock.
+            // A task Meshy reports as cancelled is a cancellation too, even when
+            // the user did not ask for one.
+            let cancelled = material_texture::job_is_cancelled(project, &job.job_id)
+                || matches!(&result, Err(error) if error.code() == "MATERIAL_PROVIDER_CANCELLED");
+            let cancel_note = if cancelled {
+                Some(material_texture::record_cancelled(project, &job.job_id))
+            } else if let Err(error) = &result {
                 material_texture::record_failure(project, &job.job_id, error);
-            }
+                None
+            } else {
+                None
+            };
 
             let mut db = project.db.lock().unwrap();
             match result {
@@ -4071,6 +4080,24 @@ fn run_claimed_body(
                         None,
                         None,
                         Some(100),
+                    )?;
+                    tx.commit()?;
+                    Ok(true)
+                }
+                Err(_error) if cancelled => {
+                    // The local job stops. The note records whether Meshy also
+                    // cancelled the remote task or is still generating it.
+                    let note = cancel_note.unwrap_or_else(|| "cancelled by user".to_string());
+                    let tx = db.transaction()?;
+                    transition(
+                        &tx,
+                        &job.job_id,
+                        "running",
+                        "cancelled",
+                        "canceled",
+                        Some(&note),
+                        None,
+                        None,
                     )?;
                     tx.commit()?;
                     Ok(true)

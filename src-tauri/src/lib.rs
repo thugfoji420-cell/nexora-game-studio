@@ -5557,6 +5557,18 @@ fn get_material_texture_result(
         .map_err(|error| command_error(&state, error.code(), error))
 }
 
+/// Reattach an interrupted material job to the Meshy task it already paid for.
+/// Reads the persisted task; never creates a new one.
+#[tauri::command]
+fn recover_material_texture_job(
+    job_id: String,
+    state: State<'_, AppState>,
+) -> Result<material_texture::MaterialTextureResult, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    material_texture::recover_interrupted_job(&project, &job_id)
+        .map_err(|error| command_error(&state, error.code(), error))
+}
+
 #[tauri::command]
 fn list_material_texture_jobs(
     state: State<'_, AppState>,
@@ -9456,6 +9468,7 @@ pub fn run() {
             create_material_texture_job,
             texture_provider_status,
             get_material_texture_result,
+            recover_material_texture_job,
             list_material_texture_jobs,
             approve_textured_asset,
             reject_textured_asset,

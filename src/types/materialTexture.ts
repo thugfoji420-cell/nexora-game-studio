@@ -144,6 +144,22 @@ export interface MaterialTextureResult {
   providerResolution: number | null;
   deliveredResolution: number | null;
   consumedCredits: number | null;
+  /** Paid-task lifecycle recorded by the provider path, or null for a
+   * library-image job. `unknown` means a create request was sent and never
+   * acknowledged, so Meshy may already have charged for it. */
+  submissionState: "requested" | "accepted" | "unknown" | "rejected" | null;
+  submissionAtMs: number | null;
+  remoteState: string | null;
+  /** `local_only` means the job stopped before Meshy was ever asked. */
+  cancelState: "local_only" | "confirmed" | "refused" | "not_reached" | null;
+  recoveryState:
+    | "submission_unknown"
+    | "not_submitted"
+    | "remote_running"
+    | "remote_unavailable"
+    | "recovered"
+    | "failed"
+    | null;
   geometryCheck: GeometryCheck | null;
   uv: UvInspection | null;
   uvMethod: string | null;

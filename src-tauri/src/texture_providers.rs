@@ -116,6 +116,14 @@ pub enum TextureProviderError {
     InvalidMap { map: String, detail: String },
     #[error("the model is not a GLB file Meshy can texture: {0}")]
     InvalidModel(String),
+    /// The POST may have created (and billed) a task even though NEXORA never
+    /// saw the answer. Never retried automatically.
+    #[error(
+        "the Meshy submission outcome is unknown: the request may have created a paid task ({0})"
+    )]
+    SubmissionUnknown(String),
+    #[error("the Meshy task can no longer be read: {0}")]
+    TaskUnavailable(String),
 }
 
 impl TextureProviderError {
@@ -133,10 +141,17 @@ impl TextureProviderError {
             Self::Malformed(_) => "TEXTURE_PROVIDER_MALFORMED_RESPONSE",
             Self::MissingMap(_) => "TEXTURE_PROVIDER_MISSING_MAP",
             Self::InvalidMap { .. } => "TEXTURE_PROVIDER_INVALID_MAP",
-            Self::InvalidModel(_) => "TEXTURE_PROVIDER_INVALID_MODEL",
+                        Self::InvalidModel(_) => "TEXTURE_PROVIDER_INVALID_MODEL",
+            Self::SubmissionUnknown(_) => "TEXTURE_PROVIDER_SUBMISSION_UNKNOWN",
+            Self::TaskUnavailable(_) => "TEXTURE_PROVIDER_TASK_UNAVAILABLE",
         }
     }
 
+    /// A submission that may have been accepted is the one thing this adapter
+    /// must never do twice.
+    pub fn may_have_created_task(&self) -> bool {
+        matches!(self, Self::SubmissionUnknown(_))
+    }
 }
 
 // ── Provider status ─────────────────────────────────────────────────────────
@@ -666,10 +681,57 @@ fn download(
 
 // ── Execution ───────────────────────────────────────────────────────────────
 
+/// Download URLs a finished task reports. Kept separate from the bytes so a
+/// finished task can be re-read later without another paid generation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetextureUrls {
+    pub task_id: String,
+    pub glb_url: String,
+    pub maps: BTreeMap<String, String>,
+    pub map_order: Vec<String>,
+    pub consumed_credits: Option<u64>,
+    pub polls: u32,
+}
+
+/// What the provider said about a cancellation. Only `Confirmed` may be shown
+/// to the user as a cancelled remote task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// Meshy accepted the delete; a queued task is refunded.
+    Confirmed,
+    /// Meshy refused (the task already started), so it keeps running.
+    Refused,
+    /// The request never reached the provider; nothing is known.
+    NotReached,
+}
+
+impl CancelOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Refused => "refused",
+            Self::NotReached => "not_reached",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Confirmed => "Meshy accepted the cancellation of the queued task",
+            Self::Refused => {
+                "Meshy is already running this task, so it was not cancelled and may still finish"
+            }
+            Self::NotReached => {
+                "the cancellation request did not reach Meshy, so the remote task state is unknown"
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct RetextureDownload {
     pub task_id: String,
     pub glb: Vec<u8>,
-    /// Material map id → PNG bytes as the provider returned them (2K).
+    /// Material map id to PNG bytes as the provider returned them (2K).
     pub maps: BTreeMap<String, Vec<u8>>,
     /// Map ids the provider actually produced, in response order.
     pub provider_maps: Vec<String>,
@@ -677,55 +739,62 @@ pub struct RetextureDownload {
     pub polls: u32,
 }
 
-/// Submit, poll and download one retexture task.
+/// Create the paid task. One attempt, never retried.
 ///
-/// * `cancelled` is polled between status reads so a queued job can stop
-///   without waiting out the provider; a still-`PENDING` provider task is
-///   deleted (the documented refund case).
-/// * `progress` receives `(stage, percent)` for the job row.
-/// * `base` lets tests point the client at a local server; production passes
-///   `None`.
-pub fn execute_retexture(
+/// A transport failure, or a 5xx after the body was sent, cannot prove the
+/// provider did not accept and bill the request, so those become
+/// [`TextureProviderError::SubmissionUnknown`]. Client errors are definitive:
+/// nothing was created.
+pub fn submit_retexture(
     model: &[u8],
     plan: &RetexturePlan,
     credential: &str,
     base: Option<&str>,
-    cancelled: &mut dyn FnMut() -> bool,
-    progress: &mut dyn FnMut(&str, u32),
-) -> Result<RetextureDownload, TextureProviderError> {
-    // The credential is an argument, never re-read here: an empty one can stop a
-    // job before a single request leaves the machine.
+) -> Result<String, TextureProviderError> {
     if credential.trim().is_empty() {
         return Err(TextureProviderError::NotConfigured);
     }
     let client = transport_client()?;
-    let mut submit = build_retexture_request(model, plan, credential)?;
+    let mut request = build_retexture_request(model, plan, credential)?;
     if let Some(base) = base {
-        submit.url = format!(
-            "{}/openapi/v1/retexture",
-            base.trim_end_matches('/')
-        );
+        request.url = format!("{}/openapi/v1/retexture", base.trim_end_matches('/'));
     }
-    progress("provider_submitted", 12);
-    // A submit is billed and is never retried.
-    let submitted = send_json(&client, &submit)?;
-    let task_id = parse_submission(&submitted)?;
+    let response = send(&client, &request, MAX_JSON_BYTES).map_err(|error| {
+        TextureProviderError::SubmissionUnknown(format!("the create request failed: {error}"))
+    })?;
+    if !(200..300).contains(&response.status) {
+        let error = classify_api_error(
+            response.status,
+            &response.body,
+            response.retry_after.as_deref(),
+        );
+        return Err(match error {
+            TextureProviderError::Transport(message) => {
+                TextureProviderError::SubmissionUnknown(message)
+            }
+            other => other,
+        });
+    }
+    parse_submission(&response.body)
+}
 
-    let poll_base = base.map(|value| value.trim_end_matches('/').to_string());
-    let poll = |id: &str| {
-        let mut plan = poll_request(id, credential);
-        if let Some(base) = poll_base.as_deref() {
-            plan.url = format!("{base}/openapi/v1/retexture/{id}");
-        }
-        plan
-    };
-    let delete = |id: &str| {
-        let mut plan = delete_request(id, credential);
-        if let Some(base) = poll_base.as_deref() {
-            plan.url = format!("{base}/openapi/v1/retexture/{id}");
-        }
-        plan
-    };
+/// Poll a task that already exists. Never creates anything.
+pub fn poll_until_ready(
+    task_id: &str,
+    credential: &str,
+    base: Option<&str>,
+    cancelled: &mut dyn FnMut() -> bool,
+    progress: &mut dyn FnMut(&str, u32),
+) -> Result<RetextureUrls, TextureProviderError> {
+    if credential.trim().is_empty() {
+        return Err(TextureProviderError::NotConfigured);
+    }
+    let client = transport_client()?;
+    let base = base.map(|value| value.trim_end_matches('/').to_string());
+    let mut plan = poll_request(task_id, credential);
+    if let Some(base) = base.as_deref() {
+        plan.url = format!("{base}/openapi/v1/retexture/{task_id}");
+    }
 
     let deadline = Instant::now() + TASK_DEADLINE;
     let mut delay = FIRST_POLL_DELAY;
@@ -736,28 +805,30 @@ pub fn execute_retexture(
         if Instant::now() >= deadline {
             return Err(TextureProviderError::Timeout);
         }
+        // Cancellation is observed before each poll. The caller performs the
+        // remote cancellation so it can record what the provider answered.
         if cancelled() {
-            // Refundable only while the task has not started; a best-effort
-            // delete keeps a queued task from billing after the user stopped.
-            let _ = send(&client, &delete(&task_id), MAX_JSON_BYTES);
             return Err(TextureProviderError::Cancelled);
         }
         std::thread::sleep(delay);
         delay = (delay * 2).min(MAX_POLL_DELAY);
         polls += 1;
-        let body = match send_json(&client, &poll(&task_id)) {
+        let body = match send_json(&client, &plan) {
             Ok(body) => {
                 errors = 0;
                 body
             }
-            Err(error) if matches!(error, TextureProviderError::Transport(_)) && errors < MAX_CONSECUTIVE_POLL_ERRORS => {
+            Err(error)
+                if matches!(error, TextureProviderError::Transport(_))
+                    && errors < MAX_CONSECUTIVE_POLL_ERRORS =>
+            {
                 errors += 1;
                 continue;
             }
             Err(error) => return Err(error),
         };
         let task = parse_task(&body)?;
-        let percent = 15 + (task.progress as u32 * 55 / 100);
+        let percent = 15 + (task.progress * 55 / 100);
         if percent > last_progress {
             last_progress = percent;
             let stage = if task.status == "PENDING" {
@@ -769,39 +840,7 @@ pub fn execute_retexture(
         }
         match task.status.as_str() {
             "SUCCEEDED" => {
-                let glb_url = task.glb_url.clone().ok_or_else(|| {
-                    TextureProviderError::Malformed(
-                        "the finished task returned no GLB download URL".into(),
-                    )
-                })?;
-                progress("provider_download", 72);
-                let glb = download(&client, &glb_url, MAX_GLB_BYTES)?;
-                if !is_glb(&glb) {
-                    return Err(TextureProviderError::Malformed(
-                        "the downloaded model is not a GLB".into(),
-                    ));
-                }
-                let mut maps = BTreeMap::new();
-                let mut provider_maps = Vec::new();
-                for map in &task.map_order {
-                    let url = task.maps.get(map).cloned().ok_or_else(|| {
-                        TextureProviderError::MissingMap(map.clone())
-                    })?;
-                    let bytes = download(&client, &url, MAX_MAP_BYTES)?;
-                    provider_maps.push(map.clone());
-                    maps.insert(map.clone(), bytes);
-                }
-                if !maps.contains_key("base_color") {
-                    return Err(TextureProviderError::MissingMap("base_color".into()));
-                }
-                return Ok(RetextureDownload {
-                    task_id,
-                    glb,
-                    maps,
-                    provider_maps,
-                    consumed_credits: task.consumed_credits,
-                    polls,
-                });
+                return urls_from_task(&task).map(|urls| RetextureUrls { polls, ..urls });
             }
             "FAILED" => {
                 return Err(TextureProviderError::TaskFailed(
@@ -813,6 +852,133 @@ pub fn execute_retexture(
             _ => {}
         }
     }
+}
+
+/// Read one task without touching its lifecycle. Used by recovery, never to
+/// create anything.
+pub fn fetch_task(
+    task_id: &str,
+    credential: &str,
+    base: Option<&str>,
+) -> Result<RetextureTask, TextureProviderError> {
+    if credential.trim().is_empty() {
+        return Err(TextureProviderError::NotConfigured);
+    }
+    let client = transport_client()?;
+    let mut plan = poll_request(task_id, credential);
+    if let Some(base) = base.map(|value| value.trim_end_matches('/')) {
+        plan.url = format!("{base}/openapi/v1/retexture/{task_id}");
+    }
+    match send_json(&client, &plan) {
+        Ok(body) => parse_task(&body),
+        Err(TextureProviderError::Rejected(status, message)) if status == 404 => {
+            // The documented result window has passed, or the task was deleted.
+            Err(TextureProviderError::TaskUnavailable(message))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The download URLs of a finished task.
+pub fn urls_from_task(task: &RetextureTask) -> Result<RetextureUrls, TextureProviderError> {
+    let glb_url = task.glb_url.clone().ok_or_else(|| {
+        TextureProviderError::Malformed("the finished task returned no GLB download URL".into())
+    })?;
+    Ok(RetextureUrls {
+        task_id: String::new(),
+        glb_url,
+        maps: task.maps.clone(),
+        map_order: task.map_order.clone(),
+        consumed_credits: task.consumed_credits,
+        polls: 0,
+    })
+}
+
+/// Download a task's output. Free and repeatable: no task is created.
+pub fn download_urls(urls: &RetextureUrls) -> Result<RetextureDownload, TextureProviderError> {
+    let client = transport_client()?;
+    let glb = download(&client, &urls.glb_url, MAX_GLB_BYTES)?;
+    if !is_glb(&glb) {
+        return Err(TextureProviderError::Malformed(
+            "the downloaded model is not a GLB".into(),
+        ));
+    }
+    let mut maps = BTreeMap::new();
+    let mut provider_maps = Vec::new();
+    for map in &urls.map_order {
+        let url = urls
+            .maps
+            .get(map)
+            .cloned()
+            .ok_or_else(|| TextureProviderError::MissingMap(map.clone()))?;
+        let bytes = download(&client, &url, MAX_MAP_BYTES)?;
+        provider_maps.push(map.clone());
+        maps.insert(map.clone(), bytes);
+    }
+    if !maps.contains_key("base_color") {
+        return Err(TextureProviderError::MissingMap("base_color".into()));
+    }
+    Ok(RetextureDownload {
+        task_id: urls.task_id.clone(),
+        glb,
+        maps,
+        provider_maps,
+        consumed_credits: urls.consumed_credits,
+        polls: urls.polls,
+    })
+}
+
+/// Ask the provider to cancel a task and report what it actually said.
+///
+/// The documented refund only covers a `PENDING` task; an `IN_PROGRESS` task
+/// keeps running and answers `409`, which is reported as
+/// [`CancelOutcome::Refused`] instead of being shown as a cancellation.
+pub fn cancel_task(task_id: &str, credential: &str, base: Option<&str>) -> CancelOutcome {
+    if credential.trim().is_empty() {
+        return CancelOutcome::NotReached;
+    }
+    let Ok(client) = transport_client() else {
+        return CancelOutcome::NotReached;
+    };
+    let mut plan = delete_request(task_id, credential);
+    if let Some(base) = base.map(|value| value.trim_end_matches('/')) {
+        plan.url = format!("{base}/openapi/v1/retexture/{task_id}");
+    }
+    match send(&client, &plan, MAX_JSON_BYTES) {
+        Ok(response) if (200..300).contains(&response.status) => CancelOutcome::Confirmed,
+        Ok(_) => CancelOutcome::Refused,
+        Err(_) => CancelOutcome::NotReached,
+    }
+}
+
+/// Submit, poll and download one retexture task.
+///
+/// `on_task_id` is called the moment the provider returns a task id and before
+/// the first poll, so the paid task is recorded even if the process dies during
+/// generation. Cancellation is checked before submitting, so cancelling before
+/// the request costs nothing.
+pub fn execute_retexture(
+    model: &[u8],
+    plan: &RetexturePlan,
+    credential: &str,
+    base: Option<&str>,
+    on_task_id: &mut dyn FnMut(&str) -> Result<(), String>,
+    cancelled: &mut dyn FnMut() -> bool,
+    progress: &mut dyn FnMut(&str, u32),
+) -> Result<RetextureDownload, TextureProviderError> {
+    if cancelled() {
+        return Err(TextureProviderError::Cancelled);
+    }
+    progress("provider_submitted", 12);
+    let task_id = submit_retexture(model, plan, credential, base)?;
+    if let Err(detail) = on_task_id(&task_id) {
+        return Err(TextureProviderError::SubmissionUnknown(format!(
+            "task {task_id} was accepted but could not be recorded locally: {detail}"
+        )));
+    }
+    let urls = poll_until_ready(&task_id, credential, base, cancelled, progress)?;
+    progress("provider_download", 72);
+    download_urls(&RetextureUrls { task_id, ..urls })
 }
 
 // ── Map preparation ─────────────────────────────────────────────────────────
@@ -1174,7 +1340,36 @@ mod tests {
     /// A deterministic stand-in for api.meshy.ai: canned responses for the three
     /// documented endpoints plus the two asset downloads, so the submit → poll →
     /// download loop runs against real sockets without touching the provider.
-    fn spawn_mock_meshy() -> String {
+    /// Counters so a test can prove the mock never saw a second paid create.
+    #[derive(Default)]
+    struct MockStats {
+        posts: std::sync::atomic::AtomicU32,
+        polls: std::sync::atomic::AtomicU32,
+        deletes: std::sync::atomic::AtomicU32,
+    }
+
+    impl MockStats {
+        fn posts(&self) -> u32 {
+            self.posts.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn polls(&self) -> u32 {
+            self.polls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn deletes(&self) -> u32 {
+            self.deletes.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// A port that is bound and released: connections are refused, which is the
+    /// transport failure a real submission timeout looks like.
+    fn closed_port_base() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn spawn_mock_meshy() -> (String, std::sync::Arc<MockStats>) {
         use std::io::Write;
         use std::net::TcpListener;
 
@@ -1182,7 +1377,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let base = format!("http://127.0.0.1:{port}");
         let asset_base = base.clone();
+        let stats = std::sync::Arc::new(MockStats::default());
+        let shared = stats.clone();
         std::thread::spawn(move || {
+            use std::sync::atomic::Ordering;
             let mut polls = 0u32;
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
@@ -1212,6 +1410,12 @@ mod tests {
                 }
                 let request = String::from_utf8_lossy(&buffer).to_string();
                 let line = request.lines().next().unwrap_or_default().to_string();
+                if line.starts_with("POST /openapi/v1/retexture") {
+                    shared.posts.fetch_add(1, Ordering::SeqCst);
+                }
+                if line.starts_with("DELETE /openapi/v1/retexture") {
+                    shared.deletes.fetch_add(1, Ordering::SeqCst);
+                }
                 let (status, content_type, body): (&str, &str, Vec<u8>) = if line
                     .starts_with("POST /openapi/v1/retexture")
                 {
@@ -1220,7 +1424,20 @@ mod tests {
                         "application/json",
                         br#"{"result":"task-1"}"#.to_vec(),
                     )
+                } else if line.starts_with("DELETE /openapi/v1/retexture/task-busy") {
+                    (
+                        "409 Conflict",
+                        "application/json",
+                        br#"{"message":"task is already in progress"}"#.to_vec(),
+                    )
+                } else if line.starts_with("DELETE /openapi/v1/retexture/") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        br#"{"success":true}"#.to_vec(),
+                    )
                 } else if line.starts_with("GET /openapi/v1/retexture/task-1") {
+                    shared.polls.fetch_add(1, Ordering::SeqCst);
                     polls += 1;
                     if polls == 1 {
                         (
@@ -1262,13 +1479,18 @@ mod tests {
                 let _ = stream.flush();
             }
         });
-        base
+        (base, stats)
     }
 
     #[test]
     fn executes_the_documented_task_lifecycle_against_a_local_mock() {
-        let base = spawn_mock_meshy();
+        let (base, stats) = spawn_mock_meshy();
         let mut stages: Vec<String> = Vec::new();
+        let mut recorded: Vec<String> = Vec::new();
+        let mut on_task_id = |task: &str| {
+            recorded.push(task.to_string());
+            Ok(())
+        };
         let mut cancelled = || false;
         let mut progress = |stage: &str, _percent: u32| stages.push(stage.to_string());
         let output = execute_retexture(
@@ -1276,10 +1498,15 @@ mod tests {
             &plan(),
             "test-key",
             Some(&base),
+            &mut on_task_id,
             &mut cancelled,
             &mut progress,
         )
         .expect("the mock provider implements the documented lifecycle");
+        // The paid task id is handed to the caller the moment it exists, and the
+        // create request is sent exactly once.
+        assert_eq!(recorded, vec!["task-1".to_string()]);
+        assert_eq!(stats.posts(), 1);
         assert_eq!(output.task_id, "task-1");
         assert!(is_glb(&output.glb));
         assert_eq!(output.consumed_credits, Some(10));
@@ -1301,8 +1528,129 @@ mod tests {
         let mut progress = |_stage: &str, _percent: u32| {};
         // An empty credential cannot be used even if an environment variable is
         // present on the build machine.
-        let result = execute_retexture(&glb(), &plan(), "   ", None, &mut cancelled, &mut progress);
+        let mut on_task_id = |_task: &str| Ok(());
+        let result = execute_retexture(
+            &glb(),
+            &plan(),
+            "   ",
+            None,
+            &mut on_task_id,
+            &mut cancelled,
+            &mut progress,
+        );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn an_unrecordable_task_id_is_an_unknown_submission_and_is_not_retried() {
+        let (base, stats) = spawn_mock_meshy();
+        let mut on_task_id = |_task: &str| Err::<(), String>("database is locked".into());
+        let mut cancelled = || false;
+        let mut progress = |_stage: &str, _percent: u32| {};
+        let error = execute_retexture(
+            &glb(),
+            &plan(),
+            "test-key",
+            Some(&base),
+            &mut on_task_id,
+            &mut cancelled,
+            &mut progress,
+        )
+        .unwrap_err();
+        // The provider accepted and billed the task; losing the id locally must
+        // never look like a clean failure that invites a resubmit.
+        assert!(error.may_have_created_task());
+        assert_eq!(error.code(), "TEXTURE_PROVIDER_SUBMISSION_UNKNOWN");
+        assert_eq!(stats.posts(), 1, "a create request is never replayed");
+        assert_eq!(stats.polls(), 0, "polling without the id is impossible");
+    }
+
+    #[test]
+    fn a_lost_submission_response_is_reported_unknown_rather_than_failed() {
+        let base = closed_port_base();
+        let error = submit_retexture(&glb(), &plan(), "test-key", Some(&base)).unwrap_err();
+        assert!(error.may_have_created_task());
+        assert_eq!(error.code(), "TEXTURE_PROVIDER_SUBMISSION_UNKNOWN");
+    }
+
+    #[test]
+    fn cancelling_before_submission_sends_nothing() {
+        let (base, stats) = spawn_mock_meshy();
+        let mut on_task_id = |_task: &str| Ok(());
+        let mut cancelled = || true;
+        let mut progress = |_stage: &str, _percent: u32| {};
+        let error = execute_retexture(
+            &glb(),
+            &plan(),
+            "test-key",
+            Some(&base),
+            &mut on_task_id,
+            &mut cancelled,
+            &mut progress,
+        )
+        .unwrap_err();
+        assert!(matches!(error, TextureProviderError::Cancelled));
+        assert_eq!(stats.posts(), 0, "a cancelled job costs nothing");
+        assert_eq!(stats.deletes(), 0);
+    }
+
+    #[test]
+    fn cancellation_reports_what_meshy_answered() {
+        let (base, _stats) = spawn_mock_meshy();
+        assert_eq!(
+            cancel_task("task-1", "test-key", Some(&base)),
+            CancelOutcome::Confirmed
+        );
+        assert_eq!(
+            cancel_task("task-busy", "test-key", Some(&base)),
+            CancelOutcome::Refused
+        );
+        assert_eq!(
+            cancel_task("task-1", "   ", Some(&base)),
+            CancelOutcome::NotReached
+        );
+        // The wording follows the outcome instead of promising a refund.
+        assert_ne!(
+            CancelOutcome::Refused.detail(),
+            CancelOutcome::Confirmed.detail()
+        );
+        assert!(CancelOutcome::Refused.detail().contains("may still finish"));
+    }
+
+    #[test]
+    fn a_finished_task_is_read_and_downloaded_without_creating_another() {
+        let (base, stats) = spawn_mock_meshy();
+        assert_eq!(
+            fetch_task("task-1", "test-key", Some(&base)).unwrap().status,
+            "PENDING"
+        );
+        let done = fetch_task("task-1", "test-key", Some(&base)).unwrap();
+        assert_eq!(done.status, "SUCCEEDED");
+        let urls = urls_from_task(&done).unwrap();
+        let download = download_urls(&RetextureUrls {
+            task_id: "task-1".into(),
+            polls: 0,
+            ..urls
+        })
+        .unwrap();
+        assert_eq!(download.task_id, "task-1");
+        assert_eq!(download.consumed_credits, Some(10));
+        assert!(download.maps.contains_key("base_color"));
+        assert!(is_glb(&download.glb));
+        assert_eq!(
+            stats.posts(),
+            0,
+            "recovering an existing task must never buy a new one"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_task_is_reported_unavailable_not_resubmitted() {
+        let (base, stats) = spawn_mock_meshy();
+        let error = fetch_task("does-not-exist", "test-key", Some(&base)).unwrap_err();
+        assert!(matches!(error, TextureProviderError::TaskUnavailable(_)));
+        assert_eq!(error.code(), "TEXTURE_PROVIDER_TASK_UNAVAILABLE");
+        assert_eq!(stats.posts(), 0);
     }
 
     #[test]

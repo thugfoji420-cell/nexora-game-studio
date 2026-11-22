@@ -22,6 +22,11 @@ export const createMaterialTextureJob = (
 export const getMaterialTextureResult = (jobId: string): Promise<MaterialTextureResult> =>
   invoke<MaterialTextureResult>("get_material_texture_result", { jobId });
 
+/** Reattach an interrupted job to the Meshy task it already paid for. Reads the
+ * task; it never creates a new one. */
+export const recoverMaterialTextureJob = (jobId: string): Promise<MaterialTextureResult> =>
+  invoke<MaterialTextureResult>("recover_material_texture_job", { jobId });
+
 export const listMaterialTextureJobs = (): Promise<MaterialTextureJobSummary[]> =>
   invoke<MaterialTextureJobSummary[]>("list_material_texture_jobs");
 

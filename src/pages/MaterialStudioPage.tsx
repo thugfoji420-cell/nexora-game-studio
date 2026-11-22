@@ -8,6 +8,7 @@ import {
   getMaterialTextureResult,
   inspectMaterialSource,
   listMaterialTextureJobs,
+  recoverMaterialTextureJob,
   rejectTexturedAsset,
 } from "../services/materialTexture";
 import type { AssetInfo } from "../types/core";
@@ -54,6 +55,8 @@ export function MaterialStudioPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [comparison, setComparison] = useState<"result" | "source">("result");
+  // A paid generation is never started by a single click in AI mode.
+  const [confirmNewPaidTask, setConfirmNewPaidTask] = useState(false);
 
   const models = useMemo(() => assets.filter(asset => asset.mediaKind === "model3d" && asset.managedMasterExists), [assets]);
   const images = useMemo(() => assets.filter(asset => asset.mediaKind === "image" && asset.managedMasterExists), [assets]);
@@ -154,6 +157,7 @@ export function MaterialStudioPage() {
 
   const startJob = async () => {
     if (!sourceId || readiness.blocked) return;
+    setConfirmNewPaidTask(false);
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -176,6 +180,33 @@ export function MaterialStudioPage() {
     } catch (caught) {
       setBusy(false);
       setError(caught instanceof Error ? caught.message : String(caught));
+    }
+  };
+
+  // Reattach to the Meshy task this job already created. Free: it reads the
+  // task instead of submitting another one.
+  const recoverJob = async () => {
+    if (!result) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const next = await recoverMaterialTextureJob(result.jobId);
+      setResult(next);
+      if (next.recoveryState === "recovered") {
+        setComparison("result");
+        setNotice("Recovered the existing Meshy task. No new task was created and no credits were spent.");
+        void listAssets().then(setAssets).catch(() => undefined);
+        void listMaterialTextureJobs().then(setHistory).catch(() => undefined);
+      } else if (next.recoveryState === "remote_running") {
+        setNotice("Meshy is still generating this task. Nothing was resubmitted; recover again once it finishes.");
+      } else if (next.errorMessage) {
+        setError(next.errorMessage);
+      }
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -530,6 +561,37 @@ export function MaterialStudioPage() {
                   Not generated: {result.missingMaps.join(", ")} — these maps were not fabricated.
                 </p>
               )}
+              {(result.submissionState || result.remoteState || result.cancelState) && (
+                <p className="material-studio__honest">
+                  Paid task: submission {result.submissionState ?? "not attempted"}
+                  {result.remoteState ? ` · remote ${result.remoteState}` : ""}
+                  {result.cancelState ? ` · cancellation ${result.cancelState}` : ""}
+                </p>
+              )}
+              {result.submissionState === "unknown" && (
+                <p className="material-studio__honest">
+                  Meshy may have received this request even though no task id came back. NEXORA will not send
+                  it again: check the Meshy retexture tasks, then generate a new one only if none exists.
+                </p>
+              )}
+              {result.cancelState === "refused" && (
+                <p className="material-studio__honest">
+                  The local job stopped, but Meshy was already generating and did not cancel: that task may
+                  still finish.
+                </p>
+              )}
+              {result.providerTaskId && !result.outputAssetId && (
+                <div className="material-studio__actions">
+                  <button className="btn btn--secondary" type="button" disabled={busy} onClick={() => void recoverJob()}>
+                    Recover existing Meshy task
+                  </button>
+                </div>
+              )}
+              {result.providerTaskId && !result.outputAssetId && (
+                <p className="material-studio__honest">
+                  Recovery re-reads task {result.providerTaskId}; it does not create a new task or spend credits.
+                </p>
+              )}
             </div>
           )}
         </section>
@@ -583,9 +645,45 @@ export function MaterialStudioPage() {
               <button className="btn btn--secondary" type="button" disabled={busy} onClick={() => void review("reject")}>
                 Reject
               </button>
-              <button className="btn btn--ghost" type="button" disabled={busy} onClick={() => void startJob()}>
-                Regenerate with these settings
-              </button>
+              {result.mode === "ai_generate" ? (
+                confirmNewPaidTask ? (
+                  <>
+                    <button
+                      className="btn btn--secondary"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void startJob()}
+                    >
+                      Yes, create a new paid Meshy task
+                    </button>
+                    <button
+                      className="btn btn--ghost"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirmNewPaidTask(false)}
+                    >
+                      Keep this result
+                    </button>
+                    <p className="material-studio__honest">
+                      This submits a new Meshy retexture that spends credits. The task above is not reused;
+                      use recovery to re-read it instead.
+                    </p>
+                  </>
+                ) : (
+                  <button
+                    className="btn btn--ghost"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setConfirmNewPaidTask(true)}
+                  >
+                    Generate a new paid texture
+                  </button>
+                )
+              ) : (
+                <button className="btn btn--ghost" type="button" disabled={busy} onClick={() => void startJob()}>
+                  Regenerate with these settings
+                </button>
+              )}
             </div>
           </div>
         </section>

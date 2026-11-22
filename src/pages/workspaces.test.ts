@@ -5,8 +5,8 @@ import type { WorkspaceId } from "./workspaces";
 describe("workspace navigation", () => {
   it("provides one unique destination for every workspace in stable order", () => {
     const ids = workspaces.map(({ id }) => id);
-    expect(new Set(ids).size).toBe(14);
-    expect(ids).toEqual(["studio-chat", "code-studio", "hunyuan-generator", "assets", "providers", "settings", "projects", "jobs", "image-generator", "video-generator", "model3d-generator", "model3d-review", "llm-settings", "diagnostics"]);
+    expect(new Set(ids).size).toBe(15);
+    expect(ids).toEqual(["studio-chat", "code-studio", "hunyuan-generator", "assets", "providers", "settings", "projects", "jobs", "image-generator", "video-generator", "model3d-generator", "model3d-review", "material-studio", "llm-settings", "diagnostics"]);
   });
 
   it("exposes only the user-facing workspaces in the sidebar", () => {
@@ -23,6 +23,7 @@ describe("workspace navigation", () => {
       "settings",
       "image-generator",
       "video-generator",
+      "material-studio",
       "llm-settings",
       "diagnostics",
     ]);

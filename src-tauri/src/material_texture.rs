@@ -109,6 +109,16 @@ pub enum MaterialTextureError {
     Io(#[from] std::io::Error),
     #[error("invalid glTF: {0}")]
     InvalidGlb(String),
+    /// The submission may have created (and billed) a Meshy task even though
+    /// NEXORA never saw the answer. Never retried automatically.
+    #[error("the Meshy submission outcome is unknown, so it was not retried: {0}")]
+    SubmissionUnknown(String),
+    /// The remote task exists but can no longer be read (expired or deleted).
+    #[error("the provider task can no longer be read: {0}")]
+    TaskUnavailable(String),
+    /// The remote task exists and has not finished; recover it later.
+    #[error("{0}")]
+    ProviderPending(String),
 }
 
 impl MaterialTextureError {
@@ -132,6 +142,9 @@ impl MaterialTextureError {
             Self::Database(_) => "MATERIAL_DATABASE_ERROR",
             Self::Io(_) => "MATERIAL_IO_ERROR",
             Self::InvalidGlb(_) => "MATERIAL_INVALID_GLB",
+            Self::SubmissionUnknown(_) => "MATERIAL_PROVIDER_SUBMISSION_UNKNOWN",
+            Self::TaskUnavailable(_) => "MATERIAL_PROVIDER_TASK_UNAVAILABLE",
+            Self::ProviderPending(_) => "MATERIAL_PROVIDER_PENDING",
         }
     }
 
@@ -158,6 +171,12 @@ impl From<TextureProviderError> for MaterialTextureError {
             | TextureProviderError::Malformed(_)
             | TextureProviderError::MissingMap(_) => {
                 Self::ProviderOutputInvalid(format!("[{code}] {error}"))
+            }
+            TextureProviderError::SubmissionUnknown(detail) => {
+                Self::SubmissionUnknown(format!("[{code}] {detail}"))
+            }
+            TextureProviderError::TaskUnavailable(detail) => {
+                Self::TaskUnavailable(format!("[{code}] {detail}"))
             }
             other => Self::ProviderFailed(format!("[{code}] {other}")),
         }
@@ -1078,6 +1097,12 @@ pub struct MaterialTextureResult {
     pub provider_resolution: Option<u32>,
     pub delivered_resolution: Option<u32>,
     pub consumed_credits: Option<i64>,
+    /// Paid-task lifecycle. All `None` for an image-library job.
+    pub submission_state: Option<String>,
+    pub submission_at_ms: Option<i64>,
+    pub remote_state: Option<String>,
+    pub cancel_state: Option<String>,
+    pub recovery_state: Option<String>,
     pub geometry_check: Option<GeometryCheck>,
     pub uv: Option<UvInspection>,
     pub uv_method: Option<String>,
@@ -1188,6 +1213,25 @@ pub fn get_result(
         .and_then(|row| row.7.as_deref())
         .and_then(|json| serde_json::from_str::<GeometryCheck>(json).ok());
 
+    // Paid-task lifecycle columns live in migration 29; a project that has not
+    // run it reports them as absent instead of failing the whole result.
+    let lifecycle = db
+        .query_row(
+            "SELECT submission_state, submission_at_ms, remote_state, cancel_state, \
+                    recovery_state \
+             FROM material_texture_jobs WHERE job_id=?1",
+            rusqlite::params![job_id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .ok();
     Ok(MaterialTextureResult {
         job_id: row.0,
         status: row.1,
@@ -1223,6 +1267,11 @@ pub fn get_result(
         report_path: row.17,
         error_code: row.18,
         error_message: row.19,
+        submission_state: lifecycle.as_ref().and_then(|row| row.0.clone()),
+        submission_at_ms: lifecycle.as_ref().and_then(|row| row.1),
+        remote_state: lifecycle.as_ref().and_then(|row| row.2.clone()),
+        cancel_state: lifecycle.as_ref().and_then(|row| row.3.clone()),
+        recovery_state: lifecycle.as_ref().and_then(|row| row.4.clone()),
         created_at_ms: row.20,
         completed_at_ms: row.21,
     })
@@ -1504,6 +1553,411 @@ fn execute_texture_apply(
     Ok(())
 }
 
+/// Everything the paid-task lifecycle knows about one material job.
+#[derive(Clone, Debug, Default)]
+pub struct ProviderRecord {
+    pub task_id: Option<String>,
+    pub submission_state: Option<String>,
+    pub output_asset_id: Option<String>,
+}
+
+impl ProviderRecord {
+    /// A submission was sent but no task id came back: it may have been billed.
+    pub fn submission_is_ambiguous(&self) -> bool {
+        self.task_id.is_none()
+            && matches!(
+                self.submission_state.as_deref(),
+                Some("requested") | Some("unknown")
+            )
+    }
+}
+
+pub fn provider_record(project: &ProjectState, job_id: &str) -> Option<ProviderRecord> {
+    let db = project.db.lock().ok()?;
+    db.query_row(
+        "SELECT provider_task_id, submission_state, output_asset_id \
+         FROM material_texture_jobs WHERE job_id=?1",
+        rusqlite::params![job_id],
+        |row| {
+            Ok(ProviderRecord {
+                task_id: row.get(0)?,
+                submission_state: row.get(1)?,
+                output_asset_id: row.get(2)?,
+            })
+        },
+    )
+    .ok()
+}
+
+fn set_submission_state(project: &ProjectState, job_id: &str, state: &str) {
+    let db = project.db.lock().unwrap();
+    let now = now_ms();
+    let _ = db.execute(
+        "UPDATE material_texture_jobs SET submission_state=?2, submission_at_ms=?3, \
+                updated_at_ms=?3 WHERE job_id=?1",
+        rusqlite::params![job_id, state, now],
+    );
+}
+
+fn set_remote_state(project: &ProjectState, job_id: &str, state: &str) {
+    let db = project.db.lock().unwrap();
+    let _ = db.execute(
+        "UPDATE material_texture_jobs SET remote_state=?2, updated_at_ms=?3 WHERE job_id=?1",
+        rusqlite::params![job_id, state, now_ms()],
+    );
+}
+
+fn set_recovery_state(project: &ProjectState, job_id: &str, state: &str) {
+    let db = project.db.lock().unwrap();
+    let _ = db.execute(
+        "UPDATE material_texture_jobs SET recovery_state=?2, updated_at_ms=?3 WHERE job_id=?1",
+        rusqlite::params![job_id, state, now_ms()],
+    );
+}
+
+fn record_recovery_message(project: &ProjectState, job_id: &str, code: &str, message: &str) {
+    let db = project.db.lock().unwrap();
+    let _ = db.execute(
+        "UPDATE material_texture_jobs SET error_code=?2, error_message=?3, updated_at_ms=?4 \
+         WHERE job_id=?1",
+        rusqlite::params![job_id, code, message, now_ms()],
+    );
+}
+
+/// Store the accepted task id the moment Meshy returns it. The caller turns a
+/// failure here into an unknown-submission outcome, never a resubmit.
+fn record_submission(project: &ProjectState, job_id: &str, task_id: &str) -> Result<(), String> {
+    let db = project
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())?;
+    let now = now_ms();
+    let changed = db
+        .execute(
+            "UPDATE material_texture_jobs SET provider_id=?2, provider_model=?3, \
+                    provider_task_id=?4, provider_resolution=?5, submission_state='accepted', \
+                    submission_at_ms=COALESCE(submission_at_ms, ?6), remote_state='submitted', \
+                    updated_at_ms=?6 WHERE job_id=?1",
+            rusqlite::params![
+                job_id,
+                texture_providers::MESHY_PROVIDER_ID,
+                texture_providers::MESHY_MODEL,
+                task_id,
+                texture_providers::PROVIDER_TEXTURE_RESOLUTION as i64,
+                now,
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    if changed != 1 {
+        return Err(format!("no material job row for {job_id}"));
+    }
+    Ok(())
+}
+
+/// Record a real cancellation: stop locally, ask Meshy only when a task exists,
+/// and store what it actually answered. Returns the honest one-line reason.
+pub fn record_cancelled(project: &ProjectState, job_id: &str) -> String {
+    // Read what is already known so a repeated cancellation does not ask Meshy
+    // twice and turn a confirmed cancellation into a stale refusal.
+    let existing = {
+        let db = project.db.lock().unwrap();
+        db.query_row(
+            "SELECT provider_task_id, cancel_state, remote_state FROM material_texture_jobs \
+             WHERE job_id=?1",
+            rusqlite::params![job_id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .ok()
+    };
+    let (state, detail) = match existing {
+        Some((task_id, Some(state), remote)) => {
+            let state = state.to_ascii_lowercase();
+            if state == "confirmed" || state == "refused" || state == "local_only" {
+                let detail = cancel_detail(&state);
+                return store_cancellation(project, job_id, &state, &detail);
+            }
+            match task_id {
+                // The provider already reports the task cancelled: nothing to ask.
+                Some(_) if remote.as_deref() == Some("CANCELED") => {
+                    ("confirmed".to_string(), cancel_detail("confirmed"))
+                }
+                Some(task_id) => {
+                    let credential = texture_providers::credential().unwrap_or_default();
+                    let outcome = texture_providers::cancel_task(&task_id, &credential, None);
+                    (
+                        outcome.as_str().to_string(),
+                        outcome.detail().to_string(),
+                    )
+                }
+                None => ("local_only".to_string(), cancel_detail("local_only")),
+            }
+        }
+        Some((Some(task_id), None, remote)) => {
+            if remote.as_deref() == Some("CANCELED") {
+                ("confirmed".to_string(), cancel_detail("confirmed"))
+            } else {
+                let credential = texture_providers::credential().unwrap_or_default();
+                let outcome = texture_providers::cancel_task(&task_id, &credential, None);
+                (
+                    outcome.as_str().to_string(),
+                    outcome.detail().to_string(),
+                )
+            }
+        }
+        Some((None, _, _)) => ("local_only".to_string(), cancel_detail("local_only")),
+        None => ("local_only".to_string(), "the material job could not be read".to_string()),
+    };
+    store_cancellation(project, job_id, &state, &detail)
+}
+
+fn cancel_detail(state: &str) -> String {
+    match state {
+        "confirmed" => "the local job stopped and Meshy accepted the cancellation of the queued task",
+        "refused" => {
+            "the local job stopped, but Meshy already started this task: it was not cancelled and may \
+             still finish"
+        }
+        "not_reached" => {
+            "the local job stopped, but the cancellation did not reach Meshy, so the remote task state \
+             is unknown"
+        }
+        "local_only" => "the job stopped before any Meshy request, so nothing was charged",
+        other => return format!("the job stopped; cancellation recorded as {other}"),
+    }
+    .to_string()
+}
+
+fn store_cancellation(
+    project: &ProjectState,
+    job_id: &str,
+    state: &str,
+    detail: &str,
+) -> String {
+    {
+        let db = project.db.lock().unwrap();
+        let _ = db.execute(
+            "UPDATE material_texture_jobs SET cancel_state=?2, processing_stage='cancelled', \
+                    submission_state=CASE WHEN provider_task_id IS NULL \
+                                          AND submission_state='requested' \
+                                          THEN 'rejected' ELSE submission_state END, \
+                    error_code=NULL, error_message=?3, updated_at_ms=?4 WHERE job_id=?1",
+            rusqlite::params![job_id, state, detail, now_ms()],
+        );
+    }
+    detail.to_string()
+}
+
+/// Finish a job from a task Meshy already charged for. Never submits anything.
+#[allow(clippy::too_many_arguments)]
+fn resume_paid_task(
+    project: &ProjectState,
+    job_id: &str,
+    request: &MaterialTextureRequest,
+    source_bytes: &[u8],
+    source_path: &Path,
+    uv: &UvInspection,
+    credential: &str,
+    task_id: &str,
+) -> Result<(), MaterialTextureError> {
+    update_stage(project, job_id, "provider_recovered", 70);
+    let task = texture_providers::fetch_task(task_id, credential, None)?;
+    set_remote_state(project, job_id, &task.status);
+    match task.status.as_str() {
+        "SUCCEEDED" => {
+            let download = match staged_provider_output(project, job_id, task.consumed_credits)? {
+                Some(download) => download,
+                None => {
+                    let urls = texture_providers::urls_from_task(&task)?;
+                    texture_providers::download_urls(&texture_providers::RetextureUrls {
+                        task_id: task_id.to_string(),
+                        ..urls
+                    })?
+                }
+            };
+            process_provider_output(
+                project,
+                job_id,
+                request,
+                source_bytes,
+                source_path,
+                uv,
+                download,
+            )
+        }
+        "FAILED" => Err(MaterialTextureError::ProviderFailed(format!(
+            "Meshy reported task {task_id} as failed: {}",
+            task.error_message.as_deref().unwrap_or("no reason given")
+        ))),
+        "CANCELED" => Err(MaterialTextureError::ProviderCancelled),
+        other => Err(MaterialTextureError::ProviderPending(format!(
+            "Meshy task {task_id} is still {other}; no new task was created. Recover this job \
+             again once Meshy finishes"
+        ))),
+    }
+}
+
+/// Provider files an earlier attempt already wrote, so recovery does not
+/// download the same output twice.
+fn staged_provider_output(
+    project: &ProjectState,
+    job_id: &str,
+    credits: Option<u64>,
+) -> Result<Option<texture_providers::RetextureDownload>, MaterialTextureError> {
+    let dir = provider_staging_dir(project, job_id)?;
+    let glb_path = dir.join("provider_model.glb");
+    if !glb_path.is_file() {
+        return Ok(None);
+    }
+    let glb = fs::read(&glb_path)?;
+    if !texture_providers::is_glb(&glb) {
+        return Ok(None);
+    }
+    let mut maps: std::collections::BTreeMap<String, Vec<u8>> = std::collections::BTreeMap::new();
+    let mut provider_maps = Vec::new();
+    for map in AI_GENERATED_MAPS {
+        let path = dir.join(format!("{map}.png"));
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = fs::read(&path)?;
+        if bytes.is_empty() {
+            continue;
+        }
+        provider_maps.push(map.to_string());
+        maps.insert(map.to_string(), bytes);
+    }
+    if !maps.contains_key("base_color") {
+        return Ok(None);
+    }
+    Ok(Some(texture_providers::RetextureDownload {
+        task_id: String::new(),
+        glb,
+        maps,
+        provider_maps,
+        consumed_credits: credits,
+        polls: 0,
+    }))
+}
+
+/// Reattach an interrupted material job to the Meshy task it already paid for.
+///
+/// Safe by construction: it reads the persisted task and never creates one. The
+/// queue job keeps its terminal state; the material row records what happened
+/// and `recoveryState` tells the UI whether the output was recovered.
+pub fn recover_interrupted_job(
+    project: &ProjectState,
+    job_id: &str,
+) -> Result<MaterialTextureResult, MaterialTextureError> {
+    let result = recover_interrupted_job_inner(project, job_id);
+    if let Err(error) = &result {
+        record_failure(project, job_id, error);
+        set_recovery_state(project, job_id, "failed");
+    }
+    result
+}
+
+fn recover_interrupted_job_inner(
+    project: &ProjectState,
+    job_id: &str,
+) -> Result<MaterialTextureResult, MaterialTextureError> {
+    let payload: MaterialTextureJobPayload = {
+        let db = project.db.lock().unwrap();
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT payload_json FROM jobs WHERE job_id=?1",
+                rusqlite::params![job_id],
+                |row| row.get(0),
+            )
+            .ok();
+        serde_json::from_str(&raw.ok_or(MaterialTextureError::JobNotFound)?).map_err(|error| {
+            MaterialTextureError::InvalidInput(format!(
+                "the stored job payload is unreadable: {error}"
+            ))
+        })?
+    };
+    let record = provider_record(project, job_id).ok_or(MaterialTextureError::JobNotFound)?;
+    if record.output_asset_id.is_some() {
+        return get_result(project, job_id);
+    }
+    let Some(task_id) = record.task_id.clone() else {
+        // No task id was ever recorded, so there is nothing to reattach to.
+        let (state, code, message) = if record.submission_is_ambiguous() {
+            (
+                "submission_unknown",
+                "MATERIAL_PROVIDER_SUBMISSION_UNKNOWN",
+                "Meshy may have created a paid task for this job, but no task id reached NEXORA. \
+                 It will not be submitted again: check the Meshy retexture tasks, and create a \
+                 new generation only if none exists",
+            )
+        } else {
+            (
+                "not_submitted",
+                "MATERIAL_PROVIDER_NOT_SUBMITTED",
+                "this job never reached Meshy, so nothing was charged; create a new generation to \
+                 try again",
+            )
+        };
+        set_recovery_state(project, job_id, state);
+        record_recovery_message(project, job_id, code, message);
+        return get_result(project, job_id);
+    };
+    let credential = texture_providers::credential().ok_or_else(|| {
+        MaterialTextureError::ProviderNotConfigured(format!(
+            "set the {} environment variable to a Meshy API key",
+            texture_providers::MESHY_API_KEY_ENV
+        ))
+    })?;
+    let (source_path, source_kind, _) = asset_row(project, &payload.request.source_asset_id)?;
+    if source_kind != "model3d" {
+        return Err(MaterialTextureError::SourceNotModel3d);
+    }
+    let source_path = PathBuf::from(source_path);
+    let source_bytes = fs::read(&source_path)?;
+    let uv = inspect_glb(&source_bytes)?;
+    match resume_paid_task(
+        project,
+        job_id,
+        &payload.request,
+        &source_bytes,
+        &source_path,
+        &uv,
+        &credential,
+        &task_id,
+    ) {
+        Ok(()) => {
+            set_recovery_state(project, job_id, "recovered");
+            get_result(project, job_id)
+        }
+        // Still running remotely is not a failure: keep the task tracked.
+        Err(MaterialTextureError::ProviderPending(message)) => {
+            set_recovery_state(project, job_id, "remote_running");
+            record_recovery_message(project, job_id, "MATERIAL_PROVIDER_PENDING", &message);
+            get_result(project, job_id)
+        }
+        // The documented result window passed: preserve the unresolved state.
+        Err(MaterialTextureError::TaskUnavailable(detail)) => {
+            set_recovery_state(project, job_id, "remote_unavailable");
+            record_recovery_message(
+                project,
+                job_id,
+                "MATERIAL_PROVIDER_TASK_UNAVAILABLE",
+                &format!(
+                    "Meshy task {task_id} can no longer be read ({detail}); nothing was \
+                     regenerated and the charge stands"
+                ),
+            );
+            get_result(project, job_id)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), MaterialTextureError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1594,6 +2048,35 @@ fn execute_ai_generate(
     }
     update_stage(project, job_id, "uv_validated", 8);
 
+    // A job that already owns a Meshy task is resumed, never resubmitted: a
+    // crash, a restart or a manual requeue must not buy a second paid task.
+    if let Some(record) = provider_record(project, job_id) {
+        if let Some(task_id) = record.task_id.clone() {
+            return resume_paid_task(
+                project,
+                job_id,
+                request,
+                &source_bytes,
+                &source_path,
+                &uv,
+                &credential,
+                &task_id,
+            );
+        }
+        if record.output_asset_id.is_some() {
+            return Ok(());
+        }
+        // Sent but never acknowledged: Meshy may have billed it. Refuse to send
+        // it again; only an explicit recovery or a new generation may proceed.
+        if record.submission_is_ambiguous() {
+            return Err(MaterialTextureError::SubmissionUnknown(
+                "an earlier attempt may have created a paid Meshy task, so this job was not \
+                 submitted again; recover the existing task instead"
+                    .into(),
+            ));
+        }
+    }
+
     let plan = RetexturePlan {
         prompt: request.prompt.clone(),
         style: request.style.clone(),
@@ -1601,24 +2084,73 @@ fn execute_ai_generate(
         maps: request.maps.clone(),
         keep_uv: uv.has_usable_uvs,
     };
+    // Record the intent before the request leaves the machine: if NEXORA dies
+    // mid-transmit, the next start must know that a paid task may exist.
+    set_submission_state(project, job_id, "requested");
     let mut cancelled = || job_is_cancelled(project, job_id);
     let mut progress = |stage: &str, percent: u32| update_stage(project, job_id, stage, percent);
-    let download = texture_providers::execute_retexture(
+    let mut record_task = |task_id: &str| record_submission(project, job_id, task_id);
+    let download = match texture_providers::execute_retexture(
         &source_bytes,
         &plan,
         &credential,
         None,
+        &mut record_task,
         &mut cancelled,
         &mut progress,
-    )?;
+    ) {
+        Ok(download) => download,
+        Err(error) => {
+            if matches!(error, texture_providers::TextureProviderError::Cancelled) {
+                // The job may already own a task, so the submission state is left
+                // alone. The queue records the cancellation once, with what Meshy
+                // actually answered.
+                return Err(error.into());
+            }
+            let state = if error.may_have_created_task() {
+                "unknown"
+            } else {
+                "rejected"
+            };
+            set_submission_state(project, job_id, state);
+            return Err(error.into());
+        }
+    };
+    // The provider finished this task, so the submission is no longer in doubt.
+    set_submission_state(project, job_id, "accepted");
+    process_provider_output(
+        project,
+        job_id,
+        request,
+        &source_bytes,
+        &source_path,
+        &uv,
+        download,
+    )
+}
 
-    // Persist the provider identity before any further work so a crash still
-    // leaves a trace of which billed task produced what.
+/// Turn a provider result into a reviewable asset. Shared by a live run and by
+/// recovery, so a recovered paid task gets exactly the same validation.
+#[allow(clippy::too_many_arguments)]
+fn process_provider_output(
+    project: &ProjectState,
+    job_id: &str,
+    request: &MaterialTextureRequest,
+    source_bytes: &[u8],
+    source_path: &Path,
+    uv: &UvInspection,
+    download: texture_providers::RetextureDownload,
+) -> Result<(), MaterialTextureError> {
+    // Persist the billed task, its credits and the provider's own status before
+    // any further work: a crash now still leaves a trace of what was charged.
     {
         let db = project.db.lock().unwrap();
+        let now = now_ms();
         let _ = db.execute(
-            "UPDATE material_texture_jobs SET provider_id=?2, provider_model=?3, provider_task_id=?4, \
-                    provider_resolution=?5, consumed_credits=?6, \
+            "UPDATE material_texture_jobs SET provider_id=?2, provider_model=?3, \
+                    provider_task_id=COALESCE(NULLIF(?4,''), provider_task_id), \
+                    provider_resolution=?5, consumed_credits=COALESCE(?6, consumed_credits), \
+                    submission_state='accepted', remote_state='succeeded', recovery_state=NULL, \
                     processing_stage='provider_output_received', updated_at_ms=?7 WHERE job_id=?1",
             rusqlite::params![
                 job_id,
@@ -1627,7 +2159,7 @@ fn execute_ai_generate(
                 download.task_id,
                 texture_providers::PROVIDER_TEXTURE_RESOLUTION as i64,
                 download.consumed_credits.map(|value| value as i64),
-                now_ms(),
+                now,
             ],
         );
     }
@@ -1635,7 +2167,7 @@ fn execute_ai_generate(
     // The provider may renumber vertices, but it may not move them, drop faces
     // or rebuild the mesh: a different shape is refused before any texture is
     // wired.
-    let provider_geometry = verify_geometry(&source_bytes, &download.glb)?;
+    let provider_geometry = verify_geometry(source_bytes, &download.glb)?;
     if !provider_geometry.shape_preserved() {
         return Err(MaterialTextureError::ProviderGeometryModified(format!(
             "the provider returned a different mesh: {}",
@@ -1707,7 +2239,7 @@ fn execute_ai_generate(
     if output_bytes.is_empty() {
         return Err(MaterialTextureError::MissingOutput);
     }
-    let geometry_check = verify_geometry(&source_bytes, &output_bytes)?;
+    let geometry_check = verify_geometry(source_bytes, &output_bytes)?;
     if !geometry_check.topology_preserved() {
         return Err(MaterialTextureError::ProviderGeometryModified(format!(
             "the textured output no longer matches the source: {}",
@@ -1802,7 +2334,7 @@ fn execute_ai_generate(
             "UPDATE material_texture_jobs SET output_asset_id=?2, applied_maps_json=?3, \
                     missing_maps_json=?4, generated_maps_json=?5, output_glb_path=?6, \
                     blender_log_path=?7, report_path=?8, uv_method=?9, geometry_check_json=?10, \
-                    delivered_resolution=?11, processing_stage='completed', \
+                    delivered_resolution=?11, processing_stage='completed', recovery_state=NULL, \
                     updated_at_ms=?12, completed_at_ms=?12 WHERE job_id=?1",
             rusqlite::params![
                 job_id,
@@ -2281,5 +2813,139 @@ mod tests {
             // A provider failure is never replayed automatically.
             assert!(!material.retryable());
         }
+    }
+    fn lifecycle_project() -> (tempfile::TempDir, crate::project::ProjectState) {
+        let dir = tempfile::tempdir().unwrap();
+        let project =
+            crate::project::ProjectState::create(&dir.path().join("project"), "Lifecycle").unwrap();
+        (dir, project)
+    }
+
+    /// A material job row as a crash would leave it: the queue job is terminal and
+    /// the material row carries whatever the paid lifecycle managed to record.
+    fn insert_material_job(
+        project: &crate::project::ProjectState,
+        submission_state: Option<&str>,
+        task_id: Option<&str>,
+    ) -> String {
+        let job_id = uuid::Uuid::now_v7().to_string();
+        let source_asset_id = uuid::Uuid::now_v7().to_string();
+        let payload = serde_json::json!({
+            "request": {
+                "schemaVersion": 1,
+                "sourceAssetId": source_asset_id,
+                "prompt": "rusty painted metal",
+                "style": "realistic",
+                "resolution": 1024,
+                "quality": "standard",
+                "maps": ["base_color"]
+            },
+            "textureProviderId": "cloud.meshy"
+        })
+        .to_string();
+        let now = 1_700_000_000_000i64;
+        let db = project.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO jobs (job_id, job_type, status, payload_json, payload_version, \
+                    created_at_ms, updated_at_ms, max_attempts) \
+             VALUES (?1, 'material.texture', 'failed', ?2, 1, ?3, ?3, 1)",
+            rusqlite::params![job_id, payload, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO material_texture_jobs (job_id, source_asset_id, mode, prompt, style, \
+                    resolution, quality, requested_maps_json, submission_state, provider_task_id, \
+                    created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, 'ai_generate', 'rusty painted metal', 'realistic', 1024, \
+                    'standard', '[\"base_color\"]', ?3, ?4, ?5, ?5)",
+            rusqlite::params![job_id, source_asset_id, submission_state, task_id, now],
+        )
+        .unwrap();
+        job_id
+    }
+
+    #[test]
+    fn recovery_marks_an_ambiguous_submission_unknown_and_never_resubmits() {
+        let (_dir, project) = lifecycle_project();
+        // The create request left the machine but no task id came back.
+        let job_id = insert_material_job(&project, Some("requested"), None);
+        let result = recover_interrupted_job(&project, &job_id).unwrap();
+        assert_eq!(result.recovery_state.as_deref(), Some("submission_unknown"));
+        assert_eq!(
+            result.error_code.as_deref(),
+            Some("MATERIAL_PROVIDER_SUBMISSION_UNKNOWN")
+        );
+        // Nothing was invented to fill the gap.
+        assert!(result.provider_task_id.is_none());
+        assert!(result.consumed_credits.is_none());
+        assert!(result
+            .error_message
+            .as_deref()
+            .unwrap()
+            .contains("will not be submitted again"));
+    }
+
+    #[test]
+    fn recovery_of_a_job_that_never_reached_the_provider_says_nothing_was_charged() {
+        let (_dir, project) = lifecycle_project();
+        let job_id = insert_material_job(&project, None, None);
+        let result = recover_interrupted_job(&project, &job_id).unwrap();
+        assert_eq!(result.recovery_state.as_deref(), Some("not_submitted"));
+        assert!(result
+            .error_message
+            .as_deref()
+            .unwrap()
+            .contains("nothing was charged"));
+    }
+
+    #[test]
+    fn a_local_cancellation_is_not_reported_as_a_cancelled_remote_task() {
+        let (_dir, project) = lifecycle_project();
+        let job_id = insert_material_job(&project, Some("requested"), None);
+        let note = record_cancelled(&project, &job_id);
+        assert!(note.contains("nothing was charged"));
+        let (state, stage, submission): (String, String, String) = {
+            let db = project.db.lock().unwrap();
+            db.query_row(
+                "SELECT COALESCE(cancel_state,''), COALESCE(processing_stage,''), \
+                        COALESCE(submission_state,'') \
+                 FROM material_texture_jobs WHERE job_id=?1",
+                rusqlite::params![job_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(state, "local_only");
+        assert_eq!(stage, "cancelled");
+        // A cancellation that never reached Meshy leaves no ambiguous submission
+        // behind, so recovery will not warn about a possible charge.
+        assert_eq!(submission, "rejected");
+    }
+
+    #[test]
+    fn a_persisted_task_id_is_recoverable_and_an_ambiguous_submission_is_not() {
+        let (_dir, project) = lifecycle_project();
+        let ambiguous = insert_material_job(&project, Some("unknown"), None);
+        let record = provider_record(&project, &ambiguous).unwrap();
+        assert!(record.submission_is_ambiguous());
+        assert!(record.task_id.is_none());
+
+        // A job that already owns a task is never in doubt: it is reattached.
+        let submitted = insert_material_job(&project, Some("accepted"), Some("task-1"));
+        let record = provider_record(&project, &submitted).unwrap();
+        assert_eq!(record.task_id.as_deref(), Some("task-1"));
+        assert!(!record.submission_is_ambiguous());
+    }
+
+    #[test]
+    fn recording_the_accepted_task_is_a_single_row_write_that_reports_failure() {
+        let (_dir, project) = lifecycle_project();
+        let job_id = insert_material_job(&project, Some("requested"), None);
+        record_submission(&project, &job_id, "task-9").unwrap();
+        let record = provider_record(&project, &job_id).unwrap();
+        assert_eq!(record.task_id.as_deref(), Some("task-9"));
+        assert_eq!(record.submission_state.as_deref(), Some("accepted"));
+        // An unknown job is a real failure, so the caller can refuse to resubmit.
+        assert!(record_submission(&project, "no-such-job", "task-10").is_err());
     }
 }

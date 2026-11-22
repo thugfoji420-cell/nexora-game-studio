@@ -686,6 +686,28 @@ impl ProjectState {
                 )?;
             }
         }
+        if version < 29 {
+            let has_column = {
+                let mut present = false;
+                let mut statement = db.prepare("PRAGMA table_info(material_texture_jobs)")?;
+                let mut rows = statement.query([])?;
+                while let Some(row) = rows.next()? {
+                    if row.get::<_, String>(1)? == "submission_state" {
+                        present = true;
+                        break;
+                    }
+                }
+                present
+            };
+            if !has_column {
+                db.execute_batch(include_str!("../migrations/029_paid_task_lifecycle.sql"))?;
+            } else {
+                db.execute(
+                    "INSERT INTO schema_version (version, applied_at_ms) VALUES (29, strftime('%s','now') * 1000)",
+                    [],
+                )?;
+            }
+        }
 
         Ok(())
     }
