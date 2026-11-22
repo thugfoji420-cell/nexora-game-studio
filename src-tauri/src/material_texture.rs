@@ -15,15 +15,22 @@
 //! * **Map honesty.** Only maps that were actually supplied are wired. The
 //!   missing ones are listed in the result, never synthesised.
 //!
-//! Prompt-to-texture generation needs a provider that can actually do it.
-//! [`select_texture_provider`] only offers a provider whose declared capability
-//! matches the task; when none is installed the request is blocked with the
-//! missing capability named, and no texture is invented.
+//! Prompt-to-texture generation runs through [`crate::texture_providers`], the
+//! Meshy Retexture adapter. [`select_texture_provider`] only offers a provider
+//! whose declared capability matches the task; when none is configured the
+//! request is blocked with the missing capability named, and no texture is
+//! invented.
+//!
+//! The AI path never trusts the provider's mesh: the returned GLB must have the
+//! source's own vertex and triangle counts, and the textured output is compared
+//! against the source again after Blender runs. A provider that rebuilds or
+//! decimates the mesh is rejected instead of silently replacing the asset.
 
 use crate::blender_adapter;
 use crate::hardware::HardwareSnapshot;
 use crate::project::ProjectState;
 use crate::providers::{Capability, ExecutionMode, ProviderRegistry};
+use crate::texture_providers::{self, RetexturePlan, TextureProviderError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -55,6 +62,11 @@ pub const SUPPORTED_MAPS: [&str; 6] = [
     "ambient_occlusion",
     "height",
 ];
+/// Maps a prompt-to-texture provider can be asked for. Ambient occlusion and
+/// height stay in [`SUPPORTED_MAPS`] for image-library application only; Meshy
+/// does not return them, so an AI request naming them is refused rather than
+/// silently dropped.
+pub const AI_GENERATED_MAPS: [&str; 4] = ["base_color", "normal", "roughness", "metallic"];
 
 #[derive(Debug, Error)]
 pub enum MaterialTextureError {
@@ -71,10 +83,20 @@ pub enum MaterialTextureError {
     #[error("texture file is missing from disk")]
     TextureFileMissing,
     #[error(
-        "prompt-to-texture needs a texture-capable provider; this build has no provider that can \
-         generate a texture image, so a texture asset from the library is required"
+        "prompt-to-texture needs a configured texture provider; set {MESHY_API_KEY_ENV} for Meshy \
+         or apply a texture image from the asset library instead"
     )]
     TextureGenerationUnavailable,
+    #[error("the texture provider is not configured: {0}")]
+    ProviderNotConfigured(String),
+    #[error("the texture provider failed: {0}")]
+    ProviderFailed(String),
+    #[error("the texture provider was cancelled before it produced a texture")]
+    ProviderCancelled,
+    #[error("the provider changed the model's geometry, so the result was rejected: {0}")]
+    ProviderGeometryModified(String),
+    #[error("the provider output was not usable: {0}")]
+    ProviderOutputInvalid(String),
     #[error("Blender failed: {0}")]
     Blender(String),
     #[error("material job not found")]
@@ -99,6 +121,11 @@ impl MaterialTextureError {
             Self::TextureNotImage => "MATERIAL_TEXTURE_NOT_IMAGE",
             Self::TextureFileMissing => "MATERIAL_TEXTURE_FILE_MISSING",
             Self::TextureGenerationUnavailable => "MATERIAL_PROVIDER_UNAVAILABLE",
+            Self::ProviderNotConfigured(_) => "MATERIAL_PROVIDER_NOT_CONFIGURED",
+            Self::ProviderFailed(_) => "MATERIAL_PROVIDER_FAILED",
+            Self::ProviderCancelled => "MATERIAL_PROVIDER_CANCELLED",
+            Self::ProviderGeometryModified(_) => "MATERIAL_GEOMETRY_MODIFIED",
+            Self::ProviderOutputInvalid(_) => "MATERIAL_PROVIDER_OUTPUT_INVALID",
             Self::Blender(_) => "MATERIAL_BLENDER_FAILED",
             Self::JobNotFound => "MATERIAL_JOB_NOT_FOUND",
             Self::MissingOutput => "MATERIAL_OUTPUT_MISSING",
@@ -109,9 +136,31 @@ impl MaterialTextureError {
     }
 
     /// Only a killed Blender pass is worth another attempt; a missing texture or
-    /// an invalid model repeats exactly.
+    /// an invalid model repeats exactly. A provider failure is never replayed
+    /// automatically: the task may already be billed.
     pub fn retryable(&self) -> bool {
         matches!(self, Self::Blender(_))
+    }
+}
+
+const MESHY_API_KEY_ENV: &str = texture_providers::MESHY_API_KEY_ENV;
+
+impl From<TextureProviderError> for MaterialTextureError {
+    fn from(error: TextureProviderError) -> Self {
+        let code = error.code();
+        match error {
+            TextureProviderError::NotConfigured => {
+                Self::ProviderNotConfigured(error.to_string())
+            }
+            TextureProviderError::Cancelled => Self::ProviderCancelled,
+            TextureProviderError::InvalidMap { .. }
+            | TextureProviderError::InvalidModel(_)
+            | TextureProviderError::Malformed(_)
+            | TextureProviderError::MissingMap(_) => {
+                Self::ProviderOutputInvalid(format!("[{code}] {error}"))
+            }
+            other => Self::ProviderFailed(format!("[{code}] {other}")),
+        }
     }
 }
 
@@ -220,7 +269,53 @@ pub fn validate_request(request: &MaterialTextureRequest) -> Result<(), Material
             "a texture asset or a material prompt is required".into(),
         ));
     }
+    if request.texture_asset_id.is_none() {
+        validate_ai_maps(&request.maps)?;
+    }
     Ok(())
+}
+
+/// `texture_apply` uses an image from the asset library; `ai_generate` asks a
+/// provider to paint the mesh.
+pub fn request_mode(request: &MaterialTextureRequest) -> &'static str {
+    if request.texture_asset_id.is_some() {
+        "texture_apply"
+    } else {
+        "ai_generate"
+    }
+}
+
+/// Refuse maps no provider can produce instead of silently ignoring them.
+pub fn validate_ai_maps(maps: &[String]) -> Result<(), MaterialTextureError> {
+    for map in maps {
+        if !AI_GENERATED_MAPS.contains(&map.as_str()) {
+            return Err(MaterialTextureError::InvalidInput(format!(
+                "the configured texture provider cannot generate {map}; it produces {}. 
+                 Remove it from the request.",
+                AI_GENERATED_MAPS.join(", ")
+            )));
+        }
+    }
+    if !maps.iter().any(|map| map == "base_color") {
+        return Err(MaterialTextureError::InvalidInput(
+            "base_color is required: a texture job without base colour has nothing to apply"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A queued job can be cancelled while the provider works; the executor stops
+/// polling and never registers an output for a cancelled job.
+pub fn job_is_cancelled(project: &ProjectState, job_id: &str) -> bool {
+    let db = project.db.lock().unwrap();
+    db.query_row(
+        "SELECT status, COALESCE(cancellation_requested,0) FROM jobs WHERE job_id=?1",
+        rusqlite::params![job_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    )
+    .map(|(status, requested)| status == "cancelled" || requested == 1)
+    .unwrap_or(false)
 }
 
 /// Read the JSON chunk of a GLB and describe its UV/material surface.
@@ -323,6 +418,348 @@ pub fn inspect_glb(bytes: &[u8]) -> Result<UvInspection, MaterialTextureError> {
         uv_overlap_checked: false,
         notes,
     })
+}
+
+// ── Geometry preservation ───────────────────────────────────────────────────
+
+/// Structural comparison between a source model and a candidate output.
+///
+/// A texture pass must not move vertices, drop faces or rebuild topology. The
+/// counts come from the glTF accessors, and vertex positions are compared
+/// numerically whenever both files store them as float32 `VEC3`; a file that
+/// quantises or compresses positions is reported as `positionsCompared: false`
+/// instead of pretending the geometry was verified.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeometryCheck {
+    pub source_meshes: usize,
+    pub output_meshes: usize,
+    pub source_primitives: usize,
+    pub output_primitives: usize,
+    pub source_vertices: usize,
+    pub output_vertices: usize,
+    pub source_triangles: usize,
+    pub output_triangles: usize,
+    pub positions_compared: bool,
+    pub max_position_delta: Option<f32>,
+    /// The same vertices arrived in a different order. Shape is preserved, order
+    /// is not — reported rather than silently treated as identical.
+    pub positions_reordered: bool,
+    pub tolerance: f32,
+    pub detail: String,
+}
+
+impl GeometryCheck {
+    fn counts_match(&self) -> bool {
+        self.source_meshes == self.output_meshes
+            && self.source_primitives == self.output_primitives
+            && self.source_vertices == self.output_vertices
+            && self.source_triangles == self.output_triangles
+    }
+
+    /// The material fact: the same number of vertices and faces, and every
+    /// vertex still where it was. Mesh/primitive grouping may differ (a provider
+    /// may merge primitives) and vertices may arrive in another order; both are
+    /// recorded in `detail` instead of being called identical.
+    pub fn shape_preserved(&self) -> bool {
+        self.source_vertices == self.output_vertices
+            && self.source_triangles == self.output_triangles
+            && self.positions_match()
+    }
+
+    fn positions_match(&self) -> bool {
+        match self.max_position_delta {
+            Some(delta) => delta <= self.tolerance,
+            // Positions could not be read: the count equality is all that was
+            // proven, and `positionsCompared` says so.
+            None => true,
+        }
+    }
+
+    /// Every count matches, the vertices did not move and the vertex order is
+    /// unchanged.
+    pub fn exact(&self) -> bool {
+        self.counts_match() && self.positions_match() && !self.positions_reordered
+    }
+
+    /// Triangles and (when comparable) vertex positions match. Vertex-count
+    /// growth is allowed because a glTF round-trip may split vertices along UV
+    /// or normal seams without changing a single face.
+    pub fn topology_preserved(&self) -> bool {
+        self.source_triangles == self.output_triangles
+            && self.source_triangles > 0
+            && self.positions_match()
+    }
+}
+
+fn parse_glb(bytes: &[u8]) -> Result<(serde_json::Value, Vec<u8>), MaterialTextureError> {
+    if bytes.len() < 12 || &bytes[0..4] != b"glTF" {
+        return Err(MaterialTextureError::InvalidGlb(
+            "missing glTF binary header".into(),
+        ));
+    }
+    let mut offset = 12usize;
+    let mut json: Option<serde_json::Value> = None;
+    let mut bin = Vec::new();
+    while offset + 8 <= bytes.len() {
+        let length = u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        let start = offset + 8;
+        let end = (start + length).min(bytes.len());
+        if start > end {
+            break;
+        }
+        match kind {
+            b"JSON" if json.is_none() => {
+                json = Some(
+                    serde_json::from_slice(&bytes[start..end])
+                        .map_err(|error| MaterialTextureError::InvalidGlb(error.to_string()))?,
+                );
+            }
+            b"BIN\0" => bin = bytes[start..end].to_vec(),
+            _ => {}
+        }
+        offset = end + ((4 - end % 4) % 4);
+    }
+    let json = json.ok_or_else(|| MaterialTextureError::InvalidGlb("no JSON chunk".into()))?;
+    Ok((json, bin))
+}
+
+fn read_vec3(json: &serde_json::Value, bin: &[u8], accessor_index: u64) -> Option<Vec<[f32; 3]>> {
+    let accessor = json
+        .get("accessors")?
+        .as_array()?
+        .get(accessor_index as usize)?;
+    if accessor.get("componentType").and_then(|v| v.as_u64())? != 5126 {
+        return None;
+    }
+    if accessor.get("type").and_then(|v| v.as_str())? != "VEC3" {
+        return None;
+    }
+    if accessor.get("sparse").is_some() {
+        return None;
+    }
+    let count = accessor.get("count").and_then(|v| v.as_u64())? as usize;
+    let view = json
+        .get("bufferViews")?
+        .as_array()?
+        .get(accessor.get("bufferView").and_then(|v| v.as_u64())? as usize)?;
+    if view.get("buffer").and_then(|v| v.as_u64()).unwrap_or(0) != 0 {
+        return None;
+    }
+    let view_offset = view.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let stride = view
+        .get("byteStride")
+        .and_then(|v| v.as_u64())
+        .map(|value| value as usize)
+        .unwrap_or(12);
+    let start = view_offset + accessor.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let mut out = Vec::with_capacity(count);
+    for index in 0..count {
+        let base = start + index * stride;
+        let chunk = bin.get(base..base + 12)?;
+        out.push([
+            f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+            f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+        ]);
+    }
+    Some(out)
+}
+
+struct MeshStats {
+    meshes: usize,
+    primitives: usize,
+    vertices: usize,
+    triangles: usize,
+    positions: Option<Vec<[f32; 3]>>,
+}
+
+fn mesh_stats(json: &serde_json::Value, bin: &[u8]) -> MeshStats {
+    let accessors = json
+        .get("accessors")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let meshes = json
+        .get("meshes")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut stats = MeshStats {
+        meshes: meshes.len(),
+        primitives: 0,
+        vertices: 0,
+        triangles: 0,
+        positions: Some(Vec::new()),
+    };
+    for mesh in &meshes {
+        for primitive in mesh
+            .get("primitives")
+            .and_then(|value| value.as_array())
+            .into_iter()
+            .flatten()
+        {
+            stats.primitives += 1;
+            let mode = primitive.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
+            let position_accessor = primitive
+                .get("attributes")
+                .and_then(|value| value.get("POSITION"))
+                .and_then(|value| value.as_u64());
+            let vertex_count = position_accessor
+                .and_then(|index| accessors.get(index as usize))
+                .and_then(|accessor| accessor.get("count"))
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0) as usize;
+            stats.vertices += vertex_count;
+            let index_count = primitive
+                .get("indices")
+                .and_then(|value| value.as_u64())
+                .and_then(|index| accessors.get(index as usize))
+                .and_then(|accessor| accessor.get("count"))
+                .and_then(|value| value.as_u64())
+                .unwrap_or(vertex_count as u64);
+            if mode != 4 {
+                // Only triangle lists are comparable across files.
+                stats.positions = None;
+                continue;
+            }
+            stats.triangles += index_count as usize / 3;
+            if stats.positions.is_some() {
+                match position_accessor.and_then(|index| read_vec3(json, bin, index)) {
+                    Some(positions) => {
+                        stats.positions.as_mut().unwrap().extend(positions);
+                    }
+                    None => stats.positions = None,
+                }
+            }
+        }
+    }
+    stats
+}
+
+fn bounding_diagonal(positions: &[[f32; 3]]) -> f32 {
+    if positions.is_empty() {
+        return 0.0;
+    }
+    let mut min = positions[0];
+    let mut max = positions[0];
+    for position in positions {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(position[axis]);
+            max[axis] = max[axis].max(position[axis]);
+        }
+    }
+    let d = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+}
+
+/// Compare a candidate output against the source model. Both files must be
+/// GLBs; anything else is an invalid result rather than a silent pass.
+pub fn verify_geometry(
+    source: &[u8],
+    candidate: &[u8],
+) -> Result<GeometryCheck, MaterialTextureError> {
+    let (source_json, source_bin) = parse_glb(source)?;
+    let (output_json, output_bin) = parse_glb(candidate)?;
+    let source_stats = mesh_stats(&source_json, &source_bin);
+    let output_stats = mesh_stats(&output_json, &output_bin);
+
+    fn max_delta(left: &[[f32; 3]], right: &[[f32; 3]]) -> f32 {
+        let mut worst = 0f32;
+        for (a, b) in left.iter().zip(right.iter()) {
+            for axis in 0..3 {
+                worst = worst.max((a[axis] - b[axis]).abs());
+            }
+        }
+        worst
+    }
+
+    let diagonal = source_stats
+        .positions
+        .as_deref()
+        .map(bounding_diagonal)
+        .unwrap_or(0.0);
+    let tolerance = (diagonal * 1e-4).max(1e-5);
+    let (max_position_delta, positions_compared, positions_reordered) =
+        match (&source_stats.positions, &output_stats.positions) {
+            (Some(left), Some(right)) if left.len() == right.len() && !left.is_empty() => {
+                let ordered = max_delta(left, right);
+                if ordered <= tolerance {
+                    (Some(ordered), true, false)
+                } else {
+                    // Providers are free to renumber vertices while keeping the
+                    // shape; the vertex set is what the material pass depends on,
+                    // so it is compared before geometry is called modified.
+                    let mut sorted_source = left.clone();
+                    let mut sorted_output = right.clone();
+                    let by_position = |a: &[f32; 3], b: &[f32; 3]| {
+                        a[0].total_cmp(&b[0])
+                            .then(a[1].total_cmp(&b[1]))
+                            .then(a[2].total_cmp(&b[2]))
+                    };
+                    sorted_source.sort_by(by_position);
+                    sorted_output.sort_by(by_position);
+                    let sorted = max_delta(&sorted_source, &sorted_output);
+                    (Some(sorted), true, sorted <= tolerance)
+                }
+            }
+            _ => (None, false, false),
+        };
+
+    let mut check = GeometryCheck {
+        source_meshes: source_stats.meshes,
+        output_meshes: output_stats.meshes,
+        source_primitives: source_stats.primitives,
+        output_primitives: output_stats.primitives,
+        source_vertices: source_stats.vertices,
+        output_vertices: output_stats.vertices,
+        source_triangles: source_stats.triangles,
+        output_triangles: output_stats.triangles,
+        positions_compared,
+        max_position_delta,
+        positions_reordered,
+        tolerance,
+        detail: String::new(),
+    };
+    check.detail = if check.exact() {
+        if positions_compared {
+            "mesh counts and vertex positions match the source".to_string()
+        } else {
+            "mesh counts match the source; vertex positions could not be read from one of the files"
+                .to_string()
+        }
+    } else if check.source_triangles != check.output_triangles {
+        format!(
+            "triangle count changed from {} to {}",
+            check.source_triangles, check.output_triangles
+        )
+    } else if check.source_vertices != check.output_vertices {
+        format!(
+            "vertex count changed from {} to {} (UV or normal seams were split), triangle count is unchanged",
+            check.source_vertices, check.output_vertices
+        )
+    } else if check.positions_match() && check.positions_reordered {
+        "the same vertices arrived in a different order; shape and face count are unchanged"
+            .to_string()
+    } else if !check.positions_match() {
+        format!(
+            "vertices moved by up to {:.5} (tolerance {:.5})",
+            max_position_delta.unwrap_or_default(),
+            tolerance
+        )
+    } else {
+        format!(
+            "mesh or primitive count changed ({} -> {}, {} -> {})",
+            check.source_meshes, check.output_meshes, check.source_primitives, check.output_primitives
+        )
+    };
+    Ok(check)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -469,6 +906,9 @@ pub struct ProviderOptionReport {
     pub capability: &'static str,
     pub uv_aware: bool,
     pub available: bool,
+    /// Registered with a credential. Separate from `available`, which also
+    /// needs a healthy provider that fits this machine.
+    pub configured: bool,
     pub note: String,
 }
 
@@ -479,7 +919,20 @@ pub struct MaterialCapabilityReport {
     pub decision: TextureProviderDecision,
     pub supported_resolutions: Vec<u32>,
     pub supported_maps: Vec<String>,
+    /// Maps a prompt-to-texture run can ask for, and the ones it cannot.
+    pub ai_maps: Vec<&'static str>,
+    /// The AI texture provider implementation itself: credential variable,
+    /// documented limits and current status. Present even when unconfigured so
+    /// the UI can say what is missing instead of hiding the capability.
+    pub texture_provider: texture_providers::TextureProviderStatus,
     pub mesh_ffi_note: String,
+}
+
+fn max_texture_resolution(provider_id: &str) -> u32 {
+    match provider_id {
+        texture_providers::MESHY_PROVIDER_ID => texture_providers::PROVIDER_TEXTURE_RESOLUTION,
+        _ => 2048,
+    }
 }
 
 /// Build the capability report Smart Brain shows before a prompt-to-texture run.
@@ -496,56 +949,104 @@ pub fn capability_report(
         (Capability::TextureGeneration, TextureProviderKind::UvAwareTexture),
         (Capability::TextToImage, TextureProviderKind::ImageGeneration),
     ] {
-        match registry.select(capability, snapshot) {
-            Ok(selection) => {
-                let provider_id = selection.manifest.provider_id.clone();
-                // A mock provider answers selection but generates nothing real;
-                // presenting it as a texture source would fabricate readiness.
-                let is_mock = selection.manifest.execution_mode == ExecutionMode::InternalMock;
-                options.push(ProviderOptionReport {
-                    provider_id: provider_id.clone(),
-                    capability: match capability {
-                        Capability::TextureGeneration => "TextureGeneration",
-                        _ => "TextToImage",
-                    },
-                    uv_aware: kind == TextureProviderKind::UvAwareTexture,
-                    available: !is_mock,
-                    note: if is_mock {
-                        "mock provider (test fixture) — generates no real texture".to_string()
-                    } else {
-                        kind.label().to_string()
-                    },
-                });
-                if !is_mock {
-                    candidates.push(TextureProviderCandidate {
-                        provider_id,
-                        kind,
-                        available: true,
-                        max_resolution: 2048,
-                        note: kind.label().to_string(),
-                    });
-                }
+        let label = match capability {
+            Capability::TextureGeneration => "TextureGeneration",
+            _ => "TextToImage",
+        };
+        let mut reported = false;
+        for view in registry.list(Some(capability), snapshot) {
+            // A mock provider answers selection but generates nothing real;
+            // presenting it as a texture source would fabricate readiness.
+            if view.manifest.execution_mode == ExecutionMode::InternalMock
+                || view.manifest.nature != crate::providers::ProviderNature::Real
+            {
+                continue;
             }
-            Err(_) => options.push(ProviderOptionReport {
-                provider_id: String::new(),
-                capability: match capability {
-                    Capability::TextureGeneration => "TextureGeneration",
-                    _ => "TextToImage",
+            let provider_id = view.manifest.provider_id.clone();
+            let usable = view.manifest.enabled
+                && matches!(
+                    view.health.state,
+                    crate::providers::HealthState::Healthy | crate::providers::HealthState::Degraded
+                )
+                && view.fit.status != crate::providers::CompatibilityStatus::Incompatible;
+            options.push(ProviderOptionReport {
+                provider_id: provider_id.clone(),
+                capability: label,
+                uv_aware: kind == TextureProviderKind::UvAwareTexture,
+                available: usable,
+                configured: view.manifest.enabled,
+                note: if usable {
+                    kind.label().to_string()
+                } else if !view.manifest.enabled {
+                    // Only the provider whose credential is a documented
+                    // environment variable may name it; another provider's setup
+                    // is its own business.
+                    if provider_id == texture_providers::MESHY_PROVIDER_ID {
+                        format!(
+                            "requires configuration: set the {} environment variable",
+                            texture_providers::MESHY_API_KEY_ENV
+                        )
+                    } else {
+                        "registered but not configured, so it is not offered".to_string()
+                    }
+                } else {
+                    format!("provider state is {:?}, so it is not offered", view.health.state)
                 },
+            });
+            reported = true;
+            if usable {
+                candidates.push(TextureProviderCandidate {
+                    provider_id: provider_id.clone(),
+                    kind,
+                    available: true,
+                    max_resolution: max_texture_resolution(&provider_id),
+                    note: kind.label().to_string(),
+                });
+            }
+        }
+        if !reported {
+            options.push(ProviderOptionReport {
+                provider_id: if capability == Capability::TextureGeneration {
+                    texture_providers::MESHY_PROVIDER_ID.to_string()
+                } else {
+                    String::new()
+                },
+                capability: label,
                 uv_aware: kind == TextureProviderKind::UvAwareTexture,
                 available: false,
-                note: "no compatible provider is configured for this capability".into(),
-            }),
+                configured: false,
+                note: if capability == Capability::TextureGeneration {
+                    format!(
+                        "Meshy is the implemented texture provider; set {} to register it",
+                        texture_providers::MESHY_API_KEY_ENV
+                    )
+                } else {
+                    "no image provider is configured for this capability".to_string()
+                },
+            });
         }
+    }
+    let mut decision = select_texture_provider(&candidates, resolution);
+    // A blocked decision that is only missing a credential should say which one
+    // instead of repeating the generic capability message.
+    if decision.selected_provider_id.is_none() && !texture_providers::is_configured() {
+        decision.blocked_reason = Some(format!(
+            "Meshy is the implemented UV-aware texture provider, but its credential is not \
+             configured: set the {} environment variable to enable AI texturing",
+            texture_providers::MESHY_API_KEY_ENV
+        ));
     }
     MaterialCapabilityReport {
         options,
-        decision: select_texture_provider(&candidates, resolution),
+        decision,
         supported_resolutions: SUPPORTED_RESOLUTIONS.to_vec(),
         supported_maps: SUPPORTED_MAPS.iter().map(|map| map.to_string()).collect(),
-        mesh_ffi_note: "A texture image is applied to the model's own UV layout, or to Smart UV \
-                        Project UVs when it has none; NEXORA does not claim UV-aware generation \
-                        from an image model."
+        ai_maps: AI_GENERATED_MAPS.to_vec(),
+        texture_provider: texture_providers::status(),
+        mesh_ffi_note: "Meshy retextures the uploaded mesh with its own UV layout when the source has \
+                        none; NEXORA verifies the returned geometry against the source and refuses \
+                        a result that changed the mesh. An image model is never presented as \
+                        UV-aware texturing."
             .into(),
     }
 }
@@ -566,6 +1067,18 @@ pub struct MaterialTextureResult {
     pub quality: String,
     pub applied_maps: Vec<String>,
     pub missing_maps: Vec<String>,
+    /// Maps the provider actually returned. Empty for an image-library job.
+    pub generated_maps: Vec<String>,
+    /// AI provider details; all `None` when the texture came from the library.
+    pub provider_id: Option<String>,
+    pub provider_model: Option<String>,
+    pub provider_task_id: Option<String>,
+    /// The base-colour size the provider produced (2048 for Meshy) and the
+    /// size NEXORA delivered after a real resample.
+    pub provider_resolution: Option<u32>,
+    pub delivered_resolution: Option<u32>,
+    pub consumed_credits: Option<i64>,
+    pub geometry_check: Option<GeometryCheck>,
     pub uv: Option<UvInspection>,
     pub uv_method: Option<String>,
     pub output_glb_path: Option<String>,
@@ -643,6 +1156,37 @@ pub fn get_result(
         .13
         .as_deref()
         .and_then(|json| serde_json::from_str::<UvInspection>(json).ok());
+    // Provider columns live in migration 28; a project that has not run it yet
+    // simply reports no provider instead of failing the whole result.
+    let provider = db
+        .query_row(
+            "SELECT provider_id, provider_model, provider_task_id, provider_resolution, \
+                    delivered_resolution, consumed_credits, generated_maps_json, geometry_check_json \
+             FROM material_texture_jobs WHERE job_id=?1",
+            rusqlite::params![job_id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            },
+        )
+        .ok();
+    let generated_maps = provider
+        .as_ref()
+        .and_then(|row| row.6.as_deref())
+        .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok())
+        .unwrap_or_default();
+    let geometry_check = provider
+        .as_ref()
+        .and_then(|row| row.7.as_deref())
+        .and_then(|json| serde_json::from_str::<GeometryCheck>(json).ok());
 
     Ok(MaterialTextureResult {
         job_id: row.0,
@@ -658,6 +1202,20 @@ pub fn get_result(
         quality: row.10,
         applied_maps: parse_list(row.11),
         missing_maps: parse_list(row.12),
+        generated_maps,
+        provider_id: provider.as_ref().and_then(|row| row.0.clone()),
+        provider_model: provider.as_ref().and_then(|row| row.1.clone()),
+        provider_task_id: provider.as_ref().and_then(|row| row.2.clone()),
+        provider_resolution: provider
+            .as_ref()
+            .and_then(|row| row.3)
+            .map(|value| value as u32),
+        delivered_resolution: provider
+            .as_ref()
+            .and_then(|row| row.4)
+            .map(|value| value as u32),
+        consumed_credits: provider.as_ref().and_then(|row| row.5),
+        geometry_check,
         uv,
         uv_method: row.14,
         output_glb_path: row.15,
@@ -725,8 +1283,21 @@ pub fn execute(
     job_id: &str,
     payload: &MaterialTextureJobPayload,
 ) -> Result<(), MaterialTextureError> {
+    validate_request(&payload.request)?;
+    if payload.request.texture_asset_id.is_some() {
+        execute_texture_apply(project, job_id, payload)
+    } else {
+        execute_ai_generate(project, job_id, payload)
+    }
+}
+
+/// Apply an image already in the asset library to the model's UV layout.
+fn execute_texture_apply(
+    project: &ProjectState,
+    job_id: &str,
+    payload: &MaterialTextureJobPayload,
+) -> Result<(), MaterialTextureError> {
     let request = &payload.request;
-    validate_request(request)?;
 
     let (source_path, source_kind, _) = asset_row(project, &request.source_asset_id)?;
     if source_kind != "model3d" {
@@ -931,6 +1502,351 @@ pub fn execute(
     }
     update_stage(project, job_id, "completed", 100);
     Ok(())
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), MaterialTextureError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temp = path.with_extension("tmp");
+    fs::write(&temp, bytes)?;
+    fs::rename(&temp, path)?;
+    Ok(())
+}
+
+fn provider_staging_dir(
+    project: &ProjectState,
+    job_id: &str,
+) -> Result<PathBuf, MaterialTextureError> {
+    let job = Uuid::parse_str(job_id)
+        .map_err(|_| MaterialTextureError::InvalidInput("invalid job id".into()))?;
+    let dir = project
+        .root
+        .join(".nexora")
+        .join("jobs")
+        .join(job.to_string())
+        .join("material_texture")
+        .join("provider");
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Paint an existing model with a real AI texture provider.
+///
+/// The provider never becomes the source of truth for the mesh: its returned GLB
+/// must match the source's vertex and triangle counts before anything is wired,
+/// and the final Blender output is compared against the source again. A result
+/// that moved vertices or changed the face count is rejected, not registered.
+fn execute_ai_generate(
+    project: &ProjectState,
+    job_id: &str,
+    payload: &MaterialTextureJobPayload,
+) -> Result<(), MaterialTextureError> {
+    let request = &payload.request;
+    validate_ai_maps(&request.maps)?;
+
+    let provider_id = payload
+        .texture_provider_id
+        .as_deref()
+        .unwrap_or(texture_providers::MESHY_PROVIDER_ID);
+    if provider_id != texture_providers::MESHY_PROVIDER_ID {
+        return Err(MaterialTextureError::ProviderNotConfigured(format!(
+            "{provider_id} is not a texture provider this build implements; only {} can paint an \
+             existing mesh",
+            texture_providers::MESHY_PROVIDER_ID
+        )));
+    }
+    let credential = texture_providers::credential().ok_or_else(|| {
+        MaterialTextureError::ProviderNotConfigured(format!(
+            "set the {} environment variable to a Meshy API key",
+            texture_providers::MESHY_API_KEY_ENV
+        ))
+    })?;
+
+    let (source_path, source_kind, _) = asset_row(project, &request.source_asset_id)?;
+    if source_kind != "model3d" {
+        return Err(MaterialTextureError::SourceNotModel3d);
+    }
+    let source_path = PathBuf::from(source_path);
+    let source_bytes = fs::read(&source_path)?;
+    let uv = inspect_glb(&source_bytes)?;
+    if uv.primitive_count == 0 {
+        return Err(MaterialTextureError::InvalidInput(
+            "the source model has no mesh primitives to texture".into(),
+        ));
+    }
+    {
+        let db = project.db.lock().unwrap();
+        let _ = db.execute(
+            "UPDATE material_texture_jobs SET uv_report_json=?2, uv_method=?3, started_at_ms=?4, \
+                    updated_at_ms=?4, processing_stage='uv_validated' WHERE job_id=?1",
+            rusqlite::params![
+                job_id,
+                serde_json::to_string(&uv).ok(),
+                if uv.has_usable_uvs {
+                    Some("existing")
+                } else {
+                    Some("provider_generated")
+                },
+                now_ms(),
+            ],
+        );
+    }
+    update_stage(project, job_id, "uv_validated", 8);
+
+    let plan = RetexturePlan {
+        prompt: request.prompt.clone(),
+        style: request.style.clone(),
+        resolution: request.resolution,
+        maps: request.maps.clone(),
+        keep_uv: uv.has_usable_uvs,
+    };
+    let mut cancelled = || job_is_cancelled(project, job_id);
+    let mut progress = |stage: &str, percent: u32| update_stage(project, job_id, stage, percent);
+    let download = texture_providers::execute_retexture(
+        &source_bytes,
+        &plan,
+        &credential,
+        None,
+        &mut cancelled,
+        &mut progress,
+    )?;
+
+    // Persist the provider identity before any further work so a crash still
+    // leaves a trace of which billed task produced what.
+    {
+        let db = project.db.lock().unwrap();
+        let _ = db.execute(
+            "UPDATE material_texture_jobs SET provider_id=?2, provider_model=?3, provider_task_id=?4, \
+                    provider_resolution=?5, consumed_credits=?6, \
+                    processing_stage='provider_output_received', updated_at_ms=?7 WHERE job_id=?1",
+            rusqlite::params![
+                job_id,
+                texture_providers::MESHY_PROVIDER_ID,
+                texture_providers::MESHY_MODEL,
+                download.task_id,
+                texture_providers::PROVIDER_TEXTURE_RESOLUTION as i64,
+                download.consumed_credits.map(|value| value as i64),
+                now_ms(),
+            ],
+        );
+    }
+
+    // The provider may renumber vertices, but it may not move them, drop faces
+    // or rebuild the mesh: a different shape is refused before any texture is
+    // wired.
+    let provider_geometry = verify_geometry(&source_bytes, &download.glb)?;
+    if !provider_geometry.shape_preserved() {
+        return Err(MaterialTextureError::ProviderGeometryModified(format!(
+            "the provider returned a different mesh: {}",
+            provider_geometry.detail
+        )));
+    }
+
+    let staging = provider_staging_dir(project, job_id)?;
+    let provider_glb = staging.join("provider_model.glb");
+    atomic_write(&provider_glb, &download.glb)?;
+
+    update_stage(project, job_id, "preparing_textures", 76);
+    let mut prepared: Vec<(texture_providers::PreparedMap, PathBuf)> = Vec::new();
+    for (map, bytes) in &download.maps {
+        let prepared_map = texture_providers::prepare_map(map, bytes, request.resolution)?;
+        let path = staging.join(format!("{map}.png"));
+        atomic_write(&path, &prepared_map.bytes)?;
+        prepared.push((prepared_map, path));
+    }
+    let base_color = prepared
+        .iter()
+        .find(|(map, _)| map.map == "base_color")
+        .map(|(_, path)| path.clone())
+        .ok_or_else(|| {
+            MaterialTextureError::ProviderOutputInvalid(
+                "the provider returned no base colour map".into(),
+            )
+        })?;
+
+    let mut paths = blender_adapter::MaterialMapPaths {
+        base_color: base_color.clone(),
+        ..Default::default()
+    };
+    for (map, path) in &prepared {
+        mix_map(&mut paths, &map.map, path, request.maps.as_slice());
+    }
+    let applied_maps: Vec<String> = SUPPORTED_MAPS
+        .into_iter()
+        .filter(|map| {
+            prepared.iter().any(|(entry, _)| entry.map == *map)
+                && (*map == "base_color" || request.maps.iter().any(|asked| asked.as_str() == *map))
+        })
+        .map(|map| map.to_string())
+        .collect();
+    let missing_maps: Vec<String> = SUPPORTED_MAPS
+        .into_iter()
+        .filter(|map| !applied_maps.iter().any(|applied| applied == *map))
+        .map(|map| map.to_string())
+        .collect();
+
+    update_stage(project, job_id, "blender_material_apply", 80);
+    let (roughness, metallic) = style_pbr_values(&request.style);
+    let outcome = blender_adapter::apply_material_maps(
+        project,
+        job_id,
+        &provider_glb,
+        &paths,
+        &request.style,
+        request.resolution,
+        roughness,
+        metallic,
+        // The provider GLB must carry UVs: either the source's own layout or
+        // the layout Meshy generated for an unwrapped mesh.
+        "require",
+    )
+    .map_err(|error| MaterialTextureError::Blender(error.to_string()))?;
+
+    let output_bytes = fs::read(&outcome.output_glb)?;
+    if output_bytes.is_empty() {
+        return Err(MaterialTextureError::MissingOutput);
+    }
+    let geometry_check = verify_geometry(&source_bytes, &output_bytes)?;
+    if !geometry_check.topology_preserved() {
+        return Err(MaterialTextureError::ProviderGeometryModified(format!(
+            "the textured output no longer matches the source: {}",
+            geometry_check.detail
+        )));
+    }
+
+    update_stage(project, job_id, "registering_output", 90);
+    let output_asset_id = Uuid::now_v7().to_string();
+    let masters = project.root.join("assets").join("masters");
+    fs::create_dir_all(&masters)?;
+    let master_path = masters.join(format!("{output_asset_id}.glb"));
+    let temp_path = masters.join(format!(".{output_asset_id}.glb.tmp"));
+    fs::write(&temp_path, &output_bytes)?;
+    fs::rename(&temp_path, &master_path)?;
+    let checksum = format!("{:x}", Sha256::digest(&output_bytes));
+    let original_filename = format!(
+        "{}.textured.glb",
+        source_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_else(|| "model".into())
+    );
+    let mut provenance_prompt = request.prompt.trim().to_string();
+    provenance_prompt.truncate(2000);
+    let prompt_sent = texture_providers::compose_prompt(&request.prompt, &request.style);
+    let delivered_resolution = prepared.first().map(|(map, _)| map.width).unwrap_or(request.resolution);
+    let generated_maps: Vec<String> = download.provider_maps.clone();
+    let settings = serde_json::json!({
+        "schemaVersion": 1,
+        "mode": "ai_generate",
+        "providerId": texture_providers::MESHY_PROVIDER_ID,
+        "providerModel": texture_providers::MESHY_MODEL,
+        "providerTaskId": download.task_id,
+        "providerPollCount": download.polls,
+        "promptSent": prompt_sent,
+        "style": request.style,
+        "requestedResolution": request.resolution,
+        "providerTextureResolution": texture_providers::PROVIDER_TEXTURE_RESOLUTION,
+        "deliveredResolution": delivered_resolution,
+        "consumedCredits": download.consumed_credits,
+        "mapsRequested": request.maps,
+        "mapsGenerated": generated_maps,
+        "mapsApplied": applied_maps,
+        "mapsMissing": missing_maps,
+        "uvMethod": if uv.has_usable_uvs { "existing" } else { "provider_generated" },
+        "geometryCheck": geometry_check,
+    });
+    let now = now_ms();
+
+    {
+        let mut db = project.db.lock().unwrap();
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO assets (asset_id, project_id, original_filename, managed_master_path, \
+                    file_size, checksum, imported_at_ms, status, source_type, media_kind, \
+                    media_container, media_format, validation_level, processing_status) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'ready','generated','model3d','GLB','glTF 2.0',\
+                    'structural','ready_for_review')",
+            rusqlite::params![
+                output_asset_id,
+                project.manifest.project_id,
+                original_filename,
+                master_path.to_string_lossy(),
+                output_bytes.len() as u64,
+                checksum,
+                now,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO asset_provenance (asset_id, parent_asset_id, source_type, provider_id, \
+                    provider_version, model_identifier, provider_license_state, provider_license_ref, \
+                    model_license_state, model_license_ref, commercial_use_allowed, prompt, \
+                    negative_prompt, actual_seed, generation_settings_version, \
+                    generation_settings_json, generating_job_id, generated_at_ms) \
+             VALUES (?1,?2,'generated',?3,?4,?5,'known',?6,'known',?7,NULL,?8,NULL,0,1,?9,?10,?11)",
+            rusqlite::params![
+                output_asset_id,
+                request.source_asset_id,
+                texture_providers::MESHY_PROVIDER_ID,
+                texture_providers::MESHY_ADAPTER_VERSION,
+                texture_providers::MESHY_MODEL,
+                "https://docs.meshy.ai/en/api/retexture",
+                texture_providers::MESHY_MODEL,
+                provenance_prompt,
+                settings.to_string(),
+                job_id,
+                now,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE material_texture_jobs SET output_asset_id=?2, applied_maps_json=?3, \
+                    missing_maps_json=?4, generated_maps_json=?5, output_glb_path=?6, \
+                    blender_log_path=?7, report_path=?8, uv_method=?9, geometry_check_json=?10, \
+                    delivered_resolution=?11, processing_stage='completed', \
+                    updated_at_ms=?12, completed_at_ms=?12 WHERE job_id=?1",
+            rusqlite::params![
+                job_id,
+                output_asset_id,
+                serde_json::to_string(&applied_maps).ok(),
+                serde_json::to_string(&missing_maps).ok(),
+                serde_json::to_string(&generated_maps).ok(),
+                master_path.to_string_lossy(),
+                outcome.log_path.to_string_lossy(),
+                outcome.report_path.to_string_lossy(),
+                if uv.has_usable_uvs {
+                    "existing"
+                } else {
+                    "provider_generated"
+                },
+                serde_json::to_string(&geometry_check).ok(),
+                delivered_resolution as i64,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+    }
+    update_stage(project, job_id, "completed", 100);
+    Ok(())
+}
+
+fn mix_map(
+    paths: &mut blender_adapter::MaterialMapPaths,
+    map: &str,
+    path: &Path,
+    requested: &[String],
+) {
+    match map {
+        "normal" if requested.iter().any(|asked| asked == "normal") => {
+            paths.normal = Some(path.to_path_buf())
+        }
+        "roughness" if requested.iter().any(|asked| asked == "roughness") => {
+            paths.roughness = Some(path.to_path_buf())
+        }
+        "metallic" if requested.iter().any(|asked| asked == "metallic") => {
+            paths.metallic = Some(path.to_path_buf())
+        }
+        _ => {}
+    }
 }
 
 /// Failure path used by the queue so a job never stays `running` forever.
@@ -1179,5 +2095,191 @@ mod tests {
         }
         assert_eq!(style_pbr_values("realistic").0, 0.55);
         assert_eq!(style_pbr_values("unknown-style"), (0.5, 0.0));
+    }
+
+    fn glb_with_bin(json: serde_json::Value, bin: &[u8]) -> Vec<u8> {
+        let mut json_bytes = serde_json::to_vec(&json).unwrap();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let mut bin_bytes = bin.to_vec();
+        while bin_bytes.len() % 4 != 0 {
+            bin_bytes.push(0);
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin_bytes.len();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"glTF");
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&(total as u32).to_le_bytes());
+        bytes.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(b"JSON");
+        bytes.extend_from_slice(&json_bytes);
+        bytes.extend_from_slice(&(bin_bytes.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(b"BIN\0");
+        bytes.extend_from_slice(&bin_bytes);
+        bytes
+    }
+
+    fn tri_glb(positions: &[[f32; 3]], index_count: usize) -> Vec<u8> {
+        let mut bin = Vec::new();
+        for position in positions {
+            for axis in position {
+                bin.extend_from_slice(&axis.to_le_bytes());
+            }
+        }
+        let position_bytes = bin.len();
+        for index in 0..index_count {
+            bin.extend_from_slice(&((index % positions.len()) as u16).to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": position_bytes + index_count * 2}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": position_bytes},
+                {"buffer": 0, "byteOffset": position_bytes, "byteLength": index_count * 2}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": positions.len(), "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5123, "count": index_count, "type": "SCALAR"}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "mode": 4}]}]
+        });
+        glb_with_bin(json, &bin)
+    }
+
+    const TRIANGLE: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+
+    #[test]
+    fn geometry_check_accepts_the_same_mesh_with_new_materials() {
+        let source = tri_glb(&TRIANGLE, 3);
+        let check = verify_geometry(&source, &source).unwrap();
+        assert_eq!(check.source_triangles, 1);
+        assert_eq!(check.output_triangles, 1);
+        assert_eq!(check.source_vertices, 3);
+        assert!(check.positions_compared);
+        assert_eq!(check.max_position_delta, Some(0.0));
+        assert!(check.exact());
+        assert!(check.topology_preserved());
+        assert!(check.detail.contains("match the source"));
+    }
+
+    #[test]
+    fn geometry_check_rejects_a_rebuilt_or_decimated_mesh() {
+        let source = tri_glb(&TRIANGLE, 3);
+        let two_triangles = tri_glb(&TRIANGLE, 6);
+        let check = verify_geometry(&source, &two_triangles).unwrap();
+        assert!(!check.exact());
+        assert!(!check.topology_preserved());
+        assert!(check.detail.contains("triangle count changed from 1 to 2"));
+    }
+
+    #[test]
+    fn geometry_check_rejects_moved_vertices() {
+        let source = tri_glb(&TRIANGLE, 3);
+        let moved = tri_glb(
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.5, 0.0]],
+            3,
+        );
+        let check = verify_geometry(&source, &moved).unwrap();
+        assert!(check.positions_compared);
+        assert!(check.max_position_delta.unwrap() > check.tolerance);
+        assert!(!check.exact());
+        assert!(!check.topology_preserved());
+        assert!(check.detail.contains("vertices moved"));
+    }
+
+    #[test]
+    fn geometry_check_allows_vertex_splits_but_not_lost_faces() {
+        let source = tri_glb(&TRIANGLE, 3);
+        let split = tri_glb(
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            3,
+        );
+        let check = verify_geometry(&source, &split).unwrap();
+        assert!(!check.exact());
+        assert!(check.topology_preserved());
+        assert!(!check.positions_compared);
+        assert!(check.detail.contains("vertex count changed"));
+    }
+
+    #[test]
+    fn geometry_check_accepts_reordered_vertices_but_reports_the_reorder() {
+        let source = tri_glb(&TRIANGLE, 3);
+        let reordered = tri_glb(&[TRIANGLE[2], TRIANGLE[0], TRIANGLE[1]], 3);
+        let check = verify_geometry(&source, &reordered).unwrap();
+        assert!(check.positions_compared);
+        assert!(check.positions_reordered);
+        assert!(check.positions_match());
+        assert!(check.topology_preserved());
+        // Order changed, so it is not reported as byte-for-byte identical.
+        assert!(!check.exact());
+        assert!(check.detail.contains("different order"));
+    }
+
+    #[test]
+    fn geometry_check_refuses_files_that_are_not_glb() {
+        let source = tri_glb(&TRIANGLE, 3);
+        assert!(verify_geometry(&source, b"not a glb").is_err());
+        assert!(verify_geometry(b"not a glb", &source).is_err());
+    }
+
+    #[test]
+    fn ai_requests_refuse_maps_the_provider_cannot_produce() {
+        assert!(validate_ai_maps(&["base_color".into(), "normal".into(), "roughness".into()]).is_ok());
+        let blocked = validate_ai_maps(&["base_color".into(), "ambient_occlusion".into()]);
+        assert!(blocked.unwrap_err().to_string().contains("ambient_occlusion"));
+        assert!(validate_ai_maps(&["height".into()]).is_err());
+        // Base colour is mandatory: a job with no colour map has nothing to apply.
+        assert!(validate_ai_maps(&["normal".into()]).is_err());
+    }
+
+    #[test]
+    fn request_mode_follows_the_texture_source() {
+        assert_eq!(request_mode(&request()), "texture_apply");
+        let mut generated = request();
+        generated.texture_asset_id = None;
+        assert_eq!(request_mode(&generated), "ai_generate");
+        // A prompt alone is enough to queue an AI job; a prompt plus an image is
+        // still an image-library job.
+        assert!(validate_request(&generated).is_ok());
+        let mut bad = generated.clone();
+        bad.maps = vec!["height".into()];
+        assert!(validate_request(&bad).is_err());
+    }
+
+    #[test]
+    fn provider_errors_map_to_distinct_material_codes() {
+        let cases = [
+            (
+                TextureProviderError::NotConfigured,
+                "MATERIAL_PROVIDER_NOT_CONFIGURED",
+            ),
+            (
+                TextureProviderError::Cancelled,
+                "MATERIAL_PROVIDER_CANCELLED",
+            ),
+            (
+                TextureProviderError::Malformed("bad output".into()),
+                "MATERIAL_PROVIDER_OUTPUT_INVALID",
+            ),
+            (
+                TextureProviderError::PaymentRequired("credits".into()),
+                "MATERIAL_PROVIDER_FAILED",
+            ),
+        ];
+        for (error, expected) in cases {
+            let material: MaterialTextureError = error.into();
+            assert_eq!(material.code(), expected);
+            // A provider failure is never replayed automatically.
+            assert!(!material.retryable());
+        }
     }
 }

@@ -657,6 +657,36 @@ impl ProjectState {
             }
         }
 
+        // Migration 28: a texture job can be produced by a real provider, so the
+        // job row records the provider task, the provider's texture size versus
+        // the delivered one, the credits it consumed and the structural geometry
+        // comparison. Columns are added only when they are absent.
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 28 {
+            let has_column = {
+                let mut present = false;
+                let mut statement = db.prepare("PRAGMA table_info(material_texture_jobs)")?;
+                let mut rows = statement.query([])?;
+                while let Some(row) = rows.next()? {
+                    if row.get::<_, String>(1)? == "provider_task_id" {
+                        present = true;
+                        break;
+                    }
+                }
+                present
+            };
+            if !has_column {
+                db.execute_batch(include_str!("../migrations/028_texture_provider.sql"))?;
+            } else {
+                db.execute(
+                    "INSERT INTO schema_version (version, applied_at_ms) VALUES (28, strftime('%s','now') * 1000)",
+                    [],
+                )?;
+            }
+        }
+
         Ok(())
     }
 

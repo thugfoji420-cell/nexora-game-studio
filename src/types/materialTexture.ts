@@ -42,12 +42,51 @@ export interface MaterialSourceInspection {
 export interface MaterialTextureRequest {
   schemaVersion: 1;
   sourceAssetId: string;
+  /** Present for an image-library job. Absent means the prompt is sent to the
+   * configured texture provider. */
   textureAssetId?: string | null;
   prompt: string;
   style: MaterialStyle;
   resolution: number;
   quality: MaterialQuality;
   maps: MaterialMapType[];
+}
+
+export interface GeometryCheck {
+  sourceMeshes: number;
+  outputMeshes: number;
+  sourcePrimitives: number;
+  outputPrimitives: number;
+  sourceVertices: number;
+  outputVertices: number;
+  sourceTriangles: number;
+  outputTriangles: number;
+  positionsCompared: boolean;
+  maxPositionDelta: number | null;
+  positionsReordered: boolean;
+  tolerance: number;
+  detail: string;
+}
+
+/** The implemented AI texture provider and where it actually stands. */
+export interface TextureProviderStatus {
+  providerId: string;
+  displayName: string;
+  model: string;
+  adapterVersion: string;
+  credentialEnv: string;
+  credentialConfigured: boolean;
+  status: "requires_configuration" | "configured_not_live_verified";
+  statusLabel: string;
+  taskTextureResolution: number;
+  supportedMaps: string[];
+  unsupportedMaps: string[];
+  acceptedFormats: string[];
+  maxModelBytes: number;
+  creditsPerRetexture: number;
+  endpoint: string;
+  documentation: string;
+  note: string;
 }
 
 export interface CreateMaterialTextureJobInput {
@@ -70,6 +109,7 @@ export interface ProviderOptionReport {
   capability: string;
   uvAware: boolean;
   available: boolean;
+  configured: boolean;
   note: string;
 }
 
@@ -78,6 +118,8 @@ export interface MaterialCapabilityReport {
   decision: TextureProviderDecision;
   supportedResolutions: number[];
   supportedMaps: string[];
+  aiMaps: string[];
+  textureProvider: TextureProviderStatus;
   meshFfiNote: string;
 }
 
@@ -95,6 +137,14 @@ export interface MaterialTextureResult {
   quality: string;
   appliedMaps: string[];
   missingMaps: string[];
+  generatedMaps: string[];
+  providerId: string | null;
+  providerModel: string | null;
+  providerTaskId: string | null;
+  providerResolution: number | null;
+  deliveredResolution: number | null;
+  consumedCredits: number | null;
+  geometryCheck: GeometryCheck | null;
   uv: UvInspection | null;
   uvMethod: string | null;
   outputGlbPath: string | null;

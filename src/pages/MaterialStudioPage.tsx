@@ -21,12 +21,15 @@ import type {
   MaterialTextureResult,
 } from "../types/materialTexture";
 import {
-  MATERIAL_MAPS,
+  MATERIAL_MODES,
   MATERIAL_QUALITIES,
   MATERIAL_STYLES,
   describeMaterialStage,
   generateReadiness,
   isTerminalJobStatus,
+  materialMapOptions,
+  resolutionNote,
+  type MaterialMode,
 } from "./materialStudioOptions";
 
 const formatBytes = (bytes: number): string =>
@@ -36,6 +39,7 @@ export function MaterialStudioPage() {
   const [assets, setAssets] = useState<AssetInfo[]>([]);
   const [sourceId, setSourceId] = useState<string | null>(null);
   const [textureId, setTextureId] = useState<string | null>(null);
+  const [mode, setMode] = useState<MaterialMode>("texture_apply");
   const [inspection, setInspection] = useState<MaterialSourceInspection | null>(null);
   const [capabilities, setCapabilities] = useState<MaterialCapabilityReport | null>(null);
   const [prompt, setPrompt] = useState("");
@@ -108,10 +112,48 @@ export function MaterialStudioPage() {
     return () => { active = false; };
   }, [jobId]);
 
-  const readiness = generateReadiness({ sourceAssetId: sourceId, textureAssetId: textureId, uv: inspection?.uv ?? null });
+  const provider = capabilities?.textureProvider ?? null;
+  // Only the UV-aware texture provider can paint an existing mesh. An image
+  // model selected for a flat texture image is never offered as AI texturing.
+  const aiAvailable = Boolean(
+    capabilities &&
+      capabilities.decision.selectedProviderId &&
+      capabilities.decision.selectedProviderId === provider?.providerId,
+  );
+  const mapOptions = useMemo(
+    () =>
+      materialMapOptions({
+        mode,
+        aiAvailable,
+        aiMaps: capabilities?.aiMaps ?? [],
+      }),
+    [mode, aiAvailable, capabilities?.aiMaps],
+  );
+
+  // Switching modes can retire a map (AO/height are not provider output), so the
+  // selection is narrowed to what the current mode can actually produce.
+  useEffect(() => {
+    setMaps(current => {
+      const allowed = mapOptions.filter(option => option.available).map(option => option.id);
+      const kept = current.filter(id => allowed.includes(id));
+      return kept.length > 0 ? kept : (["base_color"] as MaterialMapType[]);
+    });
+  }, [mapOptions]);
+
+  const readiness = generateReadiness({
+    mode,
+    sourceAssetId: sourceId,
+    textureAssetId: textureId,
+    prompt,
+    uv: inspection?.uv ?? null,
+    providerAvailable: aiAvailable,
+    providerConfigured: provider?.credentialConfigured ?? false,
+    providerId: provider?.providerId ?? null,
+    credentialEnv: provider?.credentialEnv ?? null,
+  });
 
   const startJob = async () => {
-    if (!sourceId || !textureId || readiness.blocked) return;
+    if (!sourceId || readiness.blocked) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -121,7 +163,7 @@ export function MaterialStudioPage() {
         request: {
           schemaVersion: 1,
           sourceAssetId: sourceId,
-          textureAssetId: textureId,
+          textureAssetId: mode === "texture_apply" ? textureId : null,
           prompt,
           style,
           resolution,
@@ -242,10 +284,63 @@ export function MaterialStudioPage() {
           <div className="studio-panel-header" style={{ marginTop: 18 }}>
             <div>
               <div className="panel-label">STEP 2 · TEXTURE</div>
-              <h3>Choose a texture image</h3>
+              <h3>{mode === "texture_apply" ? "Choose a texture image" : "AI texture generation"}</h3>
             </div>
           </div>
-          {images.length === 0 ? (
+          <div className="material-studio__toggle" role="group" aria-label="Texture source">
+            {MATERIAL_MODES.map(option => (
+              <button
+                key={option.id}
+                type="button"
+                title={option.hint}
+                className={`btn btn--ghost btn--sm ${mode === option.id ? "btn--active" : ""}`}
+                aria-pressed={mode === option.id}
+                onClick={() => setMode(option.id)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+          {mode === "ai_generate" ? (
+            <div className="material-studio__capabilities">
+              {provider ? (
+                <>
+                  <h4>{provider.displayName} · AI texture provider</h4>
+                  <p>
+                    <span
+                      className={`status-badge status-badge--${provider.credentialConfigured ? "good" : "muted"}`}
+                    >
+                      {provider.credentialConfigured ? "Credential configured" : "Requires configuration"}
+                    </span>{" "}
+                    {provider.statusLabel}
+                  </p>
+                  <dl>
+                    <div><dt>Model</dt><dd>{provider.model}</dd></div>
+                    <div><dt>Credential</dt><dd><code>{provider.credentialEnv}</code></dd></div>
+                    <div><dt>Provider texture</dt><dd>{provider.taskTextureResolution}px</dd></div>
+                    <div><dt>Maps</dt><dd>{provider.supportedMaps.join(", ")}</dd></div>
+                    <div><dt>Not produced</dt><dd>{provider.unsupportedMaps.join(", ")}</dd></div>
+                    <div><dt>Cost</dt><dd>{provider.creditsPerRetexture} credits per retexture</dd></div>
+                  </dl>
+                  <p className="material-studio__honest">{provider.note}</p>
+                  {!provider.credentialConfigured && (
+                    <p className="material-studio__note">
+                      Set <code>{provider.credentialEnv}</code> to a Meshy API key and reopen this workspace. The
+                      key is read from the environment when a job runs and is never written into the project,
+                      a job payload or a log.
+                    </p>
+                  )}
+                  <p className="material-studio__note">
+                    The provider runs on Meshy&apos;s servers, so AI texturing starts no local GPU work.
+                  </p>
+                </>
+              ) : (
+                <p className="material-studio__honest">
+                  Provider status is unavailable until the capability report loads.
+                </p>
+              )}
+            </div>
+          ) : images.length === 0 ? (
             <div className="empty-state empty-state--inline">
               <p>No image assets yet. Generate one in Image Generation, approve it if required, then come back.</p>
               <button className="btn btn--secondary btn--sm" type="button" onClick={() => { window.location.hash = "image-generator"; }}>
@@ -346,7 +441,7 @@ export function MaterialStudioPage() {
 
           <fieldset className="material-studio__maps">
             <legend>Map types</legend>
-            {MATERIAL_MAPS.map(map => (
+            {mapOptions.map(map => (
               <label key={map.id} className={`material-studio__map ${map.available ? "" : "material-studio__map--off"}`}>
                 <input
                   type="checkbox"
@@ -365,13 +460,31 @@ export function MaterialStudioPage() {
             ))}
           </fieldset>
 
+          {resolutionNote({
+            mode,
+            resolution,
+            providerResolution: provider?.taskTextureResolution ?? null,
+          }) && (
+            <p className="material-studio__honest">
+              {resolutionNote({
+                mode,
+                resolution,
+                providerResolution: provider?.taskTextureResolution ?? null,
+              })}
+            </p>
+          )}
+
           <button
             className="btn btn--primary"
             type="button"
             disabled={busy || readiness.blocked}
             onClick={() => void startJob()}
           >
-            {busy ? "Working…" : "Apply material"}
+            {busy
+              ? "Working…"
+              : mode === "ai_generate"
+                ? "Generate AI texture"
+                : "Apply material"}
           </button>
           {readiness.reason && <p className="material-studio__honest">{readiness.reason}</p>}
 
@@ -386,6 +499,32 @@ export function MaterialStudioPage() {
               <p className="material-studio__honest">
                 UV method: {result.uvMethod || "pending"} · maps applied: {result.appliedMaps.join(", ") || "none"}
               </p>
+              {result.providerId && (
+                <p className="material-studio__honest">
+                  Provider {result.providerId} · model {result.providerModel ?? "unknown"}
+                  {result.providerTaskId ? ` · task ${result.providerTaskId}` : ""}
+                  {result.consumedCredits !== null ? ` · ${result.consumedCredits} credits` : ""}
+                </p>
+              )}
+              {result.providerResolution && result.deliveredResolution && (
+                <p className="material-studio__honest">
+                  Provider texture {result.providerResolution}px · delivered {result.deliveredResolution}px
+                  {result.providerResolution !== result.deliveredResolution ? " (resampled)" : ""}
+                </p>
+              )}
+              {result.generatedMaps.length > 0 && (
+                <p className="material-studio__honest">
+                  Generated by the provider: {result.generatedMaps.join(", ")}
+                </p>
+              )}
+              {result.geometryCheck && (
+                <p className="material-studio__honest">
+                  Geometry {result.geometryCheck.sourceTriangles === result.geometryCheck.outputTriangles ? "preserved" : "changed"}:{" "}
+                  {result.geometryCheck.detail}. {result.geometryCheck.sourceVertices}→{result.geometryCheck.outputVertices} vertices,{" "}
+                  {result.geometryCheck.sourceTriangles}→{result.geometryCheck.outputTriangles} triangles
+                  {result.geometryCheck.positionsCompared ? " (vertex positions compared)" : " (positions not comparable)"}.
+                </p>
+              )}
               {result.missingMaps.length > 0 && (
                 <p className="material-studio__honest">
                   Not generated: {result.missingMaps.join(", ")} — these maps were not fabricated.

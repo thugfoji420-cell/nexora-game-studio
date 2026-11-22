@@ -601,6 +601,16 @@ pub fn resolve_material_script_path(
     ))
 }
 
+/// The map files one material pass wires. Only `base_color` is mandatory; every
+/// other map is wired only when the provider really produced it.
+#[derive(Clone, Debug, Default)]
+pub struct MaterialMapPaths {
+    pub base_color: PathBuf,
+    pub normal: Option<PathBuf>,
+    pub roughness: Option<PathBuf>,
+    pub metallic: Option<PathBuf>,
+}
+
 /// Apply one texture image to a model as a glTF-compatible PBR material.
 ///
 /// Nothing is written over the source GLB: the pass reads it and writes a new
@@ -612,6 +622,30 @@ pub fn apply_material_texture(
     job_id: &str,
     source_path: &Path,
     texture_path: &Path,
+    style: &str,
+    resolution: u32,
+    roughness: f32,
+    metallic: f32,
+    uv_mode: &str,
+) -> Result<MaterialApplyOutcome, BlenderAdapterError> {
+    let paths = MaterialMapPaths {
+        base_color: texture_path.to_path_buf(),
+        ..Default::default()
+    };
+    apply_material_maps(
+        project, job_id, source_path, &paths, style, resolution, roughness, metallic, uv_mode,
+    )
+}
+
+/// Apply a full map set (base colour plus whatever PBR maps exist) to a model.
+/// Geometry is read-only: the script imports the GLB, wires materials and
+/// exports a new file, and reports the mesh counts before and after.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_material_maps(
+    project: &ProjectState,
+    job_id: &str,
+    source_path: &Path,
+    maps: &MaterialMapPaths,
     style: &str,
     resolution: u32,
     roughness: f32,
@@ -642,8 +676,8 @@ pub fn apply_material_texture(
         .arg("--")
         .arg("--input")
         .arg(source_path)
-        .arg("--texture")
-        .arg(texture_path)
+        .arg("--base-color")
+        .arg(&maps.base_color)
         .arg("--output")
         .arg(&output_glb)
         .arg("--resolution")
@@ -659,8 +693,17 @@ pub fn apply_material_texture(
         .arg("--report")
         .arg(&report_path)
         .arg("--log")
-        .arg(&log_path)
-        .stdout(std::process::Stdio::piped())
+        .arg(&log_path);
+    for (flag, path) in [
+        ("--normal", maps.normal.as_ref()),
+        ("--roughness-map", maps.roughness.as_ref()),
+        ("--metallic-map", maps.metallic.as_ref()),
+    ] {
+        if let Some(path) = path {
+            cmd.arg(flag).arg(path);
+        }
+    }
+    cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {

@@ -1,4 +1,4 @@
-"""Apply a texture image to an existing GLB as a glTF-compatible PBR material.
+"""Apply texture maps to an existing GLB as a glTF-compatible PBR material.
 
 The pass is deliberately additive: geometry, topology, transforms, object
 hierarchy and LOD/collider files are never rewritten. It only
@@ -6,13 +6,13 @@ hierarchy and LOD/collider files are never rewritten. It only
   * imports the source GLB,
   * makes sure every mesh has a usable UV map (existing ones are kept; missing
     ones are unwrapped with Smart UV Project and that method is reported),
-  * builds one Principled BSDF material that samples the supplied texture as
-    its base colour,
+  * builds one Principled BSDF material that samples the supplied base colour
+    and, when they exist, the normal / roughness / metallic maps,
   * exports a *new* GLB next to the job, leaving the source file untouched.
 
 Only maps that were actually supplied are wired. Everything else is reported as
-missing instead of being filled with a guessed value; roughness/metallic are
-plain scalar values, never fabricated textures.
+missing instead of being filled with a guessed value; roughness/metallic fall
+back to plain scalar values, never fabricated textures.
 """
 
 import argparse
@@ -22,6 +22,10 @@ import sys
 import traceback
 
 import bpy
+
+# Base colour is a colour map; the other three encode data and must not be
+# gamma-corrected on import, or the material would be physically wrong.
+DATA_MAPS = ("normal", "roughness", "metallic")
 
 
 def log(line, handle):
@@ -37,7 +41,10 @@ def parse_args():
         argv = []
     parser = argparse.ArgumentParser(description="NEXORA material application")
     parser.add_argument("--input", required=True)
-    parser.add_argument("--texture", required=True)
+    parser.add_argument("--base-color", required=True)
+    parser.add_argument("--normal", default=None)
+    parser.add_argument("--roughness-map", default=None)
+    parser.add_argument("--metallic-map", default=None)
     parser.add_argument("--output", required=True)
     parser.add_argument("--resolution", type=int, default=1024)
     parser.add_argument("--style", default="pbr")
@@ -90,7 +97,20 @@ def uv_bounds(obj):
     return {"minU": min(us), "maxU": max(us), "minV": min(vs), "maxV": max(vs)}
 
 
-def build_material(texture_path, style, roughness, metallic, resolution):
+def load_map(path, data_map):
+    if path is None:
+        return None
+    if not os.path.isfile(path):
+        raise RuntimeError("map file not found: %s" % path)
+    image = bpy.data.images.load(path, check_existing=True)
+    if data_map:
+        image.colorspace_settings.name = "Non-Color"
+    else:
+        image.colorspace_settings.name = "sRGB"
+    return image
+
+
+def build_material(args, report):
     material = bpy.data.materials.new(name="NEXORA_Material")
     material.use_nodes = True
     nodes = material.node_tree.nodes
@@ -98,37 +118,111 @@ def build_material(texture_path, style, roughness, metallic, resolution):
     nodes.clear()
 
     output = nodes.new("ShaderNodeOutputMaterial")
-    output.location = (600, 0)
+    output.location = (700, 0)
     shader = nodes.new("ShaderNodeBsdfPrincipled")
-    shader.location = (250, 0)
-    shader.inputs["Roughness"].default_value = max(0.0, min(1.0, roughness))
-    shader.inputs["Metallic"].default_value = max(0.0, min(1.0, metallic))
+    shader.location = (300, 0)
+    shader.inputs["Roughness"].default_value = max(0.0, min(1.0, args.roughness))
+    shader.inputs["Metallic"].default_value = max(0.0, min(1.0, args.metallic))
     links.new(shader.outputs["BSDF"], output.inputs["Surface"])
 
-    image = bpy.data.images.load(texture_path, check_existing=True)
-    # The texture was authored at this resolution; record it rather than
-    # resampling silently.
-    image["nexora_resolution"] = resolution
-    image["nexora_style"] = style
+    applied = []
+
+    base = load_map(args.base_color, data_map=False)
     tex = nodes.new("ShaderNodeTexImage")
-    tex.location = (-150, 0)
-    tex.image = image
+    tex.location = (-400, 200)
+    tex.image = base
     tex.interpolation = "Linear"
+    tex.label = "base_color"
     links.new(tex.outputs["Color"], shader.inputs["Base Color"])
-    return material
+    applied.append("baseColor")
+    report["maps"].append(
+        {
+            "id": "base_color",
+            "path": args.base_color,
+            "width": base.size[0],
+            "height": base.size[1],
+            "colorspace": base.colorspace_settings.name,
+        }
+    )
+    # The texture was delivered at this resolution by the provider stage; record
+    # it rather than resampling silently here.
+    base["nexora_resolution"] = args.resolution
+    base["nexora_style"] = args.style
+
+    normal = load_map(args.normal, data_map=True)
+    if normal is not None:
+        normal_tex = nodes.new("ShaderNodeTexImage")
+        normal_tex.location = (-400, -80)
+        normal_tex.image = normal
+        normal_tex.label = "normal"
+        normal_map = nodes.new("ShaderNodeNormalMap")
+        normal_map.location = (-100, -80)
+        normal_map.inputs["Strength"].default_value = 1.0
+        links.new(normal_tex.outputs["Color"], normal_map.inputs["Color"])
+        links.new(normal_map.outputs["Normal"], shader.inputs["Normal"])
+        applied.append("normal")
+        report["maps"].append(
+            {
+                "id": "normal",
+                "path": args.normal,
+                "width": normal.size[0],
+                "height": normal.size[1],
+                "colorspace": normal.colorspace_settings.name,
+            }
+        )
+
+    roughness_map = load_map(args.roughness_map, data_map=True)
+    if roughness_map is not None:
+        roughness_tex = nodes.new("ShaderNodeTexImage")
+        roughness_tex.location = (-400, -360)
+        roughness_tex.image = roughness_map
+        roughness_tex.label = "roughness"
+        links.new(roughness_tex.outputs["Color"], shader.inputs["Roughness"])
+        applied.append("roughness")
+        report["maps"].append(
+            {
+                "id": "roughness",
+                "path": args.roughness_map,
+                "width": roughness_map.size[0],
+                "height": roughness_map.size[1],
+                "colorspace": roughness_map.colorspace_settings.name,
+            }
+        )
+
+    metallic_map = load_map(args.metallic_map, data_map=True)
+    if metallic_map is not None:
+        metallic_tex = nodes.new("ShaderNodeTexImage")
+        metallic_tex.location = (-400, -640)
+        metallic_tex.image = metallic_map
+        metallic_tex.label = "metallic"
+        links.new(metallic_tex.outputs["Color"], shader.inputs["Metallic"])
+        applied.append("metallic")
+        report["maps"].append(
+            {
+                "id": "metallic",
+                "path": args.metallic_map,
+                "width": metallic_map.size[0],
+                "height": metallic_map.size[1],
+                "colorspace": metallic_map.colorspace_settings.name,
+            }
+        )
+
+    return material, applied
 
 
 def main():
     args = parse_args()
     report = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "status": "FAILED",
         "style": args.style,
         "resolution": args.resolution,
         "uvMode": args.uv_mode,
         "objects": [],
+        "maps": [],
         "mapsApplied": [],
-        "mapsMissing": ["normal", "roughness", "metallic", "ambientOcclusion", "height"],
+        # Reported as missing because nothing in this pipeline generates them.
+        "mapsMissing": ["ambientOcclusion", "height"],
         "warnings": [],
         "errors": [],
         "outputPath": None,
@@ -136,11 +230,19 @@ def main():
     }
     with open(args.log, "w", encoding="utf-8") as handle:
         try:
-            log("nexora material apply: input=%s texture=%s" % (args.input, args.texture), handle)
+            log(
+                "nexora material apply: input=%s base=%s normal=%s roughness=%s metallic=%s"
+                % (
+                    args.input,
+                    args.base_color,
+                    args.normal,
+                    args.roughness_map,
+                    args.metallic_map,
+                ),
+                handle,
+            )
             if not os.path.isfile(args.input):
                 raise RuntimeError("source model not found: %s" % args.input)
-            if not os.path.isfile(args.texture):
-                raise RuntimeError("texture image not found: %s" % args.texture)
 
             bpy.ops.wm.read_factory_settings(use_empty=True)
             bpy.ops.import_scene.gltf(filepath=args.input)
@@ -174,21 +276,21 @@ def main():
                 )
                 if not usable:
                     raise RuntimeError("mesh '%s' has no usable UV layout" % obj.name)
-                report["objects"].append({
-                    "name": obj.name,
-                    "uvMethod": method,
-                    "uvBounds": bounds,
-                    "materialSlots": len(obj.material_slots),
-                })
+                report["objects"].append(
+                    {
+                        "name": obj.name,
+                        "uvMethod": method,
+                        "uvBounds": bounds,
+                        "materialSlots": len(obj.material_slots),
+                    }
+                )
                 log("uv %s: %s" % (obj.name, method), handle)
 
-            material = build_material(
-                args.texture, args.style, args.roughness, args.metallic, args.resolution
-            )
+            material, applied = build_material(args, report)
             for obj in objects:
                 obj.data.materials.clear()
                 obj.data.materials.append(material)
-            report["mapsApplied"] = ["baseColor"]
+            report["mapsApplied"] = applied
 
             out_dir = os.path.dirname(args.output)
             if out_dir:
@@ -216,8 +318,12 @@ def main():
                 "after": after,
                 "unchanged": before == after,
             }
-            if before != after:
-                report["warnings"].append("mesh counts changed during texturing")
+            if before["polygons"] != after["polygons"]:
+                report["warnings"].append("polygon count changed during texturing")
+            elif before != after:
+                report["warnings"].append(
+                    "vertex count changed during export (UV or normal seam splits); polygon count is unchanged"
+                )
             report["outputPath"] = args.output
             report["status"] = "COMPLETED"
             log("material apply completed: %s" % args.output, handle)

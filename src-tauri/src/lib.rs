@@ -48,6 +48,7 @@ mod learning_readiness;
 pub mod llm;
 mod maintenance;
 mod material_texture;
+mod texture_providers;
 mod model3d_generation;
 mod model3d_import;
 mod model3d_processing;
@@ -5501,11 +5502,29 @@ fn inspect_material_source(
         .map_err(|error| command_error(&state, error.code(), error))
 }
 
+/// Register the AI texture provider when it has a credential. Idempotent, and
+/// it never enables an unconfigured provider: without `MESHY_API_KEY` the
+/// provider is visible only through `texture_provider_status`, as
+/// setup-required.
+fn ensure_texture_providers(state: &AppState) {
+    let mut registry = state.provider_registry.lock().unwrap();
+    texture_providers::ensure_registered(&mut registry);
+}
+
+/// The implemented AI texture provider and where it genuinely stands. Mirrors
+/// `image_adapter_contract`: a credential makes it "configured", never
+/// "ready" and never "verified", because no live texture has been recorded.
+#[tauri::command]
+fn texture_provider_status() -> texture_providers::TextureProviderStatus {
+    texture_providers::status()
+}
+
 #[tauri::command]
 fn material_texture_capabilities(
     resolution: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<material_texture::MaterialCapabilityReport, String> {
+    ensure_texture_providers(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let snapshot = current_hardware_snapshot(&state);
     Ok(material_texture::capability_report(
@@ -5520,8 +5539,11 @@ fn create_material_texture_job(
     input: jobs::CreateMaterialTextureJobInput,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateMaterialTextureJobResult, String> {
+    ensure_texture_providers(&state);
     let project = ensure_project_for_jobs(&state)?;
-    jobs::create_material_texture(&project, input)
+    let registry = state.provider_registry.lock().unwrap().clone();
+    let snapshot = current_hardware_snapshot(&state);
+    jobs::create_material_texture(&project, input, &registry, &snapshot)
         .map_err(|error| command_error(&state, "material_texture_job_create_failed", error))
 }
 
@@ -9432,6 +9454,7 @@ pub fn run() {
             inspect_material_source,
             material_texture_capabilities,
             create_material_texture_job,
+            texture_provider_status,
             get_material_texture_result,
             list_material_texture_jobs,
             approve_textured_asset,

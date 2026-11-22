@@ -403,9 +403,22 @@ const CHAT_CLAIMS: &[Claim] = &[Claim {
     detail: "NEXORA calls the provider's chat completion endpoint for prompts and agent work.",
 }];
 
+/// Meshy's Retexture API is the one texture provider this build integrates: it
+/// paints an existing mesh and returns base colour plus PBR maps, so the claim
+/// is Native and gated on a credential rather than on a local engine.
+const MESHY_TEXTURE_CLAIMS: &[Claim] = &[Claim {
+    capability: Capability::TextureGeneration,
+    mode: ClaimMode::Native,
+    primary: true,
+    requirements: &[(CapabilityRequirement::ApiCredential, true)],
+    detail: "NEXORA uploads the staged GLB to Meshy's Retexture API, verifies the returned geometry \
+             against the source, and wires the returned PBR maps in Blender.",
+}];
+
 fn claims_for(provider_id: &str) -> &'static [Claim] {
     match provider_id {
         "local.a1111" => A1111_CLAIMS,
+        "cloud.meshy" => MESHY_TEXTURE_CLAIMS,
         "local.comfyui" | "local.comfyui.backup" => COMFYUI_CLAIMS,
         "local.hunyuan" => HUNYUAN_CLAIMS,
         "local.blender" => BLENDER_CLAIMS,

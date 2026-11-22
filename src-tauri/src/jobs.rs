@@ -970,31 +970,57 @@ pub struct CreateMaterialTextureJobResult {
     pub uv: material_texture::UvInspection,
 }
 
-/// Queue a texture application for an existing model. The model is inspected
-/// *before* a job exists so an unusable source fails immediately and visibly,
-/// and the source row is only ever read.
+/// Queue a texture job for an existing model.
+///
+/// Two modes share one table and one queue type:
+///
+/// * `texture_apply` samples an image asset from the library;
+/// * `ai_generate` asks the texture provider Smart Brain selected to paint the
+///   mesh from a prompt.
+///
+/// The model is inspected *before* a job exists so an unusable source fails
+/// immediately and visibly, and the source row is only ever read. An AI job is
+/// queued with `max_attempts = 1`: the provider task is billed the moment it is
+/// submitted, so an automatic retry could paint — and charge — twice.
 pub fn create_material_texture(
     project: &ProjectState,
     input: CreateMaterialTextureJobInput,
+    registry: &crate::providers::ProviderRegistry,
+    snapshot: &crate::hardware::HardwareSnapshot,
 ) -> Result<CreateMaterialTextureJobResult, JobError> {
     material_texture::validate_request(&input.request)
         .map_err(|error| JobError::InvalidInput(error.to_string()))?;
-    if input.request.texture_asset_id.is_none() {
-        return Err(JobError::InvalidInput(
-            "a texture image is required: generate one in the Image workspace (a text-to-image model is not UV-aware) and apply it here; no provider in this build can turn a prompt straight into a mapped texture".into(),
-        ));
-    }
+    let mode = material_texture::request_mode(&input.request);
+    let mut selection = serde_json::Value::Null;
+    let texture_provider_id = if mode == "ai_generate" {
+        let report = material_texture::capability_report(registry, snapshot, input.request.resolution);
+        let Some(provider_id) = report.decision.selected_provider_id.clone() else {
+            return Err(JobError::InvalidInput(report.decision.blocked_reason.clone().unwrap_or_else(
+                || "no texture provider is configured for this resolution".into(),
+            )));
+        };
+        selection = serde_json::json!({
+            "selectedProviderId": provider_id,
+            "selectedKind": report.decision.selected_kind,
+            "resolution": input.request.resolution,
+            "providers": report.options,
+        });
+        Some(provider_id)
+    } else {
+        None
+    };
     let inspection = material_texture::inspect_source(project, &input.request.source_asset_id)
         .map_err(|error| JobError::InvalidInput(error.to_string()))?;
     let payload = MaterialTextureJobPayload {
         request: input.request,
-        texture_provider_id: None,
+        texture_provider_id: texture_provider_id.clone(),
     };
+    let max_attempts = if mode == "ai_generate" { 1 } else { 2 };
     let job = insert_job(
         project,
         MATERIAL_TEXTURE_JOB_TYPE,
         serde_json::to_string(&payload)?,
-        2,
+        max_attempts,
     )?;
     let now = now_ms();
     {
@@ -1002,12 +1028,14 @@ pub fn create_material_texture(
         let _ = db.execute(
             "INSERT INTO material_texture_jobs (job_id, source_asset_id, texture_asset_id, mode, \
                     prompt, style, resolution, quality, requested_maps_json, uv_report_json, \
-                    uv_method, processing_stage, created_at_ms, updated_at_ms) \
-             VALUES (?1,?2,?3,'texture_apply',?4,?5,?6,?7,?8,?9,?10,'queued',?11,?11)",
+                    uv_method, processing_stage, created_at_ms, updated_at_ms, provider_id, \
+                    provider_selection_json) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'queued',?12,?12,?13,?14)",
             rusqlite::params![
                 job.job_id,
                 payload.request.source_asset_id,
                 payload.request.texture_asset_id,
+                mode,
                 payload.request.prompt,
                 payload.request.style,
                 payload.request.resolution as i64,
@@ -1016,10 +1044,14 @@ pub fn create_material_texture(
                 serde_json::to_string(&inspection.uv).ok(),
                 if inspection.uv.has_usable_uvs {
                     "existing"
+                } else if mode == "ai_generate" {
+                    "provider_generated"
                 } else {
                     "smart_uv_project"
                 },
                 now,
+                texture_provider_id,
+                selection.to_string(),
             ],
         );
     }
