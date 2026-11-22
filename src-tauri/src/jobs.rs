@@ -943,8 +943,7 @@ pub fn create_material_texture(
     let mode = material_texture::request_mode(&input.request);
     let selection = serde_json::Value::Null;
     let texture_provider_id = if mode == "ai_generate" {
-        let report =
-            material_texture::capability_report(registry, snapshot, input.request.resolution);
+        let report = material_texture::capability_report(registry, snapshot, input.request.resolution);
         let Some(provider_id) = report.decision.selected_provider_id.clone() else {
             let refusal = crate::provider_readiness::unverified_capability_refusal(
                 "unselected",
@@ -1121,9 +1120,7 @@ pub fn create_video_render(
         .map_err(|error| JobError::InvalidInput(error.to_string()))?;
     let (blender_ok, detail) = crate::creation_factory::blender_ready();
     if !blender_ok {
-        return Err(JobError::InvalidInput(format!(
-            "video rendering needs Blender: {detail}"
-        )));
+        return Err(JobError::InvalidInput(format!("video rendering needs Blender: {detail}")));
     }
     crate::blender_video::resolve_script_path()
         .map_err(|error| JobError::InvalidInput(error.to_string()))?;
@@ -3258,15 +3255,10 @@ fn canonical_claim_refusal(
     payload: &JobPayload,
 ) -> Option<crate::provider_readiness::ExecutionRefusal> {
     use crate::provider_readiness::unverified_capability_refusal;
-    // Test-only durable-queue fixture (see `create_model3d_fixture_job`).
-    // The id can never reach a worker through production creation — every
-    // Model3d creation is refused — so skipping the gate here changes no
-    // production admission; it only keeps the queue-mechanic coverage
-    // executable in test builds.
-    #[cfg(test)]
-    if payload.provider_id() == Some("test.fixture.model3d") {
-        return None;
-    }
+    // This gate is unconditional: there is intentionally no test-only
+    // carve-out here. The durable-queue fixture exemption lives at the single
+    // call site below, where the reason it cannot affect production is
+    // documented next to it.
     match payload {
         JobPayload::Image(payload) if payload.provider_id != image_generation::PROVIDER_ID => Some(
             unverified_capability_refusal(&payload.provider_id, Capability::TextToImage),
@@ -3388,6 +3380,23 @@ fn run_claimed_body(
     // sealed evidence for the payload's exact provider/capability may start it.
     // This stops legacy or foreign queued payloads — including image failover
     // legs aimed at unverified providers — before any provider request.
+    //
+    // Test-only carve-out for the durable-queue fixture
+    // (`create_model3d_fixture_job`, itself `#[cfg(test)]`): the exempt
+    // identity can never reach a worker through production creation because
+    // `create_model3d_generation` refuses every Model3d payload — naming the
+    // caller-supplied provider id in the refusal — before any row is
+    // inserted, and the fixture constructor does not exist in production
+    // builds. Skipping the gate for that one identity only keeps the
+    // queue-mechanic coverage executable in test builds; it changes no
+    // production admission.
+    #[cfg(test)]
+    let refusal = if payload.provider_id() == Some("test.fixture.model3d") {
+        None
+    } else {
+        canonical_claim_refusal(&payload)
+    };
+    #[cfg(not(test))]
     let refusal = canonical_claim_refusal(&payload);
     match (&payload, refusal) {
         (JobPayload::Image(payload), Some(refusal))
@@ -4505,16 +4514,7 @@ fn run_claimed_body(
             match result {
                 Ok(()) => {
                     let tx = db.transaction()?;
-                    transition(
-                        &tx,
-                        &job.job_id,
-                        "running",
-                        "completed",
-                        "completed",
-                        None,
-                        None,
-                        Some(100),
-                    )?;
+                    transition(&tx, &job.job_id, "running", "completed", "completed", None, None, Some(100))?;
                     tx.commit()?;
                     Ok(true)
                 }
@@ -5773,8 +5773,7 @@ fn resolve_provenance(
             consent_id,
             plan_ref,
         } => {
-            let stored =
-                crate::approval::consent_in_tx(tx, consent_id).map_err(JobError::Database)?;
+            let stored = crate::approval::consent_in_tx(tx, consent_id).map_err(JobError::Database)?;
             crate::approval::validate_consent(
                 stored.as_ref(),
                 crate::approval::AUTONOMY_SCOPE_ASSET_PIPELINE,
@@ -5784,7 +5783,9 @@ fn resolve_provenance(
             )
             .map_err(|error| JobError::InvalidInput(error.to_string()))?;
             Ok(crate::approval::DecisionProvenance::system(
-                stage, consent_id, plan_ref,
+                stage,
+                consent_id,
+                plan_ref,
             ))
         }
     }
@@ -5796,7 +5797,12 @@ pub fn approve_model3d_asset(
     asset_id: &str,
     processing_job_id: &str,
 ) -> Result<(), JobError> {
-    approve_model3d_asset_with(project, asset_id, processing_job_id, ApprovalRequest::User)
+    approve_model3d_asset_with(
+        project,
+        asset_id,
+        processing_job_id,
+        ApprovalRequest::User,
+    )
 }
 
 /// Approve the final 3D asset as a system decision inside a recorded consent.
@@ -5975,7 +5981,12 @@ pub fn approve_image_asset(
     asset_id: &str,
     generation_job_id: Option<&str>,
 ) -> Result<(), JobError> {
-    approve_image_asset_with(project, asset_id, generation_job_id, ApprovalRequest::User)
+    approve_image_asset_with(
+        project,
+        asset_id,
+        generation_job_id,
+        ApprovalRequest::User,
+    )
 }
 
 /// Approve a generated image as a system decision inside a recorded consent.
@@ -6680,10 +6691,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(
-            claimed,
-            "the queued mesh job must be claimed and dispatched"
-        );
+        assert!(claimed, "the queued mesh job must be claimed and dispatched");
 
         let finished = get(&project, &job_id).unwrap();
         assert_eq!(finished.status, "failed");
@@ -7901,6 +7909,45 @@ mod tests {
                     |db| db.query_row("SELECT COUNT(*) FROM assets", [], |row| row
                         .get::<_, i64>(0))
                 )
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn production_creation_cannot_mint_the_fixture_identity() {
+        // The claim-gate carve-out names `test.fixture.model3d`. This proves
+        // the exempt identity is unreachable through production creation: the
+        // canonical refusal names it and persists nothing, so no production
+        // caller can forge a row the carve-out would admit. (The fixture
+        // constructor itself is `#[cfg(test)]`, and the carve-out is compiled
+        // out of production builds.)
+        let (_dir, project) = project();
+        let registry = ProviderRegistry::phase7(false, false).unwrap();
+        let error = create_model3d_generation(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            CreateModel3dGenerationJobInput {
+                request: model_request(),
+                provider_id: Some("test.fixture.model3d".into()),
+            },
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("provider_readiness_unknown")
+                && message.contains("test.fixture.model3d")
+                && message.contains("model3d.text_to_3d"),
+            "the exempt identity must be refused canonically: {message}"
+        );
+        assert_eq!(
+            project
+                .with_db(|db| db.query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE job_type='model3d.generate'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                ))
                 .unwrap(),
             0
         );

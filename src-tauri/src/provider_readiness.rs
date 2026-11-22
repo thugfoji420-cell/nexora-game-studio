@@ -25,6 +25,7 @@
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -263,12 +264,7 @@ pub fn blender_readiness_from_info(
     info: &crate::blender::BlenderInfo,
     capability: &str,
 ) -> ProviderReadiness {
-    if info.valid
-        && info
-            .version
-            .as_deref()
-            .is_none_or(|version| version.trim().is_empty())
-    {
+    if info.valid && info.version.as_deref().is_none_or(|version| version.trim().is_empty()) {
         return ProviderReadiness::unknown(
             BLENDER_PROVIDER_ID,
             capability,
@@ -849,9 +845,7 @@ pub fn capability_readiness(
 /// capability proof.
 fn diagnostic_detail(missing_evidence: &str, availability: &str, detail: &str) -> String {
     if detail.trim().is_empty() {
-        format!(
-            "{missing_evidence}; availability stage {availability} is diagnostic, not capability evidence"
-        )
+        format!("{missing_evidence}; availability stage {availability} is diagnostic, not capability evidence")
     } else {
         format!(
             "{missing_evidence}; availability stage {availability} is diagnostic, not capability evidence; reported context: {}",
@@ -898,7 +892,7 @@ fn now_ms() -> u64 {
 /// timeout, provider identity and pinned checkpoint are all part of the
 /// evidence: changing any of them makes prior evidence stale rather than
 /// reusable.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct A1111ProbeIdentity {
     enabled: bool,
     provider_id: String,
@@ -979,16 +973,25 @@ impl VerifiedA1111 {
     }
 }
 
-fn cache() -> &'static Mutex<Option<(Instant, VerifiedA1111)>> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, VerifiedA1111)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+/// Probe evidence keyed by the complete probe identity: endpoint,
+/// enablement, timeout, provider identity and pinned checkpoint are all part
+/// of the key, so evidence can never be reused across different
+/// endpoint/config/checkpoint identities. Parallel probes for different
+/// identities never evict each other; each identity observes exactly once
+/// per TTL window and re-probes on expiry.
+fn cache() -> &'static Mutex<HashMap<A1111ProbeIdentity, (Instant, ProviderReadiness)>> {
+    static CACHE: OnceLock<Mutex<HashMap<A1111ProbeIdentity, (Instant, ProviderReadiness)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Drop the cached probe. Called when provider configuration changes, so a
 /// Ready result from before the change cannot authorize the next submission.
+/// The whole map is dropped rather than one entry: after a configuration
+/// change no prior identity can be assumed current.
 pub fn invalidate_cache() {
     if let Ok(mut guard) = cache().lock() {
-        *guard = None;
+        guard.clear();
     }
 }
 
@@ -1003,13 +1006,12 @@ pub fn verify_a1111(
 ) -> VerifiedA1111 {
     let identity = A1111ProbeIdentity::for_evidence(config, checkpoint);
     if let Ok(guard) = cache().lock()
-        && let Some((at, cached)) = guard.as_ref()
+        && let Some((at, cached)) = guard.get(&identity)
         && at.elapsed() < CACHE_TTL
-        && cached.identity == identity
     {
         return VerifiedA1111 {
-            readiness: cached.readiness.clone(),
-            identity: cached.identity.clone(),
+            readiness: cached.clone(),
+            identity: identity.clone(),
         };
     }
 
@@ -1041,16 +1043,11 @@ pub fn verify_a1111(
     };
     let evidence = VerifiedA1111 {
         readiness,
-        identity,
+        identity: identity.clone(),
     };
     if let Ok(mut guard) = cache().lock() {
-        *guard = Some((
-            Instant::now(),
-            VerifiedA1111 {
-                readiness: evidence.readiness.clone(),
-                identity: evidence.identity.clone(),
-            },
-        ));
+        guard.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+        guard.insert(identity, (Instant::now(), evidence.readiness.clone()));
     }
     evidence
 }
@@ -1059,8 +1056,20 @@ pub fn verify_a1111(
 #[cfg(test)]
 pub fn clear_cache() {
     if let Ok(mut guard) = cache().lock() {
-        *guard = None;
+        guard.clear();
     }
+}
+
+/// Test-only serialization for probe-cache-sensitive tests. The cache is
+/// process-wide, so tests that assert exact probe counts or populate entries
+/// hold this lock to keep a concurrent `invalidate_cache`/`clear_cache` (or
+/// another cache-populating test) from changing the map mid-test. The lock
+/// ordering is always test-lock-then-cache-lock; production invalidation
+/// takes only the cache lock, so it can never deadlock against this.
+#[cfg(test)]
+pub(crate) fn probe_cache_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK.lock().unwrap()
 }
 
 fn a1111_socket_address(url: &reqwest::Url) -> Result<SocketAddr, String> {
@@ -1116,9 +1125,10 @@ fn a1111_facts(base_url: &str, address: SocketAddr) -> A1111Options {
                             .map(str::trim)
                             .filter(|name| !name.is_empty())
                             .map(str::to_string);
-                        facts.api_available =
-                            value.get("sd_models").is_some_and(|entry| entry.is_array())
-                                || checkpoint.is_some();
+                        facts.api_available = value
+                            .get("sd_models")
+                            .is_some_and(|entry| entry.is_array())
+                            || checkpoint.is_some();
                         facts.checkpoint = checkpoint;
                     }
                     Err(_) => {
@@ -1155,10 +1165,7 @@ mod tests {
         });
         assert_eq!(state, ReadinessState::Offline);
         assert!(!state.is_selectable());
-        assert_eq!(
-            state.method_state(),
-            crate::creation_factory::MethodState::Unavailable
-        );
+        assert_eq!(state.method_state(), crate::creation_factory::MethodState::Unavailable);
     }
 
     #[test]
@@ -1211,10 +1218,7 @@ mod tests {
         });
         assert_eq!(state, ReadinessState::Ready);
         assert!(state.is_selectable());
-        assert_eq!(
-            state.method_state(),
-            crate::creation_factory::MethodState::Ready
-        );
+        assert_eq!(state.method_state(), crate::creation_factory::MethodState::Ready);
     }
 
     #[test]
@@ -1285,42 +1289,10 @@ mod tests {
             }
         }
         let cases = [
-            (
-                "valid Blender",
-                Some("4.2.1"),
-                true,
-                None,
-                BLENDER_MODEL_PROCESSING,
-                true,
-                "provider_admitted",
-            ),
-            (
-                "invalid Blender",
-                None,
-                false,
-                Some("Configured Blender executable not found"),
-                BLENDER_MODEL_PROCESSING,
-                false,
-                "provider_misconfigured",
-            ),
-            (
-                "versionless Blender",
-                None,
-                true,
-                None,
-                BLENDER_MODEL_PROCESSING,
-                false,
-                "provider_readiness_unknown",
-            ),
-            (
-                "unproven capability",
-                Some("4.2.1"),
-                true,
-                None,
-                "cleanup_optimization",
-                false,
-                "provider_readiness_unknown",
-            ),
+            ("valid Blender", Some("4.2.1"), true, None, BLENDER_MODEL_PROCESSING, true, "provider_admitted"),
+            ("invalid Blender", None, false, Some("Configured Blender executable not found"), BLENDER_MODEL_PROCESSING, false, "provider_misconfigured"),
+            ("versionless Blender", None, true, None, BLENDER_MODEL_PROCESSING, false, "provider_readiness_unknown"),
+            ("unproven capability", Some("4.2.1"), true, None, "cleanup_optimization", false, "provider_readiness_unknown"),
         ];
         for (name, version, valid, error, capability, admitted, code) in cases {
             let info = blender_info(version, valid, error);
@@ -1351,10 +1323,7 @@ mod tests {
         }
 
         let cases = [
-            (
-                crate::video_generation::PROVIDER_ID,
-                Capability::TextToVideo,
-            ),
+            (crate::video_generation::PROVIDER_ID, Capability::TextToVideo),
             (
                 crate::video_generation::BACKUP_PROVIDER_ID,
                 Capability::TextToVideo,
@@ -1447,14 +1416,15 @@ mod tests {
             );
             // A healthy provider with the strongest diagnostic availability rung is
             // still only configured/reachable: it must not become Ready.
-            let readiness = capability_readiness(
-                provider_id,
-                &capability,
-                HealthState::Healthy,
-                false,
-                Some(AvailabilityStage::Tested),
-                "provider is configured, reachable and compatible",
-            );
+            let readiness =
+                capability_readiness(
+                    provider_id,
+                    &capability,
+                    HealthState::Healthy,
+                    false,
+                    Some(AvailabilityStage::Tested),
+                    "provider is configured, reachable and compatible",
+                );
             assert_eq!(
                 readiness.state,
                 ReadinessState::Unknown,
@@ -1497,16 +1467,10 @@ mod tests {
         use crate::providers::{AvailabilityStage, Capability, HealthState};
 
         let cases = [
-            (
-                crate::image_generation::PROVIDER_ID,
-                Capability::ImageToImage,
-            ),
+            (crate::image_generation::PROVIDER_ID, Capability::ImageToImage),
             (crate::image_generation::PROVIDER_ID, Capability::Inpainting),
             (crate::image_generation::PROVIDER_ID, Capability::Upscaling),
-            (
-                crate::video_generation::PROVIDER_ID,
-                Capability::TextToImage,
-            ),
+            (crate::video_generation::PROVIDER_ID, Capability::TextToImage),
             (
                 crate::hunyuan_generation::HUNYUAN_PROVIDER_ID,
                 Capability::MeshProcessing,
@@ -1524,14 +1488,15 @@ mod tests {
                 .to_string();
             let reason = unsupported_reason(provider_id, &capability)
                 .unwrap_or_else(|| panic!("R9-A2 must inventory {provider_id}/{capability}"));
-            let readiness = capability_readiness(
-                provider_id,
-                &capability,
-                HealthState::Healthy,
-                false,
-                Some(AvailabilityStage::Tested),
-                "provider is healthy and available",
-            );
+            let readiness =
+                capability_readiness(
+                    provider_id,
+                    &capability,
+                    HealthState::Healthy,
+                    false,
+                    Some(AvailabilityStage::Tested),
+                    "provider is healthy and available",
+                );
             assert_eq!(
                 readiness.state,
                 ReadinessState::Unknown,
@@ -1632,27 +1597,29 @@ mod tests {
 
     #[test]
     fn invalidating_the_cache_drops_a_previous_decision() {
+        let _cache = probe_cache_test_lock();
         // A disabled configuration cannot authorize execution, but sealing it
         // still populates the probe cache with evidence to invalidate.
         let config = crate::image_generation::ImageProviderConfig::default();
         verify_a1111(&config, None);
-        assert!(cache().lock().unwrap().is_some());
+        assert!(!cache().lock().unwrap().is_empty());
         invalidate_cache();
-        assert!(cache().lock().unwrap().is_none());
+        assert!(cache().lock().unwrap().is_empty());
         clear_cache();
     }
 
     #[test]
     fn generic_blender_resolution_needs_version_evidence() {
         use crate::providers::{AvailabilityStage, HealthState};
-        let readiness = capability_readiness(
-            BLENDER_PROVIDER_ID,
-            BLENDER_MODEL_PROCESSING,
-            HealthState::Healthy,
-            false,
-            Some(AvailabilityStage::Tested),
-            "a Blender executable is configured",
-        );
+        let readiness =
+            capability_readiness(
+                BLENDER_PROVIDER_ID,
+                BLENDER_MODEL_PROCESSING,
+                HealthState::Healthy,
+                false,
+                Some(AvailabilityStage::Tested),
+                "a Blender executable is configured",
+            );
         assert_eq!(readiness.state, ReadinessState::Unknown);
         assert_eq!(readiness.probe, ProbeKind::Unprobed);
         assert!(readiness.detail.contains("blender_mesh_readiness"));
@@ -1690,11 +1657,7 @@ mod tests {
         assert_eq!(readiness.state, ReadinessState::Unknown);
         assert_eq!(readiness.probe, ProbeKind::Unprobed);
         assert!(!readiness.is_selectable());
-        assert!(
-            readiness
-                .detail
-                .contains("availability stage tested is diagnostic")
-        );
+        assert!(readiness.detail.contains("availability stage tested is diagnostic"));
     }
 
     #[test]

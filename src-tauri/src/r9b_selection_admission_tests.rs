@@ -29,14 +29,11 @@ fn a1111_options(checkpoint: &str) -> Vec<u8> {
     )
 }
 
-/// The A1111 probe cache is process-wide and single-slot, so probing tests
-/// running on parallel threads evict each other's entries and force
-/// re-probes past a mock's canned responses. Holding this lock — plus a
-/// cache reset under it — keeps each test's exchange count deterministic.
-static PROBE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+/// The A1111 probe cache is process-wide, so cache-sensitive tests
+/// serialize on the shared probe-cache test lock — plus a cache reset under
+/// it — to keep each test's exchange count deterministic.
 fn serial_probe() -> std::sync::MutexGuard<'static, ()> {
-    let guard = PROBE_SERIAL.lock().unwrap();
+    let guard = crate::provider_readiness::probe_cache_test_lock();
     crate::provider_readiness::clear_cache();
     guard
 }
@@ -428,4 +425,112 @@ fn blender_mesh_selection_and_execution_use_the_same_evidence() {
     );
     assert_eq!(unsupported.provider_id, None);
     assert!(unsupported.reason.contains("provider_readiness_unknown"));
+}
+
+fn single_probe_config(
+    server: &test_support::MockHttpServer,
+) -> crate::image_generation::ImageProviderConfig {
+    crate::image_generation::ImageProviderConfig {
+        enabled: true,
+        base_url: server.base_url().to_string(),
+        timeout_seconds: 5,
+        ..crate::image_generation::ImageProviderConfig::default()
+    }
+}
+
+/// Different probe identities never share evidence, even when verified on
+/// parallel threads: each identity observes its own endpoint exactly once,
+/// each admits only under its own configuration, and cross-identity
+/// admission fails closed with Unknown.
+#[test]
+fn parallel_probes_for_different_identities_cannot_share_evidence() {
+    let _probe = serial_probe();
+    let server_a = test_support::MockHttpServer::serve(vec![a1111_options("parallel-a.safetensors")]);
+    let config_a = single_probe_config(&server_a);
+    let server_b = test_support::MockHttpServer::serve(vec![a1111_options("parallel-b.safetensors")]);
+    let config_b = single_probe_config(&server_b);
+    std::thread::scope(|scope| {
+        let pending_a = scope.spawn(|| {
+            crate::provider_readiness::verify_a1111(&config_a, Some("parallel-a.safetensors"))
+        });
+        let pending_b = scope.spawn(|| {
+            crate::provider_readiness::verify_a1111(&config_b, Some("parallel-b.safetensors"))
+        });
+        let evidence_a = pending_a.join().unwrap();
+        let evidence_b = pending_b.join().unwrap();
+        evidence_a
+            .admit(&config_a, Some("parallel-a.safetensors"))
+            .expect("own identity admits");
+        evidence_b
+            .admit(&config_b, Some("parallel-b.safetensors"))
+            .expect("own identity admits");
+        let cross_a = evidence_a
+            .admit(&config_b, Some("parallel-b.safetensors"))
+            .expect_err("cross-identity admission must fail");
+        assert_eq!(cross_a.code, "provider_readiness_unknown");
+        let cross_b = evidence_b
+            .admit(&config_a, Some("parallel-a.safetensors"))
+            .expect_err("cross-identity admission must fail");
+        assert_eq!(cross_b.code, "provider_readiness_unknown");
+    });
+    server_a.join();
+    server_b.join();
+}
+
+/// Parallel verifications for the same identity share the single cached
+/// observation instead of re-probing: after one warm-up exchange the mock
+/// sees no further traffic however many threads verify concurrently.
+#[test]
+fn parallel_probes_for_the_same_identity_share_one_observation() {
+    let _probe = serial_probe();
+    let checkpoint = "parallel-same.safetensors";
+    let server = test_support::MockHttpServer::serve(vec![a1111_options(checkpoint)]);
+    let config = single_probe_config(&server);
+    let warmed = crate::provider_readiness::verify_a1111(&config, Some(checkpoint));
+    warmed
+        .admit(&config, Some(checkpoint))
+        .expect("warmed identity admits");
+    std::thread::scope(|scope| {
+        let pending: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| crate::provider_readiness::verify_a1111(&config, Some(checkpoint))))
+            .collect();
+        for pending_evidence in pending {
+            let evidence = pending_evidence.join().unwrap();
+            assert!(evidence.diagnostic().is_selectable());
+            evidence
+                .admit(&config, Some(checkpoint))
+                .expect("cached identity admits for every thread");
+        }
+    });
+    server.join();
+}
+
+/// A checkpoint change is a new probe identity: it re-observes the endpoint,
+/// the fresh evidence admits under the new checkpoint, the stale evidence no
+/// longer admits under it, and the original identity keeps admitting — the
+/// second observation augments the cache instead of evicting the first.
+#[test]
+fn checkpoint_change_reobserves_without_evicting_the_prior_identity() {
+    let _probe = serial_probe();
+    let server = test_support::MockHttpServer::serve(vec![
+        a1111_options("ckpt-one.safetensors"),
+        a1111_options("ckpt-two.safetensors"),
+    ]);
+    let config = single_probe_config(&server);
+    let first = crate::provider_readiness::verify_a1111(&config, Some("ckpt-one.safetensors"));
+    first
+        .admit(&config, Some("ckpt-one.safetensors"))
+        .expect("first identity admits");
+    let second = crate::provider_readiness::verify_a1111(&config, Some("ckpt-two.safetensors"));
+    second
+        .admit(&config, Some("ckpt-two.safetensors"))
+        .expect("second identity admits");
+    let stale = first
+        .admit(&config, Some("ckpt-two.safetensors"))
+        .expect_err("stale evidence must fail under the new checkpoint");
+    assert_eq!(stale.code, "provider_readiness_unknown");
+    first
+        .admit(&config, Some("ckpt-one.safetensors"))
+        .expect("original identity still admits");
+    assert_eq!(server.requests().len(), 2);
 }

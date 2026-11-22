@@ -6,8 +6,8 @@
 //! without losing its assets or approvals.
 
 use crate::orchestrator::{
-    self, AgentRole, BindingBasis, ExecutionPlan, FailureKind, PlanTask, RouteBinding,
-    TaskCapability, TaskState,
+    self, AgentRole, BindingBasis, ExecutionPlan, FailureKind, PlanTask, RouteBinding, TaskCapability,
+    TaskState,
 };
 use crate::project::ProjectState;
 
@@ -36,8 +36,7 @@ fn sample_plan(project: &ProjectState, goal: &str, capability: TaskCapability) -
 #[test]
 fn a_plan_and_its_task_graph_survive_a_round_trip() {
     let directory = tempfile::tempdir().unwrap();
-    let project =
-        ProjectState::create(&directory.path().join("Orchestration"), "Orchestration").unwrap();
+    let project = ProjectState::create(&directory.path().join("Orchestration"), "Orchestration").unwrap();
     let plan = sample_plan(
         &project,
         "create a 3d model from this concept image",
@@ -170,11 +169,7 @@ fn an_unproven_image_route_cannot_be_selected_without_probe_evidence() {
 fn a_repeated_request_reuses_its_live_plan_but_never_a_terminal_one() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("Reuse"), "Reuse").unwrap();
-    let plan = sample_plan(
-        &project,
-        "generate an image of a crate",
-        TaskCapability::Image,
-    );
+    let plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
     orchestrator::save_plan(&project, &plan).unwrap();
 
     let reused = orchestrator::reusable_plan(
@@ -188,13 +183,9 @@ fn a_repeated_request_reuses_its_live_plan_but_never_a_terminal_one() {
 
     // A different goal is not the same request.
     assert!(
-        orchestrator::reusable_plan(
-            &project,
-            "generate an image of a barrel",
-            TaskCapability::Image
-        )
-        .unwrap()
-        .is_none()
+        orchestrator::reusable_plan(&project, "generate an image of a barrel", TaskCapability::Image)
+            .unwrap()
+            .is_none()
     );
 
     // A finished plan must never be reused: a new request is new work.
@@ -202,13 +193,9 @@ fn a_repeated_request_reuses_its_live_plan_but_never_a_terminal_one() {
     finished.tasks[0].state = TaskState::Completed;
     orchestrator::save_plan(&project, &finished).unwrap();
     assert!(
-        orchestrator::reusable_plan(
-            &project,
-            "generate an image of a crate",
-            TaskCapability::Image
-        )
-        .unwrap()
-        .is_none()
+        orchestrator::reusable_plan(&project, "generate an image of a crate", TaskCapability::Image)
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -216,11 +203,7 @@ fn a_repeated_request_reuses_its_live_plan_but_never_a_terminal_one() {
 fn a_submitted_job_and_its_state_persist_without_claiming_completion() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("Jobs"), "Jobs").unwrap();
-    let mut plan = sample_plan(
-        &project,
-        "generate an image of a crate",
-        TaskCapability::Image,
-    );
+    let mut plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
     orchestrator::save_plan(&project, &plan).unwrap();
 
     let mut task = plan.tasks[0].clone();
@@ -247,10 +230,7 @@ fn a_submitted_job_and_its_state_persist_without_claiming_completion() {
     let loaded = orchestrator::load_plan(&project, &plan.plan_id)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        loaded.tasks[0].error_kind,
-        Some(FailureKind::ProviderUnavailable)
-    );
+    assert_eq!(loaded.tasks[0].error_kind, Some(FailureKind::ProviderUnavailable));
     assert_eq!(loaded.state, TaskState::Failed);
 }
 
@@ -258,17 +238,9 @@ fn a_submitted_job_and_its_state_persist_without_claiming_completion() {
 fn plans_are_listed_newest_first_and_are_project_scoped() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("Order"), "Order").unwrap();
-    let first = sample_plan(
-        &project,
-        "generate an image of a crate",
-        TaskCapability::Image,
-    );
+    let first = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
     orchestrator::save_plan(&project, &first).unwrap();
-    let mut second = sample_plan(
-        &project,
-        "generate an image of a barrel",
-        TaskCapability::Image,
-    );
+    let mut second = sample_plan(&project, "generate an image of a barrel", TaskCapability::Image);
     second.created_at_ms = first.created_at_ms + 10;
     orchestrator::save_plan(&project, &second).unwrap();
 
@@ -330,28 +302,16 @@ fn an_existing_v33_project_upgrades_additively_and_keeps_its_records() {
     assert_eq!(tables, 2);
 
     // And the upgraded project can persist a plan immediately.
-    let plan = sample_plan(
-        &project,
-        "generate an image of a crate",
-        TaskCapability::Image,
-    );
+    let plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
     orchestrator::save_plan(&project, &plan).unwrap();
-    assert!(
-        orchestrator::load_plan(&project, &plan.plan_id)
-            .unwrap()
-            .is_some()
-    );
+    assert!(orchestrator::load_plan(&project, &plan.plan_id).unwrap().is_some());
 }
 
 #[test]
 fn an_unknown_task_in_a_stored_plan_is_read_as_planned_not_invented() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("Unknown"), "Unknown").unwrap();
-    let plan = sample_plan(
-        &project,
-        "generate an image of a crate",
-        TaskCapability::Image,
-    );
+    let plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
     orchestrator::save_plan(&project, &plan).unwrap();
     project
         .with_db(|db| {
@@ -373,11 +333,7 @@ fn an_unknown_task_in_a_stored_plan_is_read_as_planned_not_invented() {
 fn plan_tasks_carry_the_job_type_they_can_actually_run() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("Jobs2"), "Jobs2").unwrap();
-    let plan = sample_plan(
-        &project,
-        "generate an image of a crate",
-        TaskCapability::Image,
-    );
+    let plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
     orchestrator::save_plan(&project, &plan).unwrap();
     let loaded = orchestrator::load_plan(&project, &plan.plan_id)
         .unwrap()

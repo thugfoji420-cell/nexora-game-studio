@@ -210,7 +210,9 @@ impl AgentRole {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|agent| agent.as_str() == value)
+        Self::ALL
+            .into_iter()
+            .find(|agent| agent.as_str() == value)
     }
 
     pub const ALL: [AgentRole; 10] = [
@@ -266,7 +268,9 @@ impl TaskState {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|state| state.as_str() == value)
+        Self::ALL
+            .into_iter()
+            .find(|state| state.as_str() == value)
     }
 
     pub const ALL: [TaskState; 9] = [
@@ -765,10 +769,7 @@ impl PlanTask {
     pub fn can_complete(&self) -> bool {
         matches!(
             self.state,
-            TaskState::Running
-                | TaskState::WaitingForApproval
-                | TaskState::Retrying
-                | TaskState::Queued
+            TaskState::Running | TaskState::WaitingForApproval | TaskState::Retrying | TaskState::Queued
         )
     }
 }
@@ -843,7 +844,12 @@ fn make_task(
 /// Only stages a real path exists for are included with a job type; the
 /// approval and delivery stages are present as `WaitingForApproval`/`Planned`
 /// because they are genuine gates, not work the orchestrator may skip.
-pub fn build_plan(project_id: &str, goal: &str, binding: &RouteBinding, now: i64) -> ExecutionPlan {
+pub fn build_plan(
+    project_id: &str,
+    goal: &str,
+    binding: &RouteBinding,
+    now: i64,
+) -> ExecutionPlan {
     let plan_id = uuid::Uuid::now_v7().to_string();
     let trimmed = goal.trim().to_string();
     let capability = binding.capability;
@@ -855,7 +861,13 @@ pub fn build_plan(project_id: &str, goal: &str, binding: &RouteBinding, now: i64
                     input_refs: Vec<String>| {
         let position = tasks.len() as i64;
         let task = make_task(
-            &plan_id, position, capability, depends_on, binding, state, input_refs,
+            &plan_id,
+            position,
+            capability,
+            depends_on,
+            binding,
+            state,
+            input_refs,
         );
         let id = task.task_id.clone();
         tasks.push(task);
@@ -960,11 +972,8 @@ impl ExecutionPlan {
     /// Stable topological order. A cycle yields the remaining tasks in position
     /// order so a malformed plan is visible instead of silently dropped.
     pub fn order(&self) -> Vec<&PlanTask> {
-        let by_id: BTreeMap<&str, &PlanTask> = self
-            .tasks
-            .iter()
-            .map(|task| (task.task_id.as_str(), task))
-            .collect();
+        let by_id: BTreeMap<&str, &PlanTask> =
+            self.tasks.iter().map(|task| (task.task_id.as_str(), task)).collect();
         let mut visited: BTreeSet<&str> = BTreeSet::new();
         let mut ordered: Vec<&PlanTask> = Vec::new();
         fn visit<'a>(
@@ -1148,10 +1157,7 @@ impl ExecutionPlan {
             TaskState::Failed
         } else if !states.is_empty() && states.iter().all(|state| *state == TaskState::Completed) {
             TaskState::Completed
-        } else if states
-            .iter()
-            .any(|state| *state == TaskState::WaitingForApproval)
-        {
+        } else if states.iter().any(|state| *state == TaskState::WaitingForApproval) {
             TaskState::WaitingForApproval
         } else if states.iter().any(|state| *state == TaskState::Cancelled) {
             TaskState::Cancelled
@@ -1195,7 +1201,9 @@ impl FailureKind {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.as_str() == value)
     }
 
     pub const ALL: [FailureKind; 10] = [
@@ -1252,44 +1260,16 @@ impl FailureKind {
 pub fn classify_failure(message: &str) -> FailureKind {
     let lowered = message.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| lowered.contains(needle));
-    if has(&[
-        "approval",
-        "approve",
-        "consent",
-        "not authorised",
-        "not authorized",
-        "permission",
-    ]) {
+    if has(&["approval", "approve", "consent", "not authorised", "not authorized", "permission"]) {
         return FailureKind::PermissionDenied;
     }
-    if has(&[
-        "resource",
-        "vram",
-        "out of memory",
-        "admission",
-        "budget",
-        "too many",
-    ]) {
+    if has(&["resource", "vram", "out of memory", "admission", "budget", "too many"]) {
         return FailureKind::ResourceDenied;
     }
-    if has(&[
-        "checkpoint",
-        "api key",
-        "misconfigur",
-        "--api",
-        "not configured",
-        "configuration",
-    ]) {
+    if has(&["checkpoint", "api key", "misconfigur", "--api", "not configured", "configuration"]) {
         return FailureKind::ProviderMisconfigured;
     }
-    if has(&[
-        "refused",
-        "not listening",
-        "unavailable",
-        "not running",
-        "offline",
-        "connection refused",
-    ]) {
+    if has(&["refused", "not listening", "unavailable", "not running", "offline", "connection refused"]) {
         return FailureKind::ProviderUnavailable;
     }
     if has(&["timed out", "timeout", "deadline"]) {
@@ -1319,7 +1299,11 @@ pub fn retry_decision(kind: FailureKind, attempts: u32, max_attempts: u32) -> Re
     if !kind.is_retryable() {
         return RetryDecision {
             allowed: false,
-            reason: format!("{} is not retryable: {}", kind.as_str(), kind.guidance()),
+            reason: format!(
+                "{} is not retryable: {}",
+                kind.as_str(),
+                kind.guidance()
+            ),
         };
     }
     if attempts >= max_attempts {
@@ -1380,7 +1364,9 @@ impl ValidationRule {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|rule| rule.as_str() == value)
+        Self::ALL
+            .into_iter()
+            .find(|rule| rule.as_str() == value)
     }
 
     pub const ALL: [ValidationRule; 7] = [
@@ -1549,7 +1535,10 @@ fn parse_list(value: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(value).unwrap_or_default()
 }
 
-pub fn save_plan(project: &ProjectState, plan: &ExecutionPlan) -> Result<(), OrchestrationError> {
+pub fn save_plan(
+    project: &ProjectState,
+    plan: &ExecutionPlan,
+) -> Result<(), OrchestrationError> {
     // Persist a snapshot whose plan state is derived from its tasks, so the
     // stored state can never contradict the rows it summarizes.
     let mut plan = plan.clone();
@@ -1641,17 +1630,8 @@ pub fn save_task(project: &ProjectState, task: &PlanTask) -> Result<(), Orchestr
                     finished_at_ms=?10, updated_at_ms=?11
              WHERE task_id=?1",
             rusqlite::params![
-                task_id,
-                state,
-                attempts,
-                job_id,
-                provider,
-                model,
-                error_kind,
-                error_detail,
-                started,
-                finished,
-                now
+                task_id, state, attempts, job_id, provider, model, error_kind, error_detail,
+                started, finished, now
             ],
         )?;
         Ok(())
@@ -1698,7 +1678,9 @@ pub fn load_plan(
 ) -> Result<Option<ExecutionPlan>, OrchestrationError> {
     let plan_id = plan_id.to_string();
     let loaded = project.with_db(|db| {
-        let mut statement = db.prepare("SELECT * FROM orchestration_plans WHERE plan_id=?1")?;
+        let mut statement = db.prepare(
+            "SELECT * FROM orchestration_plans WHERE plan_id=?1",
+        )?;
         let mut rows = statement.query(rusqlite::params![plan_id])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
@@ -1728,8 +1710,9 @@ pub fn load_plan(
             created_at_ms: row.get("created_at_ms")?,
             updated_at_ms: row.get("updated_at_ms")?,
         };
-        let mut tasks_statement =
-            db.prepare("SELECT * FROM orchestration_tasks WHERE plan_id=?1 ORDER BY position ASC")?;
+        let mut tasks_statement = db.prepare(
+            "SELECT * FROM orchestration_tasks WHERE plan_id=?1 ORDER BY position ASC",
+        )?;
         let mut task_rows = tasks_statement.query(rusqlite::params![plan.plan_id])?;
         let mut tasks = Vec::new();
         while let Some(task_row) = task_rows.next()? {
@@ -1797,7 +1780,10 @@ pub fn reusable_plan(
         if summary.goal.trim() != goal || summary.task_kind != capability.as_str() {
             continue;
         }
-        if matches!(summary.state.as_str(), "completed" | "failed" | "cancelled") {
+        if matches!(
+            summary.state.as_str(),
+            "completed" | "failed" | "cancelled"
+        ) {
             continue;
         }
         if let Some(plan) = load_plan(project, &summary.plan_id)? {
@@ -1909,12 +1895,7 @@ mod tests {
 
     #[test]
     fn a_retryable_failure_is_retried_within_its_budget_and_a_permanent_one_is_not() {
-        let mut plan = build_plan(
-            "p",
-            "generate an image of a crate",
-            &binding(TaskCapability::Image),
-            1,
-        );
+        let mut plan = build_plan("p", "generate an image of a crate", &binding(TaskCapability::Image), 1);
         let task_id = plan.tasks[0].task_id.clone();
         plan.record_failure(&task_id, FailureKind::Timeout, "generation timed out");
         assert!(plan.retry(&task_id).is_ok());
@@ -1927,12 +1908,7 @@ mod tests {
         plan.task_mut(&task_id).unwrap().error_kind = Some(FailureKind::Timeout);
         assert!(plan.retry(&task_id).is_err());
 
-        let mut plan = build_plan(
-            "p",
-            "generate an image of a crate",
-            &binding(TaskCapability::Image),
-            1,
-        );
+        let mut plan = build_plan("p", "generate an image of a crate", &binding(TaskCapability::Image), 1);
         let task_id = plan.tasks[0].task_id.clone();
         plan.record_failure(&task_id, FailureKind::PermissionDenied, "approval required");
         assert!(plan.retry(&task_id).is_err());
@@ -1968,16 +1944,16 @@ mod tests {
 
     #[test]
     fn mandatory_checks_can_never_be_bypassed() {
-        for rule in ValidationRule::ALL
-            .into_iter()
-            .filter(|rule| rule.is_mandatory())
-        {
+        for rule in ValidationRule::ALL.into_iter().filter(|rule| rule.is_mandatory()) {
             let decision = authorize_bypass(&BypassRequest {
                 rule,
                 reason: "convenience".into(),
                 actor: "ui".into(),
             });
-            assert!(matches!(decision, BypassDecision::Denied { .. }));
+            assert!(matches!(
+                decision,
+                BypassDecision::Denied { .. }
+            ));
         }
     }
 
@@ -2068,12 +2044,7 @@ mod tests {
 
     #[test]
     fn only_a_real_job_status_advances_a_task() {
-        let mut plan = build_plan(
-            "p",
-            "generate an image of a crate",
-            &binding(TaskCapability::Image),
-            1,
-        );
+        let mut plan = build_plan("p", "generate an image of a crate", &binding(TaskCapability::Image), 1);
         let task = &mut plan.tasks[0];
         assert!(!apply_job_status(task, "mystery", None));
         assert_eq!(task.state, TaskState::Planned);
@@ -2093,18 +2064,9 @@ mod tests {
 
     #[test]
     fn a_failed_job_is_classified_and_a_failed_task_needs_an_explicit_retry() {
-        let mut plan = build_plan(
-            "p",
-            "generate an image of a crate",
-            &binding(TaskCapability::Image),
-            1,
-        );
+        let mut plan = build_plan("p", "generate an image of a crate", &binding(TaskCapability::Image), 1);
         let task = &mut plan.tasks[0];
-        assert!(apply_job_status(
-            task,
-            "failed",
-            Some("Automatic1111 is not listening")
-        ));
+        assert!(apply_job_status(task, "failed", Some("Automatic1111 is not listening")));
         assert_eq!(task.state, TaskState::Failed);
         assert_eq!(task.error_kind, Some(FailureKind::ProviderUnavailable));
         // A later poll saying it finished must not turn a failure into success.
@@ -2114,12 +2076,7 @@ mod tests {
 
     #[test]
     fn submission_alone_never_completes_a_task() {
-        let plan = build_plan(
-            "p",
-            "generate an image of a crate",
-            &binding(TaskCapability::Image),
-            1,
-        );
+        let plan = build_plan("p", "generate an image of a crate", &binding(TaskCapability::Image), 1);
         assert_eq!(plan.tasks[0].state, TaskState::Planned);
         assert_ne!(plan.tasks[0].state, TaskState::Completed);
     }

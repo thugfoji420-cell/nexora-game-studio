@@ -418,16 +418,17 @@ impl JobWorker {
                         // Mesh dispatch carries the currently configured manual
                         // Blender path, if any, so claim-time admission and the
                         // actual executable use the same production evidence.
-                        let blender_manual_executable =
-                            if job.job_type == jobs::MODEL3D_PROCESSING_JOB_TYPE {
-                                app_settings
-                                    .lock()
-                                    .ok()
-                                    .and_then(|settings| settings.blender.executable_path.clone())
-                                    .map(PathBuf::from)
-                            } else {
-                                None
-                            };
+                        let blender_manual_executable = if job.job_type
+                            == jobs::MODEL3D_PROCESSING_JOB_TYPE
+                        {
+                            app_settings
+                                .lock()
+                                .ok()
+                                .and_then(|settings| settings.blender.executable_path.clone())
+                                .map(PathBuf::from)
+                        } else {
+                            None
+                        };
                         // Only what this job type reads: an image job needs the
                         // image leg, a video job the video leg, and everything
                         // else (3D, code agent, diagnostics) needs neither, so
@@ -1185,8 +1186,10 @@ fn require_blender_model_processing(
     state: &State<'_, AppState>,
     operation: &str,
 ) -> Result<(), String> {
-    let readiness =
-        blender_readiness_for(state.inner(), provider_readiness::BLENDER_MODEL_PROCESSING);
+    let readiness = blender_readiness_for(
+        state.inner(),
+        provider_readiness::BLENDER_MODEL_PROCESSING,
+    );
     provider_readiness::admit_execution(&readiness).map_err(|refusal| {
         command_error(
             state,
@@ -5717,8 +5720,8 @@ fn reveal_output_file(
 ) -> Result<(), String> {
     use tauri_plugin_shell::ShellExt;
     let project = ensure_project_for_jobs(&state)?;
-    let canonical =
-        std::fs::canonicalize(&path).map_err(|_| "the output file no longer exists".to_string())?;
+    let canonical = std::fs::canonicalize(&path)
+        .map_err(|_| "the output file no longer exists".to_string())?;
     let root = std::fs::canonicalize(&project.root).map_err(|error| error.to_string())?;
     if !canonical.starts_with(&root) {
         return Err("refusing to open a file outside the project".into());
@@ -6044,13 +6047,11 @@ fn authorize_validation_bypass(
 ) -> Result<orchestrator::BypassDecision, String> {
     let rule = orchestrator::ValidationRule::parse(&rule)
         .ok_or_else(|| format!("{rule} is not a validation rule"))?;
-    Ok(orchestrator::authorize_bypass(
-        &orchestrator::BypassRequest {
-            rule,
-            reason,
-            actor,
-        },
-    ))
+    Ok(orchestrator::authorize_bypass(&orchestrator::BypassRequest {
+        rule,
+        reason,
+        actor,
+    }))
 }
 
 /// Read the hardened approval state for one asset, including the reason an old
@@ -6685,10 +6686,10 @@ async fn start_task(
             goal: prompt,
             summary: None,
             files_written: Vec::new(),
-            steps_used: None,
-            error_message: None,
-            plan_id: None,
-        });
+                    steps_used: None,
+        error_message: None,
+        plan_id: None,
+    });
     }
     let project = ensure_project_for_jobs(&state)?;
     // Plan-backed entry point: reuse a live plan for the same goal, or create
