@@ -156,8 +156,21 @@ export function BlenderVideoPanel() {
     }
   }, [ready, frameCount, maxFrames, sourceAssetId, mode, preset, durationMs, fps]);
 
-  const openOutput = (path: string) => {
-    invoke("open_path", { path }).catch(() => setNotice(`Output: ${path}`));
+  const [opening, setOpening] = useState(false);
+
+  // Reveals the finished file through the app's own shell plugin; the backend
+  // refuses anything outside the open project.
+  const openOutput = async (path: string) => {
+    setOpening(true);
+    setError("");
+    setNotice("");
+    try {
+      await invoke("reveal_output_file", { path });
+    } catch (err: unknown) {
+      setError(`Could not open the output: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setOpening(false);
+    }
   };
 
   return (
@@ -266,8 +279,13 @@ export function BlenderVideoPanel() {
                 {details.bytes ? `${(details.bytes / 1024).toFixed(1)} KB` : ""}
               </small>
               <small>{details.outputPath}</small>
-              <button className="btn btn--ghost btn--sm" type="button" onClick={() => openOutput(details.outputPath!)}>
-                Show output file
+              <button
+                className="btn btn--ghost btn--sm"
+                type="button"
+                onClick={() => void openOutput(details.outputPath!)}
+                disabled={opening}
+              >
+                {opening ? "Opening…" : "Show output file"}
               </button>
             </>
           )}

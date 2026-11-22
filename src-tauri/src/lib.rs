@@ -5617,6 +5617,31 @@ fn get_rematerialize_job_details(
     Ok(rematerialize::job_details(&project, &job_id))
 }
 
+/// Reveal a generated file in the OS file manager, using the shell plugin the
+/// app already installs.
+///
+/// Only files inside the open project can be revealed: the path is canonicalized
+/// and must stay under the project root, so a job row can never make the app open
+/// an arbitrary location on the machine.
+#[tauri::command]
+fn reveal_output_file(
+    path: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    use tauri_plugin_shell::ShellExt;
+    let project = ensure_project_for_jobs(&state)?;
+    let canonical = std::fs::canonicalize(&path)
+        .map_err(|_| "the output file no longer exists".to_string())?;
+    let root = std::fs::canonicalize(&project.root).map_err(|error| error.to_string())?;
+    if !canonical.starts_with(&root) {
+        return Err("refusing to open a file outside the project".into());
+    }
+    app.shell()
+        .open(canonical.to_string_lossy().to_string(), None)
+        .map_err(|error| error.to_string())
+}
+
 /// Everything the video workspace needs to offer a real render: the modes, the
 /// real render presets, and whether Blender plus an encoder are present.
 #[tauri::command]
@@ -9594,6 +9619,7 @@ pub fn run() {
             blender_video_options,
             create_video_render_job,
             get_blender_video_details,
+            reveal_output_file,
             get_rematerialize_job_details,
             get_procedural_job_details,
             route_creation_request,
