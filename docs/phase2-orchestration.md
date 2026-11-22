@@ -209,17 +209,41 @@ approval and the 3D handoff gate are Phase 1 and unchanged.
 
 ---
 
+## 9a. Observation of real job state (remediation)
+
+`apply_job_status` maps a durable job status (`queued`, `running`, `completed`,
+`failed`, `cancelled`) onto a task, and `sync_execution_plan(planId)` reads the
+jobs a plan references and applies those facts. Rules enforced by test:
+
+* a submitted job is `queued`; submission alone never completes a task;
+* `completed` is set only from the job record;
+* `failed` keeps its classified cause and a later `completed` poll cannot
+  rewrite it (an explicit retry is required);
+* a `completed` or `cancelled` task is never resurrected or downgraded.
+
+## 9b. Unified readiness (remediation)
+
+`ReadinessState` is the canonical vocabulary and now maps both ways to the
+legacy `HealthState` (`from_health`/`to_health`), with `ResourceBlocked` for a
+healthy provider the machine cannot currently admit. `Unknown` maps to
+`Unavailable`, never to readiness. `AvailabilityStage` remains the provider's
+evidence rung in scoring; it is not a readiness claim.
+
 ## 10. What is deliberately not done yet
 
 * The orchestrator plans 3D/video/material tasks and persists them, but only the
   image path submits a job through it; the other surfaces still submit through
-  their own commands. Wiring them is Phase 3 work.
+  their own commands. `sync_execution_plan` can observe those jobs once a plan
+  references them. Wiring submission is Phase 3 work.
 * `smart_brain::decide` / `start_task` remain the Dashboard's pre-flight view.
-  They explain and validate candidates; they do not override a persisted plan.
-* The Dashboard does not yet render the task graph. The service layer
+  They explain and validate candidates; they do not consult or create a plan.
+* The Dashboard does not render the task graph. The service layer
   (`src/services/orchestrator.ts`) and the read commands exist; the visual
   timeline belongs to the Dashboard redesign.
 * Research has no plan task because no current goal maps to it.
+
+These are open, not silently closed: see `docs/phase1-phase2-remediation.md`
+(R10–R12) for evidence and disposition.
 
 These limits are recorded so no later reader mistakes a planned surface for a
 shipped one.

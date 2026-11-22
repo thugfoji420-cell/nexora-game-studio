@@ -136,7 +136,11 @@ fn an_existing_v33_project_upgrades_additively_and_keeps_its_records() {
                 )?;
                 db.execute("DROP TABLE orchestration_tasks", [])?;
                 db.execute("DROP TABLE orchestration_plans", [])?;
-                db.execute("DELETE FROM schema_version WHERE version = 34", [])?;
+                // Return the consent table to its pre-035 shape as well.
+                db.execute("DROP INDEX IF EXISTS idx_autonomy_consents_project", [])?;
+                db.execute("ALTER TABLE autonomy_consents DROP COLUMN project_id", [])?;
+                db.execute("ALTER TABLE autonomy_consents DROP COLUMN actor", [])?;
+                db.execute("DELETE FROM schema_version WHERE version >= 34", [])?;
                 Ok(())
             })
             .unwrap();
@@ -161,7 +165,7 @@ fn an_existing_v33_project_upgrades_additively_and_keeps_its_records() {
         })
         .unwrap();
     assert_eq!(assets, 1, "the upgrade must not touch existing assets");
-    assert_eq!(version, 34);
+    assert_eq!(version, 35);
     assert_eq!(tables, 2);
 
     // And the upgraded project can persist a plan immediately.

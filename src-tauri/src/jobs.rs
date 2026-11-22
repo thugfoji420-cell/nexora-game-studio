@@ -5568,6 +5568,7 @@ enum ApprovalRequest<'a> {
 fn resolve_provenance(
     tx: &rusqlite::Transaction<'_>,
     stage: crate::approval::ApprovalStage,
+    project_id: &str,
     request: ApprovalRequest<'_>,
 ) -> Result<crate::approval::DecisionProvenance, JobError> {
     match request {
@@ -5581,6 +5582,7 @@ fn resolve_provenance(
                 stored.as_ref(),
                 crate::approval::AUTONOMY_SCOPE_ASSET_PIPELINE,
                 plan_ref,
+                project_id,
                 now_ms(),
             )
             .map_err(|error| JobError::InvalidInput(error.to_string()))?;
@@ -5644,6 +5646,7 @@ fn approve_model3d_asset_with(
     let provenance = resolve_provenance(
         &tx,
         crate::approval::ApprovalStage::Model3dFinal,
+        &project.manifest.project_id,
         request,
     )?;
 
@@ -5830,6 +5833,7 @@ fn approve_image_asset_with(
     let provenance = resolve_provenance(
         &tx,
         crate::approval::ApprovalStage::ImageHandoff,
+        &project.manifest.project_id,
         request,
     )?;
 

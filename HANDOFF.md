@@ -1,6 +1,32 @@
-# HANDOFF — Phase 2 orchestration, then Phase 1 governance, then image factory
+# HANDOFF — combined Phase 1+2 remediation, then Phase 2, Phase 1, image factory
 
-## Phase 2 — Smart Brain orchestration, routing authority, provider readiness (latest)
+## Combined Phase 1 + Phase 2 remediation (latest)
+
+Security remediation rather than new features:
+
+- **Legacy approvals can no longer open a gate** (migration 035). Old rows stay
+  readable; `asset_approval_states` reports `legacy_requires_reapproval`, and a
+  user re-approval overwrites the provenance and restores the gate.
+  `get_asset_approval_state(assetId)` exposes the reason to the UI.
+- **Revoking a consent now invalidates the approvals it authorized** (the gate
+  view requires a live consent).
+- **Autonomy grants are bound to the project** that issued them and validated in
+  the same transaction as the approval.
+- **Task completion now comes from real job state**: `apply_job_status` +
+  `sync_execution_plan(planId)`; submission never completes a task, and a stale
+  poll cannot rewrite a failure or a cancellation.
+- **Readiness vocabulary unified**: `ReadinessState` ⇄ `HealthState`, plus
+  `ResourceBlocked`; `Unknown` never counts as ready.
+- Timing test now proves the configured deadline is honoured and the child is
+  terminated and reaped.
+
+Open (not closed): `start_task`/`plan_task` are still not plan-backed, non-image
+families still submit outside the orchestrator, and the task graph has no UI.
+Evidence and disposition: `docs/phase1-phase2-remediation.md`.
+
+---
+
+## Phase 2 — Smart Brain orchestration, routing authority, provider readiness
 
 One orchestration authority now exists: `src-tauri/src/orchestrator.rs`. It
 classifies a goal, builds a dependency-aware plan with one owning agent per

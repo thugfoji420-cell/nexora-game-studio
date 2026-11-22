@@ -1339,7 +1339,7 @@ mod tests {
                 project
                     .with_db(|db| {
                         db.execute(
-                            "INSERT INTO asset_approvals (asset_id,status,created_at_ms,updated_at_ms) VALUES (?1,?2,1,1)",
+                            "INSERT INTO asset_approvals (asset_id,status,created_at_ms,updated_at_ms,actor_type,decision_source) VALUES (?1,?2,1,1,'user','user')",
                             rusqlite::params![id, name],
                         )
                         .map(|_| ())

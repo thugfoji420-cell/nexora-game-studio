@@ -1059,7 +1059,7 @@ mod tests {
                     rusqlite::params![asset_id, project.manifest.project_id],
                 )?;
                 db.execute(
-                    "INSERT INTO asset_approvals (asset_id, status, approved_job_id, created_at_ms, updated_at_ms) VALUES (?1, 'approved', 'job-deliver', 1, 2)",
+                    "INSERT INTO asset_approvals (asset_id, status, approved_job_id, created_at_ms, updated_at_ms, actor_type, decision_source) VALUES (?1, 'approved', 'job-deliver', 1, 2, 'user', 'user')",
                     [asset_id],
                 )?;
                 Ok(())

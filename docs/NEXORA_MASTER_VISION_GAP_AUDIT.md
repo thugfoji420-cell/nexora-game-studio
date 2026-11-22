@@ -2020,6 +2020,40 @@ Still open: the Dashboard's asset-pack/full-pipeline chain still runs in the
 component, and only the image path submits a job through the orchestrator. The
 task graph is not rendered yet.
 
+### 30. Combined Phase 1 + Phase 2 remediation (2026-11-22)
+
+A fresh audit of both phases found four defects the phase reports had understated
+and confirmed three incomplete items. Register with evidence and disposition:
+`docs/phase1-phase2-remediation.md`.
+
+**Fixed**
+
+1. **Legacy approvals authorized gates.** Migration 035 removes `legacy` from
+   `valid_asset_approvals`; history is preserved, `asset_approval_states`
+   explains `legacy_requires_reapproval`, and a user re-approval restores the
+   gate with `user` provenance. This directly closes the residual B-01 risk the
+   Phase 1 report had accepted.
+2. **Revoked consent did not invalidate its approvals.** The gate view now
+   requires a live consent for system rows.
+3. **Consent was not project-scoped.** Grants carry `project_id`, validated in
+   the approval transaction.
+4. **Tasks could not complete from real job state.** `apply_job_status` +
+   `sync_execution_plan` observe the durable job; completion is evidence-based
+   and terminal states are not rewritten by late polls.
+5. **Readiness vocabulary was split (B-06 partially).** Canonical
+   `ReadinessState` with `from_health`/`to_health` and `ResourceBlocked`.
+6. **Timing test proved elapsed time, not the policy.** A separate test now
+   asserts the configured deadline is reported and the child is reaped.
+
+**Still open (not silently closed)**
+
+* `start_task`/`plan_task` are not plan-backed; the Dashboard asset-pack chain
+  remains component-owned (R10).
+* 3D/video/material jobs are still submitted outside the orchestrator (R12).
+* The task graph has no UI (R11).
+* The WebView can self-grant an autonomy consent; mitigations are recorded and
+  the risk is accepted, not claimed resolved (R4).
+
 ### 29.5 Still open after Phase 2
 
 B-05 (local LLM not running), B-06 (readiness vocabulary still split between

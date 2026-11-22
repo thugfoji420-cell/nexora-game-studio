@@ -174,3 +174,130 @@ fn an_image_approval_cannot_open_the_final_3d_gate() {
     };
     assert_eq!(final_gate, 0, "the image stage must not satisfy the 3D stage");
 }
+
+// --- legacy hardening (migration 035) ---
+
+    fn legacy_approval(project: &ProjectState, asset_id: &str) {
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO asset_approvals (asset_id, status, approved_by, approved_at_ms, created_at_ms, updated_at_ms, actor_type, decision_source, approval_stage)
+                     VALUES (?1, 'approved', 'user', 1, 1, 1, 'legacy', 'legacy', 'image_handoff')",
+                    [asset_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_legacy_approval_is_readable_history_but_cannot_open_a_gate() {
+        let (_dir, project) = project();
+        let asset = image_asset(&project);
+        legacy_approval(&project, &asset);
+
+        // The row is preserved for audit...
+        let (actor, source, _, _, _) = asset_row(&project, &asset);
+        assert_eq!(actor, "legacy");
+        assert_eq!(source, "legacy");
+        // ...but it no longer authorizes the handoff.
+        assert_eq!(in_valid_view(&project, &asset), 0);
+
+        let state = approval::asset_approval_state(&project, &asset)
+            .unwrap()
+            .expect("state row");
+        assert_eq!(state.state, "legacy_requires_reapproval");
+        assert!(state.reason.contains("approve it again as the user"));
+
+        // A genuine user decision replaces the legacy provenance and restores
+        // the gate; nothing is deleted.
+        approve_image_asset(&project, &asset, None).unwrap();
+        assert_eq!(in_valid_view(&project, &asset), 1);
+        let (actor, _, _, _, _) = asset_row(&project, &asset);
+        assert_eq!(actor, "user");
+        assert_eq!(
+            approval::asset_approval_state(&project, &asset)
+                .unwrap()
+                .unwrap()
+                .state,
+            "approved"
+        );
+    }
+
+    #[test]
+    fn revoking_the_consent_stops_the_system_approval_from_opening_the_gate() {
+        let (_dir, project) = project();
+        let asset = image_asset(&project);
+        let consent =
+            approval::grant_consent(&project, AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-9"), "test")
+                .unwrap();
+        approve_image_asset_by_system(&project, &asset, None, &consent.consent_id, Some("plan-9"))
+            .unwrap();
+        assert_eq!(in_valid_view(&project, &asset), 1);
+
+        approval::revoke_consent(&project, &consent.consent_id).unwrap();
+        assert_eq!(
+            in_valid_view(&project, &asset),
+            0,
+            "a revoked consent invalidates the approvals it authorized"
+        );
+        assert_eq!(
+            approval::asset_approval_state(&project, &asset)
+                .unwrap()
+                .unwrap()
+                .state,
+            "invalid_consent"
+        );
+    }
+
+    #[test]
+    fn a_grant_is_bound_to_the_project_that_issued_it() {
+        let (_dir, first) = project();
+        let (_dir2, second) = project();
+        let asset = image_asset(&second);
+        let consent = approval::grant_consent(
+            &first,
+            AUTONOMY_SCOPE_ASSET_PIPELINE,
+            Some("plan-1"),
+            "test",
+        )
+        .unwrap();
+        // The consent lives in the first project's database, so the second
+        // project cannot even resolve it; the refusal is explicit either way.
+        let error = approve_image_asset_by_system(
+            &second,
+            &asset,
+            None,
+            &consent.consent_id,
+            Some("plan-1"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("recorded consent"), "{error}");
+    }
+
+    #[test]
+    fn a_row_without_provenance_is_answerable_as_needing_reapproval() {
+        let (_dir, project) = project();
+        let asset = image_asset(&project);
+        // Simulates a row written by the old pipeline before migration 033 ran:
+        // no actor_type at all. The hardened view must refuse it.
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO asset_approvals (asset_id, status, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'approved', 1, 1)",
+                    [&asset],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        assert_eq!(in_valid_view(&project, &asset), 0);
+        assert_eq!(
+            approval::asset_approval_state(&project, &asset)
+                .unwrap()
+                .unwrap()
+                .state,
+            "legacy_requires_reapproval"
+        );
+    }

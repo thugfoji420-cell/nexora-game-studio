@@ -190,6 +190,9 @@ pub struct StoredConsent {
     pub consent_id: String,
     pub scope: String,
     pub plan_ref: Option<String>,
+    /// The project that issued the grant. A grant never authorizes another
+    /// project's assets.
+    pub project_id: Option<String>,
     pub granted_at_ms: i64,
     pub expires_at_ms: i64,
     pub revoked_at_ms: Option<i64>,
@@ -209,6 +212,8 @@ pub enum ConsentError {
     Expired,
     #[error("autonomy consent belongs to a different plan")]
     PlanMismatch,
+    #[error("autonomy consent belongs to a different project")]
+    ProjectMismatch,
 }
 
 /// Is this a scope NEXORA actually implements?
@@ -222,6 +227,7 @@ pub fn validate_consent(
     consent: Option<&StoredConsent>,
     scope: &str,
     plan_ref: Option<&str>,
+    project_id: &str,
     now_ms: i64,
 ) -> Result<(), ConsentError> {
     if !known_scope(scope) {
@@ -236,6 +242,11 @@ pub fn validate_consent(
     }
     if now_ms >= consent.expires_at_ms {
         return Err(ConsentError::Expired);
+    }
+    // A grant is scoped to the project that created it. A grant without a
+    // project (a pre-035 row) is never trusted for a project-bound decision.
+    if consent.project_id.as_deref() != Some(project_id) {
+        return Err(ConsentError::ProjectMismatch);
     }
     // A grant for one plan cannot be reused to approve another plan's work. A
     // grant without a plan is still unusable when the caller names a plan.
@@ -278,9 +289,17 @@ pub fn grant_consent(
     let expires_at_ms = now + AUTONOMY_CONSENT_TTL_MS;
     let db = project.db.lock().map_err(|error| error.to_string())?;
     db.execute(
-        "INSERT INTO autonomy_consents (consent_id, scope, plan_ref, surface, granted_at_ms, expires_at_ms, revoked_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
-        rusqlite::params![consent_id, scope, plan_ref, surface, now, expires_at_ms],
+        "INSERT INTO autonomy_consents (consent_id, scope, plan_ref, surface, granted_at_ms, expires_at_ms, revoked_at_ms, project_id, actor)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, 'local-user')",
+        rusqlite::params![
+            consent_id,
+            scope,
+            plan_ref,
+            surface,
+            now,
+            expires_at_ms,
+            project.manifest.project_id
+        ],
     )
     .map_err(|error| error.to_string())?;
     Ok(AutonomyConsentView {
@@ -326,7 +345,7 @@ pub fn consent_in_tx(
 ) -> rusqlite::Result<Option<StoredConsent>> {
     use rusqlite::OptionalExtension;
     tx.query_row(
-        "SELECT consent_id, scope, plan_ref, granted_at_ms, expires_at_ms, revoked_at_ms
+        "SELECT consent_id, scope, plan_ref, project_id, granted_at_ms, expires_at_ms, revoked_at_ms
          FROM autonomy_consents WHERE consent_id=?1",
         [consent_id],
         |row| {
@@ -334,13 +353,76 @@ pub fn consent_in_tx(
                 consent_id: row.get(0)?,
                 scope: row.get(1)?,
                 plan_ref: row.get(2)?,
-                granted_at_ms: row.get(3)?,
-                expires_at_ms: row.get(4)?,
-                revoked_at_ms: row.get(5)?,
+                project_id: row.get(3)?,
+                granted_at_ms: row.get(4)?,
+                expires_at_ms: row.get(5)?,
+                revoked_at_ms: row.get(6)?,
             })
         },
     )
     .optional()
+}
+
+/// What a user (and the Dashboard) should be told about one asset's approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetApprovalState {
+    pub asset_id: String,
+    pub stage: String,
+    /// `approved`, `pending`, `rejected`, `revoked`, `invalid_consent` or
+    /// `legacy_requires_reapproval`.
+    pub state: String,
+    /// A sentence the UI shows verbatim. Empty when the approval is usable.
+    pub reason: String,
+}
+
+pub const REAPPROVAL_REASON: &str =
+    "this approval predates provenance recording, so it cannot prove a human decision; approve it again as the user";
+
+/// Read the hardened approval state for one asset.
+///
+/// The gates read `valid_asset_approvals`, which excludes legacy rows; this is
+/// how the UI explains why an old asset now needs a fresh decision instead of
+/// showing a bare "approval required".
+pub fn asset_approval_state(
+    project: &ProjectState,
+    asset_id: &str,
+) -> Result<Option<AssetApprovalState>, String> {
+    use rusqlite::OptionalExtension;
+    let db = project.db.lock().map_err(|error| error.to_string())?;
+    let row = db
+        .query_row(
+            "SELECT asset_id, approval_stage, state FROM asset_approval_states WHERE asset_id=?1",
+            [asset_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    Ok(row.map(|(asset_id, stage, state)| {
+        let reason = match state.as_str() {
+            "approved" => String::new(),
+            "legacy_requires_reapproval" => REAPPROVAL_REASON.to_string(),
+            "invalid_consent" => {
+                "the autonomy consent that authorized this approval was revoked or is missing; approve it again"
+                    .to_string()
+            }
+            "revoked" => "this approval was revoked and no longer authorizes an operation".to_string(),
+            "rejected" => "this asset was rejected".to_string(),
+            _ => "this asset has no approval decision yet".to_string(),
+        };
+        AssetApprovalState {
+            asset_id,
+            stage,
+            state,
+            reason,
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -352,6 +434,7 @@ mod tests {
             consent_id: "consent-1".into(),
             scope: scope.into(),
             plan_ref: plan.map(str::to_string),
+            project_id: Some("project-1".into()),
             granted_at_ms: 1,
             expires_at_ms: expires,
             revoked_at_ms: None,
@@ -380,34 +463,39 @@ mod tests {
     fn a_valid_consent_authorizes_only_its_own_scope_and_plan() {
         let grant = consent(AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-1"), 1_000);
         assert_eq!(
-            validate_consent(Some(&grant), AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-1"), 10),
+            validate_consent(Some(&grant), AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-1"), "project-1", 10),
             Ok(())
         );
         assert_eq!(
-            validate_consent(Some(&grant), AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-2"), 10),
+            validate_consent(Some(&grant), AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-2"), "project-1", 10),
             Err(ConsentError::PlanMismatch)
         );
         assert_eq!(
-            validate_consent(Some(&grant), "other_scope", Some("plan-1"), 10),
+            validate_consent(Some(&grant), "other_scope", Some("plan-1"), "project-1", 10),
             Err(ConsentError::UnknownScope("other_scope".into()))
+        );
+        // A grant from one project never authorizes another project's asset.
+        assert_eq!(
+            validate_consent(Some(&grant), AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-1"), "project-2", 10),
+            Err(ConsentError::ProjectMismatch)
         );
     }
 
     #[test]
     fn missing_revoked_and_expired_consents_are_refused() {
         assert_eq!(
-            validate_consent(None, AUTONOMY_SCOPE_ASSET_PIPELINE, None, 10),
+            validate_consent(None, AUTONOMY_SCOPE_ASSET_PIPELINE, None, "project-1", 10),
             Err(ConsentError::MissingConsent)
         );
         let mut revoked = consent(AUTONOMY_SCOPE_ASSET_PIPELINE, None, 1_000);
         revoked.revoked_at_ms = Some(5);
         assert_eq!(
-            validate_consent(Some(&revoked), AUTONOMY_SCOPE_ASSET_PIPELINE, None, 10),
+            validate_consent(Some(&revoked), AUTONOMY_SCOPE_ASSET_PIPELINE, None, "project-1", 10),
             Err(ConsentError::Revoked)
         );
         let expired = consent(AUTONOMY_SCOPE_ASSET_PIPELINE, None, 10);
         assert_eq!(
-            validate_consent(Some(&expired), AUTONOMY_SCOPE_ASSET_PIPELINE, None, 10),
+            validate_consent(Some(&expired), AUTONOMY_SCOPE_ASSET_PIPELINE, None, "project-1", 10),
             Err(ConsentError::Expired)
         );
     }

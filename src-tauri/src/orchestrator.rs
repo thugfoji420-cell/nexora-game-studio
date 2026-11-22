@@ -1191,6 +1191,66 @@ pub fn authorize_bypass(request: &BypassRequest) -> BypassDecision {
     })
 }
 
+/// Observe a durable job's real status on a task.
+///
+/// This is the only way a task becomes `completed`: the job record says so.
+/// Submission alone leaves it `queued`. A terminal task is never resurrected
+/// or downgraded, so a late poll cannot undo a cancellation or rewrite a
+/// completed result.
+pub fn job_status_to_task_state(status: &str) -> Option<TaskState> {
+    match status {
+        "queued" | "pending" => Some(TaskState::Queued),
+        "running" | "leased" => Some(TaskState::Running),
+        "completed" | "succeeded" => Some(TaskState::Completed),
+        "failed" => Some(TaskState::Failed),
+        "cancelled" | "canceled" => Some(TaskState::Cancelled),
+        _ => None,
+    }
+}
+
+/// Apply an observed job status to one task. Returns whether it changed.
+pub fn apply_job_status(task: &mut PlanTask, status: &str, error: Option<&str>) -> bool {
+    let Some(next) = job_status_to_task_state(status) else {
+        return false;
+    };
+    if matches!(task.state, TaskState::Completed | TaskState::Cancelled) {
+        return false;
+    }
+    if task.state == TaskState::Failed && next != TaskState::Failed {
+        // A failed task waits for an explicit retry; a stale poll must not
+        // silently turn it back into a success.
+        return false;
+    }
+    if task.state == next {
+        return false;
+    }
+    let now = now_ms();
+    task.state = next;
+    match next {
+        TaskState::Failed => {
+            let detail = error.unwrap_or("the job reported failure");
+            task.error_kind = Some(classify_failure(detail));
+            task.error_detail = Some(detail.to_string());
+            task.finished_at_ms = Some(now);
+        }
+        TaskState::Completed => {
+            task.error_kind = None;
+            task.error_detail = None;
+            task.finished_at_ms = Some(now);
+            if task.started_at_ms.is_none() {
+                task.started_at_ms = Some(now);
+            }
+        }
+        TaskState::Running => {
+            if task.started_at_ms.is_none() {
+                task.started_at_ms = Some(now);
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 // ── Persistence ────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
@@ -1680,6 +1740,45 @@ mod tests {
                 .count();
             assert_eq!(others, 0, "{} has a second owner", capability.as_str());
         }
+    }
+
+    #[test]
+    fn only_a_real_job_status_advances_a_task() {
+        let mut plan = build_plan("p", "generate an image of a crate", &binding(TaskCapability::Image), 1);
+        let task = &mut plan.tasks[0];
+        assert!(!apply_job_status(task, "mystery", None));
+        assert_eq!(task.state, TaskState::Planned);
+
+        assert!(apply_job_status(task, "running", None));
+        assert_eq!(task.state, TaskState::Running);
+        assert!(task.started_at_ms.is_some());
+
+        assert!(apply_job_status(task, "completed", None));
+        assert_eq!(task.state, TaskState::Completed);
+        assert!(task.finished_at_ms.is_some());
+
+        // A late poll cannot rewrite completed work or resurrect it.
+        assert!(!apply_job_status(task, "failed", Some("late failure")));
+        assert_eq!(task.state, TaskState::Completed);
+    }
+
+    #[test]
+    fn a_failed_job_is_classified_and_a_failed_task_needs_an_explicit_retry() {
+        let mut plan = build_plan("p", "generate an image of a crate", &binding(TaskCapability::Image), 1);
+        let task = &mut plan.tasks[0];
+        assert!(apply_job_status(task, "failed", Some("Automatic1111 is not listening")));
+        assert_eq!(task.state, TaskState::Failed);
+        assert_eq!(task.error_kind, Some(FailureKind::ProviderUnavailable));
+        // A later poll saying it finished must not turn a failure into success.
+        assert!(!apply_job_status(task, "completed", None));
+        assert_eq!(task.state, TaskState::Failed);
+    }
+
+    #[test]
+    fn submission_alone_never_completes_a_task() {
+        let plan = build_plan("p", "generate an image of a crate", &binding(TaskCapability::Image), 1);
+        assert_eq!(plan.tasks[0].state, TaskState::Planned);
+        assert_ne!(plan.tasks[0].state, TaskState::Completed);
     }
 
     #[test]

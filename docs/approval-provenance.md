@@ -59,8 +59,18 @@ A generation success, a quality score, a finished job and an expired grant are
 
 Existing rows are labelled **`legacy`**, never `user`: their provenance cannot be
 reconstructed, so claiming a human decision for them would repeat the defect.
-Legacy rows stay valid for their gates (history is preserved), but they are not
-evidence of a user action.
+
+**Migration 035 hardens this (Phase 1 remediation).** A legacy row is kept for
+history but **cannot open a gate**. The old Dashboard could create an approval
+without a click, so a legacy approval is not evidence that a human decided.
+When a legacy asset reaches a gate, the operation is refused until the user
+approves it again; the approve command upserts on `asset_id`, so the row's
+provenance becomes `user` and the gate opens. Nothing is deleted and no
+historical value is rewritten.
+
+`asset_approval_states` reports `legacy_requires_reapproval` with a reason, and
+`get_asset_approval_state(assetId)` returns it to the UI so the refusal is
+explained instead of appearing as a bare "approval required".
 
 ---
 
@@ -78,7 +88,10 @@ valid_asset_approvals
 
 A row that claims `system` without a consent is **not** a valid approval, even if
 its `status` column says `approved`. That is why a malformed row cannot open a
-gate.
+gate. The consent must also still exist and not be revoked: revoking a grant
+invalidates every approval it authorized, without touching those rows.
+
+`legacy` is not in the predicate at all (migration 035).
 
 `approval_stage` is resolved from the asset's media kind for legacy rows, so old
 approvals keep behaving exactly as before.
@@ -165,13 +178,15 @@ flag the UI can set directly.
 
 ---
 
-## 9. Known limits
+## 9. Known limits and residual threat
 
-- A compromise of the webview could call `grant_autonomy_consent` and then an
-  autonomous approval. The backend can prove a grant existed and was scoped, but
-  it cannot prove a human clicked; that would require a signed user-presence
-  token, which is outside Phase 1.
-- `actor_id` is `local-user` for user decisions: NEXORA has no account model, so
-  it identifies the local user, not a person.
-- Legacy approvals remain valid for their gates by design. They are labelled
-  `legacy`, and no new decision can be written with that label.
+| Item | Status |
+|---|---|
+| WebView can call `grant_autonomy_consent` itself | **Residual, accepted.** The backend enforces scope, plan, project, expiry, revocation and same-transaction validation, but cannot prove a human clicked. A user-presence factor (OS authentication / signed token) is required to close it, and does not exist in this architecture. |
+| `actor_id` | `local-user`: NEXORA has no account model, so it identifies the local user, not a person. |
+| Legacy approvals | Readable history only; they no longer authorize any gate (migration 035). Re-approval restores the gate with `user` provenance. |
+| Concurrent grant/revoke | Validation reads the consent inside the approval transaction; a revoke that commits first wins. A revoke racing a commit can still lose, which is the same window any single-node SQLite app has. |
+| Paid usage | Unchanged and separate: an autonomy grant is scoped to `asset_pipeline` and cannot authorize a paid call. |
+
+This threat is not claimed resolved. Its impact, mitigation and disposition are
+recorded in `docs/phase1-phase2-remediation.md` (R4).

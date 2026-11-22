@@ -52,6 +52,9 @@ pub enum ReadinessState {
     Degraded,
     Unavailable,
     Misconfigured,
+    /// The provider is healthy but the machine cannot admit this work now
+    /// (GPU/RAM budget). Distinct from a provider fault.
+    ResourceBlocked,
 }
 
 impl ReadinessState {
@@ -63,6 +66,36 @@ impl ReadinessState {
             ReadinessState::Degraded => "degraded",
             ReadinessState::Unavailable => "unavailable",
             ReadinessState::Misconfigured => "misconfigured",
+            ReadinessState::ResourceBlocked => "resource_blocked",
+        }
+    }
+
+    /// The canonical mapping from the legacy provider health vocabulary, so a
+    /// caller never has to invent its own translation.
+    pub fn from_health(state: crate::providers::HealthState) -> Self {
+        use crate::providers::HealthState;
+        match state {
+            HealthState::Healthy => ReadinessState::Ready,
+            HealthState::Degraded => ReadinessState::Degraded,
+            HealthState::Misconfigured => ReadinessState::Misconfigured,
+            HealthState::Unavailable => ReadinessState::Unavailable,
+            // Unknown never counts as readiness.
+            HealthState::Unknown => ReadinessState::Unavailable,
+        }
+    }
+
+    /// The legacy health value a provider registry should record for this
+    /// readiness. `ResourceBlocked` is a machine condition, not a provider
+    /// fault, so the provider itself still reports healthy.
+    pub fn to_health(self) -> crate::providers::HealthState {
+        use crate::providers::HealthState;
+        match self {
+            ReadinessState::Ready | ReadinessState::ResourceBlocked => HealthState::Healthy,
+            ReadinessState::Degraded => HealthState::Degraded,
+            ReadinessState::Misconfigured => HealthState::Misconfigured,
+            ReadinessState::Offline
+            | ReadinessState::Starting
+            | ReadinessState::Unavailable => HealthState::Unavailable,
         }
     }
 
@@ -79,6 +112,7 @@ impl ReadinessState {
         match self {
             ReadinessState::Ready | ReadinessState::Degraded => MethodState::Ready,
             ReadinessState::Misconfigured => MethodState::RequiresConfiguration,
+            ReadinessState::ResourceBlocked => MethodState::ResourceBlocked,
             ReadinessState::Offline
             | ReadinessState::Starting
             | ReadinessState::Unavailable => MethodState::Unavailable,
@@ -218,6 +252,9 @@ pub fn a1111_detail(state: ReadinessState) -> &'static str {
         }
         ReadinessState::Misconfigured => {
             "Automatic1111 is reachable but cannot generate: start it with --api and select a checkpoint"
+        }
+        ReadinessState::ResourceBlocked => {
+            "the provider is healthy, but the machine cannot admit this work right now"
         }
     }
 }
@@ -439,6 +476,31 @@ mod tests {
         });
         assert_eq!(state, ReadinessState::Unavailable);
         assert!(!state.is_selectable());
+    }
+
+    #[test]
+    fn the_legacy_health_vocabulary_maps_into_the_canonical_model() {
+        use crate::providers::HealthState;
+        assert_eq!(ReadinessState::from_health(HealthState::Healthy), ReadinessState::Ready);
+        assert_eq!(ReadinessState::from_health(HealthState::Degraded), ReadinessState::Degraded);
+        assert_eq!(
+            ReadinessState::from_health(HealthState::Misconfigured),
+            ReadinessState::Misconfigured
+        );
+        // Unknown is never readiness.
+        assert_eq!(
+            ReadinessState::from_health(HealthState::Unknown),
+            ReadinessState::Unavailable
+        );
+        assert_eq!(ReadinessState::Ready.to_health(), HealthState::Healthy);
+        assert_eq!(ReadinessState::Offline.to_health(), HealthState::Unavailable);
+        // A resource block is a machine condition, not a provider fault.
+        assert_eq!(ReadinessState::ResourceBlocked.to_health(), HealthState::Healthy);
+        assert_eq!(
+            ReadinessState::ResourceBlocked.method_state(),
+            crate::creation_factory::MethodState::ResourceBlocked
+        );
+        assert!(!ReadinessState::ResourceBlocked.is_selectable());
     }
 
     #[test]

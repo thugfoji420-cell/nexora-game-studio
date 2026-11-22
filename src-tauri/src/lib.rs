@@ -5900,6 +5900,64 @@ fn authorize_validation_bypass(
     }))
 }
 
+/// Read the hardened approval state for one asset, including the reason an old
+/// approval now requires a fresh user decision.
+#[tauri::command]
+fn get_asset_approval_state(
+    asset_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<approval::AssetApprovalState>, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    approval::asset_approval_state(&project, &asset_id)
+        .map_err(|error| command_error(&state, "asset_approval_state_failed", error))
+}
+
+/// Bring a persisted plan up to date with the real job records it references.
+///
+/// This is observation, not invention: a task becomes `completed` only when its
+/// job says so, a failure keeps its classified cause, and a terminal task is
+/// never resurrected by a late poll.
+#[tauri::command]
+fn sync_execution_plan(
+    plan_id: String,
+    state: State<'_, AppState>,
+) -> Result<orchestrator::ExecutionPlan, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    let mut plan = orchestrator::load_plan(&project, &plan_id)
+        .map_err(|error| command_error(&state, "orchestration_plan_read_failed", error))?
+        .ok_or_else(|| format!("no execution plan {plan_id}"))?;
+    let observed: Vec<(String, String, Option<String>)> = {
+        let db = project.db.lock().unwrap();
+        let mut observed = Vec::new();
+        for task in &plan.tasks {
+            let Some(job_id) = task.job_id.as_deref() else {
+                continue;
+            };
+            let row = db
+                .query_row(
+                    "SELECT status, error_message FROM jobs WHERE job_id=?1",
+                    rusqlite::params![job_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .ok();
+            if let Some((status, error)) = row {
+                observed.push((task.task_id.clone(), status, error));
+            }
+        }
+        observed
+    };
+    for (task_id, status, error) in observed {
+        if let Some(task) = plan.task_mut(&task_id) {
+            orchestrator::apply_job_status(task, &status, error.as_deref());
+        }
+    }
+    plan.recompute_state();
+    plan.updated_at_ms = orchestrator::now_ms();
+    orchestrator::save_plan(&project, &plan)
+        .map_err(|error| command_error(&state, "orchestration_plan_save_failed", error))?;
+    Ok(plan)
+}
+
 #[tauri::command]
 fn list_execution_plans(
     limit: Option<u32>,
@@ -9899,6 +9957,8 @@ pub fn run() {
             orchestrate_goal,
             get_execution_plan,
             list_execution_plans,
+            sync_execution_plan,
+            get_asset_approval_state,
             authorize_validation_bypass,
             texture_provider_status,
             get_material_texture_result,

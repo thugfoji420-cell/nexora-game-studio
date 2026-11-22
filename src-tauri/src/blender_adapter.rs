@@ -855,4 +855,28 @@ mod tests {
             "the timed-out child must be reaped, not left running"
         );
     }
+
+    /// The deadline is a policy value, not a wall-clock estimate: the error
+    /// must report exactly the deadline the caller configured, and the child
+    /// must be terminated and reaped immediately afterwards. This is separate
+    /// from the timing bound above, so a slow machine can never hide a wrong
+    /// deadline being used.
+    #[test]
+    fn the_configured_deadline_is_reported_and_its_child_is_terminated() {
+        let deadline = std::time::Duration::from_millis(1);
+        let mut child = long_running_child();
+        let error = wait_for_child(&mut child, deadline).expect_err("a 1 ms deadline must time out");
+        assert!(
+            matches!(error, BlenderAdapterError::TimedOut(given) if given == deadline),
+            "the reported deadline must be the configured one, got {error:?}"
+        );
+        // Reaped means the process handle observes an exit; a child left
+        // running would return None here.
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "a timed-out child must be terminated and reaped"
+        );
+        // Waiting again is not an error and does not hang: the handle is done.
+        assert!(child.try_wait().is_ok());
+    }
 }
