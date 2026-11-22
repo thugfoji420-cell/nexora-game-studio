@@ -51,6 +51,10 @@ const STAGE_TEXT: Record<string, string> = {
  */
 export function BlenderVideoPanel() {
   const [options, setOptions] = useState<VideoOptions | null>(null);
+  // Readiness is "unknown" until the backend answers; the chip must not claim
+  // Ready before that, and the check must not run twice on a re-mount.
+  const [loading, setLoading] = useState(true);
+  const checkedOnce = useRef(false);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [sourceAssetId, setSourceAssetId] = useState("");
   const [mode, setMode] = useState<Mode>("turntable");
@@ -65,6 +69,8 @@ export function BlenderVideoPanel() {
   const timer = useRef<number | null>(null);
 
   useEffect(() => {
+    if (checkedOnce.current) return;
+    checkedOnce.current = true;
     let active = true;
     Promise.all([invoke<VideoOptions>("blender_video_options"), listAssets()])
       .then(([config, all]) => {
@@ -76,6 +82,9 @@ export function BlenderVideoPanel() {
       })
       .catch((err: unknown) => {
         if (active) setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
       });
     return () => {
       active = false;
@@ -184,8 +193,8 @@ export function BlenderVideoPanel() {
             a playable MP4. No video model, no download and no paid provider.
           </p>
         </div>
-        <span className={`blender-video__status ${ready ? "is-ready" : "is-blocked"}`}>
-          {options ? (ready ? "Ready" : "Blocked") : "Checking…"}
+        <span className={`blender-video__status ${loading ? "" : ready ? "is-ready" : "is-blocked"}`}>
+          {loading ? "Checking…" : ready ? "Ready" : "Blocked"}
         </span>
       </div>
 

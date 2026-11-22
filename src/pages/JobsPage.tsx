@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { getBlenderVideoDetails, type BlenderVideoDetails } from "../services/blenderVideo";
 import {
   ADMISSION_ADVISORY_NOTE,
   admissionBlockerLines,
@@ -108,6 +110,7 @@ export function JobsPage() {
   );
   const [details, setDetails] = useState<JobDetails | null>(null);
   const [material, setMaterial] = useState<MaterialTextureResult | null>(null);
+  const [video, setVideo] = useState<BlenderVideoDetails | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
   const [recovering, setRecovering] = useState(false);
@@ -126,10 +129,14 @@ export function JobsPage() {
       } else {
         setMaterial(null);
       }
+      // Video jobs keep their own render statistics row. Read it from the same
+      // persisted record the render writes, never from UI state.
+      setVideo(next.jobType === "blender.video" ? await getBlenderVideoDetails(jobId) : null);
     } catch (caught) {
       setDetailError(presentJobServiceError(caught));
       setDetails(null);
       setMaterial(null);
+      setVideo(null);
     } finally {
       setDetailLoading(false);
     }
@@ -615,6 +622,46 @@ export function JobsPage() {
                         : "Recovery is not offered for this job in its current state."}
                     </p>
                   ) : null}
+                </div>
+              )}
+
+              {video && (
+                <div className="jobs-detail__material">
+                  <h4>Blender video</h4>
+                  <div className="jobs-detail__grid">
+                    <DetailRow label="Source asset" value={<code>{video.sourceAssetId}</code>} />
+                    <DetailRow label="Animation" value={video.mode} />
+                    <DetailRow label="Quality preset" value={video.preset} />
+                    <DetailRow
+                      label="Resolution"
+                      value={video.width && video.height ? `${video.width} × ${video.height}` : "Not rendered yet"}
+                    />
+                    <DetailRow label="Frame rate" value={video.fps ? `${video.fps} fps` : null} />
+                    <DetailRow label="Frames" value={video.frames ? String(video.frames) : null} />
+                    <DetailRow
+                      label="Duration"
+                      value={video.durationMs ? `${(video.durationMs / 1000).toFixed(1)} s` : null}
+                    />
+                    <DetailRow label="Stage" value={video.stage} />
+                    <DetailRow label="Output file" value={video.outputPath ? <code>{video.outputPath}</code> : null} />
+                    <DetailRow
+                      label="File size"
+                      value={video.bytes ? `${(video.bytes / 1024).toFixed(1)} KB` : null}
+                    />
+                    <DetailRow label="Report" value={video.reportPath ? <code>{video.reportPath}</code> : null} />
+                    <DetailRow label="Render log" value={video.logPath ? <code>{video.logPath}</code> : null} />
+                    {video.errorCode && (
+                      <DetailRow label="Error" value={`${video.errorCode}: ${video.errorMessage ?? ""}`} />
+                    )}
+                  </div>
+                  {video.stage === "completed" && video.outputPath && (
+                    <video
+                      className="jobs-detail__video"
+                      controls
+                      src={convertFileSrc(video.outputPath)}
+                      aria-label="Rendered video"
+                    />
+                  )}
                 </div>
               )}
 
