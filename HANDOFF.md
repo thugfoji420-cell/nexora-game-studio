@@ -1,6 +1,12 @@
 # HANDOFF — Image factory + Smart Brain image routing
 
-Status: **not implemented**. This mission ran out of context before any image
+Status: **routing implemented in `local.a1111`** (readiness probe + capability
+registration + image intent routing + tests). Remaining: submitting a job
+directly from the router result (the workspace still owns submission).
+
+Previous note:
+
+Status: **not implemented at the time of writing**. This mission ran out of context before any image
 routing code could be written, so nothing was shipped and nothing is claimed.
 The working tree is identical to `a05f1d0` except for this note.
 

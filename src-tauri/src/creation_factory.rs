@@ -1150,7 +1150,32 @@ pub fn available_methods(meshy_configured: bool) -> Vec<FactoryMethod> {
     } else {
         "ffmpeg is required to encode the rendered frames and was not found".to_string()
     };
+    // Image generation is only real when the local Automatic1111 API is
+    // answering on its port. The probe is a single TCP connect with a short
+    // timeout: it does not start the server, load a checkpoint or poll.
+    let a1111_ready = crate::gpu_guard::a1111_listening();
+    let a1111_detail = if a1111_ready {
+        "Automatic1111 is answering on its local API port; images are generated on this machine at no cost"
+            .to_string()
+    } else {
+        "no Automatic1111 API is listening yet; start the local server to generate images, or use the Image Generator workspace to check its configuration"
+            .to_string()
+    };
     vec![
+        FactoryMethod {
+            id: "local.a1111".into(),
+            label: "Automatic1111 image generator".into(),
+            kind: MethodKind::LocalAi,
+            capabilities: vec![Capability::ImageGeneration],
+            state: if a1111_ready {
+                MethodState::Ready
+            } else {
+                MethodState::Unavailable
+            },
+            detail: a1111_detail,
+            paid: false,
+            requires_model: None,
+        },
         FactoryMethod {
             id: "nexora.blender.video".into(),
             label: "Blender video studio".into(),
@@ -1470,5 +1495,115 @@ mod tests {
         }
         assert_eq!(material_hint(AssetKind::Tree), MaterialPreset::Wood);
         assert_eq!(material_hint(AssetKind::Wall), MaterialPreset::Brick);
+    }
+}
+
+/// The Automatic1111 method the router must treat as the only real image
+/// generator: selected only when its API is answering, never as a paid
+/// substitute, and never for a non-image intent.
+#[cfg(test)]
+mod a1111_routing_tests {
+    use super::*;
+
+    fn a1111(state: MethodState) -> FactoryMethod {
+        FactoryMethod {
+            id: "local.a1111".into(),
+            label: "Automatic1111 image generator".into(),
+            kind: MethodKind::LocalAi,
+            capabilities: vec![Capability::ImageGeneration],
+            state,
+            detail: if state == MethodState::Ready {
+                "Automatic1111 is answering on its local API port".into()
+            } else {
+                "no Automatic1111 API is listening yet".into()
+            },
+            paid: false,
+            requires_model: None,
+        }
+    }
+
+    fn video() -> FactoryMethod {
+        FactoryMethod {
+            id: "nexora.blender.video".into(),
+            label: "Blender video studio".into(),
+            kind: MethodKind::Procedural,
+            capabilities: vec![Capability::VideoGeneration],
+            state: MethodState::Ready,
+            detail: "test".into(),
+            paid: false,
+            requires_model: None,
+        }
+    }
+
+    fn paid_image() -> FactoryMethod {
+        FactoryMethod {
+            id: "cloud.paid.image".into(),
+            label: "Paid image API".into(),
+            kind: MethodKind::PaidCloud,
+            capabilities: vec![Capability::ImageGeneration],
+            state: MethodState::RequiresPaidAuthorization,
+            detail: "test".into(),
+            paid: true,
+            requires_model: None,
+        }
+    }
+
+    #[test]
+    fn a_ready_a1111_serves_an_image_request() {
+        let methods = vec![video(), a1111(MethodState::Ready)];
+        let routed = route("concept art of a harbour at dusk", FactoryPolicy::default(), &methods);
+        assert_eq!(
+            routed.selected.as_ref().map(|method| method.id.as_str()),
+            Some("local.a1111")
+        );
+        // A video method must never be chosen for an image request.
+        assert!(routed
+            .alternatives
+            .iter()
+            .all(|method| method.capabilities.contains(&Capability::ImageGeneration)));
+    }
+
+    #[test]
+    fn an_unavailable_a1111_is_never_selected_and_explains_why() {
+        let methods = vec![video(), a1111(MethodState::Unavailable)];
+        let routed = route("concept art of a harbour", FactoryPolicy::default(), &methods);
+        assert!(routed.selected.is_none());
+        assert_eq!(routed.capability, Some(Capability::ImageGeneration));
+        assert!(!routed.reason.trim().is_empty());
+        assert!(routed
+            .reason
+            .to_lowercase()
+            .contains("automatic1111"));
+    }
+
+    #[test]
+    fn a_paid_image_provider_is_never_auto_selected() {
+        let methods = vec![a1111(MethodState::Unavailable), paid_image()];
+        let routed = route("concept art of a harbour", FactoryPolicy::default(), &methods);
+        assert!(routed.selected.is_none());
+        assert!(routed
+            .selected
+            .as_ref()
+            .map(|method| method.paid)
+            .unwrap_or(false)
+            .eq(&false));
+    }
+
+    #[test]
+    fn the_advertised_a1111_method_is_free_and_text_to_image_only() {
+        let methods = available_methods(false);
+        let method = methods
+            .iter()
+            .find(|method| method.id == "local.a1111")
+            .expect("the router must advertise the A1111 image method");
+        assert!(!method.paid);
+        assert_eq!(method.capabilities, vec![Capability::ImageGeneration]);
+        // Readiness is a live probe: a Ready state may only come with the
+        // server actually answering, so the detail text must match it.
+        match method.state {
+            MethodState::Ready => assert!(method.detail.contains("answering")),
+            MethodState::Unavailable => assert!(method.detail.contains("no Automatic1111 API")),
+            other => panic!("unexpected A1111 readiness state: {other:?}"),
+        }
     }
 }

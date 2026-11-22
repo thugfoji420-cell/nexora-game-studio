@@ -76,7 +76,9 @@ pub fn install(runtime_manager: Arc<RuntimeManager>) {
     mark_activity();
 }
 
-fn a1111_listening() -> bool {
+/// Cheap TCP probe of the Automatic1111 API port. Used by the router so image
+/// generation is only offered when the server is actually answering.
+pub(crate) fn a1111_listening() -> bool {
     TcpStream::connect_timeout(
         &format!("127.0.0.1:{A1111_PORT}").parse().unwrap(),
         Duration::from_millis(400),
