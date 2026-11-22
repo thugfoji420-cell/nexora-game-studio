@@ -261,13 +261,21 @@ pub fn blender_readiness_from_info(
     info: &crate::blender::BlenderInfo,
     capability: &str,
 ) -> ProviderReadiness {
+    if info.valid && info.version.as_deref().is_none_or(|version| version.trim().is_empty()) {
+        return ProviderReadiness::unknown(
+            BLENDER_PROVIDER_ID,
+            capability,
+            "the Blender version query returned no version, so headless processing is unproven",
+        );
+    }
     let path = info.executable_path.as_deref().map(std::path::Path::new);
-    let evidence = if info.valid {
-        info.version.clone().ok_or_else(|| {
-            info.error
-                .clone()
-                .unwrap_or_else(|| "Blender reported no version".to_string())
-        })
+    let evidence = if let Some(version) = info.version.clone() {
+        Ok(version)
+    } else if info.valid {
+        Err(info
+            .error
+            .clone()
+            .unwrap_or_else(|| "Blender reported no version".to_string()))
     } else {
         Err(info
             .error
@@ -722,27 +730,36 @@ mod tests {
     }
 
     #[test]
-    fn production_blender_evidence_flows_through_canonical_admission() {
+    fn every_blender_mesh_entry_point_sees_the_same_canonical_verdict() {
         use crate::blender::BlenderInfo;
-        let usable = BlenderInfo {
-            installed: true,
-            executable_path: Some("C:/Blender/blender.exe".to_string()),
-            version: Some("4.2.1".to_string()),
-            valid: true,
-            error: None,
-        };
-        let ready = blender_readiness_from_info(&usable, BLENDER_MODEL_PROCESSING);
-        assert_eq!(ready.provider_id, BLENDER_PROVIDER_ID);
-        assert!(admit_execution(&ready).is_ok());
-
-        let unusable = BlenderInfo {
-            version: None,
-            valid: false,
-            error: Some("Configured Blender executable not found".to_string()),
-            ..usable
-        };
-        let refusal = blender_readiness_from_info(&unusable, BLENDER_MODEL_PROCESSING);
-        assert!(admit_execution(&refusal).is_err());
+        fn blender_info(version: Option<&str>, valid: bool, error: Option<&str>) -> BlenderInfo {
+            BlenderInfo {
+                installed: valid,
+                executable_path: Some("C:/Blender/blender.exe".to_string()),
+                version: version.map(str::to_string),
+                valid,
+                error: error.map(str::to_string),
+            }
+        }
+        let cases = [
+            ("valid Blender", Some("4.2.1"), true, None, BLENDER_MODEL_PROCESSING, true, "provider_admitted"),
+            ("invalid Blender", None, false, Some("Configured Blender executable not found"), BLENDER_MODEL_PROCESSING, false, "provider_misconfigured"),
+            ("versionless Blender", None, true, None, BLENDER_MODEL_PROCESSING, false, "provider_readiness_unknown"),
+            ("unproven capability", Some("4.2.1"), true, None, "cleanup_optimization", false, "provider_readiness_unknown"),
+        ];
+        for (name, version, valid, error, capability, admitted, code) in cases {
+            let info = blender_info(version, valid, error);
+            let readiness = blender_readiness_from_info(&info, capability);
+            assert_eq!(readiness.provider_id, BLENDER_PROVIDER_ID, "{name}");
+            match admit_execution(&readiness) {
+                Ok(()) => assert!(admitted, "{name} must be refused"),
+                Err(refusal) => {
+                    assert!(!admitted, "{name} was unexpectedly refused");
+                    assert_eq!(refusal.code, code, "{name}");
+                    assert!(refusal.message().contains(BLENDER_PROVIDER_ID), "{name}");
+                }
+            }
+        }
     }
 
     #[test]

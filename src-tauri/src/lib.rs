@@ -1156,6 +1156,30 @@ fn blender_readiness_for(
     provider_readiness::blender_readiness_from_info(&info, capability)
 }
 
+/// Require canonical Blender readiness before any Mesh work can enter or
+/// re-enter the queue. The error keeps the canonical code, the underlying
+/// Blender detail, and the actionable fix in one refusal.
+fn require_blender_model_processing(
+    state: &State<'_, AppState>,
+    operation: &str,
+) -> Result<(), String> {
+    let readiness = blender_readiness_for(
+        state.inner(),
+        provider_readiness::BLENDER_MODEL_PROCESSING,
+    );
+    provider_readiness::admit_execution(&readiness).map_err(|refusal| {
+        command_error(
+            state,
+            operation,
+            format!(
+                "{}: {} — install Blender or set its executable in Providers → Blender; the 3D pipeline needs it to clean and optimize meshes.",
+                refusal.code,
+                refusal.message()
+            ),
+        )
+    })
+}
+
 /// Canonical Blender readiness from the same discovery/version evidence the
 /// Blender panel uses. Only `model_processing` can be Ready; every other
 /// capability stays Unknown because no probe proves it.
@@ -1726,6 +1750,12 @@ async fn retry_job(job_id: String, state: State<'_, AppState>) -> Result<jobs::J
     let project = ensure_project_for_jobs(&state)?;
     let job = jobs::get(&project, &job_id)
         .map_err(|error| command_error(&state, "job_retry_failed", error))?;
+    if job.job_type == jobs::MODEL3D_PROCESSING_JOB_TYPE {
+        // A retry re-enters the queue, so a Blender executable that disappeared
+        // or stopped answering its version query after the failure is refused
+        // here rather than submitted for another doomed pass.
+        require_blender_model_processing(&state, "job_retry_failed")?;
+    }
     if job.job_type == crate::hunyuan_generation::HUNYUAN_JOB_TYPE {
         let input = jobs::hunyuan_retry_input(&project, &job_id)
             .map_err(|error| command_error(&state, "job_retry_failed", error))?;
@@ -5481,21 +5511,7 @@ async fn create_model3d_processing_job(
     // created when installation, validation, version evidence, or capability
     // proof is missing. The refusal carries the canonical admission code and
     // the underlying Blender detail.
-    let readiness = blender_readiness_for(
-        state.inner(),
-        provider_readiness::BLENDER_MODEL_PROCESSING,
-    );
-    provider_readiness::admit_execution(&readiness).map_err(|refusal| {
-        command_error(
-            &state,
-            "model3d_processing_job_create_failed",
-            format!(
-                "{}: {} — install Blender or set its executable in Providers → Blender; the 3D pipeline needs it to clean and optimize meshes.",
-                refusal.code,
-                refusal.message()
-            ),
-        )
-    })?;
+    require_blender_model_processing(&state, "model3d_processing_job_create_failed")?;
     let admission_inputs = job_creation::processing_inputs(&input.profile, &input.quality);
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
@@ -6165,6 +6181,9 @@ async fn reprocess_model3d_asset(
         quality.as_deref().unwrap_or("unchanged"),
     );
     let project = ensure_project_for_jobs(&state)?;
+    // Reprocessing is a new Mesh submission, so it clears the same canonical
+    // Blender gate as a first-time processing job.
+    require_blender_model_processing(&state, "model3d_asset_reprocess_failed")?;
     let registry = state.provider_registry.lock().unwrap().clone();
     let snapshot = current_hardware_snapshot(&state);
     let mut created = jobs::reprocess_model3d_asset(
