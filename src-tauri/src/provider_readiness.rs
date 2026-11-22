@@ -23,6 +23,7 @@
 //! never starts an engine.
 
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -252,6 +253,17 @@ pub fn blender_readiness(
             ProbeKind::Credential,
         ),
     }
+}
+
+/// Run production Blender discovery/version validation and return the one
+/// canonical verdict for mesh dispatch. Commands and the job worker share
+/// this helper so queue admission and claim-time revalidation cannot drift.
+pub fn blender_mesh_readiness(
+    manual_executable: Option<&Path>,
+    capability: &str,
+) -> ProviderReadiness {
+    let info = crate::blender::find_and_validate_blender(manual_executable);
+    blender_readiness_from_info(&info, capability)
 }
 
 /// Classify the already discovered Blender result with the canonical probe.

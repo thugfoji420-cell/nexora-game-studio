@@ -377,6 +377,7 @@ impl JobWorker {
         video_config: Arc<Mutex<video_generation::VideoProviderConfig>>,
         provider_registry: Arc<Mutex<ProviderRegistry>>,
         cloud_consent: Arc<std::sync::atomic::AtomicBool>,
+        app_settings: Arc<Mutex<AppSettings>>,
         engine_runtime: Arc<RuntimeManager>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
@@ -412,6 +413,20 @@ impl JobWorker {
                         }
                     };
                     if let Some(job) = job {
+                        // Mesh dispatch carries the currently configured manual
+                        // Blender path, if any, so claim-time admission and the
+                        // actual executable use the same production evidence.
+                        let blender_manual_executable = if job.job_type
+                            == jobs::MODEL3D_PROCESSING_JOB_TYPE
+                        {
+                            app_settings
+                                .lock()
+                                .ok()
+                                .and_then(|settings| settings.blender.executable_path.clone())
+                                .map(PathBuf::from)
+                        } else {
+                            None
+                        };
                         // Only what this job type reads: an image job needs the
                         // image leg, a video job the video leg, and everything
                         // else (3D, code agent, diagnostics) needs neither, so
@@ -462,6 +477,7 @@ impl JobWorker {
                                     video_failover: video_failover.as_deref(),
                                     stop: Some(&thread_stop),
                                     engine_healer: Some(&engine_healer),
+                                    blender_manual_executable,
                                 },
                             )
                         }));
@@ -592,7 +608,7 @@ fn config_dir() -> std::path::PathBuf {
 struct AppState {
     chat_history_path: PathBuf,
     settings_path: PathBuf,
-    settings: Mutex<AppSettings>,
+    settings: Arc<Mutex<AppSettings>>,
     image_provider_config_path: PathBuf,
     image_provider_config: Arc<Mutex<image_generation::ImageProviderConfig>>,
     llm_config: Arc<Mutex<llm::LlmConfig>>,
@@ -1150,10 +1166,15 @@ fn blender_readiness_for(
     state: &AppState,
     capability: &str,
 ) -> provider_readiness::ProviderReadiness {
-    let blender_config = &state.settings.lock().unwrap().blender;
-    let manual_path = blender_config.executable_path.as_deref().map(PathBuf::from);
-    let info = blender::find_and_validate_blender(manual_path.as_deref());
-    provider_readiness::blender_readiness_from_info(&info, capability)
+    let manual_path = state
+        .settings
+        .lock()
+        .unwrap()
+        .blender
+        .executable_path
+        .clone()
+        .map(PathBuf::from);
+    provider_readiness::blender_mesh_readiness(manual_path.as_deref(), capability)
 }
 
 /// Require canonical Blender readiness before any Mesh work can enter or
@@ -9798,8 +9819,10 @@ pub fn run() {
             // mirror_gemini_key): recovered payloads arrive keyless and find
             // the key here.
             mirror_gemini_key(&mut image_provider_config, &llm_config);
-            let app_settings =
-                settings::load(&settings_dir.join("settings.json")).unwrap_or_default();
+            let app_settings = Arc::new(Mutex::new(
+                settings::load(&settings_dir.join("settings.json")).unwrap_or_default(),
+            ));
+            let startup_settings = app_settings.lock().unwrap().clone();
             let mut provider_registry = ProviderRegistry::phase8(
                 image_provider_config.enabled,
                 video_provider_config.enabled,
@@ -9839,23 +9862,33 @@ pub fn run() {
             runtime_manager.set_log_dir(log_dir.join("engines"));
             runtime_manager.set_timeline(engine_timeline.clone());
             runtime_manager.set_idle_timeout(std::time::Duration::from_secs(
-                app_settings.engine_idle_timeout_minutes.saturating_mul(60),
+                startup_settings
+                    .engine_idle_timeout_minutes
+                    .saturating_mul(60),
             ));
 
             // Use discovered configurations for auto-starting runtimes.
             // Settings overrides are merged on top of discovery so user
             // toggles (e.g. texture generation) reach the launched engines.
             let mut hunyuan_config = RuntimeManager::discover_hunyuan3d()
-                .unwrap_or_else(|| app_settings.hunyuan.to_runtime_config());
+                .unwrap_or_else(|| startup_settings.hunyuan.to_runtime_config());
             // Configured paths, endpoint, concurrency, texture switch and the
             // user's auto-start preference all apply on top of discovery: a
             // saved path must never be silently ignored. Auto-start still only
             // authorises the watchdog — a demand-started engine is launched by
             // a job, not by opening the app.
-            app_settings.hunyuan.apply_overrides(&mut hunyuan_config);
+            app_settings
+                .lock()
+                .unwrap()
+                .hunyuan
+                .apply_overrides(&mut hunyuan_config);
             let mut a1111_config = RuntimeManager::discover_a1111()
-                .unwrap_or_else(|| app_settings.a1111.to_runtime_config());
-            app_settings.a1111.apply_overrides(&mut a1111_config);
+                .unwrap_or_else(|| startup_settings.a1111.to_runtime_config());
+            app_settings
+                .lock()
+                .unwrap()
+                .a1111
+                .apply_overrides(&mut a1111_config);
             let blender_config =
                 RuntimeManager::discover_blender().unwrap_or_else(|| RuntimeConfig {
                     runtime_id: "blender".to_string(),
@@ -9900,7 +9933,7 @@ pub fn run() {
             // its self-healing failover chains restart a downed engine
             // (A1111/ComfyUI) through this same RuntimeManager.
             let cloud_consent = Arc::new(std::sync::atomic::AtomicBool::new(
-                app_settings.cloud_execution_consent,
+                startup_settings.cloud_execution_consent,
             ));
             let job_worker = JobWorker::start(
                 current_project.clone(),
@@ -9908,6 +9941,7 @@ pub fn run() {
                 video_provider_config.clone(),
                 provider_registry.clone(),
                 cloud_consent.clone(),
+                app_settings.clone(),
                 runtime_manager_arc.clone(),
             );
             let mut provider_orchestrator = provider_orchestrator::ProviderOrchestrator::new(runtime_manager_arc.clone());
@@ -9942,7 +9976,7 @@ pub fn run() {
             app.manage(AppState {
                 chat_history_path,
                 settings_path: settings_dir.join("settings.json"),
-                settings: Mutex::new(app_settings),
+                settings: app_settings,
                 llm_config: Arc::new(Mutex::new(llm_config)),
                 llm_config_path,
                 image_provider_config_path,

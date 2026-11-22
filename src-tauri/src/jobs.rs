@@ -3074,6 +3074,7 @@ pub struct TickInputs<'a> {
     pub video_failover: Option<&'a [ProviderManifest]>,
     pub stop: Option<&'a AtomicBool>,
     pub engine_healer: Option<&'a std::sync::Arc<crate::providers::EngineHealer>>,
+    pub blender_manual_executable: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -3309,6 +3310,7 @@ fn run_claimed_body(
         video_failover,
         stop,
         engine_healer,
+        blender_manual_executable,
     } = inputs;
     let mut db = project.db.lock().unwrap();
 
@@ -3356,6 +3358,36 @@ fn run_claimed_body(
             return Ok(true);
         }
     };
+
+    // A queued mesh job does not inherit the verdict from queue time: Blender
+    // may have been uninstalled, its configured path changed, or its version
+    // query broken since the job was created or retried. Revalidate here and
+    // fail the attempt before any mesh pass can start with stale evidence.
+    if matches!(payload, JobPayload::Model3dProcessing(_)) {
+        drop(db);
+        let readiness = crate::provider_readiness::blender_mesh_readiness(
+            blender_manual_executable.as_deref(),
+            crate::provider_readiness::BLENDER_MODEL_PROCESSING,
+        );
+        if let Err(refusal) = crate::provider_readiness::admit_execution(&readiness) {
+            let message = refusal.message();
+            let mut db = project.db.lock().unwrap();
+            let tx = db.transaction()?;
+            transition(
+                &tx,
+                &job.job_id,
+                "running",
+                "failed",
+                "failed",
+                Some(&message),
+                Some((refusal.code, message.as_str(), true)),
+                None,
+            )?;
+            tx.commit()?;
+            return Ok(true);
+        }
+        db = project.db.lock().unwrap();
+    }
 
     if let JobPayload::Image(payload) = payload {
         update_image_progress(&mut db, &job, owner, 5, "provider request started")?;
@@ -4108,7 +4140,12 @@ fn run_claimed_body(
             update_image_progress(&mut db, &job, owner, 5, "starting model3d processing")?;
             drop(db);
 
-            let result = blender_adapter::run_model3d_processing(project, &job.job_id, &payload);
+            let result = blender_adapter::run_model3d_processing(
+                project,
+                &job.job_id,
+                &payload,
+                blender_manual_executable.as_deref(),
+            );
 
             // Re-acquire the database lock for post-processing
             let mut db = project.db.lock().unwrap();
@@ -6457,6 +6494,60 @@ mod tests {
 
         // The model this job actually produced is approvable.
         approve_model3d_asset(&project, &processed_id, &job_id).unwrap();
+    }
+
+    #[test]
+    fn mesh_dispatch_revalidates_blender_before_any_pass() {
+        let (dir, project) = project();
+        let job_id = Uuid::now_v7().to_string();
+        let payload = serde_json::json!({
+            "providerId": "local.blender",
+            "providerVersion": "1",
+            "request": {
+                "schemaVersion": 1,
+                "sourceAssetId": Uuid::now_v7().to_string(),
+                "profile": "generic",
+                "quality": "master"
+            }
+        })
+        .to_string();
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts) VALUES (?1,'model3d.processing','queued',?2,1,1,1,1)",
+                    params![job_id, payload],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let missing_blender = dir.path().join("missing-blender.exe");
+        let claimed = tick_with_configs(
+            &project,
+            "mesh-dispatch-owner",
+            TickInputs {
+                blender_manual_executable: Some(missing_blender),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(claimed, "the queued mesh job must be claimed and dispatched");
+
+        let finished = get(&project, &job_id).unwrap();
+        assert_eq!(finished.status, "failed");
+        assert_eq!(
+            finished.error_code.as_deref(),
+            Some("provider_misconfigured")
+        );
+        assert!(
+            finished
+                .error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("blender cannot execute model_processing"),
+            "{finished:?}"
+        );
+        assert!(finished.retryable);
     }
 
     #[test]

@@ -512,12 +512,25 @@ pub fn run_model3d_processing(
     project: &ProjectState,
     job_id: &str,
     payload: &crate::jobs::Model3dProcessingJobPayload,
+    manual_executable: Option<&Path>,
 ) -> Result<model3d_processing::Model3dProcessingResult, BlenderAdapterError> {
     #[cfg(test)]
     if let Some(result) = STUBBED_RUN.with(|slot| slot.borrow_mut().take()) {
         return result;
     }
-    let config = BlenderProcessingConfig::default();
+    // Use the same executable the canonical dispatch check just validated.
+    // Falling back to unrelated discovery here could run a different Blender
+    // than admission approved, so an explicit manual path stays explicit.
+    let config = match manual_executable {
+        Some(path) => BlenderProcessingConfig {
+            blender_executable: resolve_blender_executable(Some(path))?,
+            script_path: resolve_script_path(None).unwrap_or_else(|_| {
+                PathBuf::from("src-tauri/blender/nexora_mesh_processor.py")
+            }),
+            timeout_seconds: 3600,
+        },
+        None => BlenderProcessingConfig::default(),
+    };
 
     let adapter = BlenderAdapter::new(config)?;
 
