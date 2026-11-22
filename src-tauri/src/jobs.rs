@@ -40,6 +40,7 @@ pub const MODEL3D_GENERATION_JOB_TYPE: &str = model3d_generation::MODEL3D_JOB_TY
 pub const MODEL3D_PROCESSING_JOB_TYPE: &str = "model3d.processing";
 pub const MATERIAL_TEXTURE_JOB_TYPE: &str = material_texture::MATERIAL_TEXTURE_JOB_TYPE;
 pub const PROCEDURAL_JOB_TYPE: &str = crate::creation_factory::PROCEDURAL_JOB_TYPE;
+pub const REMATERIALIZE_JOB_TYPE: &str = crate::rematerialize::REMATERIALIZE_JOB_TYPE;
 const PROVIDER_PROTOCOL_VERSION: u32 = 1;
 const MIN_DURATION_MS: u64 = 10;
 const MAX_DURATION_MS: u64 = 60_000;
@@ -145,6 +146,7 @@ enum JobPayload {
     Model3dProcessing(Model3dProcessingJobPayload),
     MaterialTexture(MaterialTextureJobPayload),
     Procedural(crate::creation_factory::ProceduralJobPayload),
+    Rematerialize(crate::rematerialize::RematerializeSpec),
     Hunyuan(HunyuanJobPayload),
 }
 
@@ -158,7 +160,7 @@ impl JobPayload {
             Self::Model3d(payload) => Some(&payload.provider_id),
             Self::Model3dProcessing(payload) => Some(&payload.provider_id),
             Self::MaterialTexture(payload) => payload.texture_provider_id.as_deref(),
-            Self::Procedural(_) => None,
+            Self::Procedural(_) | Self::Rematerialize(_) => None,
             Self::Hunyuan(payload) => Some(&payload.provider_id),
             Self::Delay(_) | Self::Provider(_) => None,
         }
@@ -174,6 +176,7 @@ impl JobPayload {
             | Self::Model3dProcessing(_)
             | Self::MaterialTexture(_)
             | Self::Procedural(_)
+            | Self::Rematerialize(_)
             | Self::Hunyuan(_) => 0,
         }
     }
@@ -1101,6 +1104,47 @@ pub fn create_procedural_asset(
                 job.job_id,
                 spec.kind.as_str(),
                 serde_json::to_string(&spec).ok(),
+                now,
+            ],
+        );
+    }
+    Ok(job)
+}
+
+/// Queue a re-materialization of an existing model.
+///
+/// The source is only read, so the operation needs no provider, key or credits:
+/// the job gets two attempts because a Blender crash is safe to retry. The source
+/// asset is validated here (exists, is a model) so an unusable request fails
+/// before a job exists.
+pub fn create_rematerialize(
+    project: &ProjectState,
+    spec: crate::rematerialize::RematerializeSpec,
+) -> Result<JobInfo, JobError> {
+    crate::rematerialize::validate_spec(&spec).map_err(JobError::InvalidInput)?;
+    crate::rematerialize::source_path(project, &spec.source_asset_id)
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    let (blender_ok, detail) = crate::creation_factory::blender_ready();
+    if !blender_ok {
+        return Err(JobError::InvalidInput(format!(
+            "re-materialization needs Blender: {detail}"
+        )));
+    }
+    crate::rematerialize::resolve_script_path()
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    let payload = serde_json::to_string(&spec)?;
+    let job = insert_job(project, REMATERIALIZE_JOB_TYPE, payload, 2)?;
+    let now = now_ms();
+    {
+        let db = project.db.lock().unwrap();
+        let _ = db.execute(
+            "INSERT INTO material_rematerialize_jobs (job_id, source_asset_id, preset, params_json, \
+                    stage, created_at_ms, updated_at_ms) VALUES (?1,?2,?3,?4,'queued',?5,?5)",
+            rusqlite::params![
+                job.job_id,
+                spec.source_asset_id,
+                spec.material.preset.as_str(),
+                serde_json::to_string(&spec.material).ok(),
                 now,
             ],
         );
@@ -4167,6 +4211,50 @@ fn run_claimed_body(
                 }
             }
         }
+        JobPayload::Rematerialize(spec) => {
+            update_image_progress(&mut db, &job, owner, 5, "starting material pass")?;
+            drop(db);
+
+            let result = crate::rematerialize::execute(project, &job.job_id, &spec);
+            if let Err(error) = &result {
+                crate::rematerialize::record_failure(project, &job.job_id, error);
+            }
+
+            let mut db = project.db.lock().unwrap();
+            match result {
+                Ok(()) => {
+                    let tx = db.transaction()?;
+                    transition(
+                        &tx,
+                        &job.job_id,
+                        "running",
+                        "completed",
+                        "completed",
+                        None,
+                        None,
+                        Some(100),
+                    )?;
+                    tx.commit()?;
+                    Ok(true)
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    let tx = db.transaction()?;
+                    transition(
+                        &tx,
+                        &job.job_id,
+                        "running",
+                        "failed",
+                        "failed",
+                        Some(&message),
+                        Some((error.code(), &message, error.retryable())),
+                        None,
+                    )?;
+                    tx.commit()?;
+                    Ok(true)
+                }
+            }
+        }
         JobPayload::Procedural(payload) => {
             update_image_progress(&mut db, &job, owner, 5, "starting procedural generation")?;
             drop(db);
@@ -5860,6 +5948,13 @@ fn parse_payload(
             material_texture::validate_request(&payload.request)
                 .map_err(|_| "invalid material texture payload".to_string())?;
             Ok(JobPayload::MaterialTexture(payload))
+        }
+        REMATERIALIZE_JOB_TYPE => {
+            let spec: crate::rematerialize::RematerializeSpec = serde_json::from_str(payload_json)
+                .map_err(|_| "invalid re-materialization payload".to_string())?;
+            crate::rematerialize::validate_spec(&spec)
+                .map_err(|_| "invalid re-materialization payload".to_string())?;
+            Ok(JobPayload::Rematerialize(spec))
         }
         PROCEDURAL_JOB_TYPE => {
             let payload: crate::creation_factory::ProceduralJobPayload =

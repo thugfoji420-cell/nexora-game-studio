@@ -10,6 +10,8 @@ const CATEGORY_BY_JOB_TYPE: Record<string, JobCategory> = {
   "model3d.process": "model3d",
   "hunyuan.generate": "model3d",
   "material.texture": "material",
+  "procedural.asset": "model3d",
+  "material.rematerialize": "material",
   "diagnostic.delay": "diagnostic",
   "provider.diagnostic": "diagnostic",
 };
@@ -35,6 +37,8 @@ const JOB_TYPE_LABELS: Record<string, string> = {
   "model3d.process": "3D processing",
   "hunyuan.generate": "3D generation (Hunyuan3D)",
   "material.texture": "Material & texture",
+  "procedural.asset": "Procedural 3D asset",
+  "material.rematerialize": "Re-materialize existing model",
 };
 
 export const jobTypeLabel = (jobType: string): string => JOB_TYPE_LABELS[jobType] ?? jobType;

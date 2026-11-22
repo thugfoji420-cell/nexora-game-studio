@@ -560,6 +560,9 @@ def build_material(preset_name, color_hex):
         return (min(1.0, rgb[0] * factor), min(1.0, rgb[1] * factor), min(1.0, rgb[2] * factor), 1.0)
 
     # Preset-specific pattern: brick joints, metal rust streaks, wood grain.
+    # The Color Ramp node takes only a Fac input in Blender 5.2, so a pattern
+    # that produces its own colour is wired straight to the shader.
+    base_output = ramp.outputs["Color"]
     if preset_name == "brick":
         pattern = nodes.new("ShaderNodeTexBrick")
         pattern.location = (-300, -260)
@@ -568,7 +571,7 @@ def build_material(preset_name, color_hex):
         pattern.inputs["Color1"].default_value = shade(base, 1.05)
         pattern.inputs["Color2"].default_value = shade(base, 0.82)
         pattern.inputs["Mortar"].default_value = (0.62, 0.6, 0.56, 1.0)
-        links.new(pattern.outputs["Color"], ramp.inputs["Color"])
+        base_output = pattern.outputs["Color"]
     elif preset_name in ("metal", "rusted_metal"):
         wave = nodes.new("ShaderNodeTexWave")
         wave.location = (-300, -260)
@@ -593,7 +596,7 @@ def build_material(preset_name, color_hex):
 
     ramp.color_ramp.elements[0].color = shade(base, 0.62)
     ramp.color_ramp.elements[1].color = shade(base, 1.15)
-    links.new(ramp.outputs["Color"], principled.inputs["Base Color"])
+    links.new(base_output, principled.inputs["Base Color"])
 
     bump = nodes.new("ShaderNodeBump")
     bump.location = (60, -320)

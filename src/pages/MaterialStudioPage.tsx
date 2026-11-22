@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Model3dViewer } from "../components/Model3dViewer";
+import { RematerializePanel } from "../components/RematerializePanel";
 import { listAssets } from "../services/assets";
 import {
   approveTexturedAsset,
@@ -251,6 +252,9 @@ export function MaterialStudioPage() {
           Refresh library
         </button>
       </header>
+
+      {/* Free procedural re-materialization of an existing model */}
+      <RematerializePanel />
 
       {error && <div className="error-banner" role="alert">{error}</div>}
       {notice && <div className="status-banner" role="status">{notice}</div>}

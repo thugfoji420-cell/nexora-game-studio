@@ -13376,3 +13376,45 @@ textarea:focus,
 .procedural-factory__outcome.is-completed strong { color: #6ee7b7; }
 .procedural-factory__outcome.is-failed { border-color: rgba(248, 113, 113, 0.45); }
 .procedural-factory__outcome.is-failed strong { color: #fca5a5; }
+
+/* ── Re-materialize an existing model (free, local) ─────────────────────── */
+.rematerialize {
+  margin: 16px 0 8px;
+  padding: 18px 20px;
+  border-radius: 14px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: linear-gradient(160deg, rgba(10, 16, 26, 0.96), rgba(6, 12, 20, 0.92));
+}
+.rematerialize__head h3 { margin: 4px 0 6px; font-size: 18px; color: #e6f7ff; }
+.rematerialize__head p { margin: 0; max-width: 78ch; font-size: 13px; color: #93a7bd; line-height: 1.5; }
+.rematerialize__grid {
+  margin-top: 16px;
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+}
+.rematerialize__grid label { display: grid; gap: 6px; font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; color: #7f93a9; }
+.rematerialize__grid select,
+.rematerialize__grid input[type="number"] {
+  padding: 8px 10px; border-radius: 9px; font-size: 13px;
+  background: rgba(2, 8, 16, 0.85); border: 1px solid rgba(148, 163, 184, 0.28); color: #e2e8f0;
+}
+.rematerialize__grid input[type="color"] { height: 34px; padding: 2px; border-radius: 9px; background: rgba(2, 8, 16, 0.85); border: 1px solid rgba(148, 163, 184, 0.28); }
+.rematerialize__colour { display: flex; align-items: center; gap: 8px; }
+.rematerialize__summary { margin: 14px 0 0; font-size: 12px; color: #94a3b8; }
+.rematerialize__actions { margin-top: 14px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.rematerialize__actions small { color: #64748b; font-size: 11px; }
+.rematerialize__notice {
+  margin: 12px 0 0; padding: 10px 12px; border-radius: 10px; font-size: 12px;
+  background: rgba(250, 204, 21, 0.08); border: 1px solid rgba(250, 204, 21, 0.28); color: #fde68a;
+}
+.rematerialize__outcome {
+  margin-top: 14px; padding: 12px 14px; border-radius: 10px; display: grid; gap: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.25); background: rgba(15, 23, 42, 0.6);
+}
+.rematerialize__outcome strong { font-size: 13px; color: #e2e8f0; }
+.rematerialize__outcome small { font-size: 11px; color: #94a3b8; word-break: break-all; }
+.rematerialize__outcome.is-completed { border-color: rgba(52, 211, 153, 0.45); }
+.rematerialize__outcome.is-completed strong { color: #6ee7b7; }
+.rematerialize__outcome.is-failed { border-color: rgba(248, 113, 113, 0.45); }
+.rematerialize__outcome.is-failed strong { color: #fca5a5; }

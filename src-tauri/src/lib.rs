@@ -16,6 +16,7 @@ mod code_agent_protocol;
 mod code_workspace;
 mod comfy_progress;
 mod creation_factory;
+mod rematerialize;
 mod command_exec;
 mod connectivity;
 pub mod cost_evidence;
@@ -5592,6 +5593,29 @@ fn get_procedural_job_details(
     Ok(creation_factory::job_details(&project, &job_id))
 }
 
+/// Apply one of the 13 free procedural recipes to an existing model.
+///
+/// The source asset is only read; the pass writes a new asset and refuses to
+/// register it if the geometry moved.
+#[tauri::command]
+fn create_rematerialize_job(
+    spec: rematerialize::RematerializeSpec,
+    state: State<'_, AppState>,
+) -> Result<jobs::JobInfo, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    jobs::create_rematerialize(&project, spec)
+        .map_err(|error| command_error(&state, "rematerialize_job_create_failed", error))
+}
+
+#[tauri::command]
+fn get_rematerialize_job_details(
+    job_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<rematerialize::RematerializeJobDetails>, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    Ok(rematerialize::job_details(&project, &job_id))
+}
+
 /// Which available method NEXORA would use for a prompt, and why.
 ///
 /// The method list is built from facts this build can inspect (Blender presence,
@@ -9521,6 +9545,8 @@ pub fn run() {
             create_material_texture_job,
             procedural_asset_catalog,
             create_procedural_asset_job,
+            create_rematerialize_job,
+            get_rematerialize_job_details,
             get_procedural_job_details,
             route_creation_request,
             texture_provider_status,
