@@ -261,10 +261,7 @@ pub fn blender_readiness_from_info(
     info: &crate::blender::BlenderInfo,
     capability: &str,
 ) -> ProviderReadiness {
-    let path = info
-        .executable_path
-        .as_deref()
-        .map(std::path::Path::new);
+    let path = info.executable_path.as_deref().map(std::path::Path::new);
     let evidence = if info.valid {
         info.version.clone().ok_or_else(|| {
             info.error
