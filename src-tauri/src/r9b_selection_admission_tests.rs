@@ -508,12 +508,15 @@ fn parallel_probes_for_the_same_identity_share_one_observation() {
 /// A checkpoint change is a new probe identity: it re-observes the endpoint,
 /// the fresh evidence admits under the new checkpoint, the stale evidence no
 /// longer admits under it, and the original identity keeps admitting — the
-/// second observation augments the cache instead of evicting the first.
+/// second observation augments the cache instead of evicting the first. A
+/// configuration change (here the timeout) is likewise a new identity with
+/// the same re-observe-and-augment behavior.
 #[test]
 fn checkpoint_change_reobserves_without_evicting_the_prior_identity() {
     let _probe = serial_probe();
     let server = test_support::MockHttpServer::serve(vec![
         a1111_options("ckpt-one.safetensors"),
+        a1111_options("ckpt-two.safetensors"),
         a1111_options("ckpt-two.safetensors"),
     ]);
     let config = single_probe_config(&server);
@@ -532,5 +535,20 @@ fn checkpoint_change_reobserves_without_evicting_the_prior_identity() {
     first
         .admit(&config, Some("ckpt-one.safetensors"))
         .expect("original identity still admits");
-    assert_eq!(server.requests().len(), 2);
+    let retimed = crate::image_generation::ImageProviderConfig {
+        timeout_seconds: 9,
+        ..config.clone()
+    };
+    let third = crate::provider_readiness::verify_a1111(&retimed, Some("ckpt-two.safetensors"));
+    third
+        .admit(&retimed, Some("ckpt-two.safetensors"))
+        .expect("retimed identity admits after re-observing");
+    let stale_config = second
+        .admit(&retimed, Some("ckpt-two.safetensors"))
+        .expect_err("evidence from the old timeout must fail under the new config");
+    assert_eq!(stale_config.code, "provider_readiness_unknown");
+    second
+        .admit(&config, Some("ckpt-two.safetensors"))
+        .expect("prior-timeout identity still admits");
+    assert_eq!(server.requests().len(), 3);
 }

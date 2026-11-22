@@ -1066,6 +1066,16 @@ pub fn clear_cache() {
 /// another cache-populating test) from changing the map mid-test. The lock
 /// ordering is always test-lock-then-cache-lock; production invalidation
 /// takes only the cache lock, so it can never deadlock against this.
+///
+/// This shared lock is the simplest safe design, kept deliberately. The
+/// alternatives were all worse: per-test cache instances would need a
+/// production-code test hook on the admission hot path; keying alone (without
+/// the lock) cannot stop a concurrent wipe from forcing an extra probe past
+/// a mock's exact canned responses; and serializing the whole suite would
+/// slow every unrelated test. Keying gives structural cross-identity
+/// isolation, the TTL gives expiry, and this lock only serializes the handful
+/// of tests that wipe the map or count its exchanges — production requests
+/// are never serialized by it.
 #[cfg(test)]
 pub(crate) fn probe_cache_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -1606,6 +1616,109 @@ mod tests {
         invalidate_cache();
         assert!(cache().lock().unwrap().is_empty());
         clear_cache();
+    }
+
+    fn ttl_test_config(server: &test_support::MockHttpServer) -> crate::image_generation::ImageProviderConfig {
+        crate::image_generation::ImageProviderConfig {
+            enabled: true,
+            base_url: server.base_url().to_string(),
+            timeout_seconds: 5,
+            ..crate::image_generation::ImageProviderConfig::default()
+        }
+    }
+
+    fn ttl_test_probe_body(checkpoint: &str) -> Vec<u8> {
+        test_support::ok_response(
+            &serde_json::to_vec(&serde_json::json!({
+                "sd_model_checkpoint": checkpoint,
+                "sd_models": [],
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// TTL expiry is observed, not slept through: a planted entry older than
+    /// the TTL must force a fresh probe (exactly one new exchange) instead
+    /// of being reused, and the fresh evidence must admit.
+    #[test]
+    fn expired_cache_entries_are_reobserved_not_reused() {
+        let _cache = probe_cache_test_lock();
+        let checkpoint = "ttl-expiry.safetensors";
+        let server = test_support::MockHttpServer::serve(vec![ttl_test_probe_body(checkpoint)]);
+        let config = ttl_test_config(&server);
+        let stale = ProviderReadiness::new(
+            crate::image_generation::PROVIDER_ID,
+            TEXT_TO_IMAGE,
+            ReadinessState::Misconfigured,
+            "planted stale entry",
+            ProbeKind::ApiOptions,
+        );
+        cache().lock().unwrap().insert(
+            A1111ProbeIdentity::for_evidence(&config, Some(checkpoint)),
+            (Instant::now() - CACHE_TTL - Duration::from_secs(1), stale),
+        );
+        let evidence = verify_a1111(&config, Some(checkpoint));
+        assert!(
+            evidence.diagnostic().is_selectable(),
+            "the expired entry must be re-observed, not reused"
+        );
+        evidence
+            .admit(&config, Some(checkpoint))
+            .expect("fresh evidence admits");
+        // Exactly one exchange: the stale entry caused a re-probe, and the
+        // fresh result was cached instead of probing again.
+        verify_a1111(&config, Some(checkpoint));
+        server.join();
+    }
+
+    /// Stale entries for other identities are pruned when a fresh identity is
+    /// sealed, so the map cannot accumulate dead entries across reconfigures.
+    #[test]
+    fn sealing_a_fresh_identity_prunes_stale_entries() {
+        let _cache = probe_cache_test_lock();
+        let checkpoint = "ttl-prune.safetensors";
+        let server = test_support::MockHttpServer::serve(vec![ttl_test_probe_body(checkpoint)]);
+        let config = ttl_test_config(&server);
+        let stale = || {
+            (
+                A1111ProbeIdentity {
+                    enabled: true,
+                    provider_id: crate::image_generation::PROVIDER_ID.to_string(),
+                    base_url: "http://127.0.0.1:9".to_string(),
+                    timeout_seconds: 5,
+                    checkpoint: None,
+                },
+                (
+                    Instant::now() - CACHE_TTL - Duration::from_secs(1),
+                    ProviderReadiness::new(
+                        crate::image_generation::PROVIDER_ID,
+                        TEXT_TO_IMAGE,
+                        ReadinessState::Misconfigured,
+                        "planted stale entry",
+                        ProbeKind::ApiOptions,
+                    ),
+                ),
+            )
+        };
+        let (first_id, first_entry) = stale();
+        let mut second = stale();
+        second.0.base_url = "http://127.0.0.1:10".to_string();
+        {
+            let mut guard = cache().lock().unwrap();
+            guard.insert(first_id, first_entry);
+            guard.insert(second.0, second.1);
+            assert_eq!(guard.len(), 2);
+        }
+        let evidence = verify_a1111(&config, Some(checkpoint));
+        assert!(evidence.diagnostic().is_selectable());
+        let guard = cache().lock().unwrap();
+        assert_eq!(
+            guard.len(),
+            1,
+            "only the fresh identity survives sealing"
+        );
+        assert!(guard.contains_key(&A1111ProbeIdentity::for_evidence(&config, Some(checkpoint))));
+        server.join();
     }
 
     #[test]
