@@ -1143,6 +1143,33 @@ fn validate_blender_executable(
     blender::validate_blender(&path)
 }
 
+/// Canonical Blender readiness from the same discovery/version evidence the
+/// Blender panel uses. Only `model_processing` can be Ready; every other
+/// capability stays Unknown because no probe proves it.
+#[tauri::command]
+fn get_blender_readiness(
+    capability: String,
+    state: State<'_, AppState>,
+) -> provider_readiness::ProviderReadiness {
+    let blender_config = &state.settings.lock().unwrap().blender;
+    let manual_path = blender_config.executable_path.as_deref().map(PathBuf::from);
+    let info = blender::find_and_validate_blender(manual_path.as_deref());
+    let path = info.executable_path.as_deref().map(PathBuf::from);
+    let evidence = if info.valid {
+        info.version.clone().ok_or_else(|| {
+            info.error
+                .clone()
+                .unwrap_or_else(|| "Blender reported no version".to_string())
+        })
+    } else {
+        Err(info
+            .error
+            .clone()
+            .unwrap_or_else(|| "Blender executable is not usable".to_string()))
+    };
+    provider_readiness::blender_readiness(path.as_deref(), &capability, move |_| evidence)
+}
+
 #[tauri::command]
 fn get_log_location(state: State<'_, AppState>) -> String {
     state.logger.path().display().to_string()
@@ -10114,6 +10141,7 @@ pub fn run() {
             save_unity_config,
             discover_blender,
             validate_blender_executable,
+            get_blender_readiness,
             list_runtimes,
             get_engine_health,
             check_and_update_engines,
