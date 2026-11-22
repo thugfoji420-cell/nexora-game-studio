@@ -4532,6 +4532,8 @@ fn save_image_provider_config(
     image_generation::save_config(&state.image_provider_config_path, &config)
         .map_err(|error| command_error(&state, "image_provider_config_save_failed", error))?;
     *state.image_provider_config.lock().unwrap() = config.clone();
+    // A probe result from before this change must not authorize the next run.
+    provider_readiness::invalidate_cache();
     state
         .provider_registry
         .lock()

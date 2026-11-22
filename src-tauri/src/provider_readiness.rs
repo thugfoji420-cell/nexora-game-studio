@@ -84,6 +84,27 @@ impl ReadinessState {
         }
     }
 
+    /// Whether this state may proceed to provider submission.
+    ///
+    /// Only Ready and Degraded do: Degraded is an explicit policy that says the
+    /// probe could not enumerate everything but the capability answered. Every
+    /// other state — including `Unknown`-derived `Unavailable` — fails closed.
+    pub fn admits_execution(self) -> bool {
+        matches!(self, ReadinessState::Ready | ReadinessState::Degraded)
+    }
+
+    /// Stable machine-readable code for an execution refusal. Callers keep
+    /// their human message; this code is what tests and the UI can branch on.
+    pub fn refusal_code(self) -> &'static str {
+        match self {
+            ReadinessState::Ready | ReadinessState::Degraded => "provider_admitted",
+            ReadinessState::Offline | ReadinessState::Unavailable => "provider_unavailable",
+            ReadinessState::Starting => "provider_starting",
+            ReadinessState::Misconfigured => "provider_misconfigured",
+            ReadinessState::ResourceBlocked => "resource_blocked",
+        }
+    }
+
     /// The legacy health value a provider registry should record for this
     /// readiness. `ResourceBlocked` is a machine condition, not a provider
     /// fault, so the provider itself still reports healthy.
@@ -163,6 +184,38 @@ impl ProviderReadiness {
     pub fn is_selectable(&self) -> bool {
         self.state.is_selectable()
     }
+}
+
+/// A refusal to let a provider execute, with a code a caller can branch on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionRefusal {
+    pub code: &'static str,
+    pub provider_id: String,
+    pub capability: String,
+    pub detail: String,
+}
+
+impl ExecutionRefusal {
+    pub fn message(&self) -> String {
+        format!(
+            "{} cannot execute {}: {}",
+            self.provider_id, self.capability, self.detail
+        )
+    }
+}
+
+/// The one admission decision every execution path should use.
+pub fn admit_execution(readiness: &ProviderReadiness) -> Result<(), ExecutionRefusal> {
+    if readiness.state.admits_execution() {
+        return Ok(());
+    }
+    Err(ExecutionRefusal {
+        code: readiness.state.refusal_code(),
+        provider_id: readiness.provider_id.clone(),
+        capability: readiness.capability.clone(),
+        detail: readiness.detail.clone(),
+    })
 }
 
 /// Facts observed from Automatic1111's own options endpoint.
@@ -307,6 +360,14 @@ fn now_ms() -> u64 {
 fn cache() -> &'static Mutex<Option<(Instant, ProviderReadiness)>> {
     static CACHE: OnceLock<Mutex<Option<(Instant, ProviderReadiness)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Drop the cached probe. Called when provider configuration changes, so a
+/// Ready result from before the change cannot authorize the next submission.
+pub fn invalidate_cache() {
+    if let Ok(mut guard) = cache().lock() {
+        *guard = None;
+    }
 }
 
 /// The current Automatic1111 text-to-image readiness, cached briefly.
@@ -514,6 +575,63 @@ mod tests {
         });
         assert_eq!(state, ReadinessState::Unavailable);
         assert!(!state.is_selectable());
+    }
+
+    #[test]
+    fn only_ready_and_degraded_admit_execution() {
+        use crate::providers::HealthState;
+        let states = [
+            (HealthState::Healthy, ReadinessState::Ready, true, "provider_admitted"),
+            (HealthState::Degraded, ReadinessState::Degraded, true, "provider_admitted"),
+            (HealthState::Unavailable, ReadinessState::Unavailable, false, "provider_unavailable"),
+            (HealthState::Misconfigured, ReadinessState::Misconfigured, false, "provider_misconfigured"),
+            (HealthState::Unknown, ReadinessState::Unavailable, false, "provider_unavailable"),
+        ];
+        for (health, expected, admitted, code) in states {
+            let readiness = capability_readiness("local.a1111", "text_to_image", true, health, false, "");
+            assert_eq!(readiness.state, expected);
+            assert_eq!(readiness.state.admits_execution(), admitted);
+            assert_eq!(readiness.state.refusal_code(), code);
+            let decision = admit_execution(&readiness);
+            if admitted {
+                assert!(decision.is_ok());
+            } else {
+                let refusal = decision.expect_err("non-selectable readiness must refuse");
+                assert_eq!(refusal.code, code);
+                assert!(refusal.message().contains("cannot execute"));
+            }
+        }
+
+        let blocked = ProviderReadiness::new(
+            "local.a1111",
+            "text_to_image",
+            ReadinessState::ResourceBlocked,
+            "16 GB VRAM required",
+            ProbeKind::ApiOptions,
+        );
+        let refusal = admit_execution(&blocked).expect_err("blocked is a denial");
+        assert_eq!(refusal.code, "resource_blocked");
+        assert!(refusal.message().contains("16 GB VRAM required"));
+    }
+
+    #[test]
+    fn invalidating_the_cache_drops_a_previous_decision() {
+        if let Ok(mut guard) = cache().lock() {
+            *guard = Some((Instant::now(), a1111_unreachable_fixture()));
+        }
+        assert!(cache().lock().unwrap().is_some());
+        invalidate_cache();
+        assert!(cache().lock().unwrap().is_none());
+    }
+
+    fn a1111_unreachable_fixture() -> ProviderReadiness {
+        ProviderReadiness::new(
+            crate::image_generation::PROVIDER_ID,
+            TEXT_TO_IMAGE,
+            ReadinessState::Offline,
+            "nothing is listening",
+            ProbeKind::ApiOptions,
+        )
     }
 
     #[test]

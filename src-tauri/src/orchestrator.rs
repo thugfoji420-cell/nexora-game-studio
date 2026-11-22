@@ -440,7 +440,8 @@ pub fn bind(
             model: None,
             basis: BindingBasis::None,
             reason: format!(
-                "{} cannot execute {}: {}",
+                "{}: {} cannot execute {}: {}",
+                blocked.state.refusal_code(),
                 blocked.provider_id,
                 capability.as_str(),
                 blocked.detail
