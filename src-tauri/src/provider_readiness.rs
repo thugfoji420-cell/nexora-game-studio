@@ -254,6 +254,32 @@ pub fn blender_readiness(
     }
 }
 
+/// Classify the already discovered Blender result with the canonical probe.
+/// This keeps version evidence and path configuration separate: only a valid
+/// version answer can make the verified processing capability Ready.
+pub fn blender_readiness_from_info(
+    info: &crate::blender::BlenderInfo,
+    capability: &str,
+) -> ProviderReadiness {
+    let path = info
+        .executable_path
+        .as_deref()
+        .map(std::path::Path::new);
+    let evidence = if info.valid {
+        info.version.clone().ok_or_else(|| {
+            info.error
+                .clone()
+                .unwrap_or_else(|| "Blender reported no version".to_string())
+        })
+    } else {
+        Err(info
+            .error
+            .clone()
+            .unwrap_or_else(|| "Blender executable is not usable".to_string()))
+    };
+    blender_readiness(path, capability, move |_| evidence)
+}
+
 impl ProviderReadiness {
     /// A capability no probe can prove yet. The detail names the missing
     /// evidence so a later probe replaces this record instead of guessing.
@@ -696,6 +722,30 @@ mod tests {
             "an unproven Blender capability must not be admitted"
         );
         assert_eq!(unproven.provider_id, BLENDER_PROVIDER_ID);
+    }
+
+    #[test]
+    fn production_blender_evidence_flows_through_canonical_admission() {
+        use crate::blender::BlenderInfo;
+        let usable = BlenderInfo {
+            installed: true,
+            executable_path: Some("C:/Blender/blender.exe".to_string()),
+            version: Some("4.2.1".to_string()),
+            valid: true,
+            error: None,
+        };
+        let ready = blender_readiness_from_info(&usable, BLENDER_MODEL_PROCESSING);
+        assert_eq!(ready.provider_id, BLENDER_PROVIDER_ID);
+        assert!(admit_execution(&ready).is_ok());
+
+        let unusable = BlenderInfo {
+            version: None,
+            valid: false,
+            error: Some("Configured Blender executable not found".to_string()),
+            ..usable
+        };
+        let refusal = blender_readiness_from_info(&unusable, BLENDER_MODEL_PROCESSING);
+        assert!(admit_execution(&refusal).is_err());
     }
 
     #[test]

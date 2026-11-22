@@ -1143,6 +1143,19 @@ fn validate_blender_executable(
     blender::validate_blender(&path)
 }
 
+/// Resolve canonical Blender readiness from production discovery/version
+/// evidence. Every Blender execution path must use this shared resolver so a
+/// configured path alone cannot make Blender selectable.
+fn blender_readiness_for(
+    state: &AppState,
+    capability: &str,
+) -> provider_readiness::ProviderReadiness {
+    let blender_config = &state.settings.lock().unwrap().blender;
+    let manual_path = blender_config.executable_path.as_deref().map(PathBuf::from);
+    let info = blender::find_and_validate_blender(manual_path.as_deref());
+    provider_readiness::blender_readiness_from_info(&info, capability)
+}
+
 /// Canonical Blender readiness from the same discovery/version evidence the
 /// Blender panel uses. Only `model_processing` can be Ready; every other
 /// capability stays Unknown because no probe proves it.
@@ -1151,23 +1164,7 @@ fn get_blender_readiness(
     capability: String,
     state: State<'_, AppState>,
 ) -> provider_readiness::ProviderReadiness {
-    let blender_config = &state.settings.lock().unwrap().blender;
-    let manual_path = blender_config.executable_path.as_deref().map(PathBuf::from);
-    let info = blender::find_and_validate_blender(manual_path.as_deref());
-    let path = info.executable_path.as_deref().map(PathBuf::from);
-    let evidence = if info.valid {
-        info.version.clone().ok_or_else(|| {
-            info.error
-                .clone()
-                .unwrap_or_else(|| "Blender reported no version".to_string())
-        })
-    } else {
-        Err(info
-            .error
-            .clone()
-            .unwrap_or_else(|| "Blender executable is not usable".to_string()))
-    };
-    provider_readiness::blender_readiness(path.as_deref(), &capability, move |_| evidence)
+    blender_readiness_for(state.inner(), &capability)
 }
 
 #[tauri::command]
@@ -5480,29 +5477,25 @@ async fn create_model3d_processing_job(
     input: jobs::CreateModel3dProcessingJobInput,
     state: State<'_, AppState>,
 ) -> Result<jobs::CreateModel3dProcessingJobResult, String> {
-    // Pipeline preflight: the processing worker resolves Blender only at job
-    // execution time — fail here with an actionable message instead of a job
-    // that dies mid-pipeline ("1-prompt pipeline kabhi theek nahi banta").
-    let manual_blender_path = state
-        .settings
-        .lock()
-        .unwrap()
-        .blender
-        .executable_path
-        .clone();
-    let blender = blender::find_and_validate_blender(
-        manual_blender_path.as_deref().map(std::path::Path::new),
+    // Pipeline preflight uses canonical Blender readiness: no Mesh job may be
+    // created when installation, validation, version evidence, or capability
+    // proof is missing. The refusal carries the canonical admission code and
+    // the underlying Blender detail.
+    let readiness = blender_readiness_for(
+        state.inner(),
+        provider_readiness::BLENDER_MODEL_PROCESSING,
     );
-    if !blender.installed || !blender.valid {
-        let detail = blender.error.map(|e| format!(" ({e})")).unwrap_or_default();
-        return Err(command_error(
+    provider_readiness::admit_execution(&readiness).map_err(|refusal| {
+        command_error(
             &state,
             "model3d_processing_job_create_failed",
             format!(
-                "Blender was not found or failed validation{detail} — install Blender or set its executable in Providers → Blender; the 3D pipeline needs it to clean and optimize meshes."
+                "{}: {} — install Blender or set its executable in Providers → Blender; the 3D pipeline needs it to clean and optimize meshes.",
+                refusal.code,
+                refusal.message()
             ),
-        ));
-    }
+        )
+    })?;
     let admission_inputs = job_creation::processing_inputs(&input.profile, &input.quality);
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
