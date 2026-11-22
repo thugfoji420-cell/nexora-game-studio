@@ -2755,6 +2755,41 @@ mod tests {
         payload
     }
 
+    /// Failover legs re-verify canonical admission per attempt: an unverified
+    /// fallback leg refuses with the canonical Unknown code even when it
+    /// carries a key, and a verified local leg admits only under the exact
+    /// endpoint it was probed with. Degraded changes nothing here — the leg
+    /// probe below answers with a named checkpoint, which the collector
+    /// couples to Ready, so no degraded-or-worse leg can be manufactured.
+    #[test]
+    fn failover_leg_admission_refuses_unverified_providers() {
+        let offline = ImageProviderConfig {
+            enabled: true,
+            base_url: "http://127.0.0.1:9".into(),
+            ..ImageProviderConfig::default()
+        };
+        let error = admit_failover_leg(&cloud_payload(), &offline)
+            .expect_err("a cloud fallback leg must refuse without a probe");
+        let message = error.to_string();
+        assert!(
+            message.contains("provider_readiness_unknown"),
+            "fallback refusal must stay canonical: {message}"
+        );
+        let body = serde_json::to_vec(&serde_json::json!({
+            "sd_model_checkpoint": "leg.safetensors",
+            "sd_models": [],
+        }))
+        .unwrap();
+        let server = MockHttpServer::serve(vec![ok_response(&body)]);
+        let config = ImageProviderConfig {
+            enabled: true,
+            base_url: server.base_url().to_string(),
+            ..ImageProviderConfig::default()
+        };
+        admit_failover_leg(&payload(), &config).expect("verified local leg admits");
+        server.join();
+    }
+
     /// Fixture manifest for chain-building tests. Distinctive version and
     /// license prove that fallback provenance comes from the manifest data,
     /// not from module constants.

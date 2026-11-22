@@ -83,6 +83,13 @@ impl ReadinessState {
     /// Only Ready and Degraded do: Degraded is an explicit policy that says the
     /// probe could not enumerate everything but the capability answered. Every
     /// other state — including `Unknown`-derived `Unavailable` — fails closed.
+    ///
+    /// Degraded admission is currently inert in production: the live facts
+    /// collector marks `api_available` whenever the options payload names a
+    /// checkpoint, so `classify_a1111` can only return Degraded for hand-built
+    /// facts, and no production path can mint Degraded evidence (see the
+    /// collector-coupling test). The policy stays explicit so a future probe
+    /// that can genuinely produce it inherits fail-closed binding for free.
     pub fn admits_execution(self) -> bool {
         matches!(self, ReadinessState::Ready | ReadinessState::Degraded)
     }
@@ -754,6 +761,10 @@ pub fn classify_a1111(facts: &A1111Options) -> ReadinessState {
             } else {
                 // The checkpoint is known but the rest of the capability
                 // evidence could not be read: usable, not fully proven.
+                // Unreachable through the live collector below, which sets
+                // `api_available` whenever a checkpoint is present; only
+                // hand-built facts can take this arm, so no stale, partial or
+                // forged observation can arrive here as Degraded evidence.
                 ReadinessState::Degraded
             }
         }
@@ -1135,6 +1146,11 @@ fn a1111_facts(base_url: &str, address: SocketAddr) -> A1111Options {
                             .map(str::trim)
                             .filter(|name| !name.is_empty())
                             .map(str::to_string);
+                        // A named checkpoint counts as capability evidence: the
+                        // options payload proved a model is selected even when
+                        // the model list itself could not be read. This coupling
+                        // is what keeps the Degraded arm above unreachable
+                        // through live observations — see `admits_execution`.
                         facts.api_available = value
                             .get("sd_models")
                             .is_some_and(|entry| entry.is_array())
@@ -1241,6 +1257,118 @@ mod tests {
         });
         assert_eq!(state, ReadinessState::Degraded);
         assert!(state.is_selectable());
+    }
+
+    /// Every failed-probe shape must stay non-admissible: only an HTTP 200
+    /// that names a checkpoint can ever be Ready or Degraded. This is the
+    /// negative half of the Degraded policy — a timeout, a closed port, a
+    /// missing route, an auth wall, a server error or a checkpoint-less 200
+    /// must never become usable evidence.
+    #[test]
+    fn failed_probe_shapes_are_never_admissible() {
+        let inadmissible = vec![
+            ("closed port", A1111Options { port_closed: true, ..A1111Options::default() }),
+            ("open port, no API answer", A1111Options { transport_error: true, ..facts() }),
+            ("transport error, port shut", A1111Options { transport_error: true, ..A1111Options::default() }),
+            ("missing API route", A1111Options { status: Some(404), ..facts() }),
+            ("auth wall", A1111Options { status: Some(401), ..facts() }),
+            ("server error", A1111Options { status: Some(500), ..facts() }),
+            ("unexpected status", A1111Options { status: Some(302), ..facts() }),
+            ("no status", A1111Options { ..facts() }),
+            ("checkpoint-less 200", A1111Options { status: Some(200), api_available: true, ..facts() }),
+            ("blank checkpoint", A1111Options { status: Some(200), api_available: true, checkpoint: Some("   ".into()), ..facts() }),
+            ("non-JSON 200", A1111Options { status: Some(200), ..facts() }),
+        ];
+        for (shape, options) in inadmissible {
+            let state = classify_a1111(&options);
+            assert!(
+                !state.admits_execution() && !state.is_selectable(),
+                "{shape} must stay non-admissible, got {state:?}"
+            );
+            assert_ne!(state, ReadinessState::Ready, "{shape} must not be Ready");
+            assert_ne!(state, ReadinessState::Degraded, "{shape} must not be Degraded");
+        }
+        // The only admissible shapes: a 200 with a named checkpoint, with or
+        // without the full model list.
+        for api_available in [true, false] {
+            let state = classify_a1111(&A1111Options {
+                status: Some(200),
+                api_available,
+                checkpoint: Some("sd_xl_base_1.0.safetensors".into()),
+                ..facts()
+            });
+            assert!(state.admits_execution(), "checkpoint 200 must admit");
+        }
+    }
+
+    /// The live collector can never emit Degraded: it marks `api_available`
+    /// whenever the options payload names a checkpoint, so the classifier's
+    /// Degraded arm is unreachable through real observations. A checkpoint
+    /// without a model list still classifies Ready — that coupling is the
+    /// policy, and these mocks prove the collector implements it.
+    #[test]
+    fn live_collector_coupling_never_yields_degraded() {
+        let options = |body: serde_json::Value| {
+            test_support::ok_response(&serde_json::to_vec(&body).unwrap())
+        };
+        let observe = |body: serde_json::Value| {
+            let server = test_support::MockHttpServer::serve(vec![options(body)]);
+            let address = server.base_url()["http://".len()..]
+                .parse::<std::net::SocketAddr>()
+                .expect("mock binds a loopback socket address");
+            let facts = a1111_facts(server.base_url(), address);
+            let state = classify_a1111(&facts);
+            server.join();
+            (facts, state)
+        };
+        let (checkpoint_only, state) = observe(serde_json::json!({
+            "sd_model_checkpoint": "coupled.safetensors",
+        }));
+        assert_eq!(state, ReadinessState::Ready);
+        assert!(checkpoint_only.api_available, "a named checkpoint is capability evidence");
+        let (_, state) = observe(serde_json::json!({
+            "sd_models": [],
+        }));
+        assert_eq!(state, ReadinessState::Misconfigured);
+        let (_, state) = observe(serde_json::json!({
+            "sd_model_checkpoint": "   ",
+            "sd_models": [],
+        }));
+        assert_eq!(state, ReadinessState::Misconfigured);
+        let server = test_support::MockHttpServer::serve(vec![test_support::ok_response(b"not json")]);
+        let address = server.base_url()["http://".len()..]
+            .parse::<std::net::SocketAddr>()
+            .expect("mock binds a loopback socket address");
+        let facts = a1111_facts(server.base_url(), address);
+        server.join();
+        assert_eq!(classify_a1111(&facts), ReadinessState::Misconfigured);
+        assert!(!facts.api_available);
+        assert!(facts.checkpoint.is_none());
+    }
+
+    /// The Degraded policy is explicit: a hand-built Degraded record admits
+    /// execution, so nothing about this state is secretly fail-closed. The
+    /// policy is safe because the test above proves no live observation can
+    /// mint such a record — only a future probe that genuinely produces it
+    /// could, and it would inherit the same binding checks as Ready.
+    #[test]
+    fn degraded_policy_is_explicit_and_not_a_silent_refusal() {
+        let degraded = ProviderReadiness::new(
+            crate::image_generation::PROVIDER_ID,
+            TEXT_TO_IMAGE,
+            ReadinessState::Degraded,
+            "hand-built degraded record",
+            ProbeKind::ApiOptions,
+        );
+        assert!(degraded.state.admits_execution());
+        assert!(degraded.is_selectable());
+        assert!(admit_execution(&degraded).is_ok());
+        let unknown = ProviderReadiness::unknown("local.a1111", "text_to_image", "no evidence");
+        assert!(!unknown.state.admits_execution());
+        assert_eq!(
+            admit_execution(&unknown).expect_err("unknown stays refused").code,
+            "provider_readiness_unknown"
+        );
     }
 
     #[test]

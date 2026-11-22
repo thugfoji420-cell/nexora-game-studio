@@ -1950,6 +1950,14 @@ fn set_fixtures_for_test(enabled: bool) {
     FIXTURE_OVERRIDE.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether Dashboard fixture seeding/cleanup may run.
+///
+/// The environment variable is an end-to-end-test entry switch, not a
+/// security boundary: it only permits writing synthetic display rows. What
+/// keeps fixtures out of execution is structural — the seeder below refuses
+/// to create queued rows, every fixture id carries the `f1c7a000-` prefix,
+/// and the claim gate plus per-attempt dispatch admission apply to fixture
+/// rows exactly as they do to user rows.
 pub fn fixtures_enabled() -> bool {
     #[cfg(test)]
     if FIXTURE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2244,6 +2252,15 @@ pub fn seed_dashboard_fixtures(project: &ProjectState) -> Result<FixtureSeed, Jo
         let mut db = project.db.lock().unwrap();
         let tx = db.transaction()?;
         for spec in fixture_specs() {
+            // Structural execution guard: the Dashboard seeder writes display
+            // rows only. A queued row would be claimable by the worker, so a
+            // future spec that names one fails the whole seed loudly instead
+            // of creating executable work.
+            if spec.status == "queued" {
+                return Err(JobError::InvalidInput(
+                    "fixture seeder must never create queued jobs".into(),
+                ));
+            }
             let job_id = fixture_job_id(spec.index);
             let payload = fixture_payload(spec.provider);
             tx.execute(
@@ -12301,6 +12318,131 @@ mod fixture_seed_tests {
             "fixture images must be deleted with their fixtures"
         );
 
+        set_fixtures_for_test(false);
+    }
+
+    fn seed_only_project() -> (tempfile::TempDir, ProjectState) {
+        let dir = tempdir().unwrap();
+        let project = ProjectState::create(dir.path(), "Fixture Test").unwrap();
+        (dir, project)
+    }
+
+    fn asset_count(project: &ProjectState) -> i64 {
+        project
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM assets", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn tamper_to_queued(project: &ProjectState, index: usize) {
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET status='queued', attempt_count=0, error_code=NULL, error_message=NULL WHERE job_id=?1",
+                    [fixture_job_id(index)],
+                )
+            })
+            .unwrap();
+    }
+
+    /// Seeded fixtures are display rows, never work: nothing is queued, a
+    /// tick claims nothing, and every fixture status survives the tick.
+    #[test]
+    fn seeded_fixtures_create_no_executable_work() {
+        let _serial = serial();
+        set_fixtures_for_test(true);
+        let (_dir, project) = seed_only_project();
+        seed_dashboard_fixtures(&project).unwrap();
+        let before: Vec<(String, String)> = fixture_jobs(&project)
+            .iter()
+            .map(|job| (job.job_id.clone(), job.status.clone()))
+            .collect();
+        assert_eq!(before.len(), 15);
+        assert!(
+            before.iter().all(|(_, status)| status != "queued"),
+            "the seeder must never create queued rows"
+        );
+        assert!(
+            !tick(&project, "fixture-owner").unwrap(),
+            "no fixture row may be claimable"
+        );
+        let after: Vec<(String, String)> = fixture_jobs(&project)
+            .iter()
+            .map(|job| (job.job_id.clone(), job.status.clone()))
+            .collect();
+        assert_eq!(before, after, "a tick must not move any fixture row");
+        set_fixtures_for_test(false);
+    }
+
+    /// Even a tampered foreign-provider fixture row can never execute: the
+    /// synthetic display payload fails payload validation before any provider
+    /// logic runs, so the row dies at parse time with INVALID_JOB_PAYLOAD and
+    /// produces no asset. (Well-formed tampered payloads are refused one step
+    /// later at the claim gate; see
+    /// `tampered_provider_payload_fails_safely_without_retry_or_promotion`.)
+    #[test]
+    fn tampered_foreign_fixture_row_fails_closed_at_claim() {
+        let _serial = serial();
+        set_fixtures_for_test(true);
+        let (_dir, project) = seed_only_project();
+        seed_dashboard_fixtures(&project).unwrap();
+        let assets_before = asset_count(&project);
+        // Index 11 is a failed OpenAI fixture; force it back to queued as if
+        // a row had been tampered with outside the seeder contract.
+        tamper_to_queued(&project, 11);
+        assert!(tick(&project, "tamper-owner").unwrap(), "the tampered row is claimed");
+        let job = get(&project, &fixture_job_id(11)).unwrap();
+        assert_eq!(job.status.as_str(), "failed");
+        assert_eq!(
+            job.error_code.as_deref(),
+            Some("INVALID_JOB_PAYLOAD"),
+            "tampered fixture must die at payload validation"
+        );
+        assert_ne!(job.status.as_str(), "completed");
+        assert_eq!(asset_count(&project), assets_before, "no asset may be produced");
+        set_fixtures_for_test(false);
+    }
+
+    /// A tampered local-provider fixture row that is also made parseable
+    /// passes claim (local.a1111 is the verified provider) but still cannot
+    /// execute without live sealed evidence: with no provider configuration
+    /// the dispatch fails each attempt, retries to exhaustion, and produces
+    /// nothing.
+    #[test]
+    fn tampered_local_fixture_row_cannot_execute_without_evidence() {
+        let _serial = serial();
+        set_fixtures_for_test(true);
+        let (_dir, project) = seed_only_project();
+        seed_dashboard_fixtures(&project).unwrap();
+        let assets_before = asset_count(&project);
+        // Index 14 is a retryable failed local fixture; force it queued and
+        // repair its synthetic version stamp so the row parses like a real
+        // job and reaches the claim gate.
+        tamper_to_queued(&project, 14);
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET payload_json=REPLACE(payload_json, '\"providerVersion\":\"fixture\"', '\"providerVersion\":\"1.0.0\"') WHERE job_id=?1",
+                    [fixture_job_id(14)],
+                )
+            })
+            .unwrap();
+        for _ in 0..5 {
+            tick(&project, "tamper-owner").unwrap();
+            if get(&project, &fixture_job_id(14)).unwrap().status == "failed" {
+                break;
+            }
+        }
+        let job = get(&project, &fixture_job_id(14)).unwrap();
+        assert_eq!(job.status.as_str(), "failed", "the row must end failed, never completed");
+        let message = job.error_message.clone().unwrap_or_default();
+        assert!(
+            message.contains("provider config unavailable"),
+            "the row must die at dispatch for lack of live evidence: {message}"
+        );
+        assert_eq!(asset_count(&project), assets_before, "no asset may be produced");
         set_fixtures_for_test(false);
     }
 
