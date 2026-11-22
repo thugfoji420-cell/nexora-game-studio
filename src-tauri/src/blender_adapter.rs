@@ -802,10 +802,34 @@ mod tests {
     /// A wedged pass has to be ended here, because the job's lease is renewable
     /// for as long as the body runs: without this deadline the worker would wait
     /// on a dead child forever and the queue behind it would never move.
+    /// A child that lives far longer than the deadline, so "returned at the
+    /// deadline" and "returned when the child exited" are unmistakably
+    /// different facts even on a loaded machine.
+    fn long_running_child() -> std::process::Child {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = std::process::Command::new("cmd");
+            // ~5 s: ping sends one echo per second.
+            command.args(["/C", "ping -n 6 127.0.0.1 >NUL"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", "sleep 5"]);
+            command
+        };
+        command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn test child")
+    }
+
     #[test]
     fn a_pass_that_outlives_its_deadline_is_killed() {
         let deadline = std::time::Duration::from_millis(300);
-        let mut child = sleeping_child();
+        let mut child = long_running_child();
         let started = std::time::Instant::now();
         let error = wait_for_child(&mut child, deadline).expect_err("the pass must time out");
         let elapsed = started.elapsed();
@@ -814,10 +838,16 @@ mod tests {
             matches!(error, BlenderAdapterError::TimedOut(given) if given == deadline),
             "a deadline overrun must be reported as a timeout, got {error:?}"
         );
-        // Returns at the deadline, not when the child would have exited.
+        // The child would run for ~5 s, so finishing well inside that window
+        // proves the wait ended at its deadline rather than at the child's exit.
+        // The bound is deliberately generous: a thread that sleeps 250 ms per
+        // poll can be descheduled for seconds on a machine running the whole
+        // suite, and the fact under test is "did not wait for the child", not
+        // the scheduler's latency. The old 900 ms bound asserted the clock, not
+        // the behaviour, and failed when the suite saturated the CPU.
         assert!(
-            elapsed >= deadline && elapsed < std::time::Duration::from_millis(900),
-            "the wait must end at its deadline, took {elapsed:?}"
+            elapsed >= deadline && elapsed < std::time::Duration::from_millis(2_500),
+            "the wait must end at its deadline, not when the child exits, took {elapsed:?}"
         );
         // Killed and reaped: no child left running, no zombie.
         assert!(

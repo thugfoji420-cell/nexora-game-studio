@@ -3,6 +3,13 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { StudioOperationsPanel } from "../components/StudioOperationsPanel";
 import { SmartBrainImagePanel } from "../components/SmartBrainImagePanel";
 import {
+  AUTONOMY_SCOPE_ASSET_PIPELINE,
+  approveImageAssetAutonomously,
+  approveModel3dAssetAutonomously,
+  grantAutonomyConsent,
+  revokeAutonomyConsent,
+} from "../services/approval";
+import {
   chatImageProvider,
   cloudSwitchPrompt,
   createImageGenerationJob,
@@ -276,7 +283,7 @@ interface ImageRetryContext {
 }
 
 interface ResultCard {
-  kind: "image" | "video" | "model3d" | "code" | "maintenance" | "game_preview" | "unity_launcher";
+  kind: "image" | "video" | "model3d" | "code" | "maintenance" | "game_preview" | "unity_launcher" | "consent";
   status: "working" | "ready" | "approved" | "deployed" | "error";
   label: string;
   assetId?: string;
@@ -313,6 +320,9 @@ interface ResultCard {
   selfFix?: { checks: SelfFixCheck[]; pass?: number; escalated?: boolean };
   /** maintenance cards: one-click rollback to the pre-fix git checkpoint. */
   rollback?: { sha: string; label: string };
+  /** consent cards: an autonomous flow waiting for an explicit user choice.
+   *  Approvals are never manufactured — the buttons below are the decision. */
+  consent?: { flow: "asset_pack" | "full_pipeline"; plan: AgentPlan };
 }
 
 export type WorkStepStatus = "running" | "done" | "error" | "queued";
@@ -1012,7 +1022,7 @@ const INTENT_LABEL: Record<string, string> = {
   video: "Video only",
   model3d: "Direct 3D (text-to-3D)",
   full_pipeline: "Full pipeline (concept → 3D → optimize)",
-  asset_pack: "Complete asset pack (autonomous: image → 3D → approve → Unity)",
+  asset_pack: "Complete asset pack (image → 3D; you choose autonomous or review-each-step)",
   full_game: "Full game, one prompt (design → code → assets → engine)",
   code: "Code / App (any language)",
   chat: "Question / advice",
@@ -2904,8 +2914,87 @@ export function StudioChatPage({
     }
   };
 
-  /** Autonomous multi-step pack: image → approve → 3D → optimize → approve → Unity. */
-  const runAssetPack = async (plan: AgentPlan, msgId: string) => {
+  /** Ask the user how an autonomous flow should proceed.
+   *
+   * Nothing is approved before this answer: the previous code approved the
+   * concept and the final mesh itself, which made a pipeline decision
+   * indistinguishable from a human one in the audit trail. */
+  const presentAutonomyConsent = (
+    plan: AgentPlan,
+    msgId: string,
+    flow: "asset_pack" | "full_pipeline",
+  ) => {
+    updateMsg(msgId, {
+      text:
+        flow === "asset_pack"
+          ? "This asset pack can run autonomously (image → 3D → final approval). NEXORA will not approve anything on your behalf unless you choose it here."
+          : "This full pipeline can run autonomously (concept → 3D → optimization). NEXORA will not approve anything on your behalf unless you choose it here.",
+      card: {
+        kind: "consent",
+        status: "ready",
+        label: flow === "asset_pack" ? "Autonomous asset pack" : "Full pipeline",
+        consent: { flow, plan },
+      },
+    });
+  };
+
+  /** Apply the user's explicit answer to a consent card.
+   *
+   * "Review each step" generates the concept and stops at the image review
+   * card, so approval stays a genuine next action. "Run autonomously" records
+   * one scoped, expiring consent and passes its id to every system approval in
+   * the plan; the backend refuses any of them without it. */
+  const handleAutonomyChoice = async (
+    msgId: string,
+    card: ResultCard,
+    choice: "autonomous" | "review",
+  ) => {
+    const request = card.consent;
+    if (!request || card.busy) return;
+    updateCard(msgId, { busy: true });
+    if (choice === "review") {
+      try {
+        const { assetId, previewUrl } = await runImage(request.plan, msgId, {});
+        updateMsg(msgId, {
+          text: "Concept ready ✓ — review it, then approve to continue to 3D.",
+          card: { kind: "image", status: "ready", label: request.plan.subject, assetId, previewUrl },
+        });
+      } catch (error) {
+        const message = describeError(error);
+        updateMsg(msgId, {
+          text: `Concept generation failed: ${message}`,
+          card: { kind: "consent", status: "error", label: card.label, consent: request, busy: false, error: message },
+        });
+      }
+      return;
+    }
+    let consentId: string | null = null;
+    try {
+      const consent = await grantAutonomyConsent(AUTONOMY_SCOPE_ASSET_PIPELINE, msgId);
+      consentId = consent.consentId;
+      if (request.flow === "asset_pack") {
+        await runAssetPack(request.plan, msgId, consent.consentId);
+      } else {
+        await runFullPipeline(request.plan, msgId, consent.consentId);
+      }
+    } catch (error) {
+      const message = describeError(error);
+      updateMsg(msgId, {
+        text: `Autonomy stopped: ${message}`,
+        card: { kind: "consent", status: "error", label: card.label, consent: request, busy: false, error: message },
+      });
+    } finally {
+      // The grant authorized this plan, not the session: retire it now so a
+      // later press cannot silently reuse it.
+      if (consentId) void revokeAutonomyConsent(consentId).catch(() => undefined);
+    }
+  };
+
+  /** Autonomous multi-step pack: image → 3D → optimized asset.
+   *
+   * Every approval is a SYSTEM decision inside `consentId`; the backend refuses
+   * it when the grant is missing, expired, revoked or from another plan. */
+  const runAssetPack = async (plan: AgentPlan, msgId: string, consentId: string) => {
     const stepLog: string[] = [];
     const mark = (n: number, total: number, text: string) => {
       stepLog.push(`✓ Step ${n}/${total}`);
@@ -2916,8 +3005,8 @@ export function StudioChatPage({
     updateMsg(msgId, { text: "Step 1/3 — Generating concept image…" });
     const holder: { jobId?: string } = {};
     const { assetId: imageAssetId } = await runImage(plan, msgId, holder);
-    await approveImageAsset(imageAssetId, holder.jobId ?? null);
-    mark(1, total, "Step 1/3 ✓ Concept image ready & approved.");
+    await approveImageAssetAutonomously(imageAssetId, holder.jobId ?? null, consentId, msgId);
+    mark(1, total, "Step 1/3 ✓ Concept image ready & approved by your autonomy consent.");
 
     updateMsg(msgId, {
       text: `${stepLog.join("  ")}\nStep 2/3 — 3D generation from the approved concept (${QUALITY_LABEL[plan.quality]}). On a 4 GB GPU this can take ~25-40 minutes…`,
@@ -2926,7 +3015,7 @@ export function StudioChatPage({
     mark(2, total, "Step 2/3 ✓ 3D clean + PBR painted + LODs ready.");
 
     updateMsg(msgId, { text: `${stepLog.join("  ")}\nStep 3/3 — Approving the final asset…` });
-    await approveModel3dAsset({ assetId: assetId3d, processingJobId });
+    await approveModel3dAssetAutonomously(assetId3d, processingJobId, consentId, msgId);
     updateCard(msgId, {
       kind: "model3d",
       status: "approved",
@@ -3481,17 +3570,10 @@ ${graphicsReport}`,
         return;
       }
 
-      // full_pipeline: concept image -> approve -> image_to_3d -> processing
-      addWorkStep(msgId, "run", "Full pipeline: concept → 3D → optimize");
-      updateMsg(msgId, { text: "Step 1/3 — generating concept image (768×768, high detail)..." });
-      const concept = await runImage({ ...plan, count: 1, quality: "high" }, msgId, {});
-      updateMsg(msgId, { text: "Step 1/3 ✓ concept ready. Approving and starting the 3D stage..." });
-      await approveImageAsset(concept.assetId, null);
-      const { assetId, processingJobId } = await runModel3d(plan, msgId, concept.assetId);
-      updateMsg(msgId, {
-        text: "Full pipeline complete ✓ — the asset is clean, painted and optimized. Approve it, then load it into Unity.",
-        card: { ...cardBase, status: "ready", assetId, processingJobId, previewUrl: concept.previewUrl },
-      });
+      // full_pipeline: concept image -> 3D -> processing. Approval requires an
+      // explicit user decision, so the flow starts from a consent card.
+      presentAutonomyConsent(plan, msgId, "full_pipeline");
+      return;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       failRunningSteps(msgId, message);
@@ -3629,7 +3711,8 @@ ${graphicsReport}`,
       // directly. Unity deployment remains optional (Send to Unity button).
       // Code generation also works projectless (save guides later).
       if (plan.intent === "asset_pack") {
-        await runAssetPack(plan, planMsgId);
+        // Autonomy is a decision, not a default: ask before approving anything.
+        presentAutonomyConsent(plan, planMsgId, "asset_pack");
         return;
       }
       if (plan.intent === "full_game") {
@@ -3763,6 +3846,29 @@ ${graphicsReport}`,
         },
       });
     }
+  };
+
+  /** Autonomous full pipeline (concept → 3D → optimization) inside a consent. */
+  const runFullPipeline = async (plan: AgentPlan, msgId: string, consentId: string) => {
+    addWorkStep(msgId, "run", "Full pipeline: concept → 3D → optimize");
+    updateMsg(msgId, { text: "Step 1/3 — generating concept image (768×768, high detail)..." });
+    const concept = await runImage({ ...plan, count: 1, quality: "high" }, msgId, {});
+    updateMsg(msgId, {
+      text: "Step 1/3 ✓ concept ready. Approving under your autonomy consent and starting the 3D stage...",
+    });
+    await approveImageAssetAutonomously(concept.assetId, null, consentId, msgId);
+    const { assetId, processingJobId } = await runModel3d(plan, msgId, concept.assetId);
+    updateMsg(msgId, {
+      text: "Full pipeline complete ✓ — the asset is clean, painted and optimized. Approve it, then load it into Unity.",
+      card: {
+        kind: "model3d",
+        status: "ready",
+        label: plan.subject,
+        assetId,
+        processingJobId,
+        previewUrl: concept.previewUrl,
+      },
+    });
   };
 
   const handleApproveImage = async (msgId: string, card: ResultCard) => {
@@ -4233,6 +4339,24 @@ ${graphicsReport}`,
           <div className="studio-chat-card__ok">Unity ✓ {card.unityRoot}</div>
         )}
         <div className="studio-chat-card__actions">
+          {card.kind === "consent" && card.consent && (
+            <>
+              <button
+                className="btn btn--primary"
+                disabled={card.busy}
+                onClick={() => void handleAutonomyChoice(msg.id, card, "autonomous")}
+              >
+                ⚡ Run autonomously
+              </button>
+              <button
+                className="btn"
+                disabled={card.busy}
+                onClick={() => void handleAutonomyChoice(msg.id, card, "review")}
+              >
+                👁 Review each step
+              </button>
+            </>
+          )}
           {card.kind === "code" && (
             <>
               {card.status !== "approved" && card.status !== "deployed" ? (

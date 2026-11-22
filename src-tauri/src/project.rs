@@ -773,6 +773,29 @@ impl ProjectState {
             }
         }
 
+        // Migration 33 (Phase 1): approval provenance and autonomy consent.
+        // The approval row must name who decided it, a system decision must
+        // carry the consent that authorized it, and every mandatory gate reads
+        // `valid_asset_approvals` instead of the raw table.
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 33 {
+            let has_column: i64 = db.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('asset_approvals') WHERE name='decision_source'",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_column == 0 {
+                db.execute_batch(include_str!("../migrations/033_approval_provenance.sql"))?;
+            } else {
+                db.execute(
+                    "INSERT INTO schema_version (version, applied_at_ms) VALUES (33, strftime('%s','now') * 1000)",
+                    [],
+                )?;
+            }
+        }
+
         Ok(())
     }
 
@@ -1598,7 +1621,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (assets, jobs, events, version, source.as_str()),
-            (1, 0, 0, 32, "imported")
+            (1, 0, 0, 33, "imported")
         );
     }
 
@@ -1631,7 +1654,7 @@ mod tests {
             db.query_row("SELECT COUNT(*) FROM job_events WHERE job_id='job-1'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved,             (1, 1, 1, 32));
+        assert_eq!(preserved,             (1, 1, 1, 33));
         project.with_db(|db| {
             db.execute("INSERT INTO jobs (job_id, job_type, status, payload_json, created_at_ms, updated_at_ms, max_attempts) VALUES ('job-2', 'provider.diagnostic', 'queued', '{}', 3, 3, 1)", [])?;
             Ok(())
@@ -1670,7 +1693,7 @@ mod tests {
             db.query_row("SELECT media_width FROM assets WHERE asset_id='image-asset'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 32));
+        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 33));
     }
 
     #[test]
@@ -2036,7 +2059,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path().join("FreshMigration");
         let project = ProjectState::create(&root, "Fresh").unwrap();
-        assert_eq!(schema_version_on_disk(&root), 32);
+        assert_eq!(schema_version_on_disk(&root), 33);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
         assert!(table_on_disk(&root, "routing_decisions"));
@@ -2079,7 +2102,7 @@ mod tests {
         assert!(!table_on_disk(&root, "job_configurations"));
 
         let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 32);
+        assert_eq!(schema_version_on_disk(&root), 33);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
         // Populated history survives the upgrade untouched.
@@ -2147,7 +2170,7 @@ mod tests {
             db.execute_batch("DROP TABLE job_configurations;").unwrap();
         }
         let recovered = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 32);
+        assert_eq!(schema_version_on_disk(&root), 33);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
         let jobs: i64 = recovered
@@ -2179,7 +2202,7 @@ mod tests {
         assert!(!table_on_disk(&root, "routing_decisions"));
 
         let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 32);
+        assert_eq!(schema_version_on_disk(&root), 33);
         assert!(table_on_disk(&root, "routing_decisions"));
         let (jobs, decisions, admissions): (i64, i64, i64) = reopened
             .with_db(|db| {
@@ -2227,7 +2250,7 @@ mod tests {
         assert!(!table_on_disk(&root, "job_resource_admissions"));
 
         let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 32);
+        assert_eq!(schema_version_on_disk(&root), 33);
         assert!(table_on_disk(&root, "job_resource_admissions"));
         let (jobs, admissions): (i64, i64) = reopened
             .with_db(|db| {

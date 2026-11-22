@@ -593,6 +593,18 @@ status before copying anything to an engine target. The Smart Brain image panel
 auto-starts 3D. Any change that weakens a backend gate to simplify a UI flow is a
 product defect.
 
+**Provenance (Phase 1, migration 033 — CONFIRMED).** An approval row now names who
+decided it. `actor_type` is `user`, `system` or `legacy`; a system decision must
+carry the `consent_id` of a live autonomy grant, and every mandatory gate reads
+the `valid_asset_approvals` view, which refuses a system row without its consent
+and a row whose `approval_stage` does not match the gate. Autonomy is an explicit
+choice on a consent card (“Run autonomously” / “Review each step”), persisted for
+one plan with a 30-minute expiry and revoked when the flow ends; it never
+approves anything by itself, and it does not grant paid spending. Rows written
+before migration 033 are labelled `legacy` rather than `user`, because their
+provenance cannot be reconstructed. `docs/approval-provenance.md` is the
+contract.
+
 Governing statement:
 
 > **QUALITY FIRST. AUTOMATION FIRST. ESSENTIAL APPROVALS ALWAYS.**
@@ -914,7 +926,7 @@ in Vitest; Rust tests run through the patched `test:rust` wrapper (bare
 | Blender processing: cleanup, repair, optimize, LODs, GLB export | `blender.rs`, `blender_adapter.rs`, `model3d_processing.rs` |
 | GLB structural validation | `model3d_validation.rs` |
 | Three.js interactive viewer + video preview component | `Model3dViewer`, `AssetVideoPreview` components |
-| Approve / reject / reprocess with backend re-check before delivery | `asset_approvals`, `asset_delivery.rs` |
+| Approve / reject / reprocess with backend re-check before delivery | `asset_approvals` + `valid_asset_approvals`, `asset_delivery.rs`; provenance and autonomy consent in `approval.rs`, migration 033 (`docs/approval-provenance.md`) |
 | Unity multi-target approved-only delivery (manifest, checksums) | `asset_delivery.rs`, `unity_scripts.rs`; UPM prototype in `unity/` |
 | Provider registry with capabilities, compatibility, health | `providers.rs`, `capability_registry.rs`, `provider_probe.rs` |
 | Hardware detection and resource guards | `hardware.rs`, `resource_guard.rs`, `resource_pressure.rs`, `gpu_guard.rs` |

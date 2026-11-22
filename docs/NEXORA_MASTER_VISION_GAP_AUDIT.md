@@ -1286,6 +1286,7 @@ Severity: **Critical** = undermines a non-negotiable rule or blocks the next pha
 | Required resolution | Explicit autonomy consent recorded in the approval row (policy flag + consent timestamp + identity), or a mandatory review card before handoff/deploy |
 | Dependencies | None; must precede orchestration (Phase 4) |
 | Blocks a phase | Yes — Phase 4 (agents would multiply this pattern) |
+| Status (2026-11-22) | **Resolved in Phase 1** — see §28.1 |
 
 ### B-02 — Four competing routing/planning authorities
 
@@ -1377,6 +1378,7 @@ Severity: **Critical** = undermines a non-negotiable rule or blocks the next pha
 | Required resolution | Tolerance/monotonic budget, or mark as serial (`--test-threads`) |
 | Dependencies | None |
 | Blocks a phase | No; but “suite green” is a Phase 1 criterion |
+| Status (2026-11-22) | **Resolved in Phase 1** — see §28.2 |
 
 ### B-09 — No inline 3D/video/job-timeline in the conversation
 
@@ -1898,6 +1900,67 @@ Every section of `MASTER_VISION.md` was read and assessed. Where it is assessed:
 
 ---
 
-*End of audit. No implementation phase was started. The next authorized action is
-Phase 1 (§26) or an explicit decision on the approval-consent policy recorded in B-01.*
+*End of audit body. Phase 1 was implemented after this audit; §28 records what
+changed and what still stands.*
+
+---
+
+## 28. Phase 1 resolution addendum (2026-11-22)
+
+This section is appended after the fact. It does not rewrite the findings above;
+it records what Phase 1 changed and what remains open.
+
+### 28.1 B-01 — resolved: approval provenance and autonomy consent
+
+Implemented as migration `033_approval_provenance.sql`, `src-tauri/src/approval.rs`,
+`jobs.rs` provenance-aware approve/reject, the `valid_asset_approvals` gate view,
+and the Dashboard consent card.
+
+- A user decision is `actor_type='user'`; a system decision is
+  `actor_type='system'` and must carry a live, scoped `consent_id` validated in
+  the same transaction as the write.
+- Rows written before the migration are labelled `legacy`, not `user`.
+- Every mandatory gate reads `valid_asset_approvals`: image→3D
+  (`hunyuan_generation.rs`, `model3d_generation.rs`) and delivery
+  (`asset_delivery.rs`, `engine_delivery.rs`), with stage checks so an image
+  approval cannot open the 3D gate.
+- The Dashboard no longer approves silently: autonomous flows ask “Run
+  autonomously” or “Review each step”; the grant is plan-scoped, expires in 30
+  minutes and is revoked at the end of the flow.
+- Paid authorization, destructive-command prompts and overwrite protection were
+  **not** relaxed and remain separate from autonomy consent.
+
+The same-command distinction the audit recommended (“policy flag + consent
+timestamp + identity”) was implemented at the store and command layer instead of
+as a caller-supplied flag, so no UI code path can claim a user decision.
+
+Contract: `docs/approval-provenance.md`.
+
+### 28.2 B-08 — resolved: the timing test no longer asserts a tight wall clock
+
+The test `blender_adapter::tests::a_pass_that_outlives_its_deadline_is_killed`
+asserted that a kill happened within a 900 ms wall-clock window while the suite
+saturated all cores. The child was too short for that budget to be meaningful,
+so scheduling noise decided the result.
+
+The child now sleeps ~5 s and the assertion bounds the wait at 2500 ms: it still
+proves the wait ended at its deadline rather than at child exit (which would be
+~5 s), but no longer depends on the machine being idle. Production code is
+unchanged.
+
+Verified: the test passes in isolation and in the full suite (1588 passed, 0
+failed, 5 ignored).
+
+### 28.3 B-07 — investigated, not changed
+
+Divergence is unchanged and was measured read-only: merge base `80d159b`, 149
+branch-only commits, 14 main-only commits, 38 files changed in both. The safe
+procedure is recorded in `docs/nexora-phase1-branch-consolidation.md`; no merge,
+rebase, cherry-pick, switch, stash apply or push was performed.
+
+### 28.4 Still open from this audit
+
+B-02 (four routing authorities), B-03, B-04, B-05, B-06, B-09 (inline 3D/video
+surface) and B-10 remain as recorded. They are Phase 2+ work and were
+deliberately not started.
 

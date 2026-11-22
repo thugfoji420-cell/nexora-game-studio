@@ -1,4 +1,33 @@
-# HANDOFF — Image factory + Smart Brain image routing
+# HANDOFF — Phase 1 governance, then image factory + Smart Brain image routing
+
+## Phase 1 — integrity baseline and governance (latest)
+
+Approval provenance is implemented end to end. The defect: both approval
+commands wrote `approved_by='user'` for every caller, and the Dashboard's
+autonomous flows (`asset_pack`, `full_pipeline`) called them directly, so a
+pipeline decision was recorded as a human one.
+
+- Migration `033_approval_provenance.sql`: provenance columns on
+  `asset_approvals`, `autonomy_consents`, and the `valid_asset_approvals` view.
+- `src-tauri/src/approval.rs`: decision provenance, pure consent validation,
+  grant/revoke. `jobs::approve_{image,model3d}_asset_by_system` are the only
+  system routes; the plain commands remain user decisions.
+- Every mandatory gate reads `valid_asset_approvals`: image→3D
+  (`hunyuan_generation.rs`, `model3d_generation.rs`) and delivery
+  (`asset_delivery.rs`, `engine_delivery.rs`). An image approval cannot satisfy
+  the 3D gate; a system row without its consent is invalid.
+- Dashboard: autonomous flows now show a consent card (“Run autonomously” /
+  “Review each step”); the grant is scoped to the message, expires in 30 minutes
+  and is revoked when the flow ends. Contract: `docs/approval-provenance.md`.
+- Rust test stability: the Blender deadline test now measures against a ~5 s
+  child (it previously asserted a 900 ms wall-clock bound and failed under load).
+- Branch divergence is analysed, not changed: 149 branch-only vs 14 main-only
+  commits, 38 files changed in both. See
+  `docs/nexora-phase1-branch-consolidation.md`.
+
+---
+
+# Image factory + Smart Brain image routing
 
 Status: **routing implemented in `local.a1111`** (readiness probe + capability
 registration + image intent routing + tests). UI: mounted as `SmartBrainImagePanel` in `StudioChatPage` beside

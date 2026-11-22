@@ -5551,16 +5551,101 @@ fn recover_with(project: &ProjectState, lease_cutoff: Option<i64>) -> Result<usi
     Ok(recovered)
 }
 
+/// How an approval came to exist.
+///
+/// `User` is an explicit approval action. `System` is only legal inside a
+/// recorded autonomy consent; the consent is validated against this same
+/// transaction, so an approval can never be written on the strength of a
+/// consent that was revoked, expired or issued for another plan.
+enum ApprovalRequest<'a> {
+    User,
+    System {
+        consent_id: &'a str,
+        plan_ref: Option<&'a str>,
+    },
+}
+
+fn resolve_provenance(
+    tx: &rusqlite::Transaction<'_>,
+    stage: crate::approval::ApprovalStage,
+    request: ApprovalRequest<'_>,
+) -> Result<crate::approval::DecisionProvenance, JobError> {
+    match request {
+        ApprovalRequest::User => Ok(crate::approval::DecisionProvenance::user(stage)),
+        ApprovalRequest::System {
+            consent_id,
+            plan_ref,
+        } => {
+            let stored = crate::approval::consent_in_tx(tx, consent_id).map_err(JobError::Database)?;
+            crate::approval::validate_consent(
+                stored.as_ref(),
+                crate::approval::AUTONOMY_SCOPE_ASSET_PIPELINE,
+                plan_ref,
+                now_ms(),
+            )
+            .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+            Ok(crate::approval::DecisionProvenance::system(
+                stage,
+                consent_id,
+                plan_ref,
+            ))
+        }
+    }
+}
+
+/// Approve the final 3D asset as an explicit user decision.
 pub fn approve_model3d_asset(
     project: &ProjectState,
     asset_id: &str,
     processing_job_id: &str,
 ) -> Result<(), JobError> {
+    approve_model3d_asset_with(
+        project,
+        asset_id,
+        processing_job_id,
+        ApprovalRequest::User,
+    )
+}
+
+/// Approve the final 3D asset as a system decision inside a recorded consent.
+pub fn approve_model3d_asset_by_system(
+    project: &ProjectState,
+    asset_id: &str,
+    processing_job_id: &str,
+    consent_id: &str,
+    plan_ref: Option<&str>,
+) -> Result<(), JobError> {
+    approve_model3d_asset_with(
+        project,
+        asset_id,
+        processing_job_id,
+        ApprovalRequest::System {
+            consent_id,
+            plan_ref,
+        },
+    )
+}
+
+fn approve_model3d_asset_with(
+    project: &ProjectState,
+    asset_id: &str,
+    processing_job_id: &str,
+    request: ApprovalRequest<'_>,
+) -> Result<(), JobError> {
+    let plan_ref_owned = match &request {
+        ApprovalRequest::System { plan_ref, .. } => plan_ref.map(str::to_string),
+        ApprovalRequest::User => None,
+    };
     let mut db = project
         .db
         .lock()
         .map_err(|_| JobError::Database(rusqlite::Error::ExecuteReturnedResults))?;
     let tx = db.transaction()?;
+    let provenance = resolve_provenance(
+        &tx,
+        crate::approval::ApprovalStage::Model3dFinal,
+        request,
+    )?;
 
     // Verify asset exists and is a model3d
     let asset: Option<(String, String)> = tx
@@ -5642,18 +5727,39 @@ pub fn approve_model3d_asset(
         )));
     }
 
-    // Insert or update asset_approvals
+    // Insert or update asset_approvals, naming who decided and why.
     let now = now_ms();
+    let provenance_json = provenance.to_json(plan_ref_owned.as_deref());
     tx.execute(
-        "INSERT INTO asset_approvals (asset_id, status, approved_by, approved_at_ms, approved_job_id, created_at_ms, updated_at_ms)
-         VALUES (?1, 'approved', 'user', ?2, ?3, ?4, ?5)
+        "INSERT INTO asset_approvals (asset_id, status, approved_by, approved_at_ms, approved_job_id, created_at_ms, updated_at_ms,
+                decision_source, actor_type, actor_id, approval_stage, consent_id, decision_at_ms, provenance_json)
+         VALUES (?1, 'approved', ?2, ?3, ?4, ?3, ?3, ?5, ?6, ?7, ?8, ?9, ?3, ?10)
          ON CONFLICT(asset_id) DO UPDATE SET
            status = 'approved',
-           approved_by = 'user',
-           approved_at_ms = ?2,
-           approved_job_id = ?3,
-           updated_at_ms = ?5",
-        rusqlite::params![asset_id, now, job_id, now, now],
+           approved_by = ?2,
+           approved_at_ms = ?3,
+           approved_job_id = ?4,
+           updated_at_ms = ?3,
+           decision_source = ?5,
+           actor_type = ?6,
+           actor_id = ?7,
+           approval_stage = ?8,
+           consent_id = ?9,
+           decision_at_ms = ?3,
+           provenance_json = ?10,
+           revoked_at_ms = NULL",
+        rusqlite::params![
+            asset_id,
+            provenance.approved_by(),
+            now,
+            job_id,
+            provenance.decision_source.as_str(),
+            provenance.actor_type.as_str(),
+            provenance.actor_id,
+            provenance.approval_stage.as_str(),
+            provenance.consent_id,
+            provenance_json
+        ],
     )?;
 
     // Update asset processing_status
@@ -5676,11 +5782,56 @@ pub fn approve_image_asset(
     asset_id: &str,
     generation_job_id: Option<&str>,
 ) -> Result<(), JobError> {
+    approve_image_asset_with(
+        project,
+        asset_id,
+        generation_job_id,
+        ApprovalRequest::User,
+    )
+}
+
+/// Approve a generated image as a system decision inside a recorded consent.
+///
+/// This is the only route an autonomous chain may use: a plain
+/// `approve_image_asset` call always records a user decision.
+pub fn approve_image_asset_by_system(
+    project: &ProjectState,
+    asset_id: &str,
+    generation_job_id: Option<&str>,
+    consent_id: &str,
+    plan_ref: Option<&str>,
+) -> Result<(), JobError> {
+    approve_image_asset_with(
+        project,
+        asset_id,
+        generation_job_id,
+        ApprovalRequest::System {
+            consent_id,
+            plan_ref,
+        },
+    )
+}
+
+fn approve_image_asset_with(
+    project: &ProjectState,
+    asset_id: &str,
+    generation_job_id: Option<&str>,
+    request: ApprovalRequest<'_>,
+) -> Result<(), JobError> {
+    let plan_ref_owned = match &request {
+        ApprovalRequest::System { plan_ref, .. } => plan_ref.map(str::to_string),
+        ApprovalRequest::User => None,
+    };
     let mut db = project
         .db
         .lock()
         .map_err(|_| JobError::Database(rusqlite::Error::ExecuteReturnedResults))?;
     let tx = db.transaction()?;
+    let provenance = resolve_provenance(
+        &tx,
+        crate::approval::ApprovalStage::ImageHandoff,
+        request,
+    )?;
 
     let asset: Option<(String, String, String)> = tx
         .query_row(
@@ -5729,13 +5880,28 @@ pub fn approve_image_asset(
     }
 
     let now = now_ms();
+    let provenance_json = provenance.to_json(plan_ref_owned.as_deref());
     tx.execute(
-        "INSERT INTO asset_approvals (asset_id, status, approved_by, approved_at_ms, approved_job_id, created_at_ms, updated_at_ms)
-         VALUES (?1, 'approved', 'user', ?2, ?3, ?4, ?5)
+        "INSERT INTO asset_approvals (asset_id, status, approved_by, approved_at_ms, approved_job_id, created_at_ms, updated_at_ms,
+                decision_source, actor_type, actor_id, approval_stage, consent_id, decision_at_ms, provenance_json)
+         VALUES (?1, 'approved', ?2, ?3, ?4, ?3, ?3, ?5, ?6, ?7, ?8, ?9, ?3, ?10)
          ON CONFLICT(asset_id) DO UPDATE SET
-           status='approved', approved_by='user', approved_at_ms=?2,
-           approved_job_id=?3, rejection_reason=NULL, updated_at_ms=?5",
-        rusqlite::params![asset_id, now, generation_job_id, now, now],
+           status='approved', approved_by=?2, approved_at_ms=?3,
+           approved_job_id=?4, rejection_reason=NULL, updated_at_ms=?3,
+           decision_source=?5, actor_type=?6, actor_id=?7, approval_stage=?8,
+           consent_id=?9, decision_at_ms=?3, provenance_json=?10, revoked_at_ms=NULL",
+        rusqlite::params![
+            asset_id,
+            provenance.approved_by(),
+            now,
+            generation_job_id,
+            provenance.decision_source.as_str(),
+            provenance.actor_type.as_str(),
+            provenance.actor_id,
+            provenance.approval_stage.as_str(),
+            provenance.consent_id,
+            provenance_json
+        ],
     )?;
     tx.commit()?;
     Ok(())
@@ -5802,12 +5968,15 @@ pub fn reject_image_asset(
         .filter(|value| !value.is_empty())
         .unwrap_or("rejected at the image review gate");
     tx.execute(
-        "INSERT INTO asset_approvals (asset_id, status, approved_by, rejection_reason, created_at_ms, updated_at_ms)
-         VALUES (?1, 'rejected', 'user', ?2, ?3, ?3)
+        "INSERT INTO asset_approvals (asset_id, status, approved_by, rejection_reason, created_at_ms, updated_at_ms,
+                decision_source, actor_type, actor_id, approval_stage, decision_at_ms, provenance_json)
+         VALUES (?1, 'rejected', 'user', ?2, ?3, ?3, 'user', 'user', 'local-user', 'image_handoff', ?3, ?4)
          ON CONFLICT(asset_id) DO UPDATE SET
            status='rejected', approved_by='user', approved_at_ms=NULL,
-           rejection_reason=?2, updated_at_ms=?3",
-        rusqlite::params![asset_id, reason, now],
+           rejection_reason=?2, updated_at_ms=?3, decision_source='user',
+           actor_type='user', actor_id='local-user', approval_stage='image_handoff',
+           decision_at_ms=?3, provenance_json=?4",
+        rusqlite::params![asset_id, reason, now, "{\"actorType\":\"user\",\"decisionSource\":\"user\",\"approvalStage\":\"image_handoff\",\"detail\":\"explicit rejection in the image review gate\"}"],
     )?;
     tx.execute(
         "UPDATE assets SET processing_status='rejected' WHERE asset_id=?1",
@@ -5883,13 +6052,20 @@ pub fn reject_model3d_asset(
     // Insert or update asset_approvals
     let now = now_ms();
     tx.execute(
-        "INSERT INTO asset_approvals (asset_id, status, rejection_reason, approved_job_id, created_at_ms, updated_at_ms)
-         VALUES (?1, 'rejected', ?2, ?3, ?4, ?5)
+        "INSERT INTO asset_approvals (asset_id, status, rejection_reason, approved_job_id, created_at_ms, updated_at_ms,
+                decision_source, actor_type, actor_id, approval_stage, decision_at_ms, provenance_json)
+         VALUES (?1, 'rejected', ?2, ?3, ?4, ?5, 'user', 'user', 'local-user', 'model3d_final', ?4,
+                 '{\"actorType\":\"user\",\"decisionSource\":\"user\",\"approvalStage\":\"model3d_final\",\"detail\":\"explicit rejection in the 3D review gate\"}')
          ON CONFLICT(asset_id) DO UPDATE SET
            status = 'rejected',
            rejection_reason = ?2,
            approved_job_id = ?3,
-           updated_at_ms = ?5",
+           updated_at_ms = ?5,
+           decision_source = 'user',
+           actor_type = 'user',
+           actor_id = 'local-user',
+           approval_stage = 'model3d_final',
+           decision_at_ms = ?4",
         rusqlite::params![asset_id, rejection_reason, job_id, now, now],
     )?;
 

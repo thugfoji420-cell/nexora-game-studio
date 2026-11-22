@@ -584,8 +584,8 @@ pub fn approved_model_for_delivery(
         .query_row(
             "SELECT managed_master_path, checksum, original_filename, media_kind,
                     processing_status,
-                    (SELECT status FROM asset_approvals WHERE asset_id=assets.asset_id),
-                    (SELECT approved_job_id FROM asset_approvals WHERE asset_id=assets.asset_id)
+                    (SELECT status FROM valid_asset_approvals WHERE asset_id=assets.asset_id AND approval_stage IN ('model3d_final','texture_output')),
+                    (SELECT approved_job_id FROM valid_asset_approvals WHERE asset_id=assets.asset_id AND approval_stage IN ('model3d_final','texture_output'))
              FROM assets WHERE asset_id=?1 AND project_id=?2 AND status='ready'",
             rusqlite::params![asset_id, project.manifest.project_id],
             |row| {
@@ -684,7 +684,7 @@ pub fn record_delivery(
     // delivery row can always carry.
     let has_approval: Option<String> = db
         .query_row(
-            "SELECT status FROM asset_approvals WHERE asset_id=?1",
+            "SELECT status FROM valid_asset_approvals WHERE asset_id=?1 AND approval_stage IN ('model3d_final','texture_output')",
             [asset_id],
             |row| row.get(0),
         )
@@ -695,7 +695,7 @@ pub fn record_delivery(
     let approval_id = asset_id.to_string();
     let processing_job_id: String = db
         .query_row(
-            "SELECT approved_job_id FROM asset_approvals WHERE asset_id=?1",
+            "SELECT approved_job_id FROM valid_asset_approvals WHERE asset_id=?1 AND approval_stage IN ('model3d_final','texture_output')",
             [asset_id],
             |row| row.get(0),
         )

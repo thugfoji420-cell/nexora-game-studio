@@ -241,7 +241,7 @@ pub fn resolve_source(
         return Ok(None);
     };
     let (path, registered_size, registered_checksum): (String, u64, String) = project.db.lock().unwrap().query_row(
-        "SELECT managed_master_path,file_size,checksum FROM assets WHERE asset_id=?1 AND project_id=?2 AND status='ready' AND media_kind='image' AND (COALESCE(source_type, '') <> 'generated' OR EXISTS (SELECT 1 FROM asset_approvals WHERE asset_id=assets.asset_id AND status='approved'))",
+        "SELECT managed_master_path,file_size,checksum FROM assets WHERE asset_id=?1 AND project_id=?2 AND status='ready' AND media_kind='image' AND (COALESCE(source_type, '') <> 'generated' OR EXISTS (SELECT 1 FROM valid_asset_approvals v WHERE v.asset_id=assets.asset_id AND v.approval_stage='image_handoff'))",
         rusqlite::params![id, project.manifest.project_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).map_err(|_| HunyuanError::InvalidRequest("sourceAssetId must reference a READY image in the current project".into()))?;
@@ -379,7 +379,7 @@ pub fn run_hunyuan_generation(
         };
         let db = project.db.lock().unwrap();
         db.query_row(
-            "SELECT managed_master_path FROM assets WHERE asset_id=?1 AND project_id=?2 AND status='ready' AND media_kind='image' AND (COALESCE(source_type, '') <> 'generated' OR EXISTS (SELECT 1 FROM asset_approvals WHERE asset_id=assets.asset_id AND status='approved'))",
+            "SELECT managed_master_path FROM assets WHERE asset_id=?1 AND project_id=?2 AND status='ready' AND media_kind='image' AND (COALESCE(source_type, '') <> 'generated' OR EXISTS (SELECT 1 FROM valid_asset_approvals v WHERE v.asset_id=assets.asset_id AND v.approval_stage='image_handoff'))",
             rusqlite::params![source_asset_id, project.manifest.project_id],
             |row| row.get::<_, String>(0),
         ).map_err(|_| HunyuanError::InvalidRequest("source asset not found".into()))?

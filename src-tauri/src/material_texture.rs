@@ -2499,10 +2499,15 @@ pub fn approve_textured_asset(
     let now = now_ms();
     tx.execute(
         "INSERT INTO asset_approvals (asset_id, status, approved_by, approved_at_ms, \
-                approved_job_id, created_at_ms, updated_at_ms) VALUES (?1,'approved','user',?2,?3,?2,?2) \
+                approved_job_id, created_at_ms, updated_at_ms, decision_source, actor_type, \
+                actor_id, approval_stage, decision_at_ms, provenance_json) \
+         VALUES (?1,'approved','user',?2,?3,?2,?2,'user','user','local-user','texture_output',?2, \
+                '{\"actorType\":\"user\",\"decisionSource\":\"user\",\"approvalStage\":\"texture_output\",\"detail\":\"explicit approval in the material review gate\"}') \
          ON CONFLICT(asset_id) DO UPDATE SET status='approved', approved_by='user', \
                 approved_at_ms=excluded.approved_at_ms, approved_job_id=excluded.approved_job_id, \
-                rejection_reason=NULL, updated_at_ms=excluded.updated_at_ms",
+                rejection_reason=NULL, updated_at_ms=excluded.updated_at_ms, \
+                decision_source='user', actor_type='user', actor_id='local-user', \
+                approval_stage='texture_output', decision_at_ms=excluded.decision_at_ms",
         rusqlite::params![asset_id, now, job_id],
     )?;
     tx.execute(
@@ -2537,11 +2542,14 @@ pub fn reject_textured_asset(
     let now = now_ms();
     tx.execute(
         "INSERT INTO asset_approvals (asset_id, status, approved_by, approved_at_ms, \
-                rejection_reason, approved_job_id, created_at_ms, updated_at_ms) \
-         VALUES (?1,'rejected','user',?2,?3,?4,?2,?2) \
+                rejection_reason, approved_job_id, created_at_ms, updated_at_ms, \
+                decision_source, actor_type, actor_id, approval_stage, decision_at_ms) \
+         VALUES (?1,'rejected','user',?2,?3,?4,?2,?2,'user','user','local-user','texture_output',?2) \
          ON CONFLICT(asset_id) DO UPDATE SET status='rejected', approved_by='user', \
                 approved_at_ms=excluded.approved_at_ms, rejection_reason=excluded.rejection_reason, \
-                updated_at_ms=excluded.updated_at_ms",
+                updated_at_ms=excluded.updated_at_ms, decision_source='user', actor_type='user', \
+                actor_id='local-user', approval_stage='texture_output', \
+                decision_at_ms=excluded.decision_at_ms",
         rusqlite::params![asset_id, now, reason, job_id],
     )?;
     tx.execute(

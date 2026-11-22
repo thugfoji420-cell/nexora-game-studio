@@ -1,4 +1,7 @@
 mod agent;
+mod approval;
+#[cfg(test)]
+mod approval_tests;
 mod asset_delete;
 mod asset_delivery;
 mod asset_index;
@@ -5808,6 +5811,72 @@ fn approve_image_asset(
         .map_err(|error| command_error(&state, "image_asset_approve_failed", error))
 }
 
+/// Grant autonomy for one asset plan (image → 3D → final approval).
+///
+/// The Dashboard calls this only from an explicit user choice. The grant is
+/// persisted with its scope, plan reference and expiry, and every
+/// system-sourced approval must name it; a system decision without a valid
+/// grant is refused by the backend.
+#[tauri::command]
+fn grant_autonomy_consent(
+    scope: String,
+    plan_ref: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<approval::AutonomyConsentView, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    approval::grant_consent(&project, &scope, plan_ref.as_deref(), "dashboard")
+        .map_err(|error| command_error(&state, "autonomy_consent_failed", error))
+}
+
+/// Revoke an autonomy grant. The audit row is kept; only future system
+/// decisions are refused.
+#[tauri::command]
+fn revoke_autonomy_consent(consent_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let project = ensure_project_for_jobs(&state)?;
+    approval::revoke_consent(&project, &consent_id)
+        .map_err(|error| command_error(&state, "autonomy_consent_revoke_failed", error))
+}
+
+/// Approve the concept image as a system decision inside a recorded consent.
+#[tauri::command]
+fn approve_image_asset_autonomous(
+    asset_id: String,
+    generation_job_id: Option<String>,
+    consent_id: String,
+    plan_ref: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let project = ensure_project_for_jobs(&state)?;
+    jobs::approve_image_asset_by_system(
+        &project,
+        &asset_id,
+        generation_job_id.as_deref(),
+        &consent_id,
+        plan_ref.as_deref(),
+    )
+    .map_err(|error| command_error(&state, "image_asset_autonomous_approve_failed", error))
+}
+
+/// Approve the final 3D asset as a system decision inside a recorded consent.
+#[tauri::command]
+fn approve_model3d_asset_autonomous(
+    asset_id: String,
+    processing_job_id: String,
+    consent_id: String,
+    plan_ref: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let project = ensure_project_for_jobs(&state)?;
+    jobs::approve_model3d_asset_by_system(
+        &project,
+        &asset_id,
+        &processing_job_id,
+        &consent_id,
+        plan_ref.as_deref(),
+    )
+    .map_err(|error| command_error(&state, "model3d_asset_autonomous_approve_failed", error))
+}
+
 /// Reject a 2D image at the first pipeline gate. Uses the same approval audit
 /// row as approval, so a rejected image can never satisfy the 3D handoff gate.
 #[tauri::command]
@@ -9665,6 +9734,10 @@ pub fn run() {
             reject_textured_asset,
             approve_model3d_asset,
             approve_image_asset,
+            grant_autonomy_consent,
+            revoke_autonomy_consent,
+            approve_image_asset_autonomous,
+            approve_model3d_asset_autonomous,
             reject_model3d_asset,
             reject_image_asset,
             reprocess_model3d_asset,

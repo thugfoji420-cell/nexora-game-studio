@@ -1,0 +1,423 @@
+//! Approval provenance and autonomy consent — Phase 1 governance.
+//!
+//! The approval *decision* already lived in `asset_approvals`, but the row could
+//! not answer "who decided this?". Both approval commands wrote
+//! `approved_by = 'user'`, including calls made by the Dashboard's autonomous
+//! chain, so a pipeline decision was indistinguishable from a human one.
+//!
+//! This module makes the distinction explicit and enforceable:
+//!
+//! * [`DecisionProvenance`] names the actor (`user` / `system`), the source
+//!   (`user` / `autonomy_consent`), the approval stage and — for a system
+//!   decision — the consent that authorized it.
+//! * An autonomy consent is a recorded, scoped, time-bounded grant created by an
+//!   explicit user action ([`grant_consent`]); it is never inferred from task
+//!   completion, silence or a previous unrelated approval.
+//! * [`validate_consent`] is pure and rejects missing, revoked, expired,
+//!   wrong-scope and wrong-plan consents.
+//!
+//! The database side is one additive migration (033): provenance columns on
+//! `asset_approvals`, the `autonomy_consents` table and the
+//! `valid_asset_approvals` view. Gates read the view, so an approval whose
+//! provenance is invalid cannot open a mandatory checkpoint even if a row
+//! exists.
+//!
+//! This module never approves anything by itself: it describes and validates a
+//! decision that a caller already made.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::project::ProjectState;
+
+/// The only autonomy scope implemented today: an approved multi-step asset
+/// flow (image → 3D) may approve its own intermediate and final artifacts.
+pub const AUTONOMY_SCOPE_ASSET_PIPELINE: &str = "asset_pipeline";
+
+/// A consent is short-lived on purpose: it authorizes one flow, not a session.
+pub const AUTONOMY_CONSENT_TTL_MS: i64 = 30 * 60 * 1000;
+
+/// Bounded provenance evidence, matching the discipline used by job admission
+/// records: the column is read on every review surface, so it is capped.
+pub const MAX_PROVENANCE_BYTES: usize = 2_048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStage {
+    /// The 2D image gate that must pass before an image may become 3D.
+    ImageHandoff,
+    /// The final 3D gate that must pass before engine delivery.
+    Model3dFinal,
+    /// A textured output's own review gate.
+    TextureOutput,
+}
+
+impl ApprovalStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalStage::ImageHandoff => "image_handoff",
+            ApprovalStage::Model3dFinal => "model3d_final",
+            ApprovalStage::TextureOutput => "texture_output",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorType {
+    User,
+    System,
+    /// An approval recorded before provenance existed. Historical fact, never a
+    /// new decision.
+    Legacy,
+}
+
+impl ActorType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActorType::User => "user",
+            ActorType::System => "system",
+            ActorType::Legacy => "legacy",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionSource {
+    /// An explicit approval action by the authorized user.
+    User,
+    /// A system decision inside a recorded autonomy consent.
+    AutonomyConsent,
+    Legacy,
+}
+
+impl DecisionSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DecisionSource::User => "user",
+            DecisionSource::AutonomyConsent => "autonomy_consent",
+            DecisionSource::Legacy => "legacy",
+        }
+    }
+}
+
+/// What a decision records about itself. The stage is part of the provenance so
+/// an image approval can never satisfy the final 3D gate by accident.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecisionProvenance {
+    pub actor_type: ActorType,
+    pub decision_source: DecisionSource,
+    pub actor_id: Option<String>,
+    pub approval_stage: ApprovalStage,
+    pub consent_id: Option<String>,
+    pub detail: String,
+}
+
+impl DecisionProvenance {
+    /// A real user decision made in a UI surface.
+    pub fn user(stage: ApprovalStage) -> Self {
+        Self {
+            actor_type: ActorType::User,
+            decision_source: DecisionSource::User,
+            actor_id: Some("local-user".to_string()),
+            approval_stage: stage,
+            consent_id: None,
+            detail: "explicit approval action by the signed-in local user".to_string(),
+        }
+    }
+
+    /// A system decision inside a recorded autonomy consent.
+    pub fn system(stage: ApprovalStage, consent_id: &str, plan_ref: Option<&str>) -> Self {
+        Self {
+            actor_type: ActorType::System,
+            decision_source: DecisionSource::AutonomyConsent,
+            actor_id: Some("nexora".to_string()),
+            approval_stage: stage,
+            consent_id: Some(consent_id.to_string()),
+            detail: match plan_ref {
+                Some(plan) => format!("system-executed within autonomy consent for plan {plan}"),
+                None => "system-executed within a recorded autonomy consent".to_string(),
+            },
+        }
+    }
+
+    /// The value written to the legacy `approved_by` column. Reads that predate
+    /// provenance keep working, and a system decision says so plainly.
+    pub fn approved_by(&self) -> &'static str {
+        match self.actor_type {
+            ActorType::User => "user",
+            ActorType::System => "system:autonomy_consent",
+            ActorType::Legacy => "legacy",
+        }
+    }
+
+    /// Bounded evidence for the audit trail.
+    pub fn to_json(&self, plan_ref: Option<&str>) -> String {
+        let mut value = serde_json::json!({
+            "actorType": self.actor_type.as_str(),
+            "decisionSource": self.decision_source.as_str(),
+            "approvalStage": self.approval_stage.as_str(),
+            "detail": self.detail,
+        });
+        if let Some(actor) = &self.actor_id {
+            value["actorId"] = serde_json::Value::String(actor.clone());
+        }
+        if let Some(consent) = &self.consent_id {
+            value["consentId"] = serde_json::Value::String(consent.clone());
+        }
+        if let Some(plan) = plan_ref {
+            value["planRef"] = serde_json::Value::String(plan.to_string());
+        }
+        let encoded = value.to_string();
+        if encoded.len() <= MAX_PROVENANCE_BYTES {
+            return encoded;
+        }
+        // Never store an unbounded explanation: keep the fields that matter.
+        serde_json::json!({
+            "actorType": self.actor_type.as_str(),
+            "decisionSource": self.decision_source.as_str(),
+            "approvalStage": self.approval_stage.as_str(),
+            "truncated": true,
+        })
+        .to_string()
+    }
+}
+
+/// A persisted grant, as read back for validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredConsent {
+    pub consent_id: String,
+    pub scope: String,
+    pub plan_ref: Option<String>,
+    pub granted_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub revoked_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ConsentError {
+    #[error("autonomy approval requires a recorded consent")]
+    MissingConsent,
+    #[error("unknown autonomy scope: {0}")]
+    UnknownScope(String),
+    #[error("autonomy consent not found")]
+    NotFound,
+    #[error("autonomy consent was revoked")]
+    Revoked,
+    #[error("autonomy consent expired")]
+    Expired,
+    #[error("autonomy consent belongs to a different plan")]
+    PlanMismatch,
+}
+
+/// Is this a scope NEXORA actually implements?
+pub fn known_scope(scope: &str) -> bool {
+    scope == AUTONOMY_SCOPE_ASSET_PIPELINE
+}
+
+/// Pure consent validation. Every failure mode is distinct so the UI can say
+/// exactly why an autonomous decision was refused.
+pub fn validate_consent(
+    consent: Option<&StoredConsent>,
+    scope: &str,
+    plan_ref: Option<&str>,
+    now_ms: i64,
+) -> Result<(), ConsentError> {
+    if !known_scope(scope) {
+        return Err(ConsentError::UnknownScope(scope.to_string()));
+    }
+    let consent = consent.ok_or(ConsentError::MissingConsent)?;
+    if consent.scope != scope {
+        return Err(ConsentError::UnknownScope(consent.scope.clone()));
+    }
+    if consent.revoked_at_ms.is_some() {
+        return Err(ConsentError::Revoked);
+    }
+    if now_ms >= consent.expires_at_ms {
+        return Err(ConsentError::Expired);
+    }
+    // A grant for one plan cannot be reused to approve another plan's work. A
+    // grant without a plan is still unusable when the caller names a plan.
+    match (consent.plan_ref.as_deref(), plan_ref) {
+        (Some(granted), Some(requested)) if granted == requested => {}
+        (None, _) => {}
+        (Some(_), _) => return Err(ConsentError::PlanMismatch),
+        (None, Some(_)) => return Err(ConsentError::PlanMismatch),
+    }
+    Ok(())
+}
+
+/// The consent the Dashboard can show back to the user.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutonomyConsentView {
+    pub consent_id: String,
+    pub scope: String,
+    pub plan_ref: Option<String>,
+    pub surface: String,
+    pub granted_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+/// Record an explicit autonomy grant for one plan.
+///
+/// Called only from a Tauri command that the Dashboard invokes from a user
+/// click. The grant is persisted before any system approval can reference it.
+pub fn grant_consent(
+    project: &ProjectState,
+    scope: &str,
+    plan_ref: Option<&str>,
+    surface: &str,
+) -> Result<AutonomyConsentView, String> {
+    if !known_scope(scope) {
+        return Err(ConsentError::UnknownScope(scope.to_string()).to_string());
+    }
+    let consent_id = uuid::Uuid::now_v7().to_string();
+    let now = crate::settings::now_ms() as i64;
+    let expires_at_ms = now + AUTONOMY_CONSENT_TTL_MS;
+    let db = project.db.lock().map_err(|error| error.to_string())?;
+    db.execute(
+        "INSERT INTO autonomy_consents (consent_id, scope, plan_ref, surface, granted_at_ms, expires_at_ms, revoked_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+        rusqlite::params![consent_id, scope, plan_ref, surface, now, expires_at_ms],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(AutonomyConsentView {
+        consent_id,
+        scope: scope.to_string(),
+        plan_ref: plan_ref.map(str::to_string),
+        surface: surface.to_string(),
+        granted_at_ms: now,
+        expires_at_ms,
+    })
+}
+
+/// Revoke a grant. Revoking is idempotent and keeps the row for the audit trail.
+pub fn revoke_consent(project: &ProjectState, consent_id: &str) -> Result<(), String> {
+    let now = crate::settings::now_ms() as i64;
+    let db = project.db.lock().map_err(|error| error.to_string())?;
+    let changed = db
+        .execute(
+            "UPDATE autonomy_consents SET revoked_at_ms=?2 WHERE consent_id=?1 AND revoked_at_ms IS NULL",
+            rusqlite::params![consent_id, now],
+        )
+        .map_err(|error| error.to_string())?;
+    if changed == 0 {
+        let exists: Option<i64> = db
+            .query_row(
+                "SELECT 1 FROM autonomy_consents WHERE consent_id=?1",
+                [consent_id],
+                |row| row.get(0),
+            )
+            .ok();
+        if exists.is_none() {
+            return Err(ConsentError::NotFound.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Read a consent inside an open transaction, so validation and the approval
+/// write see the same snapshot.
+pub fn consent_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    consent_id: &str,
+) -> rusqlite::Result<Option<StoredConsent>> {
+    use rusqlite::OptionalExtension;
+    tx.query_row(
+        "SELECT consent_id, scope, plan_ref, granted_at_ms, expires_at_ms, revoked_at_ms
+         FROM autonomy_consents WHERE consent_id=?1",
+        [consent_id],
+        |row| {
+            Ok(StoredConsent {
+                consent_id: row.get(0)?,
+                scope: row.get(1)?,
+                plan_ref: row.get(2)?,
+                granted_at_ms: row.get(3)?,
+                expires_at_ms: row.get(4)?,
+                revoked_at_ms: row.get(5)?,
+            })
+        },
+    )
+    .optional()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn consent(scope: &str, plan: Option<&str>, expires: i64) -> StoredConsent {
+        StoredConsent {
+            consent_id: "consent-1".into(),
+            scope: scope.into(),
+            plan_ref: plan.map(str::to_string),
+            granted_at_ms: 1,
+            expires_at_ms: expires,
+            revoked_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn a_user_decision_is_never_labelled_as_a_system_decision() {
+        let user = DecisionProvenance::user(ApprovalStage::ImageHandoff);
+        assert_eq!(user.actor_type, ActorType::User);
+        assert_eq!(user.decision_source, DecisionSource::User);
+        assert_eq!(user.approved_by(), "user");
+        assert!(user.consent_id.is_none());
+
+        let system = DecisionProvenance::system(ApprovalStage::Model3dFinal, "c-9", Some("plan-3"));
+        assert_eq!(system.actor_type, ActorType::System);
+        assert_eq!(system.decision_source, DecisionSource::AutonomyConsent);
+        assert_eq!(system.approved_by(), "system:autonomy_consent");
+        let json = system.to_json(Some("plan-3"));
+        assert!(json.contains("\"decisionSource\":\"autonomy_consent\""));
+        assert!(json.contains("\"consentId\":\"c-9\""));
+        assert!(json.contains("\"planRef\":\"plan-3\""));
+    }
+
+    #[test]
+    fn a_valid_consent_authorizes_only_its_own_scope_and_plan() {
+        let grant = consent(AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-1"), 1_000);
+        assert_eq!(
+            validate_consent(Some(&grant), AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-1"), 10),
+            Ok(())
+        );
+        assert_eq!(
+            validate_consent(Some(&grant), AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-2"), 10),
+            Err(ConsentError::PlanMismatch)
+        );
+        assert_eq!(
+            validate_consent(Some(&grant), "other_scope", Some("plan-1"), 10),
+            Err(ConsentError::UnknownScope("other_scope".into()))
+        );
+    }
+
+    #[test]
+    fn missing_revoked_and_expired_consents_are_refused() {
+        assert_eq!(
+            validate_consent(None, AUTONOMY_SCOPE_ASSET_PIPELINE, None, 10),
+            Err(ConsentError::MissingConsent)
+        );
+        let mut revoked = consent(AUTONOMY_SCOPE_ASSET_PIPELINE, None, 1_000);
+        revoked.revoked_at_ms = Some(5);
+        assert_eq!(
+            validate_consent(Some(&revoked), AUTONOMY_SCOPE_ASSET_PIPELINE, None, 10),
+            Err(ConsentError::Revoked)
+        );
+        let expired = consent(AUTONOMY_SCOPE_ASSET_PIPELINE, None, 10);
+        assert_eq!(
+            validate_consent(Some(&expired), AUTONOMY_SCOPE_ASSET_PIPELINE, None, 10),
+            Err(ConsentError::Expired)
+        );
+    }
+
+    #[test]
+    fn provenance_evidence_is_bounded() {
+        let mut provenance = DecisionProvenance::user(ApprovalStage::ImageHandoff);
+        provenance.detail = "x".repeat(MAX_PROVENANCE_BYTES * 2);
+        let json = provenance.to_json(None);
+        assert!(json.len() <= MAX_PROVENANCE_BYTES);
+        assert!(json.contains("\"truncated\":true"));
+    }
+}

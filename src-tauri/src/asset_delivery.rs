@@ -1435,7 +1435,7 @@ pub fn deploy_model3d_to_unity(
         );
         let row: DeployAssetRow = db
             .query_row(
-                "SELECT managed_master_path, checksum, original_filename, media_kind, processing_status, (SELECT status FROM asset_approvals WHERE asset_id=assets.asset_id), (SELECT approved_job_id FROM asset_approvals WHERE asset_id=assets.asset_id) FROM assets WHERE asset_id=?1 AND project_id=?2 AND status='ready'",
+                "SELECT managed_master_path, checksum, original_filename, media_kind, processing_status, (SELECT status FROM valid_asset_approvals WHERE asset_id=assets.asset_id AND approval_stage IN ('model3d_final','texture_output')), (SELECT approved_job_id FROM valid_asset_approvals WHERE asset_id=assets.asset_id AND approval_stage IN ('model3d_final','texture_output')) FROM assets WHERE asset_id=?1 AND project_id=?2 AND status='ready'",
                 rusqlite::params![asset_id, project.manifest.project_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
