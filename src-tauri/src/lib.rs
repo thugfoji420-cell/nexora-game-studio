@@ -1,7 +1,11 @@
 mod agent;
 mod approval;
+mod orchestrator;
+mod provider_readiness;
 #[cfg(test)]
 mod approval_tests;
+#[cfg(test)]
+mod orchestrator_tests;
 mod asset_delete;
 mod asset_delivery;
 mod asset_index;
@@ -5700,11 +5704,21 @@ fn route_creation_request(
     policy: Option<creation_factory::FactoryPolicy>,
 ) -> creation_factory::FactoryRoute {
     let methods = creation_factory::available_methods(texture_providers::status().credential_configured);
-    creation_factory::route(
-        &prompt,
-        policy.unwrap_or_default(),
-        &methods,
-    )
+    let mut route = creation_factory::route(&prompt, policy.unwrap_or_default(), &methods);
+    // The factory produces the method candidates; the orchestrator is the
+    // authority that confirms one. If it refuses, no method stays selectable:
+    // a competing producer may never override the canonical decision.
+    let capability = orchestrator::classify_goal(&prompt);
+    let readiness = (capability == orchestrator::TaskCapability::Image)
+        .then(provider_readiness::a1111_cached);
+    let binding = orchestrator::bind(capability, Some(&route), None, readiness);
+    if !binding.is_routable() {
+        route.selected = None;
+        if binding.reason.trim().is_empty() {
+            route.reason = binding.reason;
+        }
+    }
+    route
 }
 
 /// Execute a Smart Brain image request through the existing image job pipeline.
@@ -5722,22 +5736,178 @@ async fn create_image_from_smart_brain(
     policy: Option<creation_factory::FactoryPolicy>,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    let route = route_creation_request(prompt, policy);
-    let provider_id = creation_factory::image_provider_for_route(&route)?;
-    let created = create_image_generation_job(
+    let project = ensure_project_for_jobs(&state)?;
+    let capability = orchestrator::classify_goal(&prompt);
+    let methods = creation_factory::available_methods(texture_providers::status().credential_configured);
+    let route = creation_factory::route(&prompt, policy.unwrap_or_default(), &methods);
+    let binding = orchestrator::bind(
+        capability,
+        Some(&route),
+        None,
+        Some(provider_readiness::a1111_cached()),
+    );
+    // The plan is persisted before submission: if the process dies between
+    // here and the job row, the intent and the refusal reason survive.
+    let mut plan = orchestrator::build_plan(
+        &project.manifest.project_id,
+        &prompt,
+        &binding,
+        orchestrator::now_ms(),
+    );
+    orchestrator::save_plan(&project, &plan)
+        .map_err(|error| command_error(&state, "orchestration_plan_save_failed", error))?;
+
+    let provider_id = match creation_factory::image_provider_for_route(&route) {
+        Ok(provider_id) => provider_id,
+        Err(reason) => {
+            fail_first_task(
+                &project,
+                &mut plan,
+                orchestrator::FailureKind::ProviderUnavailable,
+                &reason,
+            );
+            return Err(reason);
+        }
+    };
+    let submitted = create_image_generation_job(
         jobs::CreateImageGenerationJobInput {
             request,
             provider_id: Some(provider_id.clone()),
         },
         state,
     )
-    .await?;
-    Ok(serde_json::json!({
-        "methodId": provider_id,
-        "reason": route.reason,
-        "job": created.job,
-        "compatibility": created.compatibility,
+    .await;
+    match submitted {
+        Ok(created) => {
+            let job_id = created.job.job_id.clone();
+            let now = orchestrator::now_ms();
+            if let Some(task) = plan
+                .tasks
+                .iter_mut()
+                .find(|task| task.capability == capability)
+            {
+                // A real job exists, so the task is queued — not completed.
+                task.state = orchestrator::TaskState::Queued;
+                task.job_id = Some(job_id.clone());
+                task.started_at_ms = Some(now);
+            }
+            plan.state = orchestrator::TaskState::Queued;
+            plan.updated_at_ms = now;
+            let _ = orchestrator::save_plan(&project, &plan);
+            Ok(serde_json::json!({
+                "methodId": provider_id,
+                "reason": route.reason,
+                "job": created.job,
+                "compatibility": created.compatibility,
+                "planId": plan.plan_id,
+                "plan": plan,
+            }))
+        }
+        Err(error) => {
+            let kind = orchestrator::classify_failure(&error);
+            fail_first_task(&project, &mut plan, kind, &error);
+            Err(error)
+        }
+    }
+}
+
+/// Record a failed submission on the plan's first executable task. Best effort:
+/// the caller still returns the original error, which is the truth the user sees.
+fn fail_first_task(
+    project: &ProjectState,
+    plan: &mut orchestrator::ExecutionPlan,
+    kind: orchestrator::FailureKind,
+    detail: &str,
+) {
+    let now = orchestrator::now_ms();
+    if let Some(task) = plan
+        .tasks
+        .iter_mut()
+        .find(|task| task.has_job_path() && !task.state.is_terminal())
+    {
+        task.state = orchestrator::TaskState::Failed;
+        task.error_kind = Some(kind);
+        task.error_detail = Some(detail.to_string());
+        task.finished_at_ms = Some(now);
+    }
+    plan.updated_at_ms = now;
+    plan.recompute_state();
+    let _ = orchestrator::save_plan(project, plan);
+}
+
+/// Decompose a goal into a persisted, dependency-aware execution plan.
+///
+/// Planning executes nothing: the returned plan is `Planned` and names the
+/// provider the canonical authority selected, or the refusal reason.
+#[tauri::command]
+async fn orchestrate_goal(
+    goal: String,
+    policy: Option<creation_factory::FactoryPolicy>,
+    state: State<'_, AppState>,
+) -> Result<orchestrator::ExecutionPlan, String> {
+    if goal.trim().is_empty() {
+        return Err("a goal is required".into());
+    }
+    let project = ensure_project_for_jobs(&state)?;
+    let capability = orchestrator::classify_goal(&goal);
+    let methods = creation_factory::available_methods(texture_providers::status().credential_configured);
+    let route = creation_factory::route(&goal, policy.unwrap_or_default(), &methods);
+    let offers = smart_brain_offers(&state).await;
+    let choice = capability
+        .smart_brain_kind()
+        .and_then(|kind| model_strategy::plan(kind, &offers).into_iter().next());
+    let readiness = (capability == orchestrator::TaskCapability::Image)
+        .then(provider_readiness::a1111_cached);
+    let binding = orchestrator::bind(capability, Some(&route), choice.as_ref(), readiness);
+    let plan = orchestrator::build_plan(
+        &project.manifest.project_id,
+        &goal,
+        &binding,
+        orchestrator::now_ms(),
+    );
+    orchestrator::save_plan(&project, &plan)
+        .map_err(|error| command_error(&state, "orchestration_plan_save_failed", error))?;
+    Ok(plan)
+}
+
+#[tauri::command]
+fn get_execution_plan(
+    plan_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<orchestrator::ExecutionPlan>, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    orchestrator::load_plan(&project, &plan_id)
+        .map_err(|error| command_error(&state, "orchestration_plan_read_failed", error))
+}
+
+/// Ask the canonical policy whether an optional check may be skipped.
+///
+/// Mandatory checks (approval, permission, resource admission, input
+/// integrity) are refused here, not in the UI, so a frontend cannot invent a
+/// bypass that the backend would honour.
+#[tauri::command]
+fn authorize_validation_bypass(
+    rule: String,
+    reason: String,
+    actor: String,
+) -> Result<orchestrator::BypassDecision, String> {
+    let rule = orchestrator::ValidationRule::parse(&rule)
+        .ok_or_else(|| format!("{rule} is not a validation rule"))?;
+    Ok(orchestrator::authorize_bypass(&orchestrator::BypassRequest {
+        rule,
+        reason,
+        actor,
     }))
+}
+
+#[tauri::command]
+fn list_execution_plans(
+    limit: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<Vec<orchestrator::PlanSummary>, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    orchestrator::list_plans(&project, limit.unwrap_or(20) as usize)
+        .map_err(|error| command_error(&state, "orchestration_plan_read_failed", error))
 }
 
 /// Reattach an interrupted material job to the Meshy task it already paid for.
@@ -9726,6 +9896,10 @@ pub fn run() {
             get_procedural_job_details,
             route_creation_request,
             create_image_from_smart_brain,
+            orchestrate_goal,
+            get_execution_plan,
+            list_execution_plans,
+            authorize_validation_bypass,
             texture_provider_status,
             get_material_texture_result,
             recover_material_texture_job,

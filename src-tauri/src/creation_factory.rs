@@ -1152,6 +1152,21 @@ pub fn image_provider_for_route(route: &FactoryRoute) -> Result<String, String> 
 }
 
 pub fn available_methods(meshy_configured: bool) -> Vec<FactoryMethod> {
+    // The router no longer decides image readiness from a TCP connect. It asks
+    // the capability-aware probe, which verifies the API answered and named a
+    // checkpoint (B-03). The probe is cached briefly; it starts nothing.
+    available_methods_with(
+        meshy_configured,
+        &crate::provider_readiness::a1111_cached(),
+    )
+}
+
+/// The same method list with readiness supplied by the caller, so tests can
+/// exercise every state without a server.
+pub fn available_methods_with(
+    meshy_configured: bool,
+    a1111: &crate::provider_readiness::ProviderReadiness,
+) -> Vec<FactoryMethod> {
     let (blender_ok, blender_detail) = blender_ready();
     let script_detail = if blender_ok {
         match resolve_script_path() {
@@ -1176,28 +1191,19 @@ pub fn available_methods(meshy_configured: bool) -> Vec<FactoryMethod> {
     } else {
         "ffmpeg is required to encode the rendered frames and was not found".to_string()
     };
-    // Image generation is only real when the local Automatic1111 API is
-    // answering on its port. The probe is a single TCP connect with a short
-    // timeout: it does not start the server, load a checkpoint or poll.
-    let a1111_ready = crate::gpu_guard::a1111_listening();
-    let a1111_detail = if a1111_ready {
-        "Automatic1111 is answering on its local API port; images are generated on this machine at no cost"
-            .to_string()
-    } else {
-        "no Automatic1111 API is listening yet; start the local server to generate images, or use the Image Generator workspace to check its configuration"
-            .to_string()
-    };
+    // Image generation is only real when Automatic1111's own API answered and
+    // named a usable checkpoint. "Port 7860 accepts a connection" is not
+    // readiness: a cold server, a missing `--api` flag and an unselected
+    // checkpoint all listen while being unable to render.
+    let a1111_state = a1111.state.method_state();
+    let a1111_detail = a1111.detail.clone();
     vec![
         FactoryMethod {
             id: "local.a1111".into(),
             label: "Automatic1111 image generator".into(),
             kind: MethodKind::LocalAi,
             capabilities: vec![Capability::ImageGeneration],
-            state: if a1111_ready {
-                MethodState::Ready
-            } else {
-                MethodState::Unavailable
-            },
+            state: a1111_state,
             detail: a1111_detail,
             paid: false,
             requires_model: None,

@@ -1300,6 +1300,7 @@ Severity: **Critical** = undermines a non-negotiable rule or blocks the next pha
 | Required resolution | Designate a canonical scorer/planner; convert others into fact producers or views; single `TaskKind` vocabulary |
 | Dependencies | B-06 (readiness vocabulary) should land with it |
 | Blocks a phase | Yes — Phase 3/4 |
+| Status (2026-11-22) | **Partially resolved in Phase 2** — see §29.1 |
 
 ### B-03 — A1111 routing readiness is a TCP probe
 
@@ -1313,6 +1314,7 @@ Severity: **Critical** = undermines a non-negotiable rule or blocks the next pha
 | Required resolution | Feed `a1111_inventory` (or a cached inventory) into the method's state and detail |
 | Dependencies | R-09 |
 | Blocks a phase | No, but it blocks AC-7 |
+| Status (2026-11-22) | **Resolved in Phase 2** — see §29.2 |
 
 ### B-04 — `providers::validate()` contradicts real provider registration
 
@@ -1326,6 +1328,7 @@ Severity: **Critical** = undermines a non-negotiable rule or blocks the next pha
 | Required resolution | Decide semantics, encode it in the schema (e.g. `InternalMock` vs `LocalHttp`/`RemoteApi` validated separately), remove or document bypass |
 | Dependencies | R-06/R-13 |
 | Blocks a phase | Yes — Phase 3 (provider expansion) |
+| Status (2026-11-22) | **Resolved as a policy in Phase 2** — see §29.3 |
 
 ### B-05 — Local LLM not running
 
@@ -1418,6 +1421,7 @@ Severity: **Critical** = undermines a non-negotiable rule or blocks the next pha
 | Required resolution | Plan/job model in Rust with step state, persisted events, resumable position |
 | Dependencies | B-01, B-02 |
 | Blocks a phase | Yes — Phase 4 |
+| Status (2026-11-22) | **Partially resolved in Phase 2** — see §29.4 |
 
 ### 24.1 Suspected but unconfirmed
 
@@ -1963,4 +1967,63 @@ rebase, cherry-pick, switch, stash apply or push was performed.
 B-02 (four routing authorities), B-03, B-04, B-05, B-06, B-09 (inline 3D/video
 surface) and B-10 remain as recorded. They are Phase 2+ work and were
 deliberately not started.
+
+---
+
+## 29. Phase 2 resolution addendum (2026-11-22)
+
+Appended after Phase 2. The findings above are unchanged; this records what the
+implementation actually changed. Contract: `docs/phase2-orchestration.md`.
+
+### 29.1 B-02 — one orchestration authority, producers demoted
+
+`orchestrator.rs` is the only component that decides what a request runs. It
+classifies, plans, assigns agent ownership, binds a provider, persists the plan
+and classifies failures. `routing::recommend`, `model_strategy::plan`,
+`creation_factory::route` and `smart_brain::decide` remain as fact producers and
+views; `bind` is the single place the factory and the model plan are compared,
+with one producer governing per capability and the basis stored in the plan.
+`route_creation_request` and `create_image_from_smart_brain` now go through it,
+and a binding that refuses clears any method the factory had selected.
+
+Still open: `start_task`/`plan_task` present the Dashboard's pre-flight view and
+are not yet plan-backed; the four modules still exist.
+
+### 29.2 B-03 — A1111 readiness is an API check
+
+`provider_readiness.rs` probes `/sdapi/v1/options` and classifies `offline`,
+`starting`, `ready`, `degraded`, `unavailable`, `misconfigured`; a named
+checkpoint is required for `ready`, and the method detail now says which state
+was observed. `creation_factory::available_methods` consumes it (a `_with`
+variant exists for tests). The probe is cached, threaded and never starts an
+engine. Not done: feeding full `a1111_inventory` into the method list.
+
+### 29.3 B-04 — one documented bypass policy
+
+`ValidationRule` defines four mandatory checks (approval, permission, resource
+admission, input integrity) that `authorize_bypass` refuses with a stable code,
+and three optional checks that require a reason and an actor and are recorded.
+The same function backs the `authorize_validation_bypass` command, so there is no
+frontend-only bypass. The manifest schema itself is unchanged; real providers
+still register through their dedicated helpers, now documented as the intended
+path rather than an undocumented contradiction.
+
+### 29.4 B-11 — plans and task state are durable
+
+Migration 034 adds `orchestration_plans` and `orchestration_tasks`; plans are
+saved before submission, tasks carry the real job id, dependencies, attempts,
+agent and classified failure, and the plan state is derived from its tasks (a
+submitted job is `queued`, never `completed`). The v33 upgrade path is tested
+with existing assets preserved.
+
+Still open: the Dashboard's asset-pack/full-pipeline chain still runs in the
+component, and only the image path submits a job through the orchestrator. The
+task graph is not rendered yet.
+
+### 29.5 Still open after Phase 2
+
+B-05 (local LLM not running), B-06 (readiness vocabulary still split between
+`HealthState`, `AvailabilityStage` and the new `ReadinessState`), B-09 (inline
+3D/video surface), B-10 (stale docs elsewhere) and the execution wiring of
+3D/video/material plans remain. Phase 3 was not started.
 

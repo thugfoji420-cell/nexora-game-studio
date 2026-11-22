@@ -1,6 +1,37 @@
-# HANDOFF — Phase 1 governance, then image factory + Smart Brain image routing
+# HANDOFF — Phase 2 orchestration, then Phase 1 governance, then image factory
 
-## Phase 1 — integrity baseline and governance (latest)
+## Phase 2 — Smart Brain orchestration, routing authority, provider readiness (latest)
+
+One orchestration authority now exists: `src-tauri/src/orchestrator.rs`. It
+classifies a goal, builds a dependency-aware plan with one owning agent per
+task, binds the provider through exactly one producer per capability
+(`factory_method` for media, `model_plan` for coding), persists the plan and its
+task graph, and classifies failures for retry. Migration `034_orchestration.sql`
+adds `orchestration_plans` / `orchestration_tasks` (additive, v33 upgrade
+tested).
+
+- `creation_factory::route`, `model_strategy::plan` and `routing::recommend` are
+  now fact producers; `route_creation_request` and
+  `create_image_from_smart_brain` go through `orchestrator::bind`, and the image
+  command persists the plan before submitting the real job and records the
+  classified failure when submission fails.
+- A1111 readiness is capability-aware (`provider_readiness.rs`): API options +
+  checkpoint, six states, cached 5 s, probed off the async runtime thread. A port
+  that accepts a connection is no longer "ready".
+- Validation/bypass has one policy (`ValidationRule`): approval, permission,
+  resource admission and input integrity are mandatory and cannot be bypassed;
+  optional rules need a reason + actor and are recorded. Command:
+  `authorize_validation_bypass`.
+- New commands: `orchestrate_goal`, `get_execution_plan`, `list_execution_plans`.
+  Frontend bindings: `src/services/orchestrator.ts`.
+- Contract and honest limits: `docs/phase2-orchestration.md`. Only the image
+  path submits a job through the orchestrator so far; 3D/video/material plans
+  are persisted but still submitted by their own surfaces, and the Dashboard
+  does not render the task graph yet.
+
+---
+
+## Phase 1 — integrity baseline and governance
 
 Approval provenance is implemented end to end. The defect: both approval
 commands wrote `approved_by='user'` for every caller, and the Dashboard's

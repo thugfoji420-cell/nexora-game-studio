@@ -330,10 +330,15 @@ simple case, and that property must survive the planner's growth.
   `capability_registry.rs`, `provider_probe.rs`, `resource_guard.rs`,
   `resource_pressure.rs`, `job_admission.rs`, `evidence_inspection.rs`.
 
-**Status:** PARTIAL. A real, honest, explainable router exists with a small task
-vocabulary and no agent orchestration. The vision requires broader classification,
-dependency-aware planning, agent assignment, live evidence in scoring, and
-supervision of execution.
+**Status:** PARTIAL → **orchestration implemented (Phase 2)**. `orchestrator.rs`
+is now the single authority: it classifies, builds a dependency-aware plan with
+per-task agent ownership, binds the provider through exactly one producer per
+capability, persists the plan and task graph (migration 034), and classifies
+failures for retry. The image path executes end to end through it; 3D, video and
+material plans are persisted but still submitted by their own surfaces. Remaining
+for later phases: executing every plan stage through the orchestrator, live
+evidence in scoring, and on-screen plan supervision. Contract:
+`docs/phase2-orchestration.md`.
 
 ### 6.5 What Smart Brain must never do
 
@@ -366,12 +371,14 @@ mandatory separate applications and not separate chat windows for the user.
 | Delivery agent | Engine preparation, approved-only copy, manifests | `engine_delivery.rs`, `engine_state.rs`, `unity_scripts.rs` |
 | Memory agent | Project context, decisions, prior outcomes | project DB, `chat_history.rs`, `workspace_files.rs` |
 
-**Status:** PARTIAL. Each row has real code behind it, but they are invoked as
-discrete commands from UI surfaces, not selected and sequenced by an orchestrator.
-The first true instance of "router selects a workflow and the UI runs it" is the
-Smart Brain image panel (commit `63f9d21`), which routes, submits through the
-existing image job, polls the real status, shows the real asset, and gates the
-3D handoff on the existing approval.
+**Status:** PARTIAL → **ownership recorded (Phase 2)**. Every capability now has
+exactly one owning role, asserted by test, and every persisted task names its
+owner, dependencies, provider and state. Image, 3D, mesh, material, video, code,
+quality and delivery roles appear in real plans; research has no plan task yet.
+The image path is the first fully orchestrated flow: routed, planned, persisted,
+submitted through the existing image job, observed from the job record, and
+gated on the existing approval. Executing every stage through the orchestrator
+(not just the image stage) remains Phase 3 work.
 
 ### 7.2 Coordination contract (mandatory)
 
