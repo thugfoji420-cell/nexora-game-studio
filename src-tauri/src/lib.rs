@@ -81,6 +81,7 @@ mod routing;
 mod routing_feedback;
 pub mod routing_preferences;
 pub mod runtime_manager;
+mod sequential_pipeline;
 mod settings;
 pub mod shadow_ranking;
 mod smart_brain;
@@ -119,6 +120,7 @@ use providers::{Capability, ProviderHealth, ProviderRegistry, ProviderView};
 use runtime_manager::{
     RuntimeConfig, RuntimeKind, RuntimeManager, RuntimeState, RuntimeStatus, RuntimeType,
 };
+use rusqlite::OptionalExtension;
 use settings::AppSettings;
 
 #[derive(Serialize, Clone, Debug)]
@@ -8126,6 +8128,1174 @@ async fn wait_for_provider_ready(
     }
 }
 
+// ── Sequential pipeline commands ─────────────────────────────────────
+//
+// The automatic A1111 → Hunyuan3D → Blender → game-engine lifecycle. The
+// state machine lives in `sequential_pipeline`; these commands assemble
+// real facts, execute exactly one decided action per tick, and persist every
+// transition. Job creation reuses the canonical command paths (same sealed
+// admission, same workers); engines are started/stopped only through
+// RuntimeManager; approvals and delivery still go through their own gates.
+
+/// Start a new sequential pipeline run. Refuses when another run is active.
+#[tauri::command]
+fn pipeline_start(
+    spec: Option<sequential_pipeline::PipelineSpec>,
+    state: State<'_, AppState>,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    sequential_pipeline::start_pipeline(&project, spec.unwrap_or_default())
+        .map(|record| sequential_pipeline::PipelineView::from(&record))
+        .map_err(|error| command_error(&state, "pipeline_start_failed", error))
+}
+
+/// The newest non-terminal pipeline run, if any.
+#[tauri::command]
+fn pipeline_status(
+    state: State<'_, AppState>,
+) -> Result<Option<sequential_pipeline::PipelineView>, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    sequential_pipeline::load_active_pipeline(&project)
+        .map(|record| record.as_ref().map(sequential_pipeline::PipelineView::from))
+        .map_err(|error| command_error(&state, "pipeline_status_failed", error))
+}
+
+/// Set the explicit engine project target for the active pipeline. The path
+/// must already be a valid engine project — nothing is invented or created.
+/// Allowed while awaiting final approval, deploying, or blocked on a target.
+#[tauri::command]
+fn pipeline_set_target(
+    unity_project_root: String,
+    state: State<'_, AppState>,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    let record = sequential_pipeline::require_active_pipeline(&project)
+        .map_err(|error| command_error(&state, "pipeline_target_failed", error))?;
+    if !matches!(
+        record.state,
+        sequential_pipeline::PipelineState::Awaiting3dApproval
+            | sequential_pipeline::PipelineState::DeploymentStarting
+            | sequential_pipeline::PipelineState::Blocked
+    ) {
+        return Err(format!(
+            "engine target can only be set while awaiting final approval, not in {}",
+            record.state.as_str()
+        ));
+    }
+    let root = std::path::PathBuf::from(unity_project_root.trim());
+    if !asset_delivery::is_valid_unity_project(&root) {
+        return Err(format!("not a valid Unity project: {}", root.display()));
+    }
+    sequential_pipeline::set_linkage(
+        &project,
+        &record.pipeline_id,
+        "unity_project_root",
+        &root.to_string_lossy(),
+    )
+    .map_err(|error| command_error(&state, "pipeline_target_failed", error))?;
+    sequential_pipeline::set_linkage(&project, &record.pipeline_id, "delivery_engine", "unity")
+        .map_err(|error| command_error(&state, "pipeline_target_failed", error))?;
+    sequential_pipeline::load_pipeline(&project, &record.pipeline_id)
+        .map(|record| sequential_pipeline::PipelineView::from(&record))
+        .map_err(|error| command_error(&state, "pipeline_target_failed", error))
+}
+
+/// Cancel the active pipeline: request cancellation of its live job, stop any
+/// provider it owns, and mark it cancelled only once everything is quiesced.
+/// Never touches processes it does not own.
+#[tauri::command]
+async fn pipeline_cancel(state: State<'_, AppState>) -> Result<sequential_pipeline::PipelineView, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    let record = sequential_pipeline::require_active_pipeline(&project)
+        .map_err(|error| command_error(&state, "pipeline_cancel_failed", error))?;
+    let tracked = tracked_job_id(&record);
+    if let Some(job_id) = tracked {
+        let _ = jobs::request_cancellation(&project, &job_id);
+    }
+    let manager = (*state.runtime_manager.lock().unwrap()).clone();
+    for runtime_id in ["automatic1111", "hunyuan3d"] {
+        if let Ok(runtime) = manager.get_runtime(runtime_id).await {
+            if runtime.started_by_nexora {
+                let _ = manager.stop_runtime(runtime_id).await;
+            }
+        }
+    }
+    // Re-observe: cancelled only when no job lives and no owned PID survives.
+    let facts = assemble_facts(&state, &project, &record).await;
+    let quiesced = !facts
+        .job
+        .as_ref()
+        .is_some_and(|job| matches!(job.status.as_str(), "queued" | "running"))
+        && facts.a1111.quiesced()
+        && facts.hunyuan.quiesced();
+    if !quiesced {
+        sequential_pipeline::record_failure(&project, &record.pipeline_id, "cancel requested; provider still draining")
+            .map_err(|error| command_error(&state, "pipeline_cancel_failed", error))?;
+        let record = sequential_pipeline::transition(
+            &project,
+            &record.pipeline_id,
+            record.state,
+            sequential_pipeline::PipelineState::Cancelling,
+            "cancel requested",
+        )
+        .map_err(|error| command_error(&state, "pipeline_cancel_failed", error))?;
+        return Ok(sequential_pipeline::PipelineView::from(&record));
+    }
+    let record = sequential_pipeline::transition(
+        &project,
+        &record.pipeline_id,
+        record.state,
+        sequential_pipeline::PipelineState::Cancelled,
+        "cancelled by user; owned work drained",
+    )
+    .map_err(|error| command_error(&state, "pipeline_cancel_failed", error))?;
+    Ok(sequential_pipeline::PipelineView::from(&record))
+}
+
+/// The pipeline job the given state tracks, if any.
+fn tracked_job_id(record: &sequential_pipeline::PipelineRecord) -> Option<String> {
+    use sequential_pipeline::PipelineState as State_;
+    match record.state {
+        State_::ImageStarting
+        | State_::ImageGenerating
+        | State_::ImageValidating
+        | State_::ImagePersisting
+        | State_::ImageStopping
+        | State_::AwaitingImageApproval => record.image_job_id.clone(),
+        State_::HunyuanStarting
+        | State_::HunyuanGenerating
+        | State_::HunyuanValidating
+        | State_::HunyuanPersisting
+        | State_::HunyuanStopping => record.hunyuan_job_id.clone(),
+        State_::BlenderStarting
+        | State_::BlenderProcessing
+        | State_::BlenderValidating
+        | State_::BlenderPersisting
+        | State_::BlenderStopping
+        | State_::Awaiting3dApproval => record.processing_job_id.clone(),
+        _ => None,
+    }
+}
+
+fn port_open(port: u16) -> bool {
+    let address = std::net::SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        port,
+    );
+    std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(500)).is_ok()
+}
+
+async fn engine_facts(
+    manager: &runtime_manager::RuntimeManager,
+    runtime_id: &str,
+    port: u16,
+) -> sequential_pipeline::EngineFacts {
+    let mut facts = sequential_pipeline::EngineFacts::default();
+    facts.port_open = port_open(port);
+    if let Ok(runtime) = manager.get_runtime(runtime_id).await {
+        facts.pid = runtime.process_id;
+        facts.owned_by_nexora = runtime.started_by_nexora;
+        facts.status = format!("{:?}", runtime.status).to_ascii_lowercase();
+        facts.pid_alive = runtime
+            .process_id
+            .is_some_and(resource_guard::process_alive);
+    }
+    facts
+}
+
+/// Build the fact snapshot `decide` reasons over — all from real sources.
+async fn assemble_facts(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+) -> sequential_pipeline::StageFacts {
+    let snapshot = current_hardware_snapshot(state);
+    let vram_free_mib = snapshot
+        .gpus
+        .iter()
+        .filter_map(|gpu| gpu.vram_free_mib)
+        .max();
+    let manager = (*state.runtime_manager.lock().unwrap()).clone();
+    let a1111 = engine_facts(&manager, "automatic1111", sequential_pipeline::A1111_PORT).await;
+    let hunyuan = engine_facts(&manager, "hunyuan3d", sequential_pipeline::HUNYUAN_PORT).await;
+    let job = tracked_job_id(record).and_then(|job_id| {
+        jobs::get(project, &job_id).ok().map(|info| sequential_pipeline::JobFacts {
+            job_id: info.job_id,
+            status: info.status,
+            progress: info.progress,
+        })
+    });
+    let image_approval_present = record
+        .image_asset_id
+        .as_deref()
+        .zip(record.image_checksum.as_deref())
+        .is_some_and(|(asset, checksum)| {
+            sequential_pipeline::approval_satisfied(project, asset, "image_handoff", checksum)
+                .unwrap_or(false)
+        });
+    let final_approval_present = record
+        .processed_asset_id
+        .as_deref()
+        .zip(record.processed_checksum.as_deref())
+        .is_some_and(|(asset, checksum)| {
+            sequential_pipeline::approval_satisfied(project, asset, "model3d_final", checksum)
+                .unwrap_or(false)
+        });
+    let deployment_target_set = record
+        .unity_project_root
+        .as_deref()
+        .is_some_and(|root| asset_delivery::is_valid_unity_project(std::path::Path::new(root)));
+    sequential_pipeline::StageFacts {
+        vram_free_mib,
+        a1111,
+        hunyuan,
+        job,
+        image_approval_present,
+        final_approval_present,
+        deployment_target_set,
+    }
+}
+
+/// Execute exactly one pipeline step: observe real state, decide, act, persist.
+#[tauri::command]
+async fn pipeline_tick(state: State<'_, AppState>) -> Result<sequential_pipeline::PipelineView, String> {
+    use sequential_pipeline::{PipelineDecision as Decide, PipelineState as Pipeline_};
+    let project = ensure_project_for_jobs(&state)?;
+    let mut record = sequential_pipeline::require_active_pipeline(&project)
+        .map_err(|error| command_error(&state, "pipeline_tick_failed", error))?;
+    // One tick at a time: a concurrent tick returns the current view without
+    // acting, so two executors can never double-create a job or deliver
+    // twice off the same state.
+    let _tick_guard = match sequential_pipeline::try_begin_tick() {
+        Some(guard) => guard,
+        None => return Ok(sequential_pipeline::PipelineView::from(&record)),
+    };
+    if record.state == Pipeline_::Cancelling {
+        return pipeline_cancel(state).await;
+    }
+    let facts = assemble_facts(&state, &project, &record).await;
+    // Crash/restart recovery first: an in-flight state with no tracked job
+    // and no owned provider process blocks instead of resuming or
+    // auto-starting. Present job rows still decide; fresh admissions keep
+    // their submission window.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+    if let Some((to, reason)) = sequential_pipeline::recover(&record, &facts, now_ms) {
+        sequential_pipeline::record_failure(&project, &record.pipeline_id, &reason)
+            .map_err(|error| command_error(&state, "pipeline_tick_failed", error))?;
+        record = sequential_pipeline::transition(&project, &record.pipeline_id, record.state, to, &reason)
+            .map_err(|error| command_error(&state, "pipeline_tick_failed", error))?;
+        return Ok(sequential_pipeline::PipelineView::from(&record));
+    }
+    match sequential_pipeline::decide(&record, &facts) {
+        Decide::CreateImageJob => tick_create_image_job(&state, &project, &record).await,
+        Decide::ObserveJob => tick_observe_job(&state, &project, &record, &facts).await,
+        Decide::ValidateImageOutput => tick_validate_image(&state, &project, &record).await,
+        Decide::PersistImageReadback => tick_persist_image(&state, &project, &record).await,
+        Decide::StopEngine { engine } => tick_stop_engine(&state, &project, &record, engine).await,
+        Decide::WaitForApproval { .. } => Ok(sequential_pipeline::PipelineView::from(&record)),
+        Decide::AdmitHunyuan => tick_admit_hunyuan(&state, &project, &record, &facts).await,
+        Decide::CreateHunyuanJob => tick_create_hunyuan_job(&state, &project, &record).await,
+        Decide::ValidateModelOutput => tick_validate_model(&state, &project, &record).await,
+        Decide::PersistModelReadback => tick_persist_model(&state, &project, &record).await,
+        Decide::AdmitBlender => tick_admit_blender(&state, &project, &record, &facts).await,
+        Decide::CreateBlenderJob => tick_create_blender_job(&state, &project, &record).await,
+        Decide::ValidateProcessedOutput => tick_validate_processed(&state, &project, &record).await,
+        Decide::PersistProcessedReadback => tick_persist_processed(&state, &project, &record).await,
+        Decide::EnterFinalApproval => {
+            let record = sequential_pipeline::transition(
+                &project,
+                &record.pipeline_id,
+                record.state,
+                Pipeline_::Awaiting3dApproval,
+                "blender quiesced; awaiting final 3D approval",
+            )
+            .map_err(|error| command_error(&state, "pipeline_tick_failed", error))?;
+            Ok(sequential_pipeline::PipelineView::from(&record))
+        }
+        Decide::AdmitDeployment => {
+            // Backfill the final-approval timestamp the approve command does
+            // not know about (it mirrors the image-approval stamp at admit).
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as i64)
+                .unwrap_or(0);
+            sequential_pipeline::set_approval_time(&project, &record.pipeline_id, false, now)
+                .map_err(|error| command_error(&state, "pipeline_tick_failed", error))?;
+            let record = sequential_pipeline::transition(
+                &project,
+                &record.pipeline_id,
+                record.state,
+                Pipeline_::DeploymentStarting,
+                "final approval verified; deployment admitted",
+            )
+            .map_err(|error| command_error(&state, "pipeline_tick_failed", error))?;
+            Ok(sequential_pipeline::PipelineView::from(&record))
+        }
+        Decide::CreateDelivery => tick_create_delivery(&state, &project, &record).await,
+        Decide::ValidateDelivery => tick_validate_delivery(&state, &project, &record).await,
+        Decide::Fail { reason } => {
+            sequential_pipeline::record_failure(&project, &record.pipeline_id, &reason)
+                .map_err(|error| command_error(&state, "pipeline_tick_failed", error))?;
+            let record = sequential_pipeline::transition(
+                &project,
+                &record.pipeline_id,
+                record.state,
+                Pipeline_::Failed,
+                &reason,
+            )
+            .map_err(|error| command_error(&state, "pipeline_tick_failed", error))?;
+            Ok(sequential_pipeline::PipelineView::from(&record))
+        }
+        Decide::Block { reason } => {
+            // Park in-state with the reason recorded: the condition is
+            // re-checkable, so the next tick re-evaluates instead of the
+            // run dying terminally. Only the stop-deadline arm still
+            // transitions to Blocked (a wedged provider needs a human).
+            sequential_pipeline::park_with_reason(&project, &record.pipeline_id, &reason)
+                .map_err(|error| command_error(&state, "pipeline_tick_failed", error))?;
+            let record = sequential_pipeline::load_pipeline(&project, &record.pipeline_id)
+                .map_err(|error| command_error(&state, "pipeline_tick_failed", error))?;
+            Ok(sequential_pipeline::PipelineView::from(&record))
+        }
+        Decide::Noop { .. } => Ok(sequential_pipeline::PipelineView::from(&record)),
+    }
+}
+
+fn pipeline_fail(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+    reason: String,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    sequential_pipeline::record_failure(&project, &record.pipeline_id, &reason)
+        .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+    let record = sequential_pipeline::transition(
+        project,
+        &record.pipeline_id,
+        record.state,
+        sequential_pipeline::PipelineState::Failed,
+        &reason,
+    )
+    .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+    Ok(sequential_pipeline::PipelineView::from(&record))
+}
+
+/// Resolve an asset master path the way workers do: absolute stays, relative
+/// resolves under the project root.
+fn pipeline_master_path(
+    project: &std::sync::Arc<project::ProjectState>,
+    master: &str,
+) -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(master);
+    if path.is_absolute() {
+        path
+    } else {
+        project.root.join(path)
+    }
+}
+
+async fn tick_create_image_job(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    let spec = &record.spec;
+    let input = jobs::CreateImageGenerationJobInput {
+        request: image_generation::ImageGenerationRequest {
+            schema_version: 1,
+            prompt: spec.image_prompt.clone(),
+            negative_prompt: if spec.image_negative_prompt.trim().is_empty() {
+                None
+            } else {
+                Some(spec.image_negative_prompt.clone())
+            },
+            width: spec.image_width,
+            height: spec.image_height,
+            seed: Some(spec.image_seed),
+            steps: spec.image_steps,
+            guidance: 7.0,
+            output_count: 1,
+            checkpoint: None,
+            // Pipeline images become 3D sources: the composition gate for
+            // reconstruction applies, same as a manual 3D-source request.
+            intent: image_generation::ImageIntent::ThreeDSource,
+        },
+        provider_id: None,
+    };
+    // Same canonical creation path as the Generate button: sealed admission,
+    // same worker, same persistence. A creation refusal fails the stage — it
+    // never starts a provider on the side.
+    match create_image_generation_job(input, state.clone()).await {
+        Ok(created) => {
+            sequential_pipeline::set_linkage(project, &record.pipeline_id, "image_job_id", &created.job.job_id)
+                .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+            let record = sequential_pipeline::transition(
+                project,
+                &record.pipeline_id,
+                record.state,
+                sequential_pipeline::PipelineState::ImageStarting,
+                &format!("image job {} created", created.job.job_id),
+            )
+            .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+            Ok(sequential_pipeline::PipelineView::from(&record))
+        }
+        Err(error) => pipeline_fail(state, project, record, format!("image job creation refused: {error}")),
+    }
+}
+
+async fn tick_observe_job(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+    facts: &sequential_pipeline::StageFacts,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    use sequential_pipeline::PipelineState as Pipeline_;
+    let Some(job) = facts.job.as_ref() else {
+        return pipeline_fail(state, project, record, "tracked job vanished — refusing to fabricate progress".into());
+    };
+    let (running_state, done_state, stage) = match record.state {
+        Pipeline_::ImageStarting | Pipeline_::ImageGenerating => (
+            Pipeline_::ImageGenerating,
+            Pipeline_::ImageValidating,
+            "image",
+        ),
+        Pipeline_::HunyuanStarting | Pipeline_::HunyuanGenerating => (
+            Pipeline_::HunyuanGenerating,
+            Pipeline_::HunyuanValidating,
+            "hunyuan",
+        ),
+        Pipeline_::BlenderStarting | Pipeline_::BlenderProcessing => (
+            Pipeline_::BlenderProcessing,
+            Pipeline_::BlenderValidating,
+            "blender",
+        ),
+        Pipeline_::BlenderStopping => {
+            // Short-lived child: nothing more to observe once the job is done.
+            if matches!(job.status.as_str(), "completed") {
+                let record = sequential_pipeline::transition(
+                    project,
+                    &record.pipeline_id,
+                    record.state,
+                    Pipeline_::Awaiting3dApproval,
+                    "blender job done; awaiting final 3D approval",
+                )
+                .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+                return Ok(sequential_pipeline::PipelineView::from(&record));
+            }
+            return Ok(sequential_pipeline::PipelineView::from(record));
+        }
+        _ => {
+            return pipeline_fail(
+                state,
+                project,
+                record,
+                format!("observe in unexpected state {}", record.state.as_str()),
+            );
+        }
+    };
+    match job.status.as_str() {
+        "queued" | "running" if record.state != running_state => {
+            let record = sequential_pipeline::transition(
+                project,
+                &record.pipeline_id,
+                record.state,
+                running_state,
+                &format!("{stage} job {} {} ({}%)", job.job_id, job.status, job.progress),
+            )
+            .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+            Ok(sequential_pipeline::PipelineView::from(&record))
+        }
+        "queued" | "running" => Ok(sequential_pipeline::PipelineView::from(record)),
+        "completed" => {
+            let record = sequential_pipeline::transition(
+                project,
+                &record.pipeline_id,
+                record.state,
+                done_state,
+                &format!("{stage} job {} completed", job.job_id),
+            )
+            .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+            Ok(sequential_pipeline::PipelineView::from(&record))
+        }
+        _ => pipeline_fail(
+            state,
+            project,
+            record,
+            format!("{} job {} ended with status {}", stage, job.job_id, job.status),
+        ),
+    }
+}
+
+/// Validate the completed image: real file, PNG/JPEG, decodable, spec
+/// dimensions, checksum match, provenance row present. Anything else fails
+/// the stage — never the pipeline's word alone.
+async fn tick_validate_image(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    let job_id = record.image_job_id.clone().unwrap_or_default();
+    let result = image_generation::get_result(project, &job_id)
+        .map_err(|error| format!("image result unreadable: {error}"));
+    let result = match result {
+        Ok(result) if result.status == "completed" && !result.asset_ids.is_empty() => result,
+        Ok(result) => {
+            return pipeline_fail(
+                state,
+                project,
+                record,
+                format!("image job ended with status {}", result.status),
+            );
+        }
+        Err(error) => return pipeline_fail(state, project, record, error),
+    };
+    let asset_id = result.asset_ids[0].clone();
+    let fail = |reason: String| pipeline_fail(state, project, record, reason);
+    let (master, file_size, checksum) = match sequential_pipeline::read_asset_row(project, &asset_id) {
+        Ok(row) => row,
+        Err(error) => return fail(format!("image asset row unreadable: {error}")),
+    };
+    let path = pipeline_master_path(project, &master);
+    let (width, height, format) = match sequential_pipeline::verify_image_file(&path) {
+        Ok(dimensions) => dimensions,
+        Err(error) => return fail(format!("image output invalid: {error}")),
+    };
+    if width != record.spec.image_width || height != record.spec.image_height {
+        return fail(format!(
+            "image dimensions {width}x{height} do not match the requested {}x{}",
+            record.spec.image_width, record.spec.image_height
+        ));
+    }
+    if let Err(error) = sequential_pipeline::verify_file_checksum(&path, &checksum) {
+        return fail(format!("image checksum mismatch: {error}"));
+    }
+    if file_size != path.metadata().map(|metadata| metadata.len() as i64).unwrap_or(-1) {
+        return fail("image file size does not match the asset row".into());
+    }
+    let provenance: i64 = project
+        .db
+        .lock()
+        .map_err(|_| "lock".to_string())
+        .and_then(|db| {
+            db.query_row(
+                "SELECT COUNT(*) FROM asset_provenance WHERE asset_id=?1",
+                rusqlite::params![asset_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap_or(0);
+    if provenance == 0 {
+        return fail("image asset has no provenance row".into());
+    }
+    for (column, value) in [("image_asset_id", asset_id.as_str()), ("image_checksum", checksum.as_str())] {
+        if let Err(error) = sequential_pipeline::set_linkage(project, &record.pipeline_id, column, value) {
+            return fail(error.to_string());
+        }
+    }
+    let record = sequential_pipeline::transition(
+        project,
+        &record.pipeline_id,
+        record.state,
+        sequential_pipeline::PipelineState::ImagePersisting,
+        &format!("image validated: {format} {width}x{height} sha {checksum}"),
+    )
+    .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+    Ok(sequential_pipeline::PipelineView::from(&record))
+}
+
+/// Read the image back independently: row still there, bytes still hash to
+/// the bound checksum. Only then may A1111 be stopped.
+async fn tick_persist_image(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    let asset_id = record.image_asset_id.clone().unwrap_or_default();
+    let checksum = record.image_checksum.clone().unwrap_or_default();
+    let fail = |reason: String| pipeline_fail(state, project, record, reason);
+    let (master, _, stored) = match sequential_pipeline::read_asset_row(project, &asset_id) {
+        Ok(row) => row,
+        Err(error) => return fail(format!("image read-back failed: {error}")),
+    };
+    if stored.to_ascii_lowercase() != checksum.to_ascii_lowercase() {
+        return fail("image checksum changed between validate and persist".into());
+    }
+    let path = pipeline_master_path(project, &master);
+    if let Err(error) = sequential_pipeline::verify_file_checksum(&path, &checksum) {
+        return fail(format!("image persist read-back mismatch: {error}"));
+    }
+    let record = sequential_pipeline::transition(
+        project,
+        &record.pipeline_id,
+        record.state,
+        sequential_pipeline::PipelineState::ImageStopping,
+        "image persisted and read back; stopping A1111",
+    )
+    .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+    Ok(sequential_pipeline::PipelineView::from(&record))
+}
+
+/// Stop the named owned engine and prove quiesce: PID gone, port closed.
+/// A shutdown failure blocks downstream admission — never silently skipped.
+async fn tick_stop_engine(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+    engine: &str,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    use sequential_pipeline::PipelineState as Pipeline_;
+    let (runtime_id, port, next) = match engine {
+        "hunyuan3d" => ("hunyuan3d", sequential_pipeline::HUNYUAN_PORT, Pipeline_::BlenderStarting),
+        _ => (
+            "automatic1111",
+            sequential_pipeline::A1111_PORT,
+            Pipeline_::AwaitingImageApproval,
+        ),
+    };
+    // Hunyuan stops into the blender stage only via AdmitBlender (which
+    // re-checks the floor); the stop arm lands on BlenderStarting directly
+    // because quiesce was just proven. A1111 stops into the image gate.
+    let manager = (*state.runtime_manager.lock().unwrap()).clone();
+    if let Err(error) = manager.stop_runtime(runtime_id).await {
+        // NotOwned means NEXORA never owned it: nothing of ours can be
+        // running, so verify quiesce directly instead of failing.
+        let message = error.to_string();
+        let owned = !message.contains("not started by nexora");
+        if owned {
+            return pipeline_fail(state, project, record, format!("{engine} stop refused: {error}"));
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let facts_engine = engine_facts(&manager, runtime_id, port).await;
+        if facts_engine.quiesced() {
+            // Fresh VRAM reading after shutdown: recovery is measured, not
+            // inferred from process exit.
+            let snapshot = current_hardware_snapshot(state);
+            let free = snapshot.gpus.iter().filter_map(|gpu| gpu.vram_free_mib).max();
+            let record = sequential_pipeline::transition(
+                project,
+                &record.pipeline_id,
+                record.state,
+                next,
+                &format!("{engine} stopped; quiesced; vram_free_mib={free:?}"),
+            )
+            .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+            return Ok(sequential_pipeline::PipelineView::from(&record));
+        }
+        if std::time::Instant::now() >= deadline {
+            sequential_pipeline::record_failure(
+                project,
+                &record.pipeline_id,
+                &format!("{engine} shutdown did not quiesce within 90s"),
+            )
+            .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+            let record = sequential_pipeline::transition(
+                project,
+                &record.pipeline_id,
+                record.state,
+                Pipeline_::Blocked,
+                &format!("{engine} shutdown failure blocks downstream stages"),
+            )
+            .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+            return Ok(sequential_pipeline::PipelineView::from(&record));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+}
+
+async fn tick_admit_hunyuan(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+    facts: &sequential_pipeline::StageFacts,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    if let Err(error) = sequential_pipeline::admit_provider(facts, &facts.a1111, "automatic1111") {
+        // Park in-state: admission conditions are re-checkable, so the next
+        // tick retries instead of the run dying terminally.
+        let reason = error.to_string();
+        sequential_pipeline::park_with_reason(&project, &record.pipeline_id, &reason)
+            .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+        let record = sequential_pipeline::load_pipeline(&project, &record.pipeline_id)
+            .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+        return Ok(sequential_pipeline::PipelineView::from(&record));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+    sequential_pipeline::set_approval_time(project, &record.pipeline_id, true, now)
+        .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+    let record = sequential_pipeline::transition(
+        project,
+        &record.pipeline_id,
+        record.state,
+        sequential_pipeline::PipelineState::HunyuanStarting,
+        "image approval verified with checksum; hunyuan admitted",
+    )
+    .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+    Ok(sequential_pipeline::PipelineView::from(&record))
+}
+
+async fn tick_create_hunyuan_job(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    let spec = &record.spec;
+    let input = jobs::CreateHunyuanGenerationJobInput {
+        request: hunyuan_generation::HunyuanGenerationRequest {
+            schema_version: 1,
+            mode: hunyuan_generation::HunyuanMode::ImageTo3d,
+            prompt: spec.image_prompt.clone(),
+            negative_prompt: if spec.image_negative_prompt.trim().is_empty() {
+                None
+            } else {
+                Some(spec.image_negative_prompt.clone())
+            },
+            source_asset_id: record.image_asset_id.clone(),
+            profile: hunyuan_generation::HUNYUAN_PROFILE_ID.to_string(),
+            quality: spec.hunyuan_quality.clone(),
+            seed: Some(spec.image_seed),
+            output_format: "glb".to_string(),
+            generate_texture: Some(true),
+        },
+        provider_id: None,
+    };
+    // Same canonical path as the 3D Studio: source-gate, cold-start kick,
+    // sealed C1 admission, worker execution. Nothing parallel, nothing mock.
+    match enqueue_hunyuan_generation(&state, input).await {
+        Ok(created) => {
+            sequential_pipeline::set_linkage(project, &record.pipeline_id, "hunyuan_job_id", &created.job.job_id)
+                .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+            let record = sequential_pipeline::transition(
+                project,
+                &record.pipeline_id,
+                record.state,
+                sequential_pipeline::PipelineState::HunyuanGenerating,
+                &format!("hunyuan job {} created", created.job.job_id),
+            )
+            .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+            Ok(sequential_pipeline::PipelineView::from(&record))
+        }
+        Err(error) => pipeline_fail(state, project, record, format!("hunyuan job creation refused: {error}")),
+    }
+}
+
+/// Validate the Hunyuan output: real GLB, structural parse, checksum match,
+/// provenance row present. Anything else fails the stage.
+async fn tick_validate_model(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    let job_id = record.hunyuan_job_id.clone().unwrap_or_default();
+    let result = hunyuan_generation::get_result(project, &job_id)
+        .map_err(|error| format!("hunyuan result unreadable: {error}"));
+    let result = match result {
+        Ok(result) if result.status == "completed" && !result.asset_ids.is_empty() => result,
+        Ok(result) => {
+            return pipeline_fail(
+                state,
+                project,
+                record,
+                format!("hunyuan job ended with status {}", result.status),
+            );
+        }
+        Err(error) => return pipeline_fail(state, project, record, error),
+    };
+    let asset_id = result.asset_ids[0].clone();
+    let fail = |reason: String| pipeline_fail(state, project, record, reason);
+    let (master, file_size, checksum) = match sequential_pipeline::read_asset_row(project, &asset_id) {
+        Ok(row) => row,
+        Err(error) => return fail(format!("model asset row unreadable: {error}")),
+    };
+    let path = pipeline_master_path(project, &master);
+    if let Err(error) = sequential_pipeline::verify_glb_file(&path) {
+        return fail(format!("model output invalid: {error}"));
+    }
+    if let Err(error) = sequential_pipeline::verify_file_checksum(&path, &checksum) {
+        return fail(format!("model checksum mismatch: {error}"));
+    }
+    if file_size != path.metadata().map(|metadata| metadata.len() as i64).unwrap_or(-1) {
+        return fail("model file size does not match the asset row".into());
+    }
+    let provenance: i64 = project
+        .db
+        .lock()
+        .map_err(|_| "lock".to_string())
+        .and_then(|db| {
+            db.query_row(
+                "SELECT COUNT(*) FROM asset_provenance WHERE asset_id=?1",
+                rusqlite::params![asset_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap_or(0);
+    if provenance == 0 {
+        return fail("model asset has no provenance row".into());
+    }
+    for (column, value) in [("model_asset_id", asset_id.as_str()), ("model_checksum", checksum.as_str())] {
+        if let Err(error) = sequential_pipeline::set_linkage(project, &record.pipeline_id, column, value) {
+            return fail(error.to_string());
+        }
+    }
+    let record = sequential_pipeline::transition(
+        project,
+        &record.pipeline_id,
+        record.state,
+        sequential_pipeline::PipelineState::HunyuanPersisting,
+        &format!("model validated: GLB sha {checksum}"),
+    )
+    .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+    Ok(sequential_pipeline::PipelineView::from(&record))
+}
+
+/// Read the model back independently before Hunyuan3D is stopped.
+async fn tick_persist_model(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    let asset_id = record.model_asset_id.clone().unwrap_or_default();
+    let checksum = record.model_checksum.clone().unwrap_or_default();
+    let fail = |reason: String| pipeline_fail(state, project, record, reason);
+    let (master, _, stored) = match sequential_pipeline::read_asset_row(project, &asset_id) {
+        Ok(row) => row,
+        Err(error) => return fail(format!("model read-back failed: {error}")),
+    };
+    if stored.to_ascii_lowercase() != checksum.to_ascii_lowercase() {
+        return fail("model checksum changed between validate and persist".into());
+    }
+    let path = pipeline_master_path(project, &master);
+    if let Err(error) = sequential_pipeline::verify_file_checksum(&path, &checksum) {
+        return fail(format!("model persist read-back mismatch: {error}"));
+    }
+    let record = sequential_pipeline::transition(
+        project,
+        &record.pipeline_id,
+        record.state,
+        sequential_pipeline::PipelineState::HunyuanStopping,
+        "model persisted and read back; stopping Hunyuan3D",
+    )
+    .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+    Ok(sequential_pipeline::PipelineView::from(&record))
+}
+
+async fn tick_admit_blender(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+    facts: &sequential_pipeline::StageFacts,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    if let Err(error) = sequential_pipeline::admit_provider(facts, &facts.hunyuan, "hunyuan3d") {
+        // Park in-state: admission conditions are re-checkable, so the next
+        // tick retries instead of the run dying terminally.
+        let reason = error.to_string();
+        sequential_pipeline::park_with_reason(&project, &record.pipeline_id, &reason)
+            .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+        let record = sequential_pipeline::load_pipeline(&project, &record.pipeline_id)
+            .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+        return Ok(sequential_pipeline::PipelineView::from(&record));
+    }
+    let record = sequential_pipeline::transition(
+        project,
+        &record.pipeline_id,
+        record.state,
+        sequential_pipeline::PipelineState::BlenderStarting,
+        "hunyuan quiesced; blender admitted",
+    )
+    .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+    Ok(sequential_pipeline::PipelineView::from(&record))
+}
+
+async fn tick_create_blender_job(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    let input = jobs::CreateModel3dProcessingJobInput {
+        schema_version: 1,
+        source_asset_id: record.model_asset_id.clone().unwrap_or_default(),
+        profile: record.spec.blender_profile.clone(),
+        quality: record.spec.blender_quality.clone(),
+        provider_id: None,
+    };
+    // Same canonical path as the processing button: readiness gate, same
+    // headless Blender worker, same persistence.
+    match create_model3d_processing_job(input, state.clone()).await {
+        Ok(created) => {
+            sequential_pipeline::set_linkage(project, &record.pipeline_id, "processing_job_id", &created.job.job_id)
+                .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+            let record = sequential_pipeline::transition(
+                project,
+                &record.pipeline_id,
+                record.state,
+                sequential_pipeline::PipelineState::BlenderProcessing,
+                &format!("blender job {} created", created.job.job_id),
+            )
+            .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+            Ok(sequential_pipeline::PipelineView::from(&record))
+        }
+        Err(error) => pipeline_fail(state, project, record, format!("blender job creation refused: {error}")),
+    }
+}
+
+/// Validate the Blender output: master GLB re-parses, every LOD the result
+/// names exists and re-parses, checksum matches, provenance present.
+async fn tick_validate_processed(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    let job_id = record.processing_job_id.clone().unwrap_or_default();
+    let result = model3d_processing::get_result(project, &job_id)
+        .map_err(|error| format!("blender result unreadable: {error}"));
+    let result = match result {
+        Ok(result) if result.status == "completed" && !result.asset_ids.is_empty() => result,
+        Ok(result) => {
+            return pipeline_fail(
+                state,
+                project,
+                record,
+                format!("blender job ended with status {}", result.status),
+            );
+        }
+        Err(error) => return pipeline_fail(state, project, record, error),
+    };
+    let asset_id = result.asset_ids[0].clone();
+    let fail = |reason: String| pipeline_fail(state, project, record, reason);
+    let (master, file_size, checksum) = match sequential_pipeline::read_asset_row(project, &asset_id) {
+        Ok(row) => row,
+        Err(error) => return fail(format!("processed asset row unreadable: {error}")),
+    };
+    let path = pipeline_master_path(project, &master);
+    if let Err(error) = sequential_pipeline::verify_glb_file(&path) {
+        return fail(format!("processed model invalid: {error}"));
+    }
+    // Every LOD the result names must exist and re-parse: optimization must
+    // not corrupt the model or silently drop required outputs.
+    for lod in [
+        result.lod0_path.as_deref(),
+        result.lod1_path.as_deref(),
+        result.lod2_path.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let lod_path = pipeline_master_path(project, lod);
+        if !lod_path.is_file() {
+            return fail(format!("named LOD missing from disk: {lod}"));
+        }
+        if let Err(error) = sequential_pipeline::verify_glb_file(&lod_path) {
+            return fail(format!("LOD invalid ({lod}): {error}"));
+        }
+    }
+    if let Err(error) = sequential_pipeline::verify_file_checksum(&path, &checksum) {
+        return fail(format!("processed checksum mismatch: {error}"));
+    }
+    if file_size != path.metadata().map(|metadata| metadata.len() as i64).unwrap_or(-1) {
+        return fail("processed file size does not match the asset row".into());
+    }
+    let provenance: i64 = project
+        .db
+        .lock()
+        .map_err(|_| "lock".to_string())
+        .and_then(|db| {
+            db.query_row(
+                "SELECT COUNT(*) FROM asset_provenance WHERE asset_id=?1",
+                rusqlite::params![asset_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap_or(0);
+    if provenance == 0 {
+        return fail("processed asset has no provenance row".into());
+    }
+    for (column, value) in [("processed_asset_id", asset_id.as_str()), ("processed_checksum", checksum.as_str())] {
+        if let Err(error) = sequential_pipeline::set_linkage(project, &record.pipeline_id, column, value) {
+            return fail(error.to_string());
+        }
+    }
+    let record = sequential_pipeline::transition(
+        project,
+        &record.pipeline_id,
+        record.state,
+        sequential_pipeline::PipelineState::BlenderPersisting,
+        &format!("processed model validated: GLB sha {checksum}"),
+    )
+    .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+    Ok(sequential_pipeline::PipelineView::from(&record))
+}
+
+/// Read the processed model back independently before the final gate.
+async fn tick_persist_processed(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    let asset_id = record.processed_asset_id.clone().unwrap_or_default();
+    let checksum = record.processed_checksum.clone().unwrap_or_default();
+    let fail = |reason: String| pipeline_fail(state, project, record, reason);
+    let (master, _, stored) = match sequential_pipeline::read_asset_row(project, &asset_id) {
+        Ok(row) => row,
+        Err(error) => return fail(format!("processed read-back failed: {error}")),
+    };
+    if stored.to_ascii_lowercase() != checksum.to_ascii_lowercase() {
+        return fail("processed checksum changed between validate and persist".into());
+    }
+    let path = pipeline_master_path(project, &master);
+    if let Err(error) = sequential_pipeline::verify_file_checksum(&path, &checksum) {
+        return fail(format!("processed persist read-back mismatch: {error}"));
+    }
+    let record = sequential_pipeline::transition(
+        project,
+        &record.pipeline_id,
+        record.state,
+        sequential_pipeline::PipelineState::BlenderStopping,
+        "processed model persisted and read back",
+    )
+    .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+    Ok(sequential_pipeline::PipelineView::from(&record))
+}
+
+/// Deploy the approved final asset: re-verify approval + checksum, copy into
+/// the explicitly configured engine project, record the delivery, then prove
+/// the deployed files on disk.
+async fn tick_create_delivery(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    let asset_id = record.processed_asset_id.clone().unwrap_or_default();
+    let checksum = record.processed_checksum.clone().unwrap_or_default();
+    let unity_root = record.unity_project_root.clone().unwrap_or_default();
+    let fail = |reason: String| pipeline_fail(state, project, record, reason);
+    // Final approval is re-checked at the moment of use: a revocation or a
+    // byte change after the gate still refuses delivery.
+    match sequential_pipeline::approval_satisfied(project, &asset_id, "model3d_final", &checksum) {
+        Ok(true) => {}
+        Ok(false) => return fail("final approval no longer valid at delivery time".into()),
+        Err(error) => return fail(format!("delivery approval check failed: {error}")),
+    }
+    if !asset_delivery::is_valid_unity_project(std::path::Path::new(&unity_root)) {
+        return fail(format!("engine project target is not a valid Unity project: {unity_root}"));
+    }
+    let category = parse_delivery_category(project, &asset_id, Some(&record.spec.delivery_category));
+    match asset_delivery::deploy_model3d_to_unity(project, &asset_id, "", &unity_root, category) {
+        Ok(deployment) => {
+            // The deployed bytes must be the approved bytes: hash what landed.
+            match sequential_pipeline::verify_file_checksum(&deployment.deployed_path, &checksum) {
+                Ok(()) => {}
+                Err(error) => return fail(format!("deployed file is not the approved bytes: {error}")),
+            }
+            let history = engine_delivery::DeliveryOutcome {
+                engine: engine_delivery::Engine::Unity,
+                project_root: deployment.unity_project_root.to_string_lossy().into_owned(),
+                destination_folder: deployment.destination_folder.to_string_lossy().into_owned(),
+                target_path: deployment.deployed_path.to_string_lossy().into_owned(),
+                target_format: "glb".into(),
+                conversion: Some("pipeline delivery: approved GLB + .meta + prefab".into()),
+                status: "ready_for_import".into(),
+                message: format!(
+                    "Pipeline delivered {} to {}",
+                    deployment.asset_id,
+                    deployment.destination_folder.display()
+                ),
+                bytes_written: deployment.bytes_written,
+                replaced_existing: false,
+                backup_path: None,
+                import_confirmed: false,
+            };
+            // History must never fail a proven delivery: a logging miss is a
+            // warning, not a second copy.
+            let recorded = engine_delivery::record_delivery(project, &asset_id, engine_delivery::Engine::Unity, &history)
+                .unwrap_or_else(|error| {
+                    state.logger.warn("pipeline_delivery_history_failed", &error);
+                    deployment.delivery_id.clone()
+                });
+            let _ = recorded;
+            if let Err(error) = sequential_pipeline::set_linkage(project, &record.pipeline_id, "delivery_id", &deployment.delivery_id) {
+                return fail(error.to_string());
+            }
+            let record = sequential_pipeline::transition(
+                project,
+                &record.pipeline_id,
+                record.state,
+                sequential_pipeline::PipelineState::Deploying,
+                &format!("delivered to {}", deployment.deployed_path.display()),
+            )
+            .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+            Ok(sequential_pipeline::PipelineView::from(&record))
+        }
+        Err(error) => fail(format!("delivery refused: {error}")),
+    }
+}
+
+/// Validate the delivery row and the files on disk, then complete.
+async fn tick_validate_delivery(
+    state: &State<'_, AppState>,
+    project: &std::sync::Arc<project::ProjectState>,
+    record: &sequential_pipeline::PipelineRecord,
+) -> Result<sequential_pipeline::PipelineView, String> {
+    let delivery_id = record.delivery_id.clone().unwrap_or_default();
+    let checksum = record.processed_checksum.clone().unwrap_or_default();
+    let unity_root = record.unity_project_root.clone().unwrap_or_default();
+    let fail = |reason: String| pipeline_fail(state, project, record, reason);
+    let row: Option<(String, String, String)> = project
+        .db
+        .lock()
+        .map_err(|_| "lock".to_string())
+        .and_then(|db| {
+            db.query_row(
+                "SELECT target_path, unity_project_root, status FROM unity_deliveries WHERE delivery_id=?1",
+                rusqlite::params![delivery_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())
+        })
+        .unwrap_or(None);
+    let Some((target_path, recorded_root, status)) = row else {
+        return fail("delivery row missing — refusing to claim success".into());
+    };
+    if recorded_root != unity_root {
+        return fail("delivery row points at a different project root".into());
+    }
+    if status != "delivered" && status != "ready_for_import" {
+        // Statuses are informational; only hard failures block completion.
+        if status == "failed" {
+            return fail("delivery row reports failure".into());
+        }
+    }
+    let target = std::path::PathBuf::from(&target_path);
+    if !target.is_file() {
+        return fail(format!("deployed file missing: {target_path}"));
+    }
+    if let Err(error) = sequential_pipeline::verify_file_checksum(&target, &checksum) {
+        return fail(format!("deployed file is not the approved bytes: {error}"));
+    }
+    // The project itself must be untouched apart from the delivery: the
+    // destination folder lives under Assets, and no existing project file
+    // may have been overwritten — the deployer refuses overwrites, and the
+    // checksum above proves which bytes landed.
+    let record = sequential_pipeline::transition(
+        project,
+        &record.pipeline_id,
+        record.state,
+        sequential_pipeline::PipelineState::Completed,
+        &format!("delivery {delivery_id} validated at {target_path}"),
+    )
+    .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
+    Ok(sequential_pipeline::PipelineView::from(&record))
+}
+
 #[tauri::command]
 async fn start_runtime(runtime_id: String, state: State<'_, AppState>) -> Result<(), String> {
     let runtime_manager_arc = (*state.runtime_manager.lock().unwrap()).clone();
@@ -10213,6 +11383,11 @@ pub fn run() {
             get_execution_plan,
             list_execution_plans,
             sync_execution_plan,
+            pipeline_start,
+            pipeline_status,
+            pipeline_set_target,
+            pipeline_cancel,
+            pipeline_tick,
             get_asset_approval_state,
             authorize_validation_bypass,
             texture_provider_status,

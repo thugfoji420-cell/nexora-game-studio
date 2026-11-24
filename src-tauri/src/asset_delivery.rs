@@ -1306,6 +1306,27 @@ pub fn resolve_unique_destination_path(
     }
 }
 
+/// Companion destination with the same no-silent-overwrite guarantee as the
+/// main model: identical bytes reuse the existing file, different bytes get
+/// an incremented name. All companions derive from the actually-deployed
+/// stem so a repeat delivery (`stem_1.glb`) can never scatter a
+/// mixed-version set over the previous one (`stem.fbx`, `stem_LOD1.glb`).
+fn companion_destination(
+    destination_folder: &Path,
+    deployed_stem: &str,
+    suffix: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> PathBuf {
+    let checksum = format!("{:x}", sha2::Sha256::digest(bytes));
+    resolve_unique_destination_path(
+        destination_folder,
+        &format!("{deployed_stem}{suffix}"),
+        ext,
+        &checksum,
+    )
+}
+
 /// Converts a GLB into an FBX with embedded textures using bundled Blender,
 /// so Unity's native FBX importer brings the model in with colors/graphics
 /// even without a glTF importer package. Returns None (deployment continues
@@ -1550,6 +1571,12 @@ pub fn deploy_model3d_to_unity(
 
     let deployed_path =
         resolve_unique_destination_path(&destination_folder, &safe_stem, ext, &checksum);
+    // Every companion belongs to the actually-deployed file: derive their
+    // names from the resolved stem (which may carry a `_1` disambiguator).
+    let deployed_stem = deployed_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| safe_stem.clone());
 
     // Deploy main master model
     std::fs::copy(&master_path, &deployed_path)
@@ -1587,11 +1614,18 @@ ModelImporter:
     if media_kind == "model3d" {
         match convert_glb_to_fbx_for_unity(&master_path) {
             Some(fbx_source) => {
-                let fbx_deployed = destination_folder.join(format!("{safe_stem}.fbx"));
+                let fbx_bytes = std::fs::read(&fbx_source).unwrap_or_default();
+                let fbx_deployed = companion_destination(
+                    &destination_folder,
+                    &deployed_stem,
+                    "",
+                    "fbx",
+                    &fbx_bytes,
+                );
                 match std::fs::copy(&fbx_source, &fbx_deployed) {
                     Ok(bytes) => {
                         let _ = std::fs::write(
-                            destination_folder.join(format!("{safe_stem}.fbx.meta")),
+                            fbx_deployed.with_extension("fbx.meta"),
                             format!(
                                 "fileFormatVersion: 2
 guid: {}
@@ -1634,15 +1668,27 @@ ModelImporter:
         .filter(|dir| dir.is_dir())
         .or_else(|| master_path.parent().map(Path::to_path_buf));
 
+    // Resolved companion destinations, shared with the GUID-matching meta
+    // rewrites below so metas always land next to the models they describe.
+    let mut lod1_deployed: Option<PathBuf> = None;
+    let mut lod2_deployed: Option<PathBuf> = None;
+    let mut col_deployed: Option<PathBuf> = None;
     // Also look for and deploy companion LODs and Collider if present in job directory
     if let Some(parent_dir) = companion_dir.as_deref() {
         // LOD1
         let lod1_src = parent_dir.join("vehicle_lod1.glb");
-        if lod1_src.exists() {
-            let lod1_dst = destination_folder.join(format!("{safe_stem}_LOD1.glb"));
-            match std::fs::copy(&lod1_src, &lod1_dst) {
+        if let Ok(lod1_bytes) = std::fs::read(&lod1_src) {
+            let lod1_dst = companion_destination(
+                &destination_folder,
+                &deployed_stem,
+                "_LOD1",
+                "glb",
+                &lod1_bytes,
+            );
+            match std::fs::write(&lod1_dst, &lod1_bytes) {
                 Ok(_) => {
-                    let lod1_meta = destination_folder.join(format!("{safe_stem}_LOD1.glb.meta"));
+                    lod1_deployed = Some(lod1_dst.clone());
+                    let lod1_meta = lod1_dst.with_extension("glb.meta");
                     let lod1_guid = Uuid::now_v7().simple().to_string();
                     let _ = std::fs::write(
                         &lod1_meta,
@@ -1663,11 +1709,18 @@ ModelImporter:
 
         // LOD2
         let lod2_src = parent_dir.join("vehicle_lod2.glb");
-        if lod2_src.exists() {
-            let lod2_dst = destination_folder.join(format!("{safe_stem}_LOD2.glb"));
-            match std::fs::copy(&lod2_src, &lod2_dst) {
+        if let Ok(lod2_bytes) = std::fs::read(&lod2_src) {
+            let lod2_dst = companion_destination(
+                &destination_folder,
+                &deployed_stem,
+                "_LOD2",
+                "glb",
+                &lod2_bytes,
+            );
+            match std::fs::write(&lod2_dst, &lod2_bytes) {
                 Ok(_) => {
-                    let lod2_meta = destination_folder.join(format!("{safe_stem}_LOD2.glb.meta"));
+                    lod2_deployed = Some(lod2_dst.clone());
+                    let lod2_meta = lod2_dst.with_extension("glb.meta");
                     let lod2_guid = Uuid::now_v7().simple().to_string();
                     let _ = std::fs::write(
                         &lod2_meta,
@@ -1688,12 +1741,18 @@ ModelImporter:
 
         // Collider
         let col_src = parent_dir.join("clean_collider.glb");
-        if col_src.exists() {
-            let col_dst = destination_folder.join(format!("{safe_stem}_Collider.glb"));
-            match std::fs::copy(&col_src, &col_dst) {
+        if let Ok(col_bytes) = std::fs::read(&col_src) {
+            let col_dst = companion_destination(
+                &destination_folder,
+                &deployed_stem,
+                "_Collider",
+                "glb",
+                &col_bytes,
+            );
+            match std::fs::write(&col_dst, &col_bytes) {
                 Ok(_) => {
-                    let col_meta =
-                        destination_folder.join(format!("{safe_stem}_Collider.glb.meta"));
+                    col_deployed = Some(col_dst.clone());
+                    let col_meta = col_dst.with_extension("glb.meta");
                     let col_guid = Uuid::now_v7().simple().to_string();
                     let _ = std::fs::write(
                         &col_meta,
@@ -1715,9 +1774,9 @@ ModelImporter:
         eprintln!("[deploy] no companion directory found for LODs (job dir missing)");
     }
 
-    // Deploy Unity Prefab with preconfigured LODGroup, Renderers, and Collider
-    let prefab_path = destination_folder.join(format!("{safe_stem}.prefab"));
-    let prefab_meta = destination_folder.join(format!("{safe_stem}.prefab.meta"));
+    // Deploy Unity Prefab with preconfigured LODGroup, Renderers, and Collider.
+    // The path resolves from the final YAML below, so a repeat delivery can
+    // never overwrite a previous prefab either.
     let prefab_guid = Uuid::now_v7().simple().to_string();
 
     // GUIDs for the model files (must match what we wrote to .meta files)
@@ -1746,7 +1805,7 @@ GameObject:
   - component: {{fileID: 2050000000000000}}
   - component: {{fileID: 8000000000000000}}
   m_Layer: 0
-  m_Name: {safe_stem}
+  m_Name: {deployed_stem}
   m_TagString: Untagged
   m_Icon: {{fileID: 0}}
   m_NavMeshLayer: 0
@@ -2052,50 +2111,57 @@ MeshFilter:
 "####
     );
 
-    // Write LOD1 meta with correct GUID
-    let lod1_meta = destination_folder.join(format!("{safe_stem}_LOD1.glb.meta"));
-    let _ = std::fs::write(
-        &lod1_meta,
-        format!(
-            "fileFormatVersion: 2
+    // Write LOD1 meta with correct GUID, next to the resolved model (skipped
+    // when the LOD source was absent, so no meta dangles without a model).
+    if let Some(lod1_dst) = lod1_deployed.as_ref() {
+        let lod1_meta = lod1_dst.with_extension("glb.meta");
+        let _ = std::fs::write(
+            &lod1_meta,
+            format!(
+                "fileFormatVersion: 2
 guid: {lod1_guid}
 ModelImporter:
   serializedVersion: 22200
   materials:
     materialImportMode: 2
 "
-        ),
-    );
+            ),
+        );
+    }
 
     // Write LOD2 meta with correct GUID
-    let lod2_meta = destination_folder.join(format!("{safe_stem}_LOD2.glb.meta"));
-    let _ = std::fs::write(
-        &lod2_meta,
-        format!(
-            "fileFormatVersion: 2
+    if let Some(lod2_dst) = lod2_deployed.as_ref() {
+        let lod2_meta = lod2_dst.with_extension("glb.meta");
+        let _ = std::fs::write(
+            &lod2_meta,
+            format!(
+                "fileFormatVersion: 2
 guid: {lod2_guid}
 ModelImporter:
   serializedVersion: 22200
   materials:
     materialImportMode: 2
 "
-        ),
-    );
+            ),
+        );
+    }
 
     // Write Collider meta with correct GUID
-    let col_meta = destination_folder.join(format!("{safe_stem}_Collider.glb.meta"));
-    let _ = std::fs::write(
-        &col_meta,
-        format!(
-            "fileFormatVersion: 2
+    if let Some(col_dst) = col_deployed.as_ref() {
+        let col_meta = col_dst.with_extension("glb.meta");
+        let _ = std::fs::write(
+            &col_meta,
+            format!(
+                "fileFormatVersion: 2
 guid: {col_guid}
 ModelImporter:
   serializedVersion: 22200
   materials:
     materialImportMode: 2
 "
-        ),
-    );
+            ),
+        );
+    }
 
     let prefab_meta_content = format!(
         "fileFormatVersion: 2
@@ -2108,6 +2174,14 @@ PrefabImporter:
 "
     );
 
+    let prefab_path = companion_destination(
+        &destination_folder,
+        &deployed_stem,
+        "",
+        "prefab",
+        prefab_yaml.as_bytes(),
+    );
+    let prefab_meta = prefab_path.with_extension("prefab.meta");
     let _ = std::fs::write(&prefab_path, prefab_yaml);
     let _ = std::fs::write(&prefab_meta, prefab_meta_content);
 
@@ -2189,5 +2263,58 @@ mod deploy_quality_gate_tests {
         });
         let err = check_deploy_quality_gate(&report).unwrap_err();
         assert!(err.contains("did not complete"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod companion_destination_tests {
+    use super::*;
+
+    fn write(folder: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = folder.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn identical_bytes_reuse_the_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let first = companion_destination(folder, "stem", "", "fbx", b"v1-bytes");
+        assert_eq!(first.file_name().unwrap(), "stem.fbx");
+        write(folder, "stem.fbx", b"v1-bytes");
+        // Same content redeploys onto the same path: no duplicate, no damage.
+        let again = companion_destination(folder, "stem", "", "fbx", b"v1-bytes");
+        assert_eq!(again, first);
+    }
+
+    #[test]
+    fn different_bytes_never_overwrite_silently() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        write(folder, "stem_LOD1.glb", b"old-lod");
+        // A changed LOD must land on an incremented name, leaving the old set
+        // untouched — the mixed-version scatter the stem fix closes.
+        let next = companion_destination(folder, "stem", "_LOD1", "glb", b"new-lod");
+        assert_eq!(next.file_name().unwrap(), "stem_LOD1_1.glb");
+        assert_eq!(
+            std::fs::read(folder.join("stem_LOD1.glb")).unwrap(),
+            b"old-lod"
+        );
+    }
+
+    #[test]
+    fn companions_follow_the_resolved_deployed_stem() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        // Previous delivery owns the bare names; the redeploy resolved to
+        // `stem_1.glb`, so every companion must hang off `stem_1`.
+        write(folder, "stem.fbx", b"old-fbx");
+        let twin = companion_destination(folder, "stem_1", "", "fbx", b"new-fbx");
+        assert_eq!(twin.file_name().unwrap(), "stem_1.fbx");
+        write(folder, "stem_1.fbx", b"new-fbx");
+        // Redeploying the same twin again reuses it instead of duplicating.
+        let again = companion_destination(folder, "stem_1", "", "fbx", b"new-fbx");
+        assert_eq!(again.file_name().unwrap(), "stem_1.fbx");
     }
 }

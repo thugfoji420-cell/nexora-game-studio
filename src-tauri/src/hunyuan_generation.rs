@@ -60,6 +60,7 @@ thread_local! {
 #[cfg(test)]
 struct TestEndpoint;
 
+
 #[cfg(test)]
 impl TestEndpoint {
     fn at(base_url: &str) -> Self {
@@ -447,7 +448,6 @@ pub fn run_hunyuan_generation(
     // Poll for completion
     let mut status = String::from("pending");
     let mut asset_ids = Vec::new();
-    let mut error_message: Option<String> = None;
 
     let start_time = std::time::Instant::now();
     // Shape generation on low-VRAM GPUs (4 GB) can take 30-45 minutes for a
@@ -529,7 +529,52 @@ pub fn run_hunyuan_generation(
             .unwrap_or("unknown")
             .to_string();
 
+        // Still rendering: keep polling. A live hunyuan run reports
+        // "processing" for minutes (shape, then texture); treating an
+        // in-progress poll as terminal fails every real generation on its
+        // first status check. Only a stalled server (no completion within
+        // the poll budget) may time out here.
+        if status == "pending" || status == "processing" {
+            if start_time.elapsed() > max_poll_duration {
+                return Err(HunyuanError::Unavailable(
+                    "Hunyuan3D generation timed out after 90 minutes".into(),
+                ));
+            }
+            continue;
+        }
+
+        // Explicit terminal state machine: only "completed" with retrieved
+        // bytes may produce an asset. Every other terminal state — including
+        // server-reported cancellation/expiry and unknown or malformed
+        // payloads — returns a named error so the job can never be marked
+        // completed without a validated asset.
+        if status == "cancelled" || status == "canceled" || status == "expired" {
+            return Err(HunyuanError::InvalidRequest(format!(
+                "Hunyuan3D job ended remotely with status '{status}'; no asset was produced and this job spent its single attempt",
+            )));
+        }
+        if status != "completed" && status != "failed" {
+            return Err(HunyuanError::Unavailable(format!(
+                "Hunyuan3D returned unexpected terminal status '{status}'; treating it as failure rather than success",
+            )));
+        }
         if status == "completed" {
+            // Last-moment cancellation check: the flag may have been set
+            // after the final poll but before the commit below. A cancelled
+            // job must never produce a completed asset, so this fails closed
+            // here instead of committing bytes the user already rejected.
+            let cancelled = {
+                let db = project.db.lock().unwrap();
+                db.query_row(
+                    "SELECT cancellation_requested FROM jobs WHERE job_id=?1",
+                    [job_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(true)
+            };
+            if cancelled {
+                return Err(HunyuanError::InvalidRequest("Job cancelled".into()));
+            }
             // Download the result
             let model_b64 = status_json["model_base64"]
                 .as_str()
@@ -547,24 +592,26 @@ pub fn run_hunyuan_generation(
                 &model_bytes,
                 &job_output_dir,
             )?);
+            return Ok(HunyuanGenerationResult {
+                job_id: job_id.to_string(),
+                status: "completed".to_string(),
+                asset_ids,
+                error_message: None,
+            });
         } else if status == "failed" {
-            error_message = status_json["error"].as_str().map(|s| s.to_string());
-            break;
+            let error_message = status_json["error"].as_str().map(|s| s.to_string());
+            return Err(HunyuanError::Unavailable(
+                error_message.unwrap_or_else(|| "Hunyuan generation failed".into()),
+            ));
         }
     }
 
-    if status == "failed" {
-        return Err(HunyuanError::Unavailable(
-            error_message.unwrap_or_else(|| "Hunyuan generation failed".into()),
-        ));
-    }
-
-    Ok(HunyuanGenerationResult {
-        job_id: job_id.to_string(),
-        status: "completed".to_string(),
-        asset_ids,
-        error_message: None,
-    })
+    // Unreachable: every non-pending/processing status returns inside the
+    // loop. Kept as fail-closed so a future edit can never fall through
+    // to success.
+    Err(HunyuanError::Unavailable(format!(
+        "Hunyuan3D poll loop exited with unexpected status '{status}'; refusing to report completion",
+    )))
 }
 
 /// Persist a finished generation as a project asset, exactly once.
@@ -584,6 +631,16 @@ fn commit_generated_model(
     job_output_dir: &Path,
 ) -> Result<String, HunyuanError> {
     let staged = job_output_dir.join(STAGED_MODEL);
+    // Fast adoption check before touching disk: a losing attempt's bytes are
+    // irrelevant once a winner committed and must never fail validation.
+    // Reuses the canonical committed_asset_id lookup so the two checks cannot
+    // drift. The transactional check below remains the race authority; this is
+    // only a short-circuit so invalid loser bytes cannot fail adoption.
+    if let Some(asset_id) = committed_asset_id(&project.db.lock().unwrap(), job_id)? {
+        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(job_output_dir.join(PENDING_UID));
+        return Ok(asset_id);
+    }
     let staged_temporary = job_output_dir.join("output.glb.tmp");
     fs::write(&staged_temporary, model_bytes)?;
     fs::rename(&staged_temporary, &staged)?;
@@ -1540,6 +1597,40 @@ mod tests {
             !staging.join(PENDING_UID).exists(),
             "a finished generation must drop its server pointer"
         );
+        server.join();
+    }
+
+    /// Live-defect regression: the poll loop used to treat an in-progress
+    /// "processing" poll as an unexpected terminal status and fail the job
+    /// on its first status check, so no real generation could ever finish.
+    /// In-progress polls must keep polling; only genuinely terminal states
+    /// resolve the job.
+    #[test]
+    fn in_progress_polls_keep_polling_until_completion() {
+        let dir = tempdir().unwrap();
+        let (project, job_id, payload, _staging) = resumable_job(dir.path(), "server-uid-3");
+        let expected = crate::model3d_generation::fixture_output();
+        let model = BASE64_STANDARD.encode(&expected);
+        let server = test_support::MockHttpServer::serve_with(4, move |index, request| {
+            assert_eq!(
+                request.request_line(),
+                "GET /status/server-uid-3 HTTP/1.1",
+                "every exchange must be a status poll, never a resubmission"
+            );
+            if index < 3 {
+                // Liveness probe + two loop polls, all still rendering.
+                test_support::ok_response(br#"{"status":"processing"}"#)
+            } else {
+                test_support::ok_response(
+                    format!(r#"{{"status":"completed","model_base64":"{model}"}}"#).as_bytes(),
+                )
+            }
+        });
+        let _endpoint = TestEndpoint::at(server.base_url());
+        let result = run_hunyuan_generation(&project, &job_id, "worker", &payload);
+        let result = result.unwrap();
+        assert_eq!(result.status, "completed");
+        assert_eq!(result.asset_ids.len(), 1);
         server.join();
     }
 

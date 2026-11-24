@@ -298,7 +298,7 @@ fn an_existing_v33_project_upgrades_additively_and_keeps_its_records() {
         })
         .unwrap();
     assert_eq!(assets, 1, "the upgrade must not touch existing assets");
-    assert_eq!(version, 35);
+    assert_eq!(version, 38);
     assert_eq!(tables, 2);
 
     // And the upgraded project can persist a plan immediately.
