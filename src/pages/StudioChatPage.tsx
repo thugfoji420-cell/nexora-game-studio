@@ -322,8 +322,34 @@ interface ResultCard {
   rollback?: { sha: string; label: string };
   /** consent cards: an autonomous flow waiting for an explicit user choice.
    *  Approvals are never manufactured — the buttons below are the decision. */
-  consent?: { flow: "asset_pack" | "full_pipeline"; plan: AgentPlan };
+  consent?: {
+    flow: ConsentFlow;
+    plan: AgentPlan;
+    /** A full game build needs the original prompt and the graphics choice to
+     *  resume after the user has answered the consent card. */
+    prompt?: string;
+    highEnd?: boolean;
+  };
 }
+
+type ConsentFlow = "asset_pack" | "full_pipeline" | "full_game";
+
+/** Copy for an autonomy consent card. Every autonomous flow is listed here so a
+ *  new one cannot reach execution without asking the user first. */
+const AUTONOMY_CONSENT_COPY: Record<ConsentFlow, { text: string; label: string }> = {
+  asset_pack: {
+    text: "This asset pack can run autonomously (image → 3D → final approval). NEXORA will not approve anything on your behalf unless you choose it here.",
+    label: "Autonomous asset pack",
+  },
+  full_pipeline: {
+    text: "This full pipeline can run autonomously (concept → 3D → optimization). NEXORA will not approve anything on your behalf unless you choose it here.",
+    label: "Full pipeline",
+  },
+  full_game: {
+    text: "This full game build can run autonomously (concept → 3D approval → gameplay code → Unity assembly). NEXORA will not approve anything on your behalf unless you choose it here.",
+    label: "Full game build",
+  },
+};
 
 export type WorkStepStatus = "running" | "done" | "error" | "queued";
 type WorkStepIcon = "think" | "read" | "search" | "write" | "run" | "check";
@@ -2922,18 +2948,17 @@ export function StudioChatPage({
   const presentAutonomyConsent = (
     plan: AgentPlan,
     msgId: string,
-    flow: "asset_pack" | "full_pipeline",
+    flow: ConsentFlow,
+    context: { prompt?: string; highEnd?: boolean } = {},
   ) => {
+    const copy = AUTONOMY_CONSENT_COPY[flow];
     updateMsg(msgId, {
-      text:
-        flow === "asset_pack"
-          ? "This asset pack can run autonomously (image → 3D → final approval). NEXORA will not approve anything on your behalf unless you choose it here."
-          : "This full pipeline can run autonomously (concept → 3D → optimization). NEXORA will not approve anything on your behalf unless you choose it here.",
+      text: copy.text,
       card: {
         kind: "consent",
         status: "ready",
-        label: flow === "asset_pack" ? "Autonomous asset pack" : "Full pipeline",
-        consent: { flow, plan },
+        label: copy.label,
+        consent: { flow, plan, ...context },
       },
     });
   };
@@ -2956,7 +2981,10 @@ export function StudioChatPage({
       try {
         const { assetId, previewUrl } = await runImage(request.plan, msgId, {});
         updateMsg(msgId, {
-          text: "Concept ready ✓ — review it, then approve to continue to 3D.",
+          text:
+            request.flow === "full_game"
+              ? "Concept ready ✓ — review it, then approve to continue. (A full game build approves the asset and assembles it into Unity in one run, so it needs the autonomous choice; nothing was approved.)"
+              : "Concept ready ✓ — review it, then approve to continue to 3D.",
           card: { kind: "image", status: "ready", label: request.plan.subject, assetId, previewUrl },
         });
       } catch (error) {
@@ -2974,8 +3002,16 @@ export function StudioChatPage({
       consentId = consent.consentId;
       if (request.flow === "asset_pack") {
         await runAssetPack(request.plan, msgId, consent.consentId);
-      } else {
+      } else if (request.flow === "full_pipeline") {
         await runFullPipeline(request.plan, msgId, consent.consentId);
+      } else {
+        await runFullGame(
+          request.plan,
+          msgId,
+          request.prompt ?? "",
+          request.highEnd ?? false,
+          consent.consentId,
+        );
       }
     } catch (error) {
       const message = describeError(error);
@@ -3050,8 +3086,19 @@ export function StudioChatPage({
    * One prompt → ready-to-play game: hero asset (image → 3D → approved) +
    * complete gameplay code (bootstrap / player / game rules) + assembly into
    * the installed Unity project. The user presses Play and the game runs.
+   *
+   * Every approval in this chain is a SYSTEM decision inside `consentId` — the
+   * grant the user made on the consent card. The backend refuses it when the
+   * grant is missing, expired, revoked or from another plan, so this flow can
+   * never record a pipeline decision as a human one.
    */
-  const runFullGame = async (plan: AgentPlan, msgId: string, originalPrompt: string, highEnd: boolean) => {
+  const runFullGame = async (
+    plan: AgentPlan,
+    msgId: string,
+    originalPrompt: string,
+    highEnd: boolean,
+    consentId: string,
+  ) => {
     const stepLog: string[] = [];
     const mark = (n: number, total: number, text: string) => {
       stepLog.push(`✓ Step ${n}/${total}`);
@@ -3063,16 +3110,16 @@ export function StudioChatPage({
     updateMsg(msgId, { text: "Step 1/5 — Generating the hero concept image…" });
     const holder: { jobId?: string } = {};
     const { assetId: imageAssetId } = await runImage(plan, msgId, holder);
-    await approveImageAsset(imageAssetId, holder.jobId ?? null);
-    mark(1, total, "Step 1/5 ✓ Hero concept image ready & approved.");
+    await approveImageAssetAutonomously(imageAssetId, holder.jobId ?? null, consentId, msgId);
+    mark(1, total, "Step 1/5 ✓ Hero concept image ready & approved by your autonomy consent.");
 
     // 2/5 — hero 3D asset.
     updateMsg(msgId, {
       text: `${stepLog.join("  ")}\nStep 2/5 — Building the hero 3D asset (${QUALITY_LABEL[plan.quality]}). On a 4 GB GPU this can take ~25-40 minutes…`,
     });
     const { assetId: assetId3d, processingJobId } = await runModel3d(plan, msgId, imageAssetId);
-    await approveModel3dAsset({ assetId: assetId3d, processingJobId });
-    mark(2, total, "Step 2/5 ✓ Hero 3D asset generated & approved.");
+    await approveModel3dAssetAutonomously(assetId3d, processingJobId, consentId, msgId);
+    mark(2, total, "Step 2/5 ✓ Hero 3D asset generated & approved by your autonomy consent.");
 
     // 3/5 — full game code, generated file by file: one LLM call per file so
     // a big game never truncates mid-file, all driven by one shared design
@@ -3716,7 +3763,13 @@ ${graphicsReport}`,
         return;
       }
       if (plan.intent === "full_game") {
-        await runFullGame(plan, planMsgId, prompt, highEndGraphics);
+        // Same rule as the asset pack: autonomy is a decision, not a default.
+        // The build approves its own asset and assembles it into Unity, so the
+        // user chooses before anything is approved on their behalf.
+        presentAutonomyConsent(plan, planMsgId, "full_game", {
+          prompt,
+          highEnd: highEndGraphics,
+        });
         return;
       }
       await runPlan(plan, planMsgId, workPrompt, small, files);

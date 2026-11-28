@@ -10,6 +10,7 @@ import {
   grantAutonomyConsent,
   revokeAutonomyConsent,
 } from "./approval";
+import { approveImageAsset, approveModel3dAsset } from "./model3dProcessing";
 
 describe("autonomy consent bindings", () => {
   beforeEach(() => invoke.mockReset());
@@ -61,5 +62,24 @@ describe("autonomy consent bindings", () => {
     invoke.mockResolvedValue(undefined);
     await revokeAutonomyConsent("c-1");
     expect(invoke.mock.calls).toEqual([["revoke_autonomy_consent", { consentId: "c-1" }]]);
+  });
+
+  it("never lets the webview choose an actor or a decision source", async () => {
+    // Provenance is decided by the backend from which command was called. No
+    // payload may carry an origin, actor, role or consent for a USER approval —
+    // otherwise a caller could forge the human label.
+    invoke.mockResolvedValue(undefined);
+    await approveImageAsset("asset-1", "job-1");
+    await approveModel3dAsset({ assetId: "asset-2", processingJobId: "proc-1" });
+    const forbidden = ["actor", "actorType", "actorId", "role", "origin", "consentId", "decisionSource", "approvedBy"];
+    for (const [, payload] of invoke.mock.calls as [string, Record<string, unknown>][]) {
+      for (const key of forbidden) {
+        expect(Object.keys(payload)).not.toContain(key);
+      }
+    }
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+      "approve_image_asset",
+      "approve_model3d_asset",
+    ]);
   });
 });
