@@ -265,9 +265,19 @@ export interface RecentProjectInfo {
   manifest: ProjectManifest;
 }
 
+/** Pre-open delivery recovery. `deferred` means a live delivery holds the
+ *  project-wide delivery lock, so the sweep changed nothing; `error` means the
+ *  sweep could not run (surfaced instead of a silent clean open). */
+export interface DeliveryRecoverySummary {
+  deferred: boolean;
+  actions: string[];
+  error?: string;
+}
+
 export interface CreateProjectResult {
   project: ProjectInfo;
   recent: RecentProjectInfo[];
+  deliveryRecovery?: DeliveryRecoverySummary;
 }
 
 // ---- project-open diagnosis & recovery (repair panel) ----
@@ -276,15 +286,24 @@ export interface CreateProjectResult {
  *  (Rust `project::Recovery`). */
 export type ProjectRecoveryAction = "force_unlock" | "restore_manifest" | "reset_database";
 
+/** How the backend classified the project lock when it was diagnosed. */
+export type ProjectLockState = "live" | "stale" | "corrupt" | "unverifiable" | "unavailable";
+
 export interface ProjectLockDiagnosis {
   pid: number | null;
   host: string | null;
   acquiredAtMs: number | null;
-  /** Lock content could not be parsed — holder cannot be verified. */
+  /** Lock content could not be parsed or read — holder cannot be verified. */
   corrupt: boolean;
   /** True when this lock would refuse an ordinary open (recoverable via
-   *  `force_unlock`). False for stale locks, which auto-recover. */
+   *  `force_unlock`). False for stale locks, which auto-recover. An
+   *  `unavailable` lock blocks but cannot safely be taken over. */
   blocking: boolean;
+  state: ProjectLockState;
+  /** Identity digest a takeover must echo back — binds it to this exact lock. */
+  confirmation: string;
+  /** Why the lock is in this state, straight from the backend. */
+  detail: string;
 }
 
 /** Read-only diagnosis of why a project root cannot be opened. */
@@ -296,6 +315,8 @@ export interface ProjectDiagnosis {
   databasePresent: boolean;
   databaseOk: boolean;
   lock: ProjectLockDiagnosis | null;
+  /** Lock state even when there is no holder: `free`, `unavailable`, … */
+  lockState: "free" | ProjectLockState;
   /** Project id the database records — what a manifest restore would use, so
    *  existing asset rows stay linked. */
   recoverableProjectId: string | null;
@@ -313,6 +334,9 @@ export interface ProjectRecoveryOption {
   detail: string;
   /** Destructive-ish repair (archives the old database aside). */
   danger: boolean;
+  /** Identity of the lock this option would displace (set when the option
+   *  takes the lock over). The backend refuses a takeover without it. */
+  confirmation?: string;
 }
 
 // ---- OpenRouter re-exports (AI Design page) — restored after merge ----

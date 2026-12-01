@@ -8,7 +8,9 @@ interface ProjectsPageProps {
   recentProjects: RecentProjectInfo[];
   onCreate: (root: string, name: string, scope?: EngineProjectScope) => Promise<void>;
   onOpen: (root: string, scope?: EngineProjectScope) => Promise<void>;
-  onClose: () => Promise<void>;
+  /** Resolves true only when the backend really closed a project. A failed
+   *  close is recorded by App as a persistent failure state instead. */
+  onClose: () => Promise<boolean>;
   onDelete: (root: string) => Promise<void>;
   /** List-only remove: keeps the folder on disk. */
   onRemove: (root: string) => Promise<void>;
@@ -35,6 +37,7 @@ export function ProjectsPage({ currentProject, recentProjects, onCreate, onOpen,
   const [openRoot, setOpenRoot] = useState("");
   const [openScope, setOpenScope] = useState<EngineProjectScope | "auto">("auto");
   const [busy, setBusy] = useState(false);
+  const [closing, setClosing] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "success" | "error"; text: string } | null>(null);
 
   const run = async (operation: () => Promise<void>, success: string) => {
@@ -61,6 +64,23 @@ export function ProjectsPage({ currentProject, recentProjects, onCreate, onOpen,
     event.preventDefault();
     const root = openRoot.trim();
     void run(() => onOpen(root, openScope === "auto" ? undefined : openScope), "Project opened.");
+  };
+
+  /** Close has its own path: a rejection is not a toast, and "Project closed."
+   *  may only appear when the backend confirmed a close (never for `false`). */
+  const handleClose = async () => {
+    if (closing) return;
+    setClosing(true);
+    setFeedback(null);
+    try {
+      const closed = await onClose();
+      if (closed) setFeedback({ kind: "success", text: "Project closed." });
+    } catch (error: unknown) {
+      // App owns the persistent close-failure state; keep this brief and honest.
+      setFeedback({ kind: "error", text: presentProjectError(error) });
+    } finally {
+      setClosing(false);
+    }
   };
 
   // Removal dialog state — mirrors the Open Project window's flow:
@@ -138,7 +158,11 @@ export function ProjectsPage({ currentProject, recentProjects, onCreate, onOpen,
             <><h2>No project open</h2><p>Create a project or open an existing Nexora project root.</p></>
           )}
         </div>
-        {currentProject && <button className="btn btn--secondary" disabled={busy} onClick={() => void run(onClose, "Project closed.")} type="button">Close current</button>}
+        {currentProject && (
+          <button className="btn btn--secondary" disabled={busy || closing} onClick={() => void handleClose()} type="button">
+            {closing ? "Closing…" : "Close current"}
+          </button>
+        )}
       </section>
 
       <div className="project-actions-grid">

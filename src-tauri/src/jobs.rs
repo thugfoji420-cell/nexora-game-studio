@@ -8,7 +8,7 @@ use crate::{
     job_admission::{self, JobAdmissionRecord, JobOutcome},
     material_texture::{self, MaterialTextureJobPayload},
     model3d_generation::{self, Model3dGenerationRequest, Model3dJobPayload},
-    project::ProjectState,
+    project::{LockOwnership, ProjectState},
     providers::{
         Capability, JobTestEvidence, ProviderError, ProviderManifest, ProviderRegistry,
         TestConfiguration,
@@ -19,11 +19,12 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc,
+        mpsc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -65,6 +66,10 @@ pub enum JobError {
     ActiveJob(String),
     #[error("unsafe job work path")]
     UnsafePath,
+    #[error(
+        "this session does not own the project lock, so it cannot recover, claim or expire another session's work"
+    )]
+    NotProjectOwner,
     #[error("database error: {0}")]
     Database(#[from] rusqlite::Error),
     #[error("io error: {0}")]
@@ -396,6 +401,10 @@ fn legal_transition(from: &str, to: &str) -> bool {
         (from, to),
         ("queued", "running")
             | ("queued", "cancelled")
+            // A reservation that never reached the queue is failed in place:
+            // the row created before the startup side effect is where that
+            // refusal belongs, and it never ran anything.
+            | ("queued", "failed")
             | ("running", "queued")
             | ("running", "completed")
             | ("running", "failed")
@@ -433,6 +442,30 @@ fn transition(
     error: Option<(&str, &str, bool)>,
     progress: Option<u32>,
 ) -> Result<(), JobError> {
+    transition_matching(
+        tx, job_id, from, to, event_type, message, error, progress, "",
+    )
+}
+
+/// [`transition`] restricted to a row that still matches `extra_predicate`.
+///
+/// The predicate is a fixed SQL fragment (never a caller-supplied value), and it
+/// is what scopes a transition that belongs to a *hold*: the same row can be
+/// `queued` both while a reservation is held and after it was released, so a
+/// failure of the attempt may only land while the attempt still owns it. A row
+/// that stopped matching updates zero rows and no event is written.
+#[allow(clippy::too_many_arguments)]
+fn transition_matching(
+    tx: &Transaction<'_>,
+    job_id: &str,
+    from: &str,
+    to: &str,
+    event_type: &str,
+    message: Option<&str>,
+    error: Option<(&str, &str, bool)>,
+    progress: Option<u32>,
+    extra_predicate: &str,
+) -> Result<(), JobError> {
     if !legal_transition(from, to) {
         return Err(JobError::IllegalTransition {
             from: from.into(),
@@ -445,7 +478,9 @@ fn transition(
         .map(|(code, message, retryable)| (Some(code), Some(message), retryable))
         .unwrap_or((None, None, false));
     let changed = tx.execute(
-        "UPDATE jobs SET status=?1, updated_at_ms=?2, completed_at_ms=CASE WHEN ?3 THEN ?2 ELSE NULL END, progress=COALESCE(?4, progress), error_code=?5, error_message=?6, retryable=?7, owner_token=NULL WHERE job_id=?8 AND status=?9",
+        &format!(
+            "UPDATE jobs SET status=?1, updated_at_ms=?2, completed_at_ms=CASE WHEN ?3 THEN ?2 ELSE NULL END, progress=COALESCE(?4, progress), error_code=?5, error_message=?6, retryable=?7, owner_token=NULL WHERE job_id=?8 AND status=?9{extra_predicate}"
+        ),
         params![to, timestamp, completed, progress, code, error_message, retryable, job_id, from],
     )?;
     if changed != 1 {
@@ -559,6 +594,34 @@ pub fn create_image_generation(
     evidence: &crate::provider_readiness::VerifiedA1111,
     image_config: &image_generation::ImageProviderConfig,
 ) -> Result<CreateImageGenerationJobResult, JobError> {
+    create_image_generation_with_id(
+        project,
+        registry,
+        snapshot,
+        input,
+        evidence,
+        image_config,
+        Uuid::now_v7(),
+    )
+}
+
+/// Image creation under a caller-chosen job identity. All validation,
+/// evidence admission and registry gates are identical — only the row
+/// identity is predetermined, so a plan dispatch can link the task before
+/// the row exists and recover the same attempt after a crash.
+/// The payload a local image job persists, fully checked: the request
+/// normalized, the sealed evidence admitted on its pinned checkpoint, the
+/// registry gate passed, and the payload re-validated as it will be stored.
+///
+/// Shared by first-time creation and by the release of a reserved row, so both
+/// paths admit exactly the same way and cannot drift.
+fn image_payload_checked(
+    registry: &ProviderRegistry,
+    snapshot: &HardwareSnapshot,
+    input: CreateImageGenerationJobInput,
+    evidence: &crate::provider_readiness::VerifiedA1111,
+    image_config: &image_generation::ImageProviderConfig,
+) -> Result<(ImageJobPayload, crate::providers::Compatibility), JobError> {
     let provider_id = input
         .provider_id
         .as_deref()
@@ -599,14 +662,807 @@ pub fn create_image_generation(
     };
     image_generation::validate_payload(&payload)
         .map_err(|error| JobError::InvalidInput(error.to_string()))?;
-    let compatibility = provider.fit;
-    let job = insert_job(
+    Ok((payload, provider.fit))
+}
+
+pub fn create_image_generation_with_id(
+    project: &ProjectState,
+    registry: &ProviderRegistry,
+    snapshot: &HardwareSnapshot,
+    input: CreateImageGenerationJobInput,
+    evidence: &crate::provider_readiness::VerifiedA1111,
+    image_config: &image_generation::ImageProviderConfig,
+    job_id: Uuid,
+) -> Result<CreateImageGenerationJobResult, JobError> {
+    let (payload, compatibility) =
+        image_payload_checked(registry, snapshot, input, evidence, image_config)?;
+    let job = insert_job_with_id(
         project,
+        &job_id,
         IMAGE_GENERATION_JOB_TYPE,
         serde_json::to_string(&payload)?,
         IMAGE_AUTOMATIC_ATTEMPTS,
     )?;
     Ok(CreateImageGenerationJobResult { job, compatibility })
+}
+
+/// The failure code written on a reservation whose owning command is gone: no
+/// live command holds it, so no engine start can still be waiting on it and no
+/// generation ran for the job.
+pub const ENGINE_RESERVATION_EXPIRED_CODE: &str = "IMAGE_ENGINE_RESERVATION_EXPIRED";
+
+/// Reservation holds owned by commands that are running *in this process*.
+///
+/// A hold is armed before the reserved row is committed and disarmed when the
+/// command stops owning it, so membership answers one question: could the
+/// command that committed this hold still be working? That — never age — is the
+/// liveness signal, because age cannot answer it. A cold start can legitimately
+/// outlive any fixed TTL (engine starts serialize behind `start_gate`, then
+/// `ENGINE_STARTUP_TIMEOUT` 300 s and `ENGINE_READY_MAX_WAIT` 90 s), and a
+/// suspend/resume jumps the wall clock by hours while the command that owns the
+/// hold is still alive.
+///
+/// The signal is sound because a project database has one live writer:
+/// `ProjectState::open` claims `.nexora.lock` and refuses a second live session,
+/// taking over only a lock whose owner is provably dead (`project::LockClaim`).
+/// A hold with no owner here therefore has no owner at all — the process that
+/// wrote it ended, or its command did.
+///
+/// Lock order: the jobs database mutex may be held while this is read. Nothing
+/// ever takes them the other way round — arming happens before the database
+/// lock is taken, and disarming after it is dropped — so the pair cannot
+/// deadlock.
+static LIVE_RESERVATIONS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+
+fn live_reservations() -> &'static Mutex<BTreeSet<String>> {
+    LIVE_RESERVATIONS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+/// Whether a command in this process still owns `job_id`'s reservation.
+fn reservation_has_live_owner(job_id: &str) -> bool {
+    live_reservations()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(job_id)
+}
+
+fn disarm_reservation(job_id: &str) {
+    live_reservations()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(job_id);
+}
+
+/// Proof that this command owns the reservation it committed.
+///
+/// Held for as long as the command may still start or admit the job. Dropping it
+/// — on return, on error, or while unwinding — says the command stopped owning
+/// the hold, which is what makes an abandoned row recoverable instead of a
+/// permanent held row that nothing can claim, cancel or explain.
+struct ReservationLease {
+    job_id: String,
+}
+
+impl ReservationLease {
+    fn arm(job_id: &str) -> Self {
+        live_reservations()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(job_id.to_string());
+        Self {
+            job_id: job_id.to_string(),
+        }
+    }
+}
+
+impl Drop for ReservationLease {
+    fn drop(&mut self) {
+        disarm_reservation(&self.job_id);
+    }
+}
+
+/// The durable row a local image job reserved, and the proof that the command
+/// that created it still owns the hold.
+///
+/// Returned by [`reserve_image_generation`] so ownership cannot be forgotten:
+/// dropping the value ends the hold's live owner, and the row becomes
+/// recoverable by [`expire_stale_engine_reservations`] instead of holding the
+/// queue forever. Keep it alive until the job is admitted or failed — that is
+/// the contract.
+pub struct Reservation {
+    job_id: String,
+    _lease: ReservationLease,
+}
+
+impl Reservation {
+    pub fn id(&self) -> &str {
+        &self.job_id
+    }
+}
+
+impl std::ops::Deref for Reservation {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.job_id
+    }
+}
+
+impl std::fmt::Debug for Reservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reservation")
+            .field("job_id", &self.job_id)
+            .finish()
+    }
+}
+
+/// Commit the durable row a local image job needs before anything may start its
+/// engine.
+///
+/// The row carries the user's own request (normalized, with the provider
+/// identity the registry already knows) and `reserved_at_ms` set, so it exists
+/// from before the first side effect while the claim gate refuses it. The
+/// creating command then either releases it in place — same id, admitted
+/// payload — or fails it in place, so the record always matches what happened.
+///
+/// Deliberately takes the request and manifest rather than doing admission: the
+/// checkpoint and the sealed evidence need a running engine, and this row must
+/// exist first.
+pub fn reserve_image_generation(
+    project: &ProjectState,
+    job_id: &Uuid,
+    request: image_generation::ImageGenerationRequest,
+    provider: &crate::providers::ProviderManifest,
+) -> Result<Reservation, JobError> {
+    let request = request
+        .normalize()
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    let payload = ImageJobPayload {
+        provider_id: provider.provider_id.clone(),
+        provider_version: provider.version.clone(),
+        provider_license: provider.license.clone(),
+        request,
+        gemini_api_key: None,
+    };
+    // A held reservation is never claimed, but it is still a persisted job
+    // payload: the release replaces it with the admitted one, and a stale hold
+    // fails instead of ever running this shape.
+    image_generation::validate_payload(&payload)
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    let job_id = job_id.to_string();
+    // Armed before the insert: the row must never be visible as held without a
+    // live owner, not even for the instant between the commit and the return.
+    let lease = ReservationLease::arm(&job_id);
+    let timestamp = now_ms();
+    let payload_json = serde_json::to_string(&payload)?;
+    let mut db = project
+        .db
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tx = db.transaction()?;
+    tx.execute(
+        "INSERT INTO jobs (job_id, job_type, status, payload_json, payload_version, created_at_ms, updated_at_ms, max_attempts, reserved_at_ms) VALUES (?1, ?2, 'queued', ?3, 1, ?4, ?4, ?5, ?4)",
+        params![
+            job_id,
+            IMAGE_GENERATION_JOB_TYPE,
+            payload_json,
+            timestamp,
+            IMAGE_AUTOMATIC_ATTEMPTS
+        ],
+    )?;
+    event(
+        &tx,
+        &job_id,
+        "created",
+        None,
+        Some("queued"),
+        Some("reserved before any engine startup side effect"),
+        0,
+        timestamp,
+    )?;
+    tx.commit()?;
+    Ok(Reservation {
+        job_id,
+        _lease: lease,
+    })
+}
+
+/// Admit a reserved job and release it into the queue.
+///
+/// The same validation as [`create_image_generation`] — evidence admission, the
+/// registry gate and payload validation — applied to the row that already
+/// exists: the admitted payload replaces the reserved one and `reserved_at_ms`
+/// is cleared in one transaction, which is the moment the worker may claim it.
+/// Any refusal leaves the hold in place, so the caller fails that row in place.
+pub fn admit_reserved_image_generation(
+    project: &ProjectState,
+    registry: &ProviderRegistry,
+    snapshot: &HardwareSnapshot,
+    input: CreateImageGenerationJobInput,
+    evidence: &crate::provider_readiness::VerifiedA1111,
+    image_config: &image_generation::ImageProviderConfig,
+    job_id: &str,
+) -> Result<CreateImageGenerationJobResult, JobError> {
+    let (payload, compatibility) =
+        image_payload_checked(registry, snapshot, input, evidence, image_config)?;
+    let payload_json = serde_json::to_string(&payload)?;
+    let timestamp = now_ms();
+    let mut db = project
+        .db
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tx = db.transaction()?;
+    let changed = tx.execute(
+        "UPDATE jobs SET payload_json=?1, payload_version=1, reserved_at_ms=NULL, updated_at_ms=?2 WHERE job_id=?3 AND status='queued' AND reserved_at_ms IS NOT NULL",
+        params![payload_json, timestamp, job_id],
+    )?;
+    if changed != 1 {
+        return Err(JobError::IllegalTransition {
+            from: "reserved".into(),
+            to: "queued".into(),
+        });
+    }
+    let attempts: u32 = tx.query_row(
+        "SELECT attempt_count FROM jobs WHERE job_id=?1",
+        [job_id],
+        |row| row.get(0),
+    )?;
+    event(
+        &tx,
+        job_id,
+        "reservation_released",
+        Some("queued"),
+        Some("queued"),
+        Some("engine admitted; job released to the queue"),
+        attempts,
+        timestamp,
+    )?;
+    tx.commit()?;
+    drop(db);
+    // The release is the end of this command's ownership of the hold: the row is
+    // queueable work now, and an expiry pass must never see its id as live.
+    disarm_reservation(job_id);
+    Ok(CreateImageGenerationJobResult {
+        job: get(project, job_id)?,
+        compatibility,
+    })
+}
+
+/// Persist a reservation's failure on the row that was reserved.
+///
+/// The row is the record of the attempt, so a start that never reached the
+/// engine, a readiness timeout or an admission refusal is written where a
+/// reader looks for it instead of vanishing with the command's error string.
+/// `retryable` is false on purpose: the reserved payload is not the admitted
+/// one, so an in-place requeue must not turn it into a run.
+pub fn fail_reserved_job(
+    project: &ProjectState,
+    job_id: &str,
+    code: &str,
+    message: &str,
+) -> Result<(), JobError> {
+    let mut db = project
+        .db
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tx = db.transaction()?;
+    // Guarded by the hold, not by the status alone: `queued` covers both a row
+    // that is still reserved and one that was released by a successful
+    // admission, and this failure belongs to the attempt that held it. A row
+    // that no longer owns its hold updates zero rows, so a stale failure can
+    // never overwrite an admitted (or cancelled) job and no event is written for
+    // a transition that did not happen.
+    transition_matching(
+        &tx,
+        job_id,
+        "queued",
+        "failed",
+        "failed",
+        Some(message),
+        Some((code, message, false)),
+        None,
+        " AND reserved_at_ms IS NOT NULL",
+    )?;
+    // The hold dies with the attempt, in the same transaction: a failed row must
+    // carry no reservation, so a later requeue can never inherit one.
+    tx.execute(
+        "UPDATE jobs SET reserved_at_ms=NULL WHERE job_id=?1 AND status='failed' AND reserved_at_ms IS NOT NULL",
+        [job_id],
+    )?;
+    tx.commit()?;
+    drop(db);
+    // Nothing can start this job now; its row is the record of the attempt.
+    disarm_reservation(job_id);
+    Ok(())
+}
+
+/// [`fail_reserved_job`] under its historical image name.
+///
+/// One implementation, two entry points: an image reservation failure and a 3D
+/// reservation failure must never drift apart, because both are the same
+/// statement — fail the exact row that still owns this hold, or write nothing.
+pub fn fail_image_reservation(
+    project: &ProjectState,
+    job_id: &str,
+    code: &str,
+    message: &str,
+) -> Result<(), JobError> {
+    fail_reserved_job(project, job_id, code, message)
+}
+
+/// Commit the durable row a 3D generation needs before anything may start its
+/// engine.
+///
+/// Same contract as [`reserve_image_generation`]: the row is `queued` with
+/// `reserved_at_ms` set, so the claim gate refuses it; the creating command then
+/// either admits it in place (same id, admitted payload, hold cleared) or fails
+/// it in place. Nothing here touches an engine, and the caller must not start
+/// one until this committed.
+///
+/// The cheap gates that can refuse without any engine work run *before* the
+/// insert — source approval/integrity and the single-flight rule — so a request
+/// that can never run never produces a row and never starts a GPU process. The
+/// sealed capability probe, VRAM admission and registry fit deliberately stay in
+/// [`admit_reserved_hunyuan_generation`]: they need the running engine that this
+/// row is the precondition for.
+pub fn reserve_hunyuan_generation(
+    project: &ProjectState,
+    job_id: &Uuid,
+    input: &CreateHunyuanGenerationJobInput,
+    provider: &crate::providers::ProviderManifest,
+) -> Result<Reservation, JobError> {
+    let request = input
+        .request
+        .clone()
+        .normalize()
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    let job_id = job_id.to_string();
+    let capability_str = match request.mode {
+        HunyuanMode::TextTo3d => "hunyuan.text_to_3d",
+        HunyuanMode::ImageTo3d => "hunyuan.image_to_3d",
+    };
+    ensure_hunyuan_source_available_excluding(project, &request, Some(&job_id))?;
+    // Armed before the insert: the row must never be visible as held without a
+    // live owner, not even for the instant between the commit and the return.
+    let lease = ReservationLease::arm(&job_id);
+    let payload = HunyuanJobPayload {
+        provider_id: provider.provider_id.clone(),
+        provider_version: provider.version.clone(),
+        model_identifier: Some(crate::provider_readiness::HUNYUAN_MODEL_IDENTIFIER.to_string()),
+        request,
+    };
+    // A held reservation is never claimed, but it is still a persisted job
+    // payload: admission replaces it with the admitted one, and a stale hold
+    // fails instead of ever running this shape.
+    hunyuan_generation::validate_payload(&payload)
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    // Authoritative single-flight, atomic with the insert: two reservations
+    // racing would otherwise both pass the check and queue two GPU runs. The
+    // mutex is creation-scoped only (no network and no other lock is taken
+    // inside), and it is the same mutex the non-reserved creation path uses, so
+    // a reservation and a direct creation cannot both win either.
+    let _admission = HUNYUAN_ADMISSION_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(active) = active_hunyuan_job(project, Some(&job_id))? {
+        return Err(JobError::Model3dProcessingUnavailable(format!(
+            "resource_blocked: {} cannot execute {capability_str}: another Hunyuan generation (job {active}) is already queued or running; wait for it to finish before starting a new one",
+            provider.provider_id
+        )));
+    }
+    let timestamp = now_ms();
+    let payload_json = serde_json::to_string(&payload)?;
+    let mut db = project
+        .db
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tx = db.transaction()?;
+    tx.execute(
+        "INSERT INTO jobs (job_id, job_type, status, payload_json, payload_version, created_at_ms, updated_at_ms, max_attempts, reserved_at_ms) VALUES (?1, ?2, 'queued', ?3, 1, ?4, ?4, 1, ?4)",
+        params![job_id, HUNYUAN_JOB_TYPE, payload_json, timestamp],
+    )?;
+    event(
+        &tx,
+        &job_id,
+        "created",
+        None,
+        Some("queued"),
+        Some("reserved before any engine startup side effect"),
+        0,
+        timestamp,
+    )?;
+    tx.commit()?;
+    drop(db);
+    Ok(Reservation {
+        job_id,
+        _lease: lease,
+    })
+}
+
+/// Admit a reserved 3D generation and release it into the queue.
+///
+/// The same admission [`create_hunyuan_generation`] applies — sealed C1 probe,
+/// VRAM floor, registry fit, payload validation — run against the row that
+/// already exists: the admitted payload replaces the reserved one and
+/// `reserved_at_ms` is cleared in one transaction, which is the moment the
+/// worker may claim it. Any refusal leaves the hold in place, so the caller
+/// fails that single row in place and no second job or engine start appears.
+pub fn admit_reserved_hunyuan_generation(
+    project: &ProjectState,
+    registry: &ProviderRegistry,
+    snapshot: &HardwareSnapshot,
+    input: CreateHunyuanGenerationJobInput,
+    job_id: &str,
+) -> Result<CreateHunyuanGenerationJobResult, JobError> {
+    let capability = match input.request.mode {
+        HunyuanMode::TextTo3d => Capability::HunyuanTextTo3d,
+        HunyuanMode::ImageTo3d => Capability::HunyuanImageTo3d,
+    };
+    let capability_str = match input.request.mode {
+        HunyuanMode::TextTo3d => "hunyuan.text_to_3d",
+        HunyuanMode::ImageTo3d => "hunyuan.image_to_3d",
+    };
+    let provider_id = input
+        .provider_id
+        .as_deref()
+        .unwrap_or(crate::hunyuan_generation::HUNYUAN_PROVIDER_ID)
+        .to_string();
+    admit_reserved_hunyuan_generation_with_endpoint(
+        project,
+        registry,
+        snapshot,
+        input,
+        &provider_id,
+        capability,
+        capability_str,
+        crate::provider_readiness::HUNYUAN_BASE_URL,
+        crate::provider_readiness::HUNYUAN_PROBE_TIMEOUT_SECS,
+        crate::provider_readiness::HUNYUAN_MODEL_IDENTIFIER,
+        job_id,
+    )
+}
+
+/// Endpoint-parameterized admission for a reserved 3D generation. Production
+/// calls this with the canonical constants; integration tests call it with a
+/// mock loopback URL. Either way the same gates and the same guarded release
+/// run there is no separate test pipeline.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn admit_reserved_hunyuan_generation_with_endpoint(
+    project: &ProjectState,
+    registry: &ProviderRegistry,
+    snapshot: &HardwareSnapshot,
+    input: CreateHunyuanGenerationJobInput,
+    provider_id: &str,
+    capability: Capability,
+    capability_str: &str,
+    base_url: &str,
+    timeout_seconds: u64,
+    model_identifier: &str,
+    job_id: &str,
+) -> Result<CreateHunyuanGenerationJobResult, JobError> {
+    let admission = hunyuan_admission(
+        project,
+        registry,
+        snapshot,
+        input,
+        provider_id,
+        capability,
+        capability_str,
+        base_url,
+        timeout_seconds,
+        model_identifier,
+        Some(job_id),
+    )?;
+    let payload_json = serde_json::to_string(&admission.payload)?;
+    release_reserved_hunyuan_job(project, job_id, &payload_json)?;
+    Ok(CreateHunyuanGenerationJobResult {
+        job: get(project, job_id)?,
+        compatibility: admission.compatibility,
+    })
+}
+
+/// The production release statement for a reserved 3D job: write the admitted
+/// payload and clear the hold, exactly once.
+///
+/// Split out of [`admit_reserved_hunyuan_generation_with_endpoint`] so the guard
+/// itself can be exercised deterministically: the caller's other gates need a
+/// running engine, but *this* is the statement that must not be reusable, and it
+/// is the exact SQL production runs. `changed != 1` means the row no longer
+/// holds the reservation — already admitted, cancelled or failed — so nothing is
+/// written: no status, no payload, no event.
+fn release_reserved_hunyuan_job(
+    project: &ProjectState,
+    job_id: &str,
+    payload_json: &str,
+) -> Result<(), JobError> {
+    let timestamp = now_ms();
+    let mut db = project
+        .db
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tx = db.transaction()?;
+    let changed = tx.execute(
+        "UPDATE jobs SET payload_json=?1, payload_version=1, reserved_at_ms=NULL, updated_at_ms=?2 WHERE job_id=?3 AND status='queued' AND reserved_at_ms IS NOT NULL",
+        params![payload_json, timestamp, job_id],
+    )?;
+    if changed != 1 {
+        return Err(JobError::IllegalTransition {
+            from: "reserved".into(),
+            to: "queued".into(),
+        });
+    }
+    let attempts: u32 = tx.query_row(
+        "SELECT attempt_count FROM jobs WHERE job_id=?1",
+        [job_id],
+        |row| row.get(0),
+    )?;
+    event(
+        &tx,
+        job_id,
+        "reservation_released",
+        Some("queued"),
+        Some("queued"),
+        Some("engine admitted; job released to the queue"),
+        attempts,
+        timestamp,
+    )?;
+    tx.commit()?;
+    drop(db);
+    // The release is the end of this command's ownership of the hold.
+    disarm_reservation(job_id);
+    Ok(())
+}
+
+/// Fail a committed job that has no reservation, on its own row.
+///
+/// For an enqueue path that committed its durable row but then found the
+/// provider unable to run it: the row is the record of the attempt, so it must
+/// be failed in place instead of left as queued work nothing will execute.
+/// Guarded to `queued`, so a cancellation or a claim that landed first is never
+/// overwritten and a zero-row update writes no event.
+pub fn fail_queued_job(
+    project: &ProjectState,
+    job_id: &str,
+    code: &str,
+    message: &str,
+) -> Result<(), JobError> {
+    let mut db = project
+        .db
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tx = db.transaction()?;
+    transition(
+        &tx,
+        job_id,
+        "queued",
+        "failed",
+        "failed",
+        Some(message),
+        Some((code, message, false)),
+        None,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The message recorded on a reservation whose owning command is gone.
+const ENGINE_RESERVATION_EXPIRED_MESSAGE: &str =
+    "engine startup reservation expired before the job was admitted; no generation ran";
+
+/// Fail one expired reservation, only while it still owns the exact hold that
+/// was selected for it.
+///
+/// Returns whether a row was failed. `hold` is the value the candidate query
+/// read: requiring the same value means a candidate whose hold was cleared (by
+/// admission) or replaced updates nothing — the stale overwrite this path used
+/// to allow. The caller runs this inside the same transaction as the selection,
+/// and the predicate repeats the ownership condition as well, so correctness
+/// does not rest on the transaction scope alone.
+///
+/// The status, the failure metadata, the cleared hold and the event are written
+/// together: there is no state a reader can observe where the job is failed but
+/// still looks reserved.
+fn fail_expired_reservation(
+    tx: &Transaction<'_>,
+    job_id: &str,
+    hold: i64,
+) -> Result<bool, JobError> {
+    let timestamp = now_ms();
+    let changed = tx.execute(
+        "UPDATE jobs SET status='failed', updated_at_ms=?1, completed_at_ms=?1, progress=0, error_code=?2, error_message=?3, retryable=0, owner_token=NULL, reserved_at_ms=NULL WHERE job_id=?4 AND status='queued' AND reserved_at_ms=?5",
+        params![
+            timestamp,
+            ENGINE_RESERVATION_EXPIRED_CODE,
+            ENGINE_RESERVATION_EXPIRED_MESSAGE,
+            job_id,
+            hold
+        ],
+    )?;
+    if changed != 1 {
+        // A legitimate lost race, not an error: the row was admitted, cancelled
+        // or already failed between selection and this update. Nothing happened,
+        // so nothing is recorded.
+        return Ok(false);
+    }
+    let attempts: u32 = tx.query_row(
+        "SELECT attempt_count FROM jobs WHERE job_id=?1",
+        [job_id],
+        |row| row.get(0),
+    )?;
+    event(
+        tx,
+        job_id,
+        "failed",
+        Some("queued"),
+        Some("failed"),
+        Some(ENGINE_RESERVATION_EXPIRED_MESSAGE),
+        attempts,
+        timestamp,
+    )?;
+    Ok(true)
+}
+
+/// Fail reservations whose creating command is gone — a crash between the
+/// reservation and its release would otherwise hold an unclaimable row forever.
+///
+/// Liveness comes from [`LIVE_RESERVATIONS`], never from age: a hold whose
+/// command is still running in this process is skipped however old its
+/// `reserved_at_ms` is, and a hold with no live owner is recovered at once. That
+/// is what makes a suspend/resume, a clock jump or a long serialized cold start
+/// harmless, and what lets an abandoned row be cleaned up without waiting out a
+/// timeout.
+///
+/// The whole pass is one `IMMEDIATE` transaction: the write lock is held from
+/// the candidate read to each guarded update, so an admission cannot commit
+/// between selection and failure. The update also repeats the exact hold it
+/// selected, so even a caller that split the two steps would affect zero rows
+/// instead of overwriting a released job.
+///
+/// Returns how many rows were failed. Safe to call with execution disabled: it
+/// only retires rows that already exist and starts, admits and claims nothing.
+pub fn expire_stale_engine_reservations(project: &ProjectState) -> usize {
+    // Expiry and recovery change rows on behalf of the project session that
+    // owns the project. A session whose lock is gone (released or replaced) is
+    // not that session any more, so it must not touch a single row: this is
+    // what stops a second process from expiring the live owner's reservations.
+    let Some(proof) = project.lock_ownership() else {
+        return 0;
+    };
+    expire_stale_engine_reservations_owned(project, &proof)
+}
+
+/// [`expire_stale_engine_reservations`] for the callers that already hold the
+/// ownership proof (the worker tick and the two recovery passes).
+fn expire_stale_engine_reservations_owned(
+    project: &ProjectState,
+    _proof: &LockOwnership,
+) -> usize {
+    // Revalidated at the point of use, not only where the proof was taken: a
+    // lock displaced between the two must stop this pass before any write.
+    if !project.owns_project_lock() {
+        return 0;
+    }
+    // The worker ticks every 25 ms; a held row that still has a live owner is the
+    // normal state during a cold start, and it must not cost a write transaction
+    // on every tick. This read is only a filter — the transaction below re-reads
+    // both the candidates and their ownership, so a stale answer here can only
+    // add or skip work, never decide a transition.
+    if !has_repairable_reservation(project) {
+        return 0;
+    }
+    let mut db = project
+        .db
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else {
+        return 0;
+    };
+    // Invariant repair: a reservation only ever belongs to a queued row. A row
+    // that reached another status while still carrying one (a database written
+    // by a build before this guard, or a crash between two statements in one)
+    // must not keep it — a hold on a non-queued row can never be claimed, cannot
+    // be admitted and is not selected by the scan below, so it would be a
+    // permanent, unexplainable hold. A no-op in every state this build writes.
+    if let Err(error) = tx.execute(
+        "UPDATE jobs SET reserved_at_ms=NULL WHERE status<>'queued' AND reserved_at_ms IS NOT NULL",
+        [],
+    ) {
+        eprintln!("[jobs] stranded reservation holds could not be cleared: {error}");
+        return 0;
+    }
+    let candidates: Vec<(String, i64)> = {
+        let sql = "SELECT job_id, reserved_at_ms FROM jobs WHERE status='queued' AND reserved_at_ms IS NOT NULL ORDER BY reserved_at_ms LIMIT 32";
+        let Ok(mut statement) = tx.prepare(sql) else {
+            return 0;
+        };
+        let Ok(rows) = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        }) else {
+            return 0;
+        };
+        rows.filter_map(Result::ok).collect()
+    };
+    let mut failed = 0;
+    let mut failed_ids: Vec<String> = Vec::new();
+    for (job_id, hold) in candidates {
+        // Checked inside the transaction: a command that armed its hold before
+        // committing its row cannot be visible here without also being in the
+        // registry (it cannot commit while this write transaction is open).
+        if reservation_has_live_owner(&job_id) {
+            continue;
+        }
+        match fail_expired_reservation(&tx, &job_id, hold) {
+            Ok(true) => {
+                failed += 1;
+                failed_ids.push(job_id);
+            }
+            Ok(false) => {
+                // Selected and updated inside one transaction, so a miss can only
+                // mean selection and failure were split apart. Keep that visible
+                // instead of counting it as work done.
+                eprintln!(
+                    "[jobs] stale reservation {job_id} vanished between selection and failure"
+                );
+            }
+            Err(error) => {
+                // Leave the row for the next pass rather than committing a
+                // half-written failure; the pass aborts as a whole below.
+                eprintln!("[jobs] stale reservation {job_id} could not be failed: {error}");
+                return 0;
+            }
+        }
+    }
+    if let Err(error) = tx.commit() {
+        eprintln!("[jobs] stale reservation pass could not commit: {error}");
+        return 0;
+    }
+    drop(db);
+    // No command owns these rows any more; clearing the ids keeps the registry
+    // bounded as well as accurate.
+    for job_id in &failed_ids {
+        disarm_reservation(job_id);
+    }
+    failed
+}
+
+/// Cheap pre-check for [`expire_stale_engine_reservations`]: is there a held row
+/// that is either not queued or has no live owner?
+fn has_repairable_reservation(project: &ProjectState) -> bool {
+    let db = project
+        .db
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let sql = "SELECT job_id, status FROM jobs WHERE reserved_at_ms IS NOT NULL LIMIT 32";
+    let Ok(mut statement) = db.prepare(sql) else {
+        return false;
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
+        return false;
+    };
+    rows.filter_map(Result::ok)
+        .any(|(job_id, status)| status != "queued" || !reservation_has_live_owner(&job_id))
+}
+
+/// Whether the row is still the reservation a command holds: queued and still
+/// owning its hold. Admission needs both, so this is also the answer to "can the
+/// engine still be started for this job?".
+pub fn holds_reservation(project: &ProjectState, job_id: &str) -> bool {
+    if validate_job_id(job_id).is_err() {
+        return false;
+    }
+    let db = project
+        .db
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    db.query_row(
+        "SELECT COUNT(*) FROM jobs WHERE job_id=?1 AND status='queued' AND reserved_at_ms IS NOT NULL",
+        [job_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count == 1)
+    .unwrap_or(false)
 }
 
 /// Cloud Gemini (Nano Banana) variant: same DB flow, but the validated
@@ -683,40 +1539,97 @@ pub fn create_model3d_generation(
     )))
 }
 
-/// Minimum free VRAM (MiB) required before accepting a Hunyuan `high` (AAA)
-/// generation. Measured on the 4 GB dev GPU: shape+texture with the paint
-/// pipeline loaded needs more headroom than was available when a 2.20 GiB-free
-/// card hit "CUDA out of memory" during DiT load. `standard`/`draft` stay
-/// ungated — they were proven to fit alongside other apps.
-pub const HUNYUAN_HIGH_MIN_FREE_VRAM_MIB: u64 = 2048;
+/// Minimum free VRAM (MiB) required before accepting ANY Hunyuan generation,
+/// every quality. Evidence on the 4 GB reference GPU (RTX 3050 Laptop): a
+/// draft geometry-only run peaked at 3,933 MiB used, and a 2.20 GiB-free card
+/// hit "CUDA out of memory" during DiT load. The footprint is dominated by
+/// the shared 2mini weights, so one conservative floor covers all qualities
+/// (quality changes duration, not peak residency). Unknown GPUs, missing
+/// readings, and low-confidence probes fail closed: without a high-confidence
+/// NVIDIA free-VRAM reading there is no evidence the run fits.
+pub const HUNYUAN_MIN_FREE_VRAM_MIB: u64 = 3500;
 
-/// Pre-flight gate for AAA (high) Hunyuan jobs: refuse to enqueue when the
-/// GPU does not have enough free VRAM, so the user gets a one-second warning
-/// instead of a ten-minute CUDA OOM failure. Only enforced when an NVIDIA GPU
-/// reports free VRAM at High confidence; otherwise the check stays silent.
+/// Pre-flight gate for Hunyuan jobs of every quality: refuse to enqueue when
+/// the GPU cannot be shown to have enough free VRAM, so the user gets a
+/// one-second warning instead of a ten-minute CUDA OOM failure. Unknown or
+/// unprobed GPU state fails closed.
 pub fn hunyuan_vram_preflight(
     request: &HunyuanGenerationRequest,
     snapshot: &HardwareSnapshot,
 ) -> Result<(), String> {
-    if request.quality != "high" {
-        return Ok(());
-    }
+    let quality = request.quality.as_str();
     let gpu = snapshot
         .gpus
         .iter()
         .find(|gpu| gpu.vendor == "nvidia" && gpu.confidence == Confidence::High);
     let Some(gpu) = gpu else {
-        return Ok(());
+        return Err(format!(
+            "{quality} quality needs a high-confidence NVIDIA free-VRAM reading (at least {HUNYUAN_MIN_FREE_VRAM_MIB} MiB free), but no suitable GPU snapshot was provided"
+        ));
     };
     let Some(free_mib) = gpu.vram_free_mib else {
-        return Ok(());
+        return Err(format!(
+            "{quality} quality needs a high-confidence NVIDIA free-VRAM reading (at least {HUNYUAN_MIN_FREE_VRAM_MIB} MiB free), but free VRAM is unknown"
+        ));
     };
-    if free_mib >= HUNYUAN_HIGH_MIN_FREE_VRAM_MIB {
+    if free_mib >= HUNYUAN_MIN_FREE_VRAM_MIB {
         return Ok(());
     }
     Err(format!(
-        "AAA quality needs at least {HUNYUAN_HIGH_MIN_FREE_VRAM_MIB} MiB free VRAM but the GPU reports only {free_mib} MiB free. Close GPU-heavy apps (e.g. A1111) or switch quality to standard."
+        "{quality} quality needs at least {HUNYUAN_MIN_FREE_VRAM_MIB} MiB free VRAM but the GPU reports only {free_mib} MiB free. Close GPU-heavy apps (e.g. A1111) before generating."
     ))
+}
+
+/// Claim-time VRAM re-check for Hunyuan jobs: the creation snapshot may be
+/// stale by execution time (long queue, app restart with recovery requeue,
+/// another app filling VRAM meanwhile). The caller supplies a post-claim
+/// snapshot; `None` fails closed — executing without fresh evidence is
+/// exactly what the gate exists to prevent. Returns the same
+/// `resource_blocked` refusal shape as the single-flight gate, handled by
+/// the same terminal failed arm.
+fn claim_vram_refusal(
+    payload: &hunyuan_generation::HunyuanJobPayload,
+    snapshot: Option<&HardwareSnapshot>,
+) -> Option<crate::provider_readiness::ExecutionRefusal> {
+    let detail = match snapshot {
+        Some(snapshot) => hunyuan_vram_preflight(&payload.request, snapshot).err(),
+        None => Some(
+            "no fresh resource snapshot was supplied at claim time; refusing rather than executing without evidence the run fits"
+                .to_string(),
+        ),
+    };
+    detail.map(|detail| crate::provider_readiness::ExecutionRefusal {
+        code: "resource_blocked",
+        provider_id: payload.provider_id.clone(),
+        capability: match payload.request.mode {
+            hunyuan_generation::HunyuanMode::TextTo3d => "hunyuan.text_to_3d".to_string(),
+            hunyuan_generation::HunyuanMode::ImageTo3d => "hunyuan.image_to_3d".to_string(),
+        },
+        detail,
+    })
+}
+
+/// The id of another Hunyuan job currently holding the GPU, if any. One
+/// generation at a time: the 4 GB reference GPU cannot hold two pipelines
+/// and the server serializes anyway, so a second concurrent admission would
+/// only buy an OOM or a queue stall. Queued and running rows both count —
+/// recovery retires stale running rows, and a row awaiting recovery still
+/// names work that may resume. `exclude_job_id` lets a claim re-check
+/// without tripping over its own row.
+pub fn active_hunyuan_job(
+    project: &ProjectState,
+    exclude_job_id: Option<&str>,
+) -> Result<Option<String>, JobError> {
+    let db = project.db.lock().unwrap();
+    let mut statement = db.prepare(
+        "SELECT job_id FROM jobs WHERE job_type='hunyuan.generate' AND status IN ('queued','running') ORDER BY created_at_ms LIMIT 2",
+    )?;
+    let rows: Vec<String> = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .find(|job_id| Some(job_id.as_str()) != exclude_job_id))
 }
 
 /// Gate A, enforced in the backend before any job or engine work: an
@@ -731,6 +1644,18 @@ pub fn ensure_hunyuan_source_available(
     project: &ProjectState,
     request: &hunyuan_generation::HunyuanGenerationRequest,
 ) -> Result<(), JobError> {
+    ensure_hunyuan_source_available_excluding(project, request, None)
+}
+
+/// [`ensure_hunyuan_source_available`] that ignores one row.
+///
+/// A reserved job is itself `queued` while it holds its reservation, so the
+/// admission of that same job must not count it as a competing source job.
+fn ensure_hunyuan_source_available_excluding(
+    project: &ProjectState,
+    request: &hunyuan_generation::HunyuanGenerationRequest,
+    exclude_job_id: Option<&str>,
+) -> Result<(), JobError> {
     if request.mode != hunyuan_generation::HunyuanMode::ImageTo3d {
         return Ok(());
     }
@@ -742,7 +1667,7 @@ pub fn ensure_hunyuan_source_available(
         ));
     };
     let db = project.db.lock().unwrap();
-    if let Some(active) = active_hunyuan_job_for_source(&db, source_asset_id)? {
+    if let Some(active) = active_hunyuan_job_for_source(&db, source_asset_id, exclude_job_id)? {
         return Err(JobError::ActiveJob(format!(
             "a 3D generation for this approved image is already queued or running (job {active})"
         )));
@@ -756,6 +1681,7 @@ pub fn ensure_hunyuan_source_available(
 fn active_hunyuan_job_for_source(
     conn: &rusqlite::Connection,
     source_asset_id: &str,
+    exclude_job_id: Option<&str>,
 ) -> Result<Option<String>, JobError> {
     let mut statement = conn.prepare(
         "SELECT job_id, payload_json FROM jobs WHERE job_type=?1 AND status IN ('queued','running')",
@@ -765,6 +1691,9 @@ fn active_hunyuan_job_for_source(
     })?;
     for row in rows {
         let (job_id, payload) = row?;
+        if Some(job_id.as_str()) == exclude_job_id {
+            continue;
+        }
         if let Ok(payload) = serde_json::from_str::<hunyuan_generation::HunyuanJobPayload>(&payload)
             && payload.request.source_asset_id.as_deref() == Some(source_asset_id)
         {
@@ -776,29 +1705,289 @@ fn active_hunyuan_job_for_source(
 
 pub fn create_hunyuan_generation(
     project: &ProjectState,
-    _registry: &ProviderRegistry,
-    _snapshot: &HardwareSnapshot,
+    registry: &ProviderRegistry,
+    snapshot: &HardwareSnapshot,
     input: CreateHunyuanGenerationJobInput,
 ) -> Result<CreateHunyuanGenerationJobResult, JobError> {
-    let request = input
-        .request
-        .normalize()
-        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
-    ensure_hunyuan_source_available(project, &request)?;
-    let capability = match request.mode {
+    // Peek mode/provider without moving the request: the inner function owns
+    // normalization, source gating, sealed C1 admission, resource gating,
+    // registry fit and insert on the single canonical path.
+    let capability = match input.request.mode {
         HunyuanMode::TextTo3d => Capability::HunyuanTextTo3d,
         HunyuanMode::ImageTo3d => Capability::HunyuanImageTo3d,
+    };
+    let capability_str = match input.request.mode {
+        HunyuanMode::TextTo3d => "hunyuan.text_to_3d",
+        HunyuanMode::ImageTo3d => "hunyuan.image_to_3d",
     };
     let provider_id = input
         .provider_id
         .as_deref()
-        .unwrap_or(crate::hunyuan_generation::HUNYUAN_PROVIDER_ID);
-    let refusal = crate::provider_readiness::unverified_capability_refusal(provider_id, capability);
-    Err(JobError::Model3dProcessingUnavailable(format!(
-        "{}: {}",
-        refusal.code,
-        refusal.message()
-    )))
+        .unwrap_or(crate::hunyuan_generation::HUNYUAN_PROVIDER_ID)
+        .to_string();
+    let base_url = crate::provider_readiness::HUNYUAN_BASE_URL;
+    let timeout_seconds = crate::provider_readiness::HUNYUAN_PROBE_TIMEOUT_SECS;
+    let model_identifier = crate::provider_readiness::HUNYUAN_MODEL_IDENTIFIER;
+    create_hunyuan_generation_with_endpoint(
+        project,
+        registry,
+        snapshot,
+        input,
+        &provider_id,
+        capability,
+        capability_str,
+        base_url,
+        timeout_seconds,
+        model_identifier,
+    )
+}
+
+/// Hunyuan creation under a caller-chosen job identity. Same canonical
+/// constants and the same sealed admission path — only the row identity is
+/// predetermined for crash-safe plan linkage.
+pub fn create_hunyuan_generation_with_id(
+    project: &ProjectState,
+    registry: &ProviderRegistry,
+    snapshot: &HardwareSnapshot,
+    input: CreateHunyuanGenerationJobInput,
+    job_id: Uuid,
+) -> Result<CreateHunyuanGenerationJobResult, JobError> {
+    let capability = match input.request.mode {
+        HunyuanMode::TextTo3d => Capability::HunyuanTextTo3d,
+        HunyuanMode::ImageTo3d => Capability::HunyuanImageTo3d,
+    };
+    let capability_str = match input.request.mode {
+        HunyuanMode::TextTo3d => "hunyuan.text_to_3d",
+        HunyuanMode::ImageTo3d => "hunyuan.image_to_3d",
+    };
+    let provider_id = input
+        .provider_id
+        .as_deref()
+        .unwrap_or(crate::hunyuan_generation::HUNYUAN_PROVIDER_ID)
+        .to_string();
+    let base_url = crate::provider_readiness::HUNYUAN_BASE_URL;
+    let timeout_seconds = crate::provider_readiness::HUNYUAN_PROBE_TIMEOUT_SECS;
+    let model_identifier = crate::provider_readiness::HUNYUAN_MODEL_IDENTIFIER;
+    create_hunyuan_generation_with_endpoint_and_id(
+        project,
+        registry,
+        snapshot,
+        input,
+        &provider_id,
+        capability,
+        capability_str,
+        base_url,
+        timeout_seconds,
+        model_identifier,
+        job_id,
+    )
+}
+
+/// Endpoint-parameterized Hunyuan creation. Production calls this with the
+/// canonical constants; integration tests call it with a mock loopback URL.
+/// Either way the same sealed admission, resource gate, registry fit,
+/// validation and insert path runs — there is no separate test pipeline.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_hunyuan_generation_with_endpoint(
+    project: &ProjectState,
+    registry: &ProviderRegistry,
+    snapshot: &HardwareSnapshot,
+    input: CreateHunyuanGenerationJobInput,
+    provider_id: &str,
+    capability: Capability,
+    capability_str: &str,
+    base_url: &str,
+    timeout_seconds: u64,
+    model_identifier: &str,
+) -> Result<CreateHunyuanGenerationJobResult, JobError> {
+    create_hunyuan_generation_with_endpoint_and_id(
+        project,
+        registry,
+        snapshot,
+        input,
+        provider_id,
+        capability,
+        capability_str,
+        base_url,
+        timeout_seconds,
+        model_identifier,
+        Uuid::now_v7(),
+    )
+}
+
+/// Serializes the 3D single-flight re-check with the row write.
+///
+/// One Hunyuan generation at a time is a property of the *rows*, so the check
+/// and the write must not be separable: two creations (or a creation racing a
+/// reservation) would otherwise both pass and queue two GPU runs. Taken only
+/// around in-memory/DB work — never across a network probe — so it cannot stall
+/// the worker or deadlock with the database mutex (lock order is always
+/// admission → db).
+static HUNYUAN_ADMISSION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The admission decision for one 3D generation, without any database write.
+struct HunyuanAdmission {
+    payload: HunyuanJobPayload,
+    compatibility: crate::providers::Compatibility,
+}
+
+/// Run every 3D admission gate exactly once.
+///
+/// `exclude_job_id` is the row being admitted: while it holds its reservation
+/// it is `queued`, so the source-duplicate and single-flight gates must ignore
+/// it or every admission would refuse itself.
+#[allow(clippy::too_many_arguments)]
+fn hunyuan_admission(
+    project: &ProjectState,
+    registry: &ProviderRegistry,
+    snapshot: &HardwareSnapshot,
+    input: CreateHunyuanGenerationJobInput,
+    provider_id: &str,
+    capability: Capability,
+    capability_str: &str,
+    base_url: &str,
+    timeout_seconds: u64,
+    model_identifier: &str,
+    exclude_job_id: Option<&str>,
+) -> Result<HunyuanAdmission, JobError> {
+    let request = input
+        .request
+        .normalize()
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    ensure_hunyuan_source_available_excluding(project, &request, exclude_job_id)?;
+    // Single-flight: one Hunyuan generation at a time. This cheap DB read
+    // runs before any network probe, so a second request is refused without
+    // spending a probe or risking double VRAM consumption.
+    if let Some(active) = active_hunyuan_job(project, exclude_job_id)? {
+        return Err(JobError::Model3dProcessingUnavailable(format!(
+            "resource_blocked: {provider_id} cannot execute {capability_str}: another Hunyuan generation (job {active}) is already queued or running; wait for it to finish before starting a new one"
+        )));
+    }
+    // C1 production surface: the canonical sealed probe is obtained through
+    // the C1 entry point, which delegates to the sealed gate. This keeps one
+    // wired caller graph (jobs → c1 → provider_readiness) instead of two
+    // parallel probe surfaces.
+    let evidence = crate::c1_hunyuan_probes::run_hunyuan3d_capability_probe(
+        provider_id,
+        capability_str,
+        base_url,
+        timeout_seconds,
+        model_identifier,
+    );
+    let readiness = evidence
+        .admit(
+            provider_id,
+            capability_str,
+            base_url,
+            timeout_seconds,
+            model_identifier,
+        )
+        .map_err(|_admission_refusal| {
+            // Preserve the canonical refusal shape: missing/stale/mismatched
+            // evidence always surfaces as provider_readiness_unknown so
+            // callers branch on one stable code. The sealed probe diagnostic
+            // (Offline/Starting/Unavailable/Misconfigured) remains available
+            // via verify_hunyuan().diagnostic() for status views.
+            let refusal =
+                crate::provider_readiness::unverified_capability_refusal(provider_id, capability);
+            JobError::Model3dProcessingUnavailable(format!(
+                "{}: {}",
+                refusal.code,
+                refusal.message()
+            ))
+        })?;
+    // Resource gate: independent from provider readiness. A healthy provider
+    // without enough free VRAM for the requested quality is refused here,
+    // never reported as provider Offline. Every quality is gated; unknown
+    // GPU state fails closed.
+    if let Err(detail) = hunyuan_vram_preflight(&request, snapshot) {
+        return Err(JobError::Model3dProcessingUnavailable(format!(
+            "resource_blocked: {provider_id} cannot execute {capability_str}: {detail}"
+        )));
+    }
+    // Registry fit: the provider must still be enabled, healthy and compatible.
+    let provider = input.provider_id.as_deref().map_or_else(
+        || registry.select(capability, snapshot),
+        |provider_id| registry.validate_selection(provider_id, capability, snapshot),
+    )
+    .map_err(|_| {
+        JobError::Model3dProcessingUnavailable(
+            "no compatible Hunyuan3D provider is configured".into(),
+        )
+    })?;
+    let payload = HunyuanJobPayload {
+        provider_id: provider.manifest.provider_id.clone(),
+        provider_version: provider.manifest.version.clone(),
+        model_identifier: Some(model_identifier.to_string()),
+        request,
+    };
+    hunyuan_generation::validate_payload(&payload)
+        .map_err(|error| JobError::InvalidInput(error.to_string()))?;
+    let _ = readiness;
+    Ok(HunyuanAdmission {
+        payload,
+        compatibility: provider.fit,
+    })
+}
+
+/// The shared Hunyuan creation body: every gate runs here, exactly once,
+/// with either a fresh or a predetermined row identity.
+#[allow(clippy::too_many_arguments)]
+fn create_hunyuan_generation_with_endpoint_and_id(
+    project: &ProjectState,
+    registry: &ProviderRegistry,
+    snapshot: &HardwareSnapshot,
+    input: CreateHunyuanGenerationJobInput,
+    provider_id: &str,
+    capability: Capability,
+    capability_str: &str,
+    base_url: &str,
+    timeout_seconds: u64,
+    model_identifier: &str,
+    job_id: Uuid,
+) -> Result<CreateHunyuanGenerationJobResult, JobError> {
+    let admission = hunyuan_admission(
+        project,
+        registry,
+        snapshot,
+        input,
+        provider_id,
+        capability,
+        capability_str,
+        base_url,
+        timeout_seconds,
+        model_identifier,
+        None,
+    )?;
+    // Authoritative single-flight check, atomic with the insert: the early
+    // check above is best-effort (it spares a probe in the common case),
+    // but two creations racing between that read and this insert would
+    // both pass it and queue two jobs. Holding the admission mutex across
+    // the re-check and the insert serializes concurrent creations, so the
+    // loser observes the winner's row and is refused instead of queuing a
+    // job that could never execute. The mutex is creation-scoped only:
+    // the claim path never takes it (it orders admission-lock → db-lock
+    // here, db-lock nowhere else takes the admission lock), and no network
+    // happens inside, so it cannot deadlock or stall the worker.
+    let _admission = HUNYUAN_ADMISSION_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(active) = active_hunyuan_job(project, None)? {
+        return Err(JobError::Model3dProcessingUnavailable(format!(
+            "resource_blocked: {provider_id} cannot execute {capability_str}: another Hunyuan generation (job {active}) is already queued or running; wait for it to finish before starting a new one"
+        )));
+    }
+    let job = insert_job_with_id(
+        project,
+        &job_id,
+        HUNYUAN_JOB_TYPE,
+        serde_json::to_string(&admission.payload)?,
+        1,
+    )?;
+    Ok(CreateHunyuanGenerationJobResult {
+        job,
+        compatibility: admission.compatibility,
+    })
 }
 
 pub fn create_model3d_processing(
@@ -807,6 +1996,26 @@ pub fn create_model3d_processing(
     snapshot: &HardwareSnapshot,
     input: CreateModel3dProcessingJobInput,
     manual_executable: Option<&Path>,
+) -> Result<CreateModel3dProcessingJobResult, JobError> {
+    create_model3d_processing_with_id(
+        project,
+        registry,
+        snapshot,
+        input,
+        manual_executable,
+        Uuid::now_v7(),
+    )
+}
+
+/// 3D-processing creation under a caller-chosen job identity. Same gates,
+/// same result-row seeding — only the row identity is predetermined.
+pub fn create_model3d_processing_with_id(
+    project: &ProjectState,
+    registry: &ProviderRegistry,
+    snapshot: &HardwareSnapshot,
+    input: CreateModel3dProcessingJobInput,
+    manual_executable: Option<&Path>,
+    job_id: Uuid,
 ) -> Result<CreateModel3dProcessingJobResult, JobError> {
     if input.schema_version != 1 {
         return Err(JobError::InvalidInput(
@@ -868,6 +2077,33 @@ pub fn create_model3d_processing(
             )
         })?;
 
+    // The source must be a READY model3d asset owned by the current project.
+    // Without this a queued job could name a missing, foreign, non-model, or
+    // not-yet-ready asset and only fail later inside Blender. The reprocess
+    // path performs the same checks; creation must not be the weaker gate.
+    // (R10-FINAL-INTEGRATION M1.)
+    {
+        let db = project
+            .db
+            .lock()
+            .map_err(|_| JobError::Database(rusqlite::Error::ExecuteReturnedResults))?;
+        let source: Option<(String, String)> = db
+            .query_row(
+                "SELECT asset_id, media_kind FROM assets WHERE asset_id=?1 AND project_id=?2 AND status='ready'",
+                rusqlite::params![input.source_asset_id, project.manifest.project_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (_, media_kind) = source.ok_or(JobError::InvalidInput(
+            "source_asset_id must reference a READY asset in the current project".into(),
+        ))?;
+        if media_kind != "model3d" {
+            return Err(JobError::InvalidInput(
+                "source_asset_id must reference a model3d asset".into(),
+            ));
+        }
+    }
+
     let payload = Model3dProcessingJobPayload {
         provider_id: provider.manifest.provider_id.clone(),
         provider_version: provider.manifest.version.clone(),
@@ -880,8 +2116,9 @@ pub fn create_model3d_processing(
     };
 
     let compatibility = provider.fit;
-    let job = insert_job(
+    let job = insert_job_with_id(
         project,
+        &job_id,
         MODEL3D_PROCESSING_JOB_TYPE,
         serde_json::to_string(&payload)?,
         1,
@@ -1186,6 +2423,10 @@ fn persist_model3d_processing_result(
     }
 
     // 2. Register the processed master GLB as a managed asset with provenance.
+    // F9: the `validation_level='structural'` label below is only truthful if
+    // the bytes pass the canonical validator — the same gate fresh Hunyuan
+    // output clears. Blender output that fails validation is not registered
+    // at all: a non-empty check is not structural validation.
     if let (Some(master_path), Some(bytes)) = (
         result.output_master_path.as_deref(),
         result
@@ -1194,6 +2435,12 @@ fn persist_model3d_processing_result(
             .and_then(|p| std::fs::read(p).ok()),
     ) && !bytes.is_empty()
     {
+        if let Err(error) = crate::c2_hunyuan_execution::validate_glb_bytes(&bytes) {
+            eprintln!(
+                "[model3d-processing] refusing to register structurally invalid GLB output for job {job_id}: {error}"
+            );
+            return;
+        }
         let masters_dir = db
             .query_row(
                 "SELECT managed_master_path FROM assets WHERE asset_id=?1",
@@ -1335,6 +2582,60 @@ fn insert_job(
     max_attempts: u32,
 ) -> Result<JobInfo, JobError> {
     insert_job_guarded(project, job_type, payload, max_attempts, |_| Ok(()))
+}
+
+/// Insert a job under a caller-chosen identity. The `jobs` primary key is
+/// the single-winner election: exactly one insert per id succeeds. A
+/// conflict means another row already owns this identity, which the caller
+/// (plan dispatch) must verify before adopting — never adopt blindly: the
+/// row must re-derive from the task's persisted attempt, carry a
+/// compatible job type, and semantically match the dispatch inputs
+/// (see `compensate_claim`'s CollisionGate). The same id is what makes
+/// crash recovery converge instead of orphaning: re-running the same
+/// attempt re-derives the same id.
+pub(crate) fn insert_job_with_id(
+    project: &ProjectState,
+    job_id: &Uuid,
+    job_type: &str,
+    payload: String,
+    max_attempts: u32,
+) -> Result<JobInfo, JobError> {
+    insert_job_guarded_with_id(project, job_id, job_type, payload, max_attempts, |_| Ok(()))
+}
+
+fn insert_job_guarded_with_id<G>(
+    project: &ProjectState,
+    job_id: &Uuid,
+    job_type: &str,
+    payload: String,
+    max_attempts: u32,
+    guard: G,
+) -> Result<JobInfo, JobError>
+where
+    G: FnOnce(&Transaction<'_>) -> Result<(), JobError>,
+{
+    let job_id = job_id.to_string();
+    let timestamp = now_ms();
+    let mut db = project.db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tx = db.transaction()?;
+    guard(&tx)?;
+    tx.execute(
+        "INSERT INTO jobs (job_id, job_type, status, payload_json, payload_version, created_at_ms, updated_at_ms, max_attempts) VALUES (?1, ?2, 'queued', ?3, 1, ?4, ?4, ?5)",
+        params![job_id, job_type, payload, timestamp, max_attempts],
+    )?;
+    event(
+        &tx,
+        &job_id,
+        "created",
+        None,
+        Some("queued"),
+        None,
+        0,
+        timestamp,
+    )?;
+    tx.commit()?;
+    drop(db);
+    get(project, &job_id)
 }
 
 /// Insert a job with a guard evaluated inside the same transaction. A guard
@@ -1724,7 +3025,11 @@ pub fn stored_image_checkpoint(project: &ProjectState, job_id: &str) -> Option<S
 pub fn request_cancellation(project: &ProjectState, job_id: &str) -> Result<JobInfo, JobError> {
     validate_job_id(job_id)?;
     let mut db = project.db.lock().unwrap();
-    let tx = db.transaction()?;
+    // Immediate: the decision below is read-then-write (status, then the
+    // transition), and a deferred transaction that read `queued` just before an
+    // admission committed could not upgrade to a write. Holding the write lock
+    // from the read makes admission and cancellation serialize on one state.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (status, attempts): (String, u32) = tx
         .query_row(
             "SELECT status, attempt_count FROM jobs WHERE job_id=?1",
@@ -1748,6 +3053,16 @@ pub fn request_cancellation(project: &ProjectState, job_id: &str) -> Result<JobI
                 Some("cancelled before execution"),
                 None,
                 None,
+            )?;
+            // The hold dies with the cancelled attempt, in the same transaction.
+            // A reservation is only ever on a queued row, so leaving it behind
+            // would be a permanent hold on a terminal row that the expiry pass
+            // (which only looks at queued rows) could never clean up. Clearing
+            // it is also what makes a late admission impossible: the release
+            // predicate needs the hold as well as `queued`.
+            tx.execute(
+                "UPDATE jobs SET reserved_at_ms=NULL WHERE job_id=?1 AND status='cancelled' AND reserved_at_ms IS NOT NULL",
+                [job_id],
             )?;
         }
         "running" => {
@@ -1789,6 +3104,9 @@ pub fn request_cancellation(project: &ProjectState, job_id: &str) -> Result<JobI
     }
     tx.commit()?;
     drop(db);
+    // A cancelled row has no reservation owner any more, even if the create
+    // command that committed it is still running out its start.
+    disarm_reservation(job_id);
     get(project, job_id)
 }
 
@@ -2781,8 +4099,9 @@ pub fn record_retry_lineage(
 }
 
 /// The one claim gate, shared by the claim, the stall watcher and the idle
-/// probe: a job is due when it is queued, not cancelled, and not parked behind a
-/// provider window.
+/// probe: a job is due when it is queued, not cancelled, not parked behind a
+/// provider window, and not still held by the command that reserved it before
+/// starting an engine ([`reserve_image_generation`]).
 ///
 /// `param` is the placeholder bound to the current millisecond. Each caller
 /// numbers its own parameters, so the predicate is written once and takes the
@@ -2791,7 +4110,7 @@ pub fn record_retry_lineage(
 /// stalled.
 fn due_queued(param: &str) -> String {
     format!(
-        "status='queued' AND cancellation_requested=0 AND (not_before_ms IS NULL OR not_before_ms <= {param})"
+        "status='queued' AND cancellation_requested=0 AND reserved_at_ms IS NULL AND (not_before_ms IS NULL OR not_before_ms <= {param})"
     )
 }
 
@@ -3043,6 +4362,13 @@ pub struct TickInputs<'a> {
     pub stop: Option<&'a AtomicBool>,
     pub engine_healer: Option<&'a std::sync::Arc<crate::providers::EngineHealer>>,
     pub blender_manual_executable: Option<PathBuf>,
+    /// Fresh hardware snapshot for the claim-time Hunyuan VRAM re-check.
+    /// The production worker probes this after claiming (post-claim data,
+    /// so queue-time staleness cannot sneak a run past a filled GPU).
+    /// `None` means no fresh data — the claim fails closed rather than
+    /// executing blind. Required for Hunyuan execution; ignored by all
+    /// other job types.
+    pub hardware_snapshot: Option<HardwareSnapshot>,
 }
 
 #[cfg(test)]
@@ -3117,6 +4443,19 @@ pub fn config_need(job_type: &str) -> ConfigNeed {
 /// never delay a claim, so the worker calls this first and only then snapshots
 /// what the job it actually got needs.
 pub fn claim_job(project: &ProjectState, owner: &str) -> Result<Option<ClaimedJob>, JobError> {
+    // Reservation cleanup is not job execution, so it deliberately runs BEFORE
+    // the execution gate: a disabled queue must not keep a row nothing can
+    // claim, cancel or explain, and it must never depend on the user re-enabling
+    // execution to heal a crashed create. The pass only retires rows that
+    // already exist and have no live owner — it never claims, admits or starts
+    // anything, so it cannot bypass the gate it runs ahead of.
+    let Some(proof) = project.lock_ownership() else {
+        // Without the project lock there is no project this worker may claim:
+        // the rows belong to another session (or to nobody), and touching them
+        // would be recovery of work this session does not own.
+        return Ok(None);
+    };
+    expire_stale_engine_reservations_owned(project, &proof);
     if !project.execution_enabled() {
         return Ok(None);
     }
@@ -3143,9 +4482,11 @@ pub struct QueuedStall {
 }
 
 /// The longest-waiting queued job that is claimable right now, if it has waited
-/// at least `min_wait`. One read of the jobs table: the worker holds the DB lock
-/// only around its own statements, never across a provider call, so this can
-/// answer while a job is mid-execution.
+/// at least `min_wait`. One read of the jobs table: the worker drops the DB lock
+/// before any long provider execution, so this can answer while a job is
+/// mid-execution. The lock IS still held across the short claim-time sealed
+/// re-probe (bounded by the probe timeout); a watcher query only waits out
+/// that bounded admission check, never a generation.
 pub fn stalled_queued(
     project: &ProjectState,
     min_wait: Duration,
@@ -3154,8 +4495,10 @@ pub fn stalled_queued(
     let now = now_ms();
     // `queue_position` comes from INFO_COLUMNS itself, so the watcher can never
     // disagree with what the Jobs view and the chat card show.
+    // `reserved_at_ms` is projected as well as gated: the subquery is what the
+    // claim gate reads, so a column the gate names must be visible in it.
     let sql = format!(
-        "SELECT job_id, job_type, ?1 - created_at_ms, queue_position\n           FROM (SELECT {INFO_COLUMNS} FROM jobs)\n          WHERE {}\n          ORDER BY created_at_ms ASC, job_id ASC\n          LIMIT 1",
+        "SELECT job_id, job_type, ?1 - created_at_ms, queue_position\n           FROM (SELECT {INFO_COLUMNS}, reserved_at_ms FROM jobs)\n          WHERE {}\n          ORDER BY created_at_ms ASC, job_id ASC\n          LIMIT 1",
         due_queued("?1")
     );
     let mut statement = db.prepare(&sql)?;
@@ -3176,12 +4519,19 @@ pub fn stalled_queued(
 /// [`claim_job`] and then [`run_claimed`] so it can snapshot provider state only
 /// for the type it actually got — this helper exists for tests that pass
 /// configs up front.
+///
+/// Holds the shared probe-cache test lock for the whole tick: a worker tick
+/// is the funnel for every worker-path probe (`verify_a1111`,
+/// `verify_hunyuan`, Blender readiness), so serializing ticks closes the
+/// isolation gap for tests that assert exact cache state, without touching
+/// any call site. Reentrant, so tests already holding the lock stay safe.
 #[cfg(test)]
 pub fn tick_with_configs(
     project: &ProjectState,
     owner: &str,
     inputs: TickInputs<'_>,
 ) -> Result<bool, JobError> {
+    let _cache_serial = crate::provider_readiness::probe_cache_test_lock();
     match claim_job(project, owner)? {
         Some(job) => run_claimed(project, owner, job, inputs),
         None => Ok(false),
@@ -3316,14 +4666,45 @@ fn canonical_claim_refusal(
             })
         }
         JobPayload::Hunyuan(payload) => {
-            let capability = match payload.request.mode {
-                hunyuan_generation::HunyuanMode::TextTo3d => Capability::HunyuanTextTo3d,
-                hunyuan_generation::HunyuanMode::ImageTo3d => Capability::HunyuanImageTo3d,
+            // Claim-time sealed admission: a queued job does not inherit the
+            // verdict from queue time (the server may have stopped since).
+            // Re-probe through the canonical C1 entry and admit only sealed
+            // evidence for this exact provider/capability/endpoint/model.
+            // Without this arm the R9-B-era unconditional refusal made every
+            // created job unexecutable; with it, creation admission and
+            // execution admission agree and the worker below is reachable.
+            let capability_str = match payload.request.mode {
+                hunyuan_generation::HunyuanMode::TextTo3d => "hunyuan.text_to_3d",
+                hunyuan_generation::HunyuanMode::ImageTo3d => "hunyuan.image_to_3d",
             };
-            Some(unverified_capability_refusal(
+            #[cfg(test)]
+            let base_url = crate::hunyuan_generation::test_endpoint_override()
+                .unwrap_or_else(|| crate::provider_readiness::HUNYUAN_BASE_URL.to_string());
+            #[cfg(not(test))]
+            let base_url = crate::provider_readiness::HUNYUAN_BASE_URL.to_string();
+            let evidence = crate::c1_hunyuan_probes::run_hunyuan3d_capability_probe(
                 &payload.provider_id,
-                capability,
-            ))
+                capability_str,
+                &base_url,
+                crate::provider_readiness::HUNYUAN_PROBE_TIMEOUT_SECS,
+                crate::provider_readiness::HUNYUAN_MODEL_IDENTIFIER,
+            );
+            match evidence.admit(
+                &payload.provider_id,
+                capability_str,
+                &base_url,
+                crate::provider_readiness::HUNYUAN_PROBE_TIMEOUT_SECS,
+                crate::provider_readiness::HUNYUAN_MODEL_IDENTIFIER,
+            ) {
+                Ok(readiness) if readiness.state.admits_execution() => None,
+                _ => Some(unverified_capability_refusal(
+                    &payload.provider_id,
+                    match payload.request.mode {
+                        hunyuan_generation::HunyuanMode::TextTo3d => Capability::HunyuanTextTo3d,
+                        hunyuan_generation::HunyuanMode::ImageTo3d => Capability::HunyuanImageTo3d,
+                    },
+                )),
+            }
         }
         _ => None,
     }
@@ -3345,7 +4726,18 @@ fn run_claimed_body(
         stop,
         engine_healer,
         blender_manual_executable,
+        hardware_snapshot,
     } = inputs;
+    // Single-flight snapshot, taken BEFORE the database lock below: the
+    // check itself locks the database, so computing it later would
+    // self-deadlock on the held guard. Keyed on job type (no payload parse
+    // needed); the claim row itself is excluded.
+    let concurrent_hunyuan: Option<String> = if job.job_type == hunyuan_generation::HUNYUAN_JOB_TYPE
+    {
+        active_hunyuan_job(project, Some(&job.job_id))?
+    } else {
+        None
+    };
     let mut db = project.db.lock().unwrap();
 
     let (status, cancellation, current_progress): (String, bool, u32) = db.query_row(
@@ -3415,6 +4807,30 @@ fn run_claimed_body(
     };
     #[cfg(not(test))]
     let refusal = canonical_claim_refusal(&payload);
+    // Single-flight at claim time, mirroring creation: a job admitted while
+    // idle must not start executing while another Hunyuan job holds the GPU.
+    // Uses the pre-lock snapshot above. Release is automatic because only
+    // queued/running rows count, and every terminal transition leaves that set.
+    let refusal = match (&payload, refusal) {
+        (JobPayload::Hunyuan(payload), None) => match concurrent_hunyuan {
+            Some(active) => Some(crate::provider_readiness::ExecutionRefusal {
+                code: "resource_blocked",
+                provider_id: payload.provider_id.clone(),
+                capability: match payload.request.mode {
+                    hunyuan_generation::HunyuanMode::TextTo3d => "hunyuan.text_to_3d".to_string(),
+                    hunyuan_generation::HunyuanMode::ImageTo3d => "hunyuan.image_to_3d".to_string(),
+                },
+                detail: format!(
+                    "another Hunyuan generation (job {active}) is already queued or running"
+                ),
+            }),
+            // Admitted at creation, verified at execution: re-check VRAM
+            // against post-claim data so a stale creation snapshot cannot
+            // admit an unsafe run.
+            None => claim_vram_refusal(payload, hardware_snapshot.as_ref()),
+        },
+        (_, refusal) => refusal,
+    };
     match (&payload, refusal) {
         (JobPayload::Image(payload), Some(refusal))
             if payload.provider_id != image_generation::PROVIDER_ID =>
@@ -5535,7 +6951,17 @@ pub const LEASE_TTL_MS: i64 = 15 * 60_000;
 /// [`recover_expired`] instead: this pass has no liveness check by design and
 /// would retire a job that is still in flight.
 pub fn recover(project: &ProjectState) -> Result<usize, JobError> {
-    recover_with(project, None)
+    // A startup recovery retires every `running` row the pass finds, so it is
+    // only meaningful for the session that owns the project. The proof is the
+    // lock this session wrote: without it this is another session's work.
+    let proof = project.lock_ownership().ok_or(JobError::NotProjectOwner)?;
+    let recovered = recover_with(project, &proof, RecoveryScope::SessionStartup)?;
+    // A reservation can only be live in the process that created it, and this
+    // pass runs where the project's workers are provably ours (open, close,
+    // retire) — so the same startup sweep retires reservations whose command is
+    // gone. The count stays the number of interrupted *running* jobs recovered.
+    expire_stale_engine_reservations(project);
+    Ok(recovered)
 }
 
 /// Retire only the running jobs whose worker lease has actually expired.
@@ -5543,13 +6969,31 @@ pub fn recover(project: &ProjectState) -> Result<usize, JobError> {
 /// Safe to call while the app is working: a live worker keeps renewing its
 /// lease, so a scan cannot retire a job mid-flight. This is what autopilot uses.
 pub fn recover_expired(project: &ProjectState) -> Result<usize, JobError> {
-    recover_expired_at(project, now_ms())
+    let proof = project.lock_ownership().ok_or(JobError::NotProjectOwner)?;
+    let recovered = recover_with(
+        project,
+        &proof,
+        RecoveryScope::LeaseExpired {
+            cutoff: now_ms() - LEASE_TTL_MS,
+        },
+    )?;
+    // Ownership-scoped like the running-row scan above: a hold whose command is
+    // still alive is skipped, so this cannot retire work in flight.
+    expire_stale_engine_reservations_owned(project, &proof);
+    Ok(recovered)
 }
 
 /// [`recover_expired`] with an injectable clock, so the lease boundary is
 /// testable without waiting out a real TTL.
 fn recover_expired_at(project: &ProjectState, now: i64) -> Result<usize, JobError> {
-    recover_with(project, Some(now - LEASE_TTL_MS))
+    let proof = project.lock_ownership().ok_or(JobError::NotProjectOwner)?;
+    recover_with(
+        project,
+        &proof,
+        RecoveryScope::LeaseExpired {
+            cutoff: now - LEASE_TTL_MS,
+        },
+    )
 }
 
 /// Provider ids of jobs that are genuinely in flight right now.
@@ -5623,7 +7067,39 @@ fn keeps_3d_staging(payload: &Result<JobPayload, String>) -> bool {
 /// The one recovery implementation. `lease_cutoff` decides which `running` rows
 /// are retirable; everything after selection (staging purge, cancellation
 /// completion, retryable requeue, transition + event) is shared.
-fn recover_with(project: &ProjectState, lease_cutoff: Option<i64>) -> Result<usize, JobError> {
+/// Which rows a recovery pass may retire.
+///
+/// The old `Option<i64>` conflated "no lease cutoff" with "assume every owner
+/// is dead". The two cases are distinct values now, so a startup sweep cannot
+/// be requested by accident and a lease scan cannot retire a live worker.
+enum RecoveryScope {
+    /// This session owns the project and is starting: a `running` row belongs
+    /// to a worker that did not survive the previous owner.
+    SessionStartup,
+    /// Retire only rows whose worker lease expired before `cutoff`.
+    LeaseExpired { cutoff: i64 },
+}
+
+impl RecoveryScope {
+    fn lease_cutoff(&self) -> Option<i64> {
+        match self {
+            RecoveryScope::SessionStartup => None,
+            RecoveryScope::LeaseExpired { cutoff } => Some(*cutoff),
+        }
+    }
+}
+
+fn recover_with(
+    project: &ProjectState,
+    _proof: &LockOwnership,
+    scope: RecoveryScope,
+) -> Result<usize, JobError> {
+    // The proof is not decoration: revalidate it at the point of use so a lock
+    // displaced after it was taken stops this pass before it reads a row.
+    if !project.owns_project_lock() {
+        return Err(JobError::NotProjectOwner);
+    }
+    let lease_cutoff = scope.lease_cutoff();
     let mut db = project.db.lock().unwrap();
     // Selection is the whole safety property: a startup pass (no cutoff) takes
     // every running row, a live scan only rows that stopped renewing their
@@ -7538,11 +9014,22 @@ mod tests {
         assert_eq!(input.request.prompt, "wooden crate");
         assert_eq!(input.request.quality, "draft");
         assert_eq!(input.provider_id.as_deref(), Some("local.hunyuan"));
-        let error = create_hunyuan_generation(
+        // Deterministic refusal: the endpoint-parameterized path against a
+        // closed loopback port, so the verdict never depends on ambient
+        // port-8081 state. Same canonical path as production.
+        let _guard = crate::provider_readiness::probe_cache_test_lock();
+        crate::provider_readiness::clear_hunyuan_cache();
+        let error = create_hunyuan_generation_with_endpoint(
             &project,
             &registry,
             &HardwareSnapshot::unknown(),
             input,
+            "local.hunyuan",
+            Capability::HunyuanTextTo3d,
+            "hunyuan.text_to_3d",
+            "http://127.0.0.1:9",
+            crate::provider_readiness::HUNYUAN_PROBE_TIMEOUT_SECS,
+            crate::provider_readiness::HUNYUAN_MODEL_IDENTIFIER,
         )
         .unwrap_err();
         assert!(
@@ -8342,6 +9829,2158 @@ mod tests {
         .job
     }
 
+    fn reservation_manifest() -> crate::providers::ProviderManifest {
+        ProviderRegistry::phase6(true)
+            .unwrap()
+            .manifest(image_generation::PROVIDER_ID)
+            .cloned()
+            .expect("phase6 registers local.a1111")
+    }
+
+    fn reservation_request(prompt: &str) -> image_generation::ImageGenerationRequest {
+        image_generation::ImageGenerationRequest {
+            schema_version: 1,
+            prompt: prompt.into(),
+            negative_prompt: None,
+            width: 256,
+            height: 256,
+            seed: Some(7),
+            steps: 10,
+            guidance: 7.0,
+            output_count: 1,
+            checkpoint: None,
+            intent: image_generation::ImageIntent::ConceptArt,
+        }
+    }
+
+    /// The hold a row carries, if any. `None` means released or never reserved.
+    fn reservation_hold(project: &ProjectState, job_id: &str) -> Option<i64> {
+        project
+            .with_db(|db| {
+                db.query_row("SELECT reserved_at_ms FROM jobs WHERE job_id=?1", [job_id], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_reserved_image_job_is_durable_and_never_claimable_while_held() {
+        let (_dir, project) = project();
+        let job_id = Uuid::now_v7();
+        let reserved = reserve_image_generation(
+            &project,
+            &job_id,
+            reservation_request("reserved fixture"),
+            &reservation_manifest(),
+        )
+        .unwrap();
+        assert_eq!(reserved.id(), job_id.to_string());
+        let row = get(&project, &reserved).unwrap();
+        assert_eq!(row.status, "queued");
+        assert_eq!(row.attempt_count, 0);
+        assert!(reservation_hold(&project, &reserved).is_some());
+        // The row exists before any side effect and is not work yet: neither the
+        // worker's claim nor anything that reads "is there work" may take it.
+        assert!(!has_work(&project, "worker").unwrap());
+        assert!(claim_job(&project, "worker").unwrap().is_none());
+        // The user's own request is on the row from the moment it exists.
+        let payload_json: String = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT payload_json FROM jobs WHERE job_id=?1",
+                    [reserved.id()],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        let payload: ImageJobPayload = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(payload.request.prompt, "reserved fixture");
+        assert_eq!(payload.provider_id, image_generation::PROVIDER_ID);
+    }
+
+    #[test]
+    fn releasing_a_reserved_job_queues_it_with_the_admitted_payload() {
+        let (_dir, project) = project();
+        let mut registry = ProviderRegistry::phase6(true).unwrap();
+        registry
+            .set_local_a1111_state(true, crate::providers::HealthState::Healthy, None)
+            .unwrap();
+        let (_probe_server, probe_config, probe_evidence) =
+            image_generation::verified_local_probe_for_tests(Some(
+                "v1-5-pruned-emaonly.safetensors",
+            ));
+        let job_id = Uuid::now_v7();
+        reserve_image_generation(
+            &project,
+            &job_id,
+            reservation_request("released fixture"),
+            &reservation_manifest(),
+        )
+        .unwrap();
+        let created = admit_reserved_image_generation(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            CreateImageGenerationJobInput {
+                request: image_generation::ImageGenerationRequest {
+                    checkpoint: Some("v1-5-pruned-emaonly.safetensors".into()),
+                    ..reservation_request("released fixture")
+                },
+                provider_id: None,
+            },
+            &probe_evidence,
+            &probe_config,
+            &job_id.to_string(),
+        )
+        .unwrap();
+        assert_eq!(created.job.status, "queued");
+        assert_eq!(reservation_hold(&project, &created.job.job_id), None);
+        assert_eq!(
+            stored_image_checkpoint(&project, &created.job.job_id).as_deref(),
+            Some("v1-5-pruned-emaonly.safetensors"),
+            "the admitted payload is what the released row carries"
+        );
+        // Released means claimable exactly once, with the untouched attempt
+        // budget the create path always promised.
+        let claimed = claim_job(&project, "worker")
+            .unwrap()
+            .expect("a released job is claimable");
+        assert_eq!(claimed.job_id, created.job.job_id);
+        assert_eq!(claimed.attempt_count, 1);
+        // One claim: another worker finds nothing, and this owner's second call
+        // can only resume the run it already holds.
+        assert!(claim_job(&project, "other-worker").unwrap().is_none());
+        assert_eq!(
+            claim_job(&project, "worker").unwrap().unwrap().job_id,
+            created.job.job_id
+        );
+    }
+
+    #[test]
+    fn a_failed_reservation_is_recorded_on_the_row_it_held() {
+        let (_dir, project) = project();
+        let job_id = Uuid::now_v7();
+        let reserved = reserve_image_generation(
+            &project,
+            &job_id,
+            reservation_request("failing fixture"),
+            &reservation_manifest(),
+        )
+        .unwrap();
+        fail_image_reservation(
+            &project,
+            &reserved,
+            "IMAGE_ENGINE_NOT_READY",
+            "engine never answered",
+        )
+        .unwrap();
+        let row = get(&project, &reserved).unwrap();
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.error_code.as_deref(), Some("IMAGE_ENGINE_NOT_READY"));
+        assert_eq!(row.error_message.as_deref(), Some("engine never answered"));
+        assert!(
+            !row.retryable,
+            "the reserved payload is not the admitted one, so it is not retryable in place"
+        );
+        assert_eq!(reservation_hold(&project, &reserved), None);
+        assert!(!has_work(&project, "worker").unwrap());
+        assert!(matches!(
+            retry(&project, &reserved),
+            Err(JobError::RetryNotAllowed)
+        ));
+        let failures: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND event_type='failed'",
+                    [reserved.id()],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(failures, 1, "the refusal is in the job's own event log");
+    }
+
+    /// A provider registry plus sealed evidence that admits a local image job,
+    /// and the probe server that must stay alive for the evidence to be usable.
+    fn admit_fixture() -> (
+        test_support::MockHttpServer,
+        ProviderRegistry,
+        image_generation::ImageProviderConfig,
+        crate::provider_readiness::VerifiedA1111,
+    ) {
+        let mut registry = ProviderRegistry::phase6(true).unwrap();
+        registry
+            .set_local_a1111_state(true, crate::providers::HealthState::Healthy, None)
+            .unwrap();
+        let (server, config, evidence) = image_generation::verified_local_probe_for_tests(Some(
+            "v1-5-pruned-emaonly.safetensors",
+        ));
+        (server, registry, config, evidence)
+    }
+
+    fn admission_input(prompt: &str) -> CreateImageGenerationJobInput {
+        CreateImageGenerationJobInput {
+            request: ImageGenerationRequest {
+                checkpoint: Some("v1-5-pruned-emaonly.safetensors".into()),
+                ..reservation_request(prompt)
+            },
+            provider_id: None,
+        }
+    }
+
+    fn admit_reserved(
+        project: &ProjectState,
+        registry: &ProviderRegistry,
+        config: &image_generation::ImageProviderConfig,
+        evidence: &crate::provider_readiness::VerifiedA1111,
+        job_id: &str,
+        prompt: &str,
+    ) -> Result<CreateImageGenerationJobResult, JobError> {
+        admit_reserved_image_generation(
+            project,
+            registry,
+            &HardwareSnapshot::unknown(),
+            admission_input(prompt),
+            evidence,
+            config,
+            job_id,
+        )
+    }
+
+    fn events_of(project: &ProjectState, job_id: &str, event_type: &str) -> i64 {
+        project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND event_type=?2",
+                    params![job_id, event_type],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap()
+    }
+
+    /// The review's exact reproduction: a reservation is selected for expiry,
+    /// the owning command admits (releases) it, and the stale expiry transition
+    /// then runs against the same row+hold. It must affect zero rows and write
+    /// no event, or an admitted job is silently destroyed with
+    /// `retryable=0`.
+    #[test]
+    fn a_stale_expiry_candidate_cannot_overwrite_an_admitted_row() {
+        let (_dir, project) = project();
+        let (_probe, registry, config, evidence) = admit_fixture();
+        let job_id = Uuid::now_v7();
+        let reserved = reserve_image_generation(
+            &project,
+            &job_id,
+            reservation_request("race fixture"),
+            &reservation_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        let hold = reservation_hold(&project, &id).expect("the admitted row starts held");
+        // 1. An expiry pass reads this row as a candidate (id + hold).
+        // 2. The owning command admits it, releasing the same hold.
+        admit_reserved(&project, &registry, &config, &evidence, &id, "race fixture").unwrap();
+        assert_eq!(reservation_hold(&project, &id), None, "admission released it");
+        drop(reserved);
+        // 3. The stale candidate applies its transition.
+        let (applied, failed_events) = {
+            let mut db = project.db.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            let applied = fail_expired_reservation(&tx, &id, hold).unwrap();
+            tx.commit().unwrap();
+            let events: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND event_type='failed'",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (applied, events)
+        };
+        assert!(
+            !applied,
+            "a released row must not be failed by a stale expiry candidate"
+        );
+        assert_eq!(
+            failed_events, 0,
+            "no expiry event may be written for a transition that did not happen"
+        );
+        let row = get(&project, &id).unwrap();
+        assert_eq!(row.status, "queued", "the admitted job is untouched");
+        assert_eq!(reservation_hold(&project, &id), None);
+    }
+
+    /// The failure path has the same guard as the expiry path: `queued` alone
+    /// describes both a held attempt and a released job, so only the hold may
+    /// authorise failing it.
+    #[test]
+    fn a_released_row_cannot_be_failed_by_a_reservation_failure() {
+        let (_dir, project) = project();
+        let (_probe, registry, config, evidence) = admit_fixture();
+        let job_id = Uuid::now_v7();
+        let reserved = reserve_image_generation(
+            &project,
+            &job_id,
+            reservation_request("released failure fixture"),
+            &reservation_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        admit_reserved(
+            &project,
+            &registry,
+            &config,
+            &evidence,
+            &id,
+            "released failure fixture",
+        )
+        .unwrap();
+        assert!(matches!(
+            fail_image_reservation(&project, &id, "IMAGE_ENGINE_NOT_READY", "engine never answered"),
+            Err(JobError::IllegalTransition { .. })
+        ));
+        let row = get(&project, &id).unwrap();
+        assert_eq!(row.status, "queued", "the released job is still queueable");
+        assert_eq!(row.error_code, None);
+        assert_eq!(events_of(&project, &id, "failed"), 0);
+    }
+
+    /// An abandoned reservation is recovered at once — no timeout, no operator —
+    /// and can never be admitted afterwards.
+    #[test]
+    fn an_abandoned_reservation_is_recovered_and_can_never_be_admitted() {
+        let (_dir, project) = project();
+        let (_probe, registry, config, evidence) = admit_fixture();
+        let job_id = Uuid::now_v7();
+        let reserved = reserve_image_generation(
+            &project,
+            &job_id,
+            reservation_request("abandoned fixture"),
+            &reservation_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        // The owning command ended without releasing or failing the row.
+        drop(reserved);
+        assert_eq!(expire_stale_engine_reservations(&project), 1);
+        let row = get(&project, &id).unwrap();
+        assert_eq!(row.status, "failed");
+        assert_eq!(
+            row.error_code.as_deref(),
+            Some(ENGINE_RESERVATION_EXPIRED_CODE)
+        );
+        assert!(!row.retryable);
+        assert_eq!(reservation_hold(&project, &id), None);
+        assert_eq!(events_of(&project, &id, "failed"), 1);
+        // A second pass finds nothing and writes no second event.
+        assert_eq!(expire_stale_engine_reservations(&project), 0);
+        assert_eq!(events_of(&project, &id, "failed"), 1);
+        assert!(admit_reserved(
+            &project,
+            &registry,
+            &config,
+            &evidence,
+            &id,
+            "abandoned fixture"
+        )
+        .is_err());
+        assert_eq!(get(&project, &id).unwrap().status, "failed");
+        assert!(claim_job(&project, "worker").unwrap().is_none());
+    }
+
+    /// Age is not proof that the holder is gone. A live command keeps its hold
+    /// however old the timestamp looks (a serialized cold start, a suspend, a
+    /// forward clock jump) and however far in the future it looks (a rollback).
+    #[test]
+    fn a_live_reservation_is_never_expired_whatever_the_clock_says() {
+        let (_dir, project) = project();
+        let job_id = Uuid::now_v7();
+        let reserved = reserve_image_generation(
+            &project,
+            &job_id,
+            reservation_request("live fixture"),
+            &reservation_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        let two_days_ms = 2 * 24 * 60 * 60 * 1000;
+        for skewed in [now_ms() - two_days_ms, now_ms() + two_days_ms] {
+            project
+                .with_db(|db| {
+                    db.execute(
+                        "UPDATE jobs SET reserved_at_ms=?1 WHERE job_id=?2",
+                        params![skewed, &id],
+                    )
+                    .map(|_| ())
+                })
+                .unwrap();
+            assert_eq!(
+                expire_stale_engine_reservations(&project),
+                0,
+                "age alone must never expire a reservation whose command is live"
+            );
+            assert_eq!(get(&project, &id).unwrap().status, "queued");
+            assert!(reservation_hold(&project, &id).is_some());
+            // The claim gate still refuses it, and that path runs expiry too.
+            assert!(claim_job(&project, "worker").unwrap().is_none());
+            assert_eq!(get(&project, &id).unwrap().status, "queued");
+        }
+        // And the moment the command really is gone, the same row is recovered —
+        // so the protection is ownership, not an unbounded hold.
+        drop(reserved);
+        assert_eq!(expire_stale_engine_reservations(&project), 1);
+        assert_eq!(get(&project, &id).unwrap().status, "failed");
+        assert_eq!(reservation_hold(&project, &id), None);
+    }
+
+    /// A dead reservation is recovered whichever way the clock moved: a hold
+    /// stamped in the future (a rollback) is no more recoverable than one that
+    /// looks ancient, because neither value is the liveness signal.
+    #[test]
+    fn a_dead_reservation_is_recovered_whichever_way_the_clock_moved() {
+        let (_dir, project) = project();
+        let day_ms = 24 * 60 * 60 * 1000;
+        for skewed in [now_ms() + day_ms, now_ms() - day_ms] {
+            let job_id = Uuid::now_v7();
+            let reserved = reserve_image_generation(
+                &project,
+                &job_id,
+                reservation_request("dead fixture"),
+                &reservation_manifest(),
+            )
+            .unwrap();
+            let id = reserved.id().to_string();
+            drop(reserved);
+            project
+                .with_db(|db| {
+                    db.execute(
+                        "UPDATE jobs SET reserved_at_ms=?1 WHERE job_id=?2",
+                        params![skewed, &id],
+                    )
+                    .map(|_| ())
+                })
+                .unwrap();
+            assert_eq!(expire_stale_engine_reservations(&project), 1);
+            assert_eq!(get(&project, &id).unwrap().status, "failed");
+            assert_eq!(reservation_hold(&project, &id), None);
+        }
+    }
+
+    /// Two expiry workers cannot both fail the same reservation, and cannot
+    /// write two failure events for it.
+    #[test]
+    fn two_expiry_passes_record_exactly_one_failure() {
+        let (_dir, project) = project();
+        let job_id = Uuid::now_v7();
+        let reserved = reserve_image_generation(
+            &project,
+            &job_id,
+            reservation_request("double expiry fixture"),
+            &reservation_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        drop(reserved);
+        let (first, second) = thread::scope(|scope| {
+            let a = scope.spawn(|| expire_stale_engine_reservations(&project));
+            let b = scope.spawn(|| expire_stale_engine_reservations(&project));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_eq!(first + second, 1, "one passing worker owns the transition");
+        assert_eq!(get(&project, &id).unwrap().status, "failed");
+        assert_eq!(events_of(&project, &id, "failed"), 1);
+    }
+
+    /// Cleanup is not execution: a disabled queue still retires the abandoned
+    /// reservation, and still claims nothing and admits nothing.
+    #[test]
+    fn reservation_cleanup_runs_while_execution_is_disabled() {
+        let (_dir, project) = project();
+        let pending = image_job(&project);
+        project.disable_execution();
+        let job_id = Uuid::now_v7();
+        let reserved = reserve_image_generation(
+            &project,
+            &job_id,
+            reservation_request("disabled fixture"),
+            &reservation_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        drop(reserved);
+        assert!(
+            claim_job(&project, "worker").unwrap().is_none(),
+            "execution is disabled: nothing may be claimed"
+        );
+        let row = get(&project, &id).unwrap();
+        assert_eq!(row.status, "failed", "cleanup still ran");
+        assert_eq!(
+            row.error_code.as_deref(),
+            Some(ENGINE_RESERVATION_EXPIRED_CODE)
+        );
+        let pending_row = get(&project, &pending.job_id).unwrap();
+        assert_eq!(pending_row.status, "queued", "cleanup claims nothing");
+        assert_eq!(pending_row.attempt_count, 0);
+    }
+
+    /// A reserved job is visible as `queued` in the Jobs view and cancellable
+    /// from there. Cancelling it must end the attempt completely: the hold goes
+    /// with it, so the row cannot be admitted later and the expiry pass cannot
+    /// disagree with the decision.
+    #[test]
+    fn cancelling_a_held_reservation_clears_the_hold_and_blocks_admission() {
+        let (_dir, project) = project();
+        let (_probe, registry, config, evidence) = admit_fixture();
+        let job_id = Uuid::now_v7();
+        let reserved = reserve_image_generation(
+            &project,
+            &job_id,
+            reservation_request("cancelled fixture"),
+            &reservation_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        assert!(reservation_hold(&project, &id).is_some());
+        let cancelled = request_cancellation(&project, &id).unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(
+            reservation_hold(&project, &id),
+            None,
+            "a terminal row must not keep a reservation hold"
+        );
+        assert_eq!(events_of(&project, &id, "cancelled"), 1);
+        // Repeating the request is idempotent and adds no contradictory event.
+        assert_eq!(request_cancellation(&project, &id).unwrap().status, "cancelled");
+        assert_eq!(events_of(&project, &id, "cancelled"), 1);
+        // Neither expiry nor admission may reopen or relabel it.
+        assert_eq!(expire_stale_engine_reservations(&project), 0);
+        assert!(admit_reserved(
+            &project,
+            &registry,
+            &config,
+            &evidence,
+            &id,
+            "cancelled fixture"
+        )
+        .is_err());
+        let row = get(&project, &id).unwrap();
+        assert_eq!(row.status, "cancelled");
+        assert_eq!(events_of(&project, &id, "failed"), 0);
+    }
+
+    /// A hold on a row that already reached a terminal state can never be
+    /// claimed, admitted or selected by the queued scan: left alone it would be a
+    /// permanent hold. The expiry pass repairs it, which is also what makes a
+    /// database written by an older build recoverable.
+    #[test]
+    fn a_hold_stranded_on_a_terminal_row_is_repaired() {
+        let (_dir, project) = project();
+        let job = image_job(&project);
+        assert_eq!(
+            request_cancellation(&project, &job.job_id).unwrap().status,
+            "cancelled"
+        );
+        // Simulate the stranded state: a terminal row that still carries a hold.
+        project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET reserved_at_ms=?1 WHERE job_id=?2",
+                    params![now_ms(), &job.job_id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        assert!(reservation_hold(&project, &job.job_id).is_some());
+        assert_eq!(
+            expire_stale_engine_reservations(&project),
+            0,
+            "nothing is failed: the row is already terminal"
+        );
+        assert_eq!(
+            reservation_hold(&project, &job.job_id),
+            None,
+            "the stranded hold is cleared instead of lasting forever"
+        );
+        assert_eq!(get(&project, &job.job_id).unwrap().status, "cancelled");
+    }
+
+    /// Cancellation and admission, in both orders. Each step is the production
+    /// SQL: the loser must observe a row that no longer matches its predicate.
+    #[test]
+    fn cancellation_and_admission_leave_a_consistent_row_whichever_comes_first() {
+        let (_dir, project) = project();
+        // Admission first: the released job is then cancelled normally, with no
+        // hold to clear and nothing to admit afterwards.
+        let (_probe, registry, config, evidence) = admit_fixture();
+        let job_id = Uuid::now_v7();
+        let reserved = reserve_image_generation(
+            &project,
+            &job_id,
+            reservation_request("order fixture"),
+            &reservation_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        admit_reserved(&project, &registry, &config, &evidence, &id, "order fixture").unwrap();
+        assert_eq!(request_cancellation(&project, &id).unwrap().status, "cancelled");
+        assert_eq!(reservation_hold(&project, &id), None);
+        assert_eq!(events_of(&project, &id, "failed"), 0);
+        // Cancellation first: admission is refused by the release predicate and
+        // the row keeps the user's decision.
+        let (_probe2, registry2, config2, evidence2) = admit_fixture();
+        let job_id2 = Uuid::now_v7();
+        let reserved2 = reserve_image_generation(
+            &project,
+            &job_id2,
+            reservation_request("order fixture two"),
+            &reservation_manifest(),
+        )
+        .unwrap();
+        let id2 = reserved2.id().to_string();
+        assert_eq!(request_cancellation(&project, &id2).unwrap().status, "cancelled");
+        assert!(admit_reserved(
+            &project,
+            &registry2,
+            &config2,
+            &evidence2,
+            &id2,
+            "order fixture two"
+        )
+        .is_err());
+        let row = get(&project, &id2).unwrap();
+        assert_eq!(row.status, "cancelled");
+        assert_eq!(reservation_hold(&project, &id2), None);
+        assert_eq!(events_of(&project, &id2, "failed"), 0);
+        assert_eq!(events_of(&project, &id2, "cancelled"), 1);
+    }
+
+    /// A reservation can be released once. The second update must not match,
+    /// or the same row could be admitted twice.
+    #[test]
+    fn a_released_reservation_cannot_be_released_again() {
+        let (_dir, project) = project();
+        let (_probe, registry, config, evidence) = admit_fixture();
+        let job_id = Uuid::now_v7();
+        let reserved = reserve_image_generation(
+            &project,
+            &job_id,
+            reservation_request("double release fixture"),
+            &reservation_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        admit_reserved(
+            &project,
+            &registry,
+            &config,
+            &evidence,
+            &id,
+            "double release fixture",
+        )
+        .unwrap();
+        assert!(matches!(
+            admit_reserved(
+                &project,
+                &registry,
+                &config,
+                &evidence,
+                &id,
+                "double release fixture"
+            ),
+            Err(JobError::IllegalTransition { .. })
+        ));
+        assert_eq!(events_of(&project, &id, "reservation_released"), 1);
+    }
+
+    /// Cancellation and expiry, racing. Exactly one terminal transition may land
+    /// and the row must never keep a hold either way.
+    #[test]
+    fn cancellation_and_expiry_leave_exactly_one_terminal_outcome() {
+        let (_dir, project) = project();
+        for _ in 0..8 {
+            let job_id = Uuid::now_v7();
+            let reserved = reserve_image_generation(
+                &project,
+                &job_id,
+                reservation_request("cancel expiry fixture"),
+                &reservation_manifest(),
+            )
+            .unwrap();
+            let id = reserved.id().to_string();
+            // The command is gone, so both cleanup paths are eligible.
+            drop(reserved);
+            let (expired, cancelled) = thread::scope(|scope| {
+                let a = scope.spawn(|| expire_stale_engine_reservations(&project));
+                let b = scope.spawn(|| request_cancellation(&project, &id));
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert!(expired <= 1);
+            assert!(cancelled.is_ok(), "cancellation must report the row");
+            let row = get(&project, &id).unwrap();
+            assert_eq!(reservation_hold(&project, &id), None);
+            let terminal_events = events_of(&project, &id, "cancelled")
+                + events_of(&project, &id, "failed");
+            assert_eq!(
+                terminal_events, 1,
+                "exactly one terminal transition per attempt (row status {})",
+                row.status
+            );
+            assert!(
+                row.status == "cancelled" || row.status == "failed",
+                "one of the two terminal outcomes, got {}",
+                row.status
+            );
+        }
+    }
+
+    #[test]
+    fn the_engine_is_started_only_after_the_reserved_row_exists() {
+        let (_dir, project) = project();
+        let mut registry = ProviderRegistry::phase6(true).unwrap();
+        registry
+            .set_local_a1111_state(true, crate::providers::HealthState::Healthy, None)
+            .unwrap();
+        let (_probe_server, probe_config, probe_evidence) =
+            image_generation::verified_local_probe_for_tests(None);
+        let job_id = Uuid::now_v7();
+        let manifest = reservation_manifest();
+        let request = reservation_request("ordering fixture");
+        let started_with_row = std::cell::Cell::new(false);
+        let reserve_project = &project;
+        let admit_project = &project;
+        let created = tauri::async_runtime::block_on(crate::start_reserved_image_job(
+            &project,
+            move || {
+                reserve_image_generation(reserve_project, &job_id, request, &manifest).map_err(
+                    |error| crate::ReservedImageFailure {
+                        code: "image_generation_job_create_failed",
+                        message: error.to_string(),
+                    },
+                )
+            },
+            |reserved_id: &str| {
+                // The claim under test: at the instant the engine would be
+                // started, the job row must already be durable and held.
+                let exists = get(&project, reserved_id).is_ok()
+                    && reservation_hold(&project, reserved_id).is_some();
+                started_with_row.set(exists);
+                let reserved_id = reserved_id.to_string();
+                async move {
+                    if exists {
+                        Ok(())
+                    } else {
+                        Err(crate::ReservedImageFailure {
+                            code: "test_missing_row",
+                            message: format!(
+                                "engine start invoked with no durable job row for {reserved_id}"
+                            ),
+                        })
+                    }
+                }
+            },
+            move |reserved_id: &str| {
+                let reserved_id = reserved_id.to_string();
+                async move {
+                    admit_reserved_image_generation(
+                        admit_project,
+                        &registry,
+                        &HardwareSnapshot::unknown(),
+                        CreateImageGenerationJobInput {
+                            request: reservation_request("ordering fixture"),
+                            provider_id: None,
+                        },
+                        &probe_evidence,
+                        &probe_config,
+                        &reserved_id,
+                    )
+                    .map_err(|error| crate::ReservedImageFailure {
+                        code: "test_admit_failed",
+                        message: error.to_string(),
+                    })
+                }
+            },
+        ))
+        .expect("a reserved start that found its row and admitted must succeed");
+        assert!(
+            started_with_row.get(),
+            "the engine may not be started before the job row exists"
+        );
+        assert_eq!(created.job.status, "queued");
+        assert_eq!(reservation_hold(&project, &created.job.job_id), None);
+    }
+
+    /// Cancellation between the reservation and the start is a decision made
+    /// before the only side effect: no engine may be started for a job the user
+    /// already cancelled, and the command must say so instead of reporting a
+    /// startup failure.
+    #[test]
+    fn a_cancelled_reservation_never_starts_the_engine() {
+        let (_dir, project) = project();
+        let job_id = Uuid::now_v7();
+        let id = job_id.to_string();
+        let manifest = reservation_manifest();
+        let request = reservation_request("cancel before start fixture");
+        let started = std::cell::Cell::new(false);
+        let reserve_project = &project;
+        let cancel_project = &project;
+        let cancel_id = id.clone();
+        let failure = match tauri::async_runtime::block_on(crate::start_reserved_image_job(
+            &project,
+            move || {
+                let reserved =
+                    reserve_image_generation(reserve_project, &job_id, request, &manifest).map_err(
+                        |error| crate::ReservedImageFailure {
+                            code: "test_reserve_failed",
+                            message: error.to_string(),
+                        },
+                    )?;
+                // The user cancels while the command is about to start.
+                request_cancellation(cancel_project, &cancel_id).unwrap();
+                Ok(reserved)
+            },
+            |_reserved_id: &str| {
+                started.set(true);
+                async move { Ok(()) }
+            },
+            |_reserved_id: &str| async move {
+                Err(crate::ReservedImageFailure {
+                    code: "test_admission_unreachable",
+                    message: "a cancelled reservation must never be admitted".into(),
+                })
+            },
+        )) {
+            Ok(_) => panic!("a cancelled reservation must not be admitted"),
+            Err(failure) => failure,
+        };
+        assert!(
+            !started.get(),
+            "cancellation before the start must prevent the engine start"
+        );
+        assert_eq!(failure.code, "image_generation_job_cancelled");
+        let row = get(&project, &id).unwrap();
+        assert_eq!(row.status, "cancelled");
+        assert_eq!(reservation_hold(&project, &id), None);
+        assert_eq!(events_of(&project, &id, "failed"), 0);
+    }
+
+    #[test]
+    fn the_start_probe_sees_no_row_when_persistence_follows_the_start() {
+        // The ordering test above is only evidence if a start that runs before
+        // the row is distinguishable from one that runs after it. Replay the
+        // defect — start first, persist second — and require the same probe to
+        // read a missing row, so moving the reservation after the start cannot
+        // pass unnoticed.
+        let (_dir, project) = project();
+        let job_id = Uuid::now_v7();
+        let probe_at_start = get(&project, &job_id.to_string()).is_ok();
+        assert!(
+            !probe_at_start,
+            "a start before any reservation must read as a missing row"
+        );
+        reserve_image_generation(
+            &project,
+            &job_id,
+            reservation_request("late fixture"),
+            &reservation_manifest(),
+        )
+        .unwrap();
+        assert!(get(&project, &job_id.to_string()).is_ok());
+    }
+
+    fn hunyuan_text_request(prompt: &str) -> hunyuan_generation::HunyuanGenerationRequest {
+        hunyuan_generation::HunyuanGenerationRequest {
+            schema_version: 1,
+            mode: hunyuan_generation::HunyuanMode::TextTo3d,
+            prompt: prompt.into(),
+            negative_prompt: None,
+            source_asset_id: None,
+            profile: hunyuan_generation::HUNYUAN_PROFILE_ID.into(),
+            quality: "draft".into(),
+            seed: None,
+            output_format: "glb".into(),
+            generate_texture: Some(false),
+        }
+    }
+
+    fn hunyuan_job_input(prompt: &str) -> CreateHunyuanGenerationJobInput {
+        CreateHunyuanGenerationJobInput {
+            request: hunyuan_text_request(prompt),
+            provider_id: Some(hunyuan_generation::HUNYUAN_PROVIDER_ID.into()),
+        }
+    }
+
+    fn hunyuan_manifest() -> crate::providers::ProviderManifest {
+        ProviderRegistry::phase8(true, true)
+            .unwrap()
+            .manifest(hunyuan_generation::HUNYUAN_PROVIDER_ID)
+            .cloned()
+            .expect("phase8 registers local.hunyuan")
+    }
+
+    fn hunyuan_rows(project: &ProjectState) -> i64 {
+        project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE job_type=?1",
+                    [HUNYUAN_JOB_TYPE],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap()
+    }
+
+    /// The 3D row is durable and held before anything may start its engine, and
+    /// a held row is not work: neither the worker's claim nor `has_work` may
+    /// take it.
+    #[test]
+    fn a_reserved_hunyuan_job_is_durable_and_never_claimable_while_held() {
+        let (_dir, project) = project();
+        let job_id = Uuid::now_v7();
+        let reserved = reserve_hunyuan_generation(
+            &project,
+            &job_id,
+            &hunyuan_job_input("reserved fixture"),
+            &hunyuan_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        assert_eq!(id, job_id.to_string());
+        let row = get(&project, &reserved).unwrap();
+        assert_eq!(row.status, "queued");
+        assert!(reservation_hold(&project, &id).is_some());
+        assert!(!has_work(&project, "worker").unwrap());
+        assert!(claim_job(&project, "worker").unwrap().is_none());
+        assert_eq!(events_of(&project, &id, "created"), 1);
+        // The user's own request is on the row from the moment it exists.
+        let payload_json: String = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT payload_json FROM jobs WHERE job_id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        let payload: hunyuan_generation::HunyuanJobPayload =
+            serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(payload.request.prompt, "reserved fixture");
+        assert_eq!(
+            payload.provider_id,
+            hunyuan_generation::HUNYUAN_PROVIDER_ID
+        );
+    }
+
+    /// One active Hunyuan generation at a time: a second reservation is refused
+    /// and, because the refusal happens before the insert, leaves no row behind
+    /// for the worker to start an engine for.
+    #[test]
+    fn a_second_hunyuan_reservation_is_refused_without_adding_a_row() {
+        let (_dir, project) = project();
+        let manifest = hunyuan_manifest();
+        let first = reserve_hunyuan_generation(
+            &project,
+            &Uuid::now_v7(),
+            &hunyuan_job_input("first"),
+            &manifest,
+        )
+        .unwrap();
+        let error = reserve_hunyuan_generation(
+            &project,
+            &Uuid::now_v7(),
+            &hunyuan_job_input("second"),
+            &manifest,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("resource_blocked"), "{error}");
+        assert_eq!(hunyuan_rows(&project), 1, "a refused reservation adds no row");
+        assert!(reservation_hold(&project, first.id()).is_some());
+    }
+
+    /// A release is one-way and bound to the exact row+hold: startup failure
+    /// code arriving after admission affected zero rows and must stay silent.
+    #[test]
+    fn a_released_hunyuan_reservation_cannot_be_failed_by_stale_code() {
+        let (_dir, project) = project();
+        let reserved = reserve_hunyuan_generation(
+            &project,
+            &Uuid::now_v7(),
+            &hunyuan_job_input("released fixture"),
+            &hunyuan_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        disarm_reservation(&id);
+        // Exactly what admission performs.
+        let released = project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET reserved_at_ms=NULL WHERE job_id=?1 AND status='queued' AND reserved_at_ms IS NOT NULL",
+                    [&id],
+                )
+            })
+            .unwrap();
+        assert_eq!(released, 1);
+        assert!(matches!(
+            fail_reserved_job(&project, &id, "hunyuan_engine_start_failed", "late"),
+            Err(JobError::IllegalTransition { .. })
+        ));
+        assert_eq!(get(&project, &id).unwrap().status, "queued");
+        assert_eq!(events_of(&project, &id, "failed"), 0);
+        let released_again = project
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE jobs SET reserved_at_ms=NULL WHERE job_id=?1 AND status='queued' AND reserved_at_ms IS NOT NULL",
+                    [&id],
+                )
+            })
+            .unwrap();
+        assert_eq!(released_again, 0, "a hold can be released only once");
+        assert_eq!(events_of(&project, &id, "reservation_released"), 0);
+    }
+
+    /// A cancellation before the start is the user's decision: it clears the
+    /// hold, cannot be failed afterwards, and cannot be admitted later.
+    #[test]
+    fn a_cancelled_hunyuan_reservation_cannot_be_failed() {
+        let (_dir, project) = project();
+        let reserved = reserve_hunyuan_generation(
+            &project,
+            &Uuid::now_v7(),
+            &hunyuan_job_input("cancelled fixture"),
+            &hunyuan_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        request_cancellation(&project, &id).unwrap();
+        assert!(!holds_reservation(&project, &id));
+        assert!(fail_reserved_job(&project, &id, "hunyuan_engine_start_failed", "late").is_err());
+        assert_eq!(get(&project, &id).unwrap().status, "cancelled");
+        assert_eq!(events_of(&project, &id, "failed"), 0);
+    }
+
+    /// A crash between the commit and the start leaves a held row with no live
+    /// owner. It is recoverable — failed by expiry — and never claimable.
+    #[test]
+    fn an_abandoned_hunyuan_reservation_is_recovered_and_never_claimed() {
+        let (_dir, project) = project();
+        let reserved = reserve_hunyuan_generation(
+            &project,
+            &Uuid::now_v7(),
+            &hunyuan_job_input("abandoned fixture"),
+            &hunyuan_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        // The command is gone: the lease drops and the hold is old.
+        drop(reserved);
+        project
+            .with_db(|db| db.execute("UPDATE jobs SET reserved_at_ms=0 WHERE job_id=?1", [&id]))
+            .unwrap();
+        assert_eq!(expire_stale_engine_reservations(&project), 1);
+        let row = get(&project, &id).unwrap();
+        assert_eq!(row.status, "failed");
+        assert_eq!(reservation_hold(&project, &id), None);
+        assert!(claim_job(&project, "worker").unwrap().is_none());
+        assert_eq!(events_of(&project, &id, "failed"), 1);
+    }
+
+    /// R-3: what one engine-start attempt saw, in the production database,
+    /// at the instant it ran.
+    ///
+    /// The row is read over a connection the probe opens itself, never the
+    /// writer's: SQLite only exposes committed transactions to another
+    /// connection, so `Present` here is evidence the insert had committed
+    /// before the start.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Observed3dRow {
+        Missing,
+        Present {
+            status: String,
+            reserved_at_ms: Option<i64>,
+        },
+    }
+
+    /// One immutable engine-start observation.
+    #[derive(Clone, Debug)]
+    struct StartObservation {
+        /// Its permanent slot in the shared history; never reused, never
+        /// overwritten. Two observations never share an index.
+        sequence: usize,
+        /// The job identity the engine boundary was addressed with.
+        job_id: String,
+        /// The committed row (or its absence), read independently.
+        row: Observed3dRow,
+        /// `jobs::holds_reservation` at the same instant: the reservation
+        /// identity (this process still owns this job's hold).
+        holds: bool,
+    }
+
+    impl StartObservation {
+        /// Every way this observation could be an ordering violation for a
+        /// start that was supposed to address `expected_job_id`.
+        fn violations(&self, expected_job_id: &str) -> Vec<String> {
+            let mut violations = Vec::new();
+            if self.job_id != expected_job_id {
+                violations.push(format!(
+                    "start addressed job {} but this request owns {expected_job_id}",
+                    self.job_id
+                ));
+            }
+            match &self.row {
+                Observed3dRow::Missing => {
+                    violations.push("no committed job row at the engine boundary".to_string())
+                }
+                Observed3dRow::Present {
+                    status,
+                    reserved_at_ms,
+                } => {
+                    if status != "queued" {
+                        violations.push(format!("row status is {status}, not queued"));
+                    }
+                    if reserved_at_ms.is_none() {
+                        violations.push("row holds no reservation".to_string());
+                    }
+                }
+            }
+            if !self.holds {
+                violations.push("the process no longer owns the reservation".to_string());
+            }
+            violations
+        }
+    }
+
+    /// R-3: an append-only, thread-safe record of every engine-start attempt.
+    ///
+    /// The previous probe wrote a single `Cell<bool>` slot, so it recorded only
+    /// the *last* attempt: an early start against an uncommitted job could be
+    /// overwritten by a later valid one and the test still passed. This keeps
+    /// every observation for the life of the test, and the verdict is derived
+    /// from the whole history rather than its final entry.
+    struct StartHistory {
+        observations: std::sync::Mutex<Vec<StartObservation>>,
+    }
+
+    impl StartHistory {
+        fn new() -> Self {
+            Self {
+                observations: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        /// Inspect the production database at this instant, then append. The
+        /// read happens outside the history lock; the append order is the
+        /// history's total order, assigned under it, so concurrent attempts are
+        /// all retained and none can take another's slot.
+        fn record(&self, project: &ProjectState, job_id: &str) -> StartObservation {
+            let row = read_committed_3d_row(project, job_id);
+            let holds = holds_reservation(project, job_id);
+            let mut observations = self
+                .observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let observation = StartObservation {
+                sequence: observations.len(),
+                job_id: job_id.to_string(),
+                row,
+                holds,
+            };
+            observations.push(observation.clone());
+            observation
+        }
+
+        fn all(&self) -> Vec<StartObservation> {
+            self.observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+
+        fn calls(&self) -> usize {
+            self.all().len()
+        }
+
+        /// Every violation in the history, paired with the observation it came
+        /// from. An invalid observation is never removed by a later valid one.
+        fn violations(&self, expected_job_id: &str) -> Vec<(usize, Vec<String>)> {
+            self.all()
+                .iter()
+                .map(|observation| {
+                    (
+                        observation.sequence,
+                        observation.violations(expected_job_id),
+                    )
+                })
+                .filter(|(_, violations)| !violations.is_empty())
+                .collect()
+        }
+
+        /// The verdict: valid only if *every* observation was a committed, held
+        /// row for this job. One early invalid start fails the history no matter
+        /// how many valid starts followed it.
+        fn assert_every_start_saw_the_committed_hold(&self, expected_job_id: &str) {
+            let history = self.all();
+            assert!(
+                !history.is_empty(),
+                "the probe must observe the engine boundary"
+            );
+            if let Some((sequence, violations)) = self.violations(expected_job_id).first() {
+                panic!(
+                    "engine start #{sequence} for {expected_job_id} violated durable-before-start: {} (full history: {history:?})",
+                    violations.join("; ")
+                );
+            }
+        }
+    }
+
+    /// What an independent connection sees of this job right now. `Missing`
+    /// means no committed row existed at that instant — an uncommitted or
+    /// not-yet-inserted row is invisible here by construction.
+    fn read_committed_3d_row(project: &ProjectState, job_id: &str) -> Observed3dRow {
+        let db = rusqlite::Connection::open(project.root.join(crate::project::DATABASE_FILENAME))
+            .expect("the probe opens its own database connection");
+        let _ = db.busy_timeout(std::time::Duration::from_secs(2));
+        db.query_row(
+            "SELECT status, reserved_at_ms FROM jobs WHERE job_id=?1",
+            [job_id],
+            |row| {
+                Ok(Observed3dRow::Present {
+                    status: row.get(0)?,
+                    reserved_at_ms: row.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .expect("the probe reads the production schema")
+        .unwrap_or(Observed3dRow::Missing)
+    }
+
+    /// The engine start reads the database at the instant it runs: the row and
+    /// its hold must already be there — on every attempt, not only the last.
+    #[test]
+    fn the_hunyuan_engine_is_started_only_after_the_reserved_row_exists() {
+        let (_dir, project) = project();
+        let job_id = Uuid::now_v7();
+        let manifest = hunyuan_manifest();
+        let request = hunyuan_text_request("ordering fixture");
+        let history = StartHistory::new();
+        let reserve_project = &project;
+        let failure = tauri::async_runtime::block_on(crate::start_reserved_hunyuan_job(
+            &project,
+            move || {
+                reserve_hunyuan_generation(
+                    reserve_project,
+                    &job_id,
+                    &CreateHunyuanGenerationJobInput {
+                        request,
+                        provider_id: Some(hunyuan_generation::HUNYUAN_PROVIDER_ID.into()),
+                    },
+                    &manifest,
+                )
+                .map_err(|error| crate::ReservationFailure {
+                    code: "hunyuan_generation_job_create_failed",
+                    message: error.to_string(),
+                })
+            },
+            |reserved_id: &str| {
+                // The claim under test: at the instant the engine would be
+                // started, an independent read must already see this job's
+                // committed, still-held row. The attempt is appended; nothing
+                // is overwritten.
+                history.record(&project, reserved_id);
+                std::future::ready(Ok(()))
+            },
+            |_reserved_id: &str| {
+                std::future::ready(Err(crate::ReservationFailure {
+                    code: "test_admission_refused",
+                    message: "admission gate fixture".into(),
+                }))
+            },
+        ))
+        .expect_err("the fixture admission refuses, so the start reports the failure");
+        history.assert_every_start_saw_the_committed_hold(&job_id.to_string());
+        assert_eq!(history.calls(), 1, "one job must start the engine once");
+        assert_eq!(failure.code, "test_admission_refused");
+        let id = job_id.to_string();
+        assert_eq!(get(&project, &id).unwrap().status, "failed");
+        assert_eq!(reservation_hold(&project, &id), None);
+        assert_eq!(events_of(&project, &id, "failed"), 1);
+    }
+
+    /// The ordering test above is only evidence if a start that runs before the
+    /// row is distinguishable from one that runs after it.
+    #[test]
+    fn the_hunyuan_start_probe_reads_no_row_when_persistence_follows_the_start() {
+        let (_dir, project) = project();
+        let missing = Uuid::now_v7().to_string();
+        assert!(
+            get(&project, &missing).is_err(),
+            "a start before any reservation must read as a missing row"
+        );
+        let job_id = Uuid::now_v7();
+        reserve_hunyuan_generation(
+            &project,
+            &job_id,
+            &hunyuan_job_input("late fixture"),
+            &hunyuan_manifest(),
+        )
+        .unwrap();
+        let id = job_id.to_string();
+        assert!(get(&project, &id).is_ok());
+        assert!(reservation_hold(&project, &id).is_some());
+    }
+
+    /// Cancellation between the reservation and the start is a decision made
+    /// before the only side effect: no engine may be started for it.
+    #[test]
+    fn a_cancelled_hunyuan_reservation_never_starts_the_engine() {
+        let (_dir, project) = project();
+        let job_id = Uuid::now_v7();
+        let id = job_id.to_string();
+        let manifest = hunyuan_manifest();
+        let request = hunyuan_text_request("cancel before start fixture");
+        let started = std::cell::Cell::new(false);
+        let reserve_project = &project;
+        let cancel_project = &project;
+        let cancel_id = id.clone();
+        let failure = match tauri::async_runtime::block_on(crate::start_reserved_hunyuan_job(
+            &project,
+            move || {
+                let reserved = reserve_hunyuan_generation(
+                    reserve_project,
+                    &job_id,
+                    &CreateHunyuanGenerationJobInput {
+                        request,
+                        provider_id: Some(hunyuan_generation::HUNYUAN_PROVIDER_ID.into()),
+                    },
+                    &manifest,
+                )
+                .map_err(|error| crate::ReservationFailure {
+                    code: "test_reserve_failed",
+                    message: error.to_string(),
+                })?;
+                // The user cancels while the command is about to start.
+                request_cancellation(cancel_project, &cancel_id).unwrap();
+                Ok(reserved)
+            },
+            |_reserved_id: &str| {
+                started.set(true);
+                std::future::ready(Ok(()))
+            },
+            |_reserved_id: &str| {
+                std::future::ready(Err(crate::ReservationFailure {
+                    code: "test_admission_unreachable",
+                    message: "a cancelled reservation must never be admitted".into(),
+                }))
+            },
+        )) {
+            Ok(_) => panic!("a cancelled reservation must not be admitted"),
+            Err(failure) => failure,
+        };
+        assert!(
+            !started.get(),
+            "cancellation before the start must prevent the engine start"
+        );
+        assert_eq!(failure.code, "hunyuan_generation_job_cancelled");
+        let row = get(&project, &id).unwrap();
+        assert_eq!(row.status, "cancelled");
+        assert_eq!(reservation_hold(&project, &id), None);
+        assert_eq!(events_of(&project, &id, "failed"), 0);
+    }
+
+    // ---- R-3: the 3D startup probe retains every observation ----
+
+    /// R-3: an engine touched before the row commits is permanent evidence, not
+    /// a value a later valid start can replace.
+    #[test]
+    fn an_early_uncommitted_start_cannot_be_erased_by_a_later_committed_one() {
+        let (_dir, project) = project();
+        let history = StartHistory::new();
+
+        // The defect: the engine boundary is reached before anything committed.
+        let early = Uuid::now_v7().to_string();
+        let first = history.record(&project, &early);
+        assert_eq!(first.sequence, 0);
+        assert_eq!(first.row, Observed3dRow::Missing);
+        assert!(!first.holds);
+
+        // The valid start that follows it.
+        let reserved = reserve_hunyuan_generation(
+            &project,
+            &Uuid::now_v7(),
+            &hunyuan_job_input("late arrival"),
+            &hunyuan_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        let second = history.record(&project, &id);
+        assert_eq!(second.sequence, 1);
+        assert_eq!(
+            second.row,
+            Observed3dRow::Present {
+                status: "queued".into(),
+                reserved_at_ms: reservation_hold(&project, &id),
+            }
+        );
+
+        // Both are still there, in order: the first was not overwritten.
+        let retained = history.all();
+        assert_eq!(retained.len(), 2);
+        assert_eq!(retained[0].sequence, 0);
+        assert_eq!(retained[0].row, Observed3dRow::Missing);
+
+        // The verdict fails on the history even though the last entry is valid.
+        let violations = history.violations(&id);
+        assert_eq!(violations.len(), 1, "only the early start violated");
+        assert_eq!(violations[0].0, 0);
+        assert!(
+            violations[0]
+                .1
+                .iter()
+                .any(|violation| violation.contains("no committed job row")),
+            "{violations:?}"
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                history.assert_every_start_saw_the_committed_hold(&id)
+            }))
+            .is_err(),
+            "a valid last observation must not excuse an uncommitted earlier one"
+        );
+    }
+
+    /// R-3: every start of a healthy job is recorded, in order, none replaced.
+    #[test]
+    fn the_start_probe_keeps_every_committed_observation() {
+        let (_dir, project) = project();
+        let history = StartHistory::new();
+        let reserved = reserve_hunyuan_generation(
+            &project,
+            &Uuid::now_v7(),
+            &hunyuan_job_input("repeated start"),
+            &hunyuan_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        history.record(&project, &id);
+        history.record(&project, &id);
+        let retained = history.all();
+        assert_eq!(retained.len(), 2, "no observation may be replaced");
+        assert_eq!(
+            retained.iter().map(|o| o.sequence).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        history.assert_every_start_saw_the_committed_hold(&id);
+    }
+
+    /// R-3: concurrent valid starts are all retained with distinct slots.
+    #[test]
+    fn the_start_probe_retains_concurrent_observations() {
+        let (_dir, project) = project();
+        let history = StartHistory::new();
+        let reserved = reserve_hunyuan_generation(
+            &project,
+            &Uuid::now_v7(),
+            &hunyuan_job_input("concurrent starts"),
+            &hunyuan_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..10 {
+                        history.record(&project, &id);
+                    }
+                });
+            }
+        });
+        let retained = history.all();
+        assert_eq!(retained.len(), 40, "concurrent attempts must not be lost");
+        let mut slots: Vec<usize> = retained.iter().map(|o| o.sequence).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, (0..40).collect::<Vec<_>>(), "slots are never reused");
+        history.assert_every_start_saw_the_committed_hold(&id);
+    }
+
+    /// R-3: one uncommitted attempt among concurrent valid ones is never lost,
+    /// and it fails the whole history.
+    #[test]
+    fn a_concurrent_uncommitted_start_cannot_be_lost_among_valid_ones() {
+        let (_dir, project) = project();
+        let history = StartHistory::new();
+        let reserved = reserve_hunyuan_generation(
+            &project,
+            &Uuid::now_v7(),
+            &hunyuan_job_input("concurrent invalid"),
+            &hunyuan_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        let missing = Uuid::now_v7().to_string();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..8 {
+                        history.record(&project, &id);
+                    }
+                });
+            }
+            scope.spawn(|| {
+                for _ in 0..8 {
+                    history.record(&project, &missing);
+                }
+            });
+        });
+        assert_eq!(history.calls(), 40, "no observation may be dropped");
+        let violations = history.violations(&id);
+        assert_eq!(violations.len(), 8, "every invalid attempt is retained");
+        assert!(
+            violations
+                .iter()
+                .all(|(_, found)| found.iter().any(|v| v.contains("addressed job"))),
+            "{violations:?}"
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                history.assert_every_start_saw_the_committed_hold(&id)
+            }))
+            .is_err(),
+            "concurrent valid starts must not absorb an invalid one"
+        );
+    }
+
+    /// R-3: a start with no row at all is a violation.
+    #[test]
+    fn a_start_without_a_committed_row_is_a_violation() {
+        let (_dir, project) = project();
+        let history = StartHistory::new();
+        let missing = Uuid::now_v7().to_string();
+        let observation = history.record(&project, &missing);
+        assert_eq!(observation.row, Observed3dRow::Missing);
+        assert_eq!(
+            observation.violations(&missing),
+            vec![
+                "no committed job row at the engine boundary".to_string(),
+                "the process no longer owns the reservation".to_string(),
+            ]
+        );
+    }
+
+    /// R-3: a start addressed with another job's identity is a violation even
+    /// though that other job is perfectly valid on its own.
+    #[test]
+    fn a_start_for_another_requests_reservation_is_a_violation() {
+        let (_dir, project) = project();
+        let history = StartHistory::new();
+        let own = reserve_hunyuan_generation(
+            &project,
+            &Uuid::now_v7(),
+            &hunyuan_job_input("this request"),
+            &hunyuan_manifest(),
+        )
+        .unwrap();
+        let own_id = own.id().to_string();
+        // Another request's held reservation (single-flight forbids two real
+        // reservations, so the second hold is the same row shape by SQL).
+        let foreign = Uuid::now_v7();
+        let foreign_id = foreign.to_string();
+        insert_job_with_id(&project, &foreign, HUNYUAN_JOB_TYPE, "{}".into(), 1).unwrap();
+        project
+            .with_db(|db| {
+                db.execute("UPDATE jobs SET reserved_at_ms=7 WHERE job_id=?1", [&foreign_id])
+            })
+            .unwrap();
+        let observation = history.record(&project, &foreign_id);
+        assert_eq!(
+            observation.row,
+            Observed3dRow::Present {
+                status: "queued".into(),
+                reserved_at_ms: Some(7),
+            },
+            "the foreign row is valid in itself; the identity is what is wrong"
+        );
+        let violations = history.violations(&own_id);
+        assert_eq!(violations.len(), 1);
+        assert!(
+            violations[0].1[0].contains("addressed job"),
+            "{violations:?}"
+        );
+        assert!(holds_reservation(&project, &own_id));
+    }
+
+    /// R-3: a queued row with no hold is not a legal place to start an engine.
+    #[test]
+    fn a_start_without_a_reservation_hold_is_a_violation() {
+        let (_dir, project) = project();
+        let history = StartHistory::new();
+        let job = Uuid::now_v7();
+        let id = job.to_string();
+        insert_job_with_id(&project, &job, HUNYUAN_JOB_TYPE, "{}".into(), 1).unwrap();
+        let observation = history.record(&project, &id);
+        assert_eq!(
+            observation.row,
+            Observed3dRow::Present {
+                status: "queued".into(),
+                reserved_at_ms: None,
+            }
+        );
+        assert!(observation
+            .violations(&id)
+            .iter()
+            .any(|violation| violation.contains("holds no reservation")));
+    }
+
+    /// R-3: a hold released by admission cannot start an engine afterwards.
+    #[test]
+    fn a_start_after_the_reservation_was_released_is_a_violation() {
+        let (_dir, project) = project();
+        let history = StartHistory::new();
+        let reserved = reserve_hunyuan_generation(
+            &project,
+            &Uuid::now_v7(),
+            &hunyuan_job_input("released"),
+            &hunyuan_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        release_reserved_hunyuan_job(&project, &id, "{\"admitted\":true}").unwrap();
+        let observation = history.record(&project, &id);
+        assert_eq!(
+            observation.row,
+            Observed3dRow::Present {
+                status: "queued".into(),
+                reserved_at_ms: None,
+            }
+        );
+        assert!(observation
+            .violations(&id)
+            .iter()
+            .any(|violation| violation.contains("holds no reservation")));
+    }
+
+    /// R-3: a cancelled job is never a legal start target.
+    #[test]
+    fn a_start_for_a_cancelled_job_is_a_violation() {
+        let (_dir, project) = project();
+        let history = StartHistory::new();
+        let reserved = reserve_hunyuan_generation(
+            &project,
+            &Uuid::now_v7(),
+            &hunyuan_job_input("cancelled"),
+            &hunyuan_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        request_cancellation(&project, &id).unwrap();
+        let observation = history.record(&project, &id);
+        assert_eq!(
+            observation.row,
+            Observed3dRow::Present {
+                status: "cancelled".into(),
+                reserved_at_ms: None,
+            }
+        );
+        let violations = observation.violations(&id);
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains("status is cancelled")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains("no longer owns")),
+            "{violations:?}"
+        );
+    }
+
+    /// R-3: a terminal job is never a legal start target.
+    #[test]
+    fn a_start_for_a_terminal_job_is_a_violation() {
+        let (_dir, project) = project();
+        let history = StartHistory::new();
+        let reserved = reserve_hunyuan_generation(
+            &project,
+            &Uuid::now_v7(),
+            &hunyuan_job_input("terminal"),
+            &hunyuan_manifest(),
+        )
+        .unwrap();
+        let id = reserved.id().to_string();
+        fail_reserved_job(&project, &id, "hunyuan_engine_start_failed", "never answered")
+            .unwrap();
+        assert!(failure_rows_marked(&project, &id));
+        let observation = history.record(&project, &id);
+        assert_eq!(
+            observation.row,
+            Observed3dRow::Present {
+                status: "failed".into(),
+                reserved_at_ms: None,
+            }
+        );
+        assert!(observation
+            .violations(&id)
+            .iter()
+            .any(|violation| violation.contains("status is failed")));
+    }
+
+    /// The failed row the previous test needs to see is a terminal one.
+    fn failure_rows_marked(project: &ProjectState, job_id: &str) -> bool {
+        get(project, job_id).is_ok_and(|job| job.status == "failed")
+    }
+
+    /// A committed job that can never run is failed on its own row, once, and a
+    /// stale second failure writes nothing.
+    /// R-1: the admission release is one SQL statement guarded by the exact
+    /// job *and* the exact hold. Exercised directly, because the surrounding
+    /// admission gates need a running engine while this guard does not — and
+    /// because the end-to-end test cannot reach the statement a second time.
+    #[test]
+    fn the_admission_release_is_bound_to_the_exact_job_and_hold() {
+        let (_dir, project) = project();
+
+        // A: the real reservation, exactly as the enqueue path creates it.
+        let reserved = reserve_hunyuan_generation(
+            &project,
+            &Uuid::now_v7(),
+            &hunyuan_job_input("release fixture"),
+            &hunyuan_manifest(),
+        )
+        .unwrap();
+        let a = reserved.id().to_string();
+        assert!(reservation_hold(&project, &a).is_some());
+
+        // B: an unrelated queued job with no hold.
+        let b_job = Uuid::now_v7();
+        let b = b_job.to_string();
+        insert_job_with_id(&project, &b_job, HUNYUAN_JOB_TYPE, "{}".into(), 1).unwrap();
+        assert_eq!(reservation_hold(&project, &b), None);
+
+        // C: another job's reservation, held, which nothing may touch.
+        let c_job = Uuid::now_v7();
+        let c = c_job.to_string();
+        insert_job_with_id(&project, &c_job, HUNYUAN_JOB_TYPE, "{}".into(), 1).unwrap();
+        project
+            .with_db(|db| {
+                db.execute("UPDATE jobs SET reserved_at_ms=7 WHERE job_id=?1", [&c])
+            })
+            .unwrap();
+
+        // 1/4. The real release writes the admitted payload and clears the hold.
+        release_reserved_hunyuan_job(&project, &a, "{\"admitted\":true}").unwrap();
+        assert_eq!(reservation_hold(&project, &a), None);
+        assert_eq!(get(&project, &a).unwrap().status, "queued");
+        assert_eq!(events_of(&project, &a, "reservation_released"), 1);
+        let payload_after_release: String = project
+            .with_db(|db| {
+                db.query_row("SELECT payload_json FROM jobs WHERE job_id=?1", [&a], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(payload_after_release, "{\"admitted\":true}");
+
+        // 5/6. The same identity cannot release, modify or re-event the row.
+        assert!(matches!(
+            release_reserved_hunyuan_job(&project, &a, "{\"replayed\":true}"),
+            Err(JobError::IllegalTransition { .. })
+        ));
+        assert_eq!(events_of(&project, &a, "reservation_released"), 1);
+        let payload_after_replay: String = project
+            .with_db(|db| {
+                db.query_row("SELECT payload_json FROM jobs WHERE job_id=?1", [&a], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            payload_after_replay, "{\"admitted\":true}",
+            "a refused release must not rewrite the admitted payload"
+        );
+        assert_eq!(get(&project, &a).unwrap().status, "queued");
+        assert_eq!(events_of(&project, &a, "failed"), 0);
+        assert_eq!(events_of(&project, &a, "created"), 1);
+
+        // 8. Another job's reservation is untouched by either attempt.
+        assert_eq!(reservation_hold(&project, &c), Some(7));
+        assert_eq!(get(&project, &c).unwrap().status, "queued");
+        assert_eq!(events_of(&project, &c, "reservation_released"), 0);
+
+        // 9. A queued job without a hold cannot be admitted through this path.
+        assert!(matches!(
+            release_reserved_hunyuan_job(&project, &b, "{}"),
+            Err(JobError::IllegalTransition { .. })
+        ));
+        assert_eq!(reservation_hold(&project, &b), None);
+        assert_eq!(get(&project, &b).unwrap().status, "queued");
+        assert_eq!(events_of(&project, &b, "reservation_released"), 0);
+
+        // A terminal row is just as unreachable (the hold died with the attempt).
+        request_cancellation(&project, &a).unwrap();
+        assert!(matches!(
+            release_reserved_hunyuan_job(&project, &a, "{\"late\":true}"),
+            Err(JobError::IllegalTransition { .. })
+        ));
+        assert_eq!(get(&project, &a).unwrap().status, "cancelled");
+        assert_eq!(events_of(&project, &a, "reservation_released"), 1);
+    }
+
+    #[test]
+    fn failing_a_queued_job_is_guarded_to_its_own_row() {
+        let (_dir, project) = project();
+        let job = Uuid::now_v7();
+        let job_id = job.to_string();
+        insert_job_with_id(&project, &job, HUNYUAN_JOB_TYPE, "{}".into(), 1).unwrap();
+        fail_queued_job(&project, &job_id, "provider_incompatible", "engine cannot run this")
+            .unwrap();
+        assert_eq!(get(&project, &job_id).unwrap().status, "failed");
+        assert_eq!(events_of(&project, &job_id, "failed"), 1);
+        assert!(
+            fail_queued_job(&project, &job_id, "provider_incompatible", "again").is_err(),
+            "a zero-row update must report failure"
+        );
+        assert_eq!(events_of(&project, &job_id, "failed"), 1);
+        let cancelled_job = Uuid::now_v7();
+        let cancelled = cancelled_job.to_string();
+        insert_job_with_id(&project, &cancelled_job, HUNYUAN_JOB_TYPE, "{}".into(), 1).unwrap();
+        request_cancellation(&project, &cancelled).unwrap();
+        assert!(fail_queued_job(&project, &cancelled, "provider_incompatible", "late").is_err());
+        assert_eq!(get(&project, &cancelled).unwrap().status, "cancelled");
+    }
+
+    /// Video creation is refused without canonical ComfyUI evidence and, because
+    /// the refusal precedes the insert, leaves no row for anything to start.
+    #[test]
+    fn video_creation_leaves_no_row_when_it_refuses() {
+        let (_dir, project) = project();
+        let registry = ProviderRegistry::phase8(true, true).unwrap();
+        let result = create_video_generation(
+            &project,
+            &registry,
+            &HardwareSnapshot::unknown(),
+            CreateVideoGenerationJobInput {
+                request: VideoGenerationRequest {
+                    schema_version: 1,
+                    mode: video_generation::VideoMode::TextToVideo,
+                    prompt: "video ordering fixture".into(),
+                    negative_prompt: None,
+                    width: 320,
+                    height: 192,
+                    frame_count: 9,
+                    fps: 8,
+                    seed: None,
+                    profile: video_generation::PROFILE_ID.into(),
+                    source_asset_id: None,
+                },
+                provider_id: Some(video_generation::PROVIDER_ID.into()),
+            },
+        );
+        match result {
+            // A live engine genuinely admitted it: then exactly its row exists.
+            Ok(created) => assert!(get(&project, &created.job.job_id).is_ok()),
+            Err(error) => {
+                assert!(
+                    error.to_string().contains("provider_readiness_unknown"),
+                    "canonical refusal expected, got: {error}"
+                );
+                let rows: i64 = project
+                    .with_db(|db| {
+                        db.query_row(
+                            "SELECT COUNT(*) FROM jobs WHERE job_type=?1",
+                            [VIDEO_GENERATION_JOB_TYPE],
+                            |row| row.get(0),
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(rows, 0, "a refused creation cannot leave work behind");
+            }
+        }
+    }
+
+    /// The video enqueue path commits its row before the engine step can run,
+    /// and the same probe reads zero when the row is missing.
+    #[test]
+    fn the_video_engine_start_sees_the_committed_row() {
+        let (_dir, project) = project();
+        let job = Uuid::now_v7();
+        let job_id = job.to_string();
+        let row_at_start = std::cell::Cell::new(-1i64);
+        let probe = &project;
+        let created = tauri::async_runtime::block_on(crate::commit_then_start(
+            || -> Result<String, String> {
+                insert_job_with_id(
+                    probe,
+                    &job,
+                    VIDEO_GENERATION_JOB_TYPE,
+                    "{}".into(),
+                    1,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(job_id.clone())
+            },
+            |created_id: &String| {
+                let count = probe
+                    .with_db(|db| {
+                        db.query_row(
+                            "SELECT COUNT(*) FROM jobs WHERE job_id=?1",
+                            [created_id],
+                            |row| row.get(0),
+                        )
+                    })
+                    .unwrap();
+                row_at_start.set(count);
+                std::future::ready(Ok(()))
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            row_at_start.get(),
+            1,
+            "the engine-start step must see the committed row"
+        );
+        assert_eq!(created, job_id);
+        // The defect shape — start first — reads zero, so the check above is not
+        // vacuous.
+        let missing = Uuid::now_v7().to_string();
+        let before: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE job_id=?1",
+                    [&missing],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(before, 0);
+    }
+
+    fn video_composition_input(prompt: &str) -> CreateVideoGenerationJobInput {
+        CreateVideoGenerationJobInput {
+            request: VideoGenerationRequest {
+                schema_version: 1,
+                mode: video_generation::VideoMode::TextToVideo,
+                prompt: prompt.into(),
+                negative_prompt: None,
+                width: 320,
+                height: 192,
+                frame_count: 9,
+                fps: 8,
+                seed: None,
+                profile: video_generation::PROFILE_ID.into(),
+                source_asset_id: None,
+            },
+            provider_id: Some(video_generation::PROVIDER_ID.into()),
+        }
+    }
+
+    fn video_created(job: JobInfo) -> CreateVideoGenerationJobResult {
+        CreateVideoGenerationJobResult {
+            job,
+            compatibility: crate::providers::Compatibility {
+                status: crate::providers::CompatibilityStatus::Compatible,
+                reason_codes: Vec::new(),
+            },
+        }
+    }
+
+    /// R-2: the enqueue composition reaches its engine boundary only after the
+    /// durable row is committed, and the boundary is addressed with that exact
+    /// job identity. The probe reads the production database at the instant the
+    /// start would run.
+    #[test]
+    fn the_video_enqueue_composition_commits_the_row_before_it_can_start_the_engine() {
+        let (_dir, project) = project();
+        let job = Uuid::now_v7();
+        let probe = std::cell::RefCell::new(Vec::<(String, Option<(String, Option<i64>)>)>::new());
+        let created = tauri::async_runtime::block_on(crate::enqueue_video_generation_with(
+            || {
+                let info = insert_job_with_id(
+                    &project,
+                    &job,
+                    VIDEO_GENERATION_JOB_TYPE,
+                    "{}".into(),
+                    1,
+                )
+                .map_err(|error| crate::VideoEnqueueFailure::Create(error.to_string()))?;
+                Ok(video_created(info))
+            },
+            |job_id: &str| {
+                let row = project
+                    .with_db(|db| {
+                        db.query_row(
+                            "SELECT status, reserved_at_ms FROM jobs WHERE job_id=?1",
+                            [job_id],
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, Option<i64>>(1)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                    })
+                    .unwrap();
+                probe.borrow_mut().push((job_id.to_string(), row));
+                std::future::ready(Ok(()))
+            },
+        ))
+        .expect("the composition must succeed for a committed creation");
+
+        assert_eq!(created.job.job_id, job.to_string());
+        let seen = probe.borrow();
+        // The ordering claim itself: every reach of the engine boundary found a
+        // committed row for the identity it was addressing.
+        for (observed_id, row) in seen.iter() {
+            assert!(
+                row.is_some(),
+                "the engine boundary was reached for {observed_id} with no committed job row"
+            );
+        }
+        assert_eq!(
+            seen.len(),
+            1,
+            "the engine boundary must be reached exactly once"
+        );
+        assert_eq!(
+            seen[0].0,
+            job.to_string(),
+            "the start must address the row this request just committed"
+        );
+        let (status, hold) = seen[0]
+            .1
+            .clone()
+            .expect("the job row must already be committed at the engine boundary");
+        assert_eq!(status, "queued");
+        assert_eq!(hold, None, "a committed video row carries no reservation hold");
+    }
+
+    /// R-2: no engine may be touched when the durable creation failed — even
+    /// when another request's job already exists in the database.
+    #[test]
+    fn a_failed_video_creation_never_reaches_the_engine_boundary() {
+        let (_dir, project) = project();
+        let other = Uuid::now_v7();
+        let other_id = other.to_string();
+        insert_job_with_id(&project, &other, VIDEO_GENERATION_JOB_TYPE, "{}".into(), 1).unwrap();
+        let started = std::cell::Cell::new(0_u32);
+        let failure = tauri::async_runtime::block_on(crate::enqueue_video_generation_with(
+            || {
+                Err(crate::VideoEnqueueFailure::Create(
+                    "provider_readiness_unknown: no canonical evidence".into(),
+                ))
+            },
+            |_job_id: &str| {
+                started.set(started.get() + 1);
+                std::future::ready(Ok(()))
+            },
+        ))
+        .expect_err("a failed creation must not succeed");
+        assert_eq!(
+            started.get(),
+            0,
+            "a failed creation must not reach the engine boundary"
+        );
+        match failure {
+            crate::VideoEnqueueFailure::Create(message) => {
+                assert!(message.contains("provider_readiness_unknown"), "{message}")
+            }
+            crate::VideoEnqueueFailure::Engine(_) => {
+                panic!("a failed creation is not an engine failure")
+            }
+        }
+        assert_eq!(get(&project, &other_id).unwrap().status, "queued");
+        assert_eq!(events_of(&project, &other_id, "reservation_released"), 0);
+    }
+
+    /// R-2: with the real production creator in place, the canonical refusal
+    /// leaves no row and reaches no engine.
+    #[test]
+    fn the_production_video_creator_refuses_and_starts_nothing() {
+        let (_dir, project) = project();
+        let registry = ProviderRegistry::phase8(true, true).unwrap();
+        let snapshot = HardwareSnapshot::unknown();
+        let started = std::cell::Cell::new(0_u32);
+        let input = video_composition_input("composition refusal fixture");
+        let failure = tauri::async_runtime::block_on(crate::enqueue_video_generation_with(
+            || {
+                create_video_generation(&project, &registry, &snapshot, input)
+                    .map_err(|error| crate::VideoEnqueueFailure::Create(error.to_string()))
+            },
+            |_job_id: &str| {
+                started.set(started.get() + 1);
+                std::future::ready(Ok(()))
+            },
+        ))
+        .expect_err("the production creator refuses without canonical evidence");
+        assert_eq!(started.get(), 0);
+        match failure {
+            crate::VideoEnqueueFailure::Create(message) => {
+                assert!(message.contains("provider_readiness_unknown"), "{message}")
+            }
+            crate::VideoEnqueueFailure::Engine(_) => panic!("expected the create stage to fail"),
+        }
+        let rows: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE job_type=?1",
+                    [VIDEO_GENERATION_JOB_TYPE],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(rows, 0, "a refused creation must leave no row behind");
+    }
+
+    /// R-2: successive requests keep their own identities; the start addressed
+    /// by one composition never sees the other request's row.
+    #[test]
+    fn video_enqueues_keep_distinct_job_identities() {
+        let (_dir, project) = project();
+        let seen = std::cell::RefCell::new(Vec::<(String, i64)>::new());
+        let mut ids = Vec::new();
+        for prompt in ["first composition", "second composition"] {
+            let job = Uuid::now_v7();
+            let created = tauri::async_runtime::block_on(crate::enqueue_video_generation_with(
+                || {
+                    let info = insert_job_with_id(
+                        &project,
+                        &job,
+                        VIDEO_GENERATION_JOB_TYPE,
+                        "{}".into(),
+                        1,
+                    )
+                    .map_err(|error| crate::VideoEnqueueFailure::Create(error.to_string()))?;
+                    Ok(video_created(info))
+                },
+                |job_id: &str| {
+                    let rows: i64 = project
+                        .with_db(|db| {
+                            db.query_row(
+                                "SELECT COUNT(*) FROM jobs WHERE job_id=?1",
+                                [job_id],
+                                |row| row.get(0),
+                            )
+                        })
+                        .unwrap();
+                    seen.borrow_mut().push((job_id.to_string(), rows));
+                    std::future::ready(Ok(()))
+                },
+            ))
+            .unwrap();
+            let _ = prompt;
+            ids.push(created.job.job_id);
+        }
+        assert_ne!(ids[0], ids[1]);
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, ids[0]);
+        assert_eq!(seen[1].0, ids[1]);
+        assert!(seen.iter().all(|(_, rows)| *rows == 1));
+    }
+
     #[test]
     fn admission_and_display_read_the_checkpoint_pinned_in_the_job() {
         let (_dir, project) = project();
@@ -8960,6 +12599,17 @@ mod tests {
 
     #[test]
     fn lifecycle_progress_success_and_events_persist() {
+        // Wall-clock isolation: this test asserts an INTERMEDIATE progress
+        // event, which tick#2 only writes when it observes elapsed in
+        // [50, 1000)ms. A scheduling stall between the started_at rewrite
+        // and tick#2 (e.g. queueing behind the shared probe-cache lock under
+        // parallel load) can push elapsed past the duration, completing
+        // the job with NO progress event and failing the assertion below —
+        // a scheduling artifact, not a lifecycle bug. Holding the shared
+        // lock for the test's duration makes our own ticks reentrant-prompt
+        // (same-thread depth counting, never a deadlock) while other tests'
+        // ticks queue behind us instead of us behind them.
+        let _serial = crate::provider_readiness::probe_cache_test_lock();
         let (_dir, project) = project();
         let job = create(&project, input(1_000, FailureMode::None, 1)).unwrap();
         tick(&project, "worker").unwrap();
@@ -11081,7 +14731,13 @@ mod tests {
             .join("model3d_processing");
         std::fs::create_dir_all(&out_dir).unwrap();
         let processed_master = out_dir.join("clean_master.glb");
-        std::fs::write(&processed_master, b"glb-processed-bytes").unwrap();
+        // A structurally valid GLB: the persist gate runs the canonical
+        // validator, so placeholder bytes would (correctly) register nothing.
+        std::fs::write(
+            &processed_master,
+            crate::model3d_generation::fixture_output(),
+        )
+        .unwrap();
         let result = crate::model3d_processing::Model3dProcessingResult {
             job_id: created.job.job_id.clone(),
             status: "READY_FOR_REVIEW".into(),
@@ -11159,6 +14815,165 @@ mod tests {
         assert_eq!(src_status, "ready_for_review");
 
         drop(dir);
+    }
+
+    /// R10-FINAL M1: processing creation must refuse a source that is
+    /// missing, foreign, non-model, or not ready - before any job exists.
+    /// The worker already fails such payloads at execution; creation must be
+    /// the equally strict gate so no queued job can name an invalid source.
+    #[test]
+    fn processing_creation_rejects_invalid_sources() {
+        let (_dir, project) = project();
+        let registry = ProviderRegistry::phase8(false, false).unwrap();
+        let snapshot = crate::providers::tests::snapshot(Some(16_000), Some(50_000), None);
+        let blender = crate::blender::version_fixture_for_tests(&project.root);
+        let job_count = || {
+            project
+                .with_db(|db| {
+                    db.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, i64>(0))
+                })
+                .unwrap()
+        };
+        let seed = |id: &str, project_id: &str, media_kind: &str, status: &str| {
+            project
+                .with_db(|db| {
+                    db.execute(
+                        "INSERT INTO assets (asset_id, project_id, original_filename, managed_master_path, file_size, checksum, imported_at_ms, status, source_type, media_kind) VALUES (?1, ?2, 'src.glb', 'masters/src.glb', 15, 'abc', 1, ?3, 'imported', ?4)",
+                        rusqlite::params![id, project_id, status, media_kind],
+                    )
+                })
+                .unwrap()
+        };
+        let attempt = |source: &str| {
+            create_model3d_processing(
+                &project,
+                &registry,
+                &snapshot,
+                CreateModel3dProcessingJobInput {
+                    schema_version: 1,
+                    source_asset_id: source.into(),
+                    profile: "generic".into(),
+                    quality: "master".into(),
+                    provider_id: None,
+                },
+                Some(blender.as_path()),
+            )
+        };
+        let own = project.manifest.project_id.clone();
+        assert_eq!(job_count(), 0);
+        // 1. Missing source.
+        let error = attempt("0192f1c9-3a2b-7c8d-9e0f-000000000001")
+            .expect_err("missing source must be refused");
+        assert!(error.to_string().contains("source_asset_id"), "{error}");
+        // 2. Foreign-project source.
+        let foreign_id = Uuid::now_v7().to_string();
+        seed(&foreign_id, "foreign-project", "model3d", "ready");
+        let error = attempt(&foreign_id).expect_err("foreign source must be refused");
+        assert!(error.to_string().contains("source_asset_id"), "{error}");
+        // 3. Non-model source in the current project.
+        let image_id = Uuid::now_v7().to_string();
+        seed(&image_id, &own, "image", "ready");
+        let error = attempt(&image_id).expect_err("non-model source must be refused");
+        assert!(error.to_string().contains("model3d"), "{error}");
+        // 4. Not-ready model source in the current project.
+        let pending_id = Uuid::now_v7().to_string();
+        seed(&pending_id, &own, "model3d", "pending");
+        let error = attempt(&pending_id).expect_err("not-ready source must be refused");
+        assert!(error.to_string().contains("READY"), "{error}");
+        // No refusal may leave a queued job behind.
+        assert_eq!(job_count(), 0);
+        // 5. A READY model3d in the current project still passes the gate.
+        let good_id = Uuid::now_v7().to_string();
+        seed(&good_id, &own, "model3d", "ready");
+        let created = attempt(&good_id).expect("ready model source must pass");
+        assert_eq!(job_count(), 1);
+        assert!(!created.job.job_id.is_empty());
+    }
+
+    /// F9: structurally invalid Blender output must not be registered as a
+    /// `structural` asset. The persist gate runs the canonical GLB validator
+    /// and skips the insert, so no lying row or provenance is written.
+    #[test]
+    fn invalid_blender_output_registers_no_asset() {
+        let (_dir, project) = project();
+        let source_id = Uuid::now_v7().to_string();
+        let masters = project.root.join("assets").join("masters");
+        std::fs::create_dir_all(&masters).unwrap();
+        let master = masters.join(format!("{source_id}.glb"));
+        std::fs::write(&master, crate::model3d_generation::fixture_output()).unwrap();
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO assets (asset_id, project_id, original_filename, managed_master_path, file_size, checksum, imported_at_ms, status, source_type, media_kind, media_container, media_format, validation_level, model_metadata_schema_version, model_metadata_json, processing_status) VALUES (?1, ?2, 'raw.glb', ?3, 15, 'abc', 1, 'ready', 'imported', 'model3d', 'GLB', 'glTF 2.0', 'structural', 1, '{}', 'raw')",
+                    rusqlite::params![source_id, project.manifest.project_id, master.to_string_lossy()],
+                )
+            })
+            .unwrap();
+        let job_id = Uuid::now_v7().to_string();
+        let out_dir = project
+            .root
+            .join(".nexora")
+            .join("jobs")
+            .join(&job_id)
+            .join("model3d_processing");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.join("clean_master.glb"), b"glb-processed-bytes").unwrap();
+        let result = crate::model3d_processing::Model3dProcessingResult {
+            job_id: job_id.clone(),
+            status: "READY_FOR_REVIEW".into(),
+            asset_ids: vec![],
+            processing_stage: Some("completed".into()),
+            progress: 100,
+            output_master_path: Some(
+                out_dir
+                    .join("clean_master.glb")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            lod0_path: None,
+            lod1_path: None,
+            lod2_path: None,
+            vehicle_analysis_path: None,
+            material_status: Some("standard_pbr".into()),
+            pre_analysis_report: None,
+            post_analysis_report: None,
+            pbr_stats: serde_json::Value::Null,
+            error_code: None,
+            error_message: None,
+        };
+        let payload = Model3dProcessingJobPayload {
+            provider_id: "local.blender".into(),
+            provider_version: "1".into(),
+            request: Model3dProcessingJobRequest {
+                schema_version: 1,
+                source_asset_id: source_id.clone(),
+                profile: "generic".into(),
+                quality: "master".into(),
+            },
+        };
+        let db = project.db.lock().unwrap();
+        persist_model3d_processing_result(&db, &job_id, &payload, &result);
+        drop(db);
+        let asset_count: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT count(*) FROM assets WHERE asset_id != ?1",
+                    rusqlite::params![source_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(asset_count, 0, "invalid output must register no asset");
+        let provenance_count: i64 = project
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT count(*) FROM asset_provenance WHERE generating_job_id=?1",
+                    rusqlite::params![job_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(provenance_count, 0, "invalid output must leave no provenance");
     }
 
     /// The Blender leg writes no status itself (the adapter only runs the pass
@@ -11315,9 +15130,15 @@ pub fn create_unity_delivery(
         return Err(JobError::InvalidInput("asset is not a model3d".into()));
     }
 
+    // The hardened view, not the raw table: an approval whose autonomy grant
+    // was retired or expired no longer authorizes anything, and this command
+    // writes a *new* delivery row, so it must respect that. Reading
+    // `asset_approvals.status` here let a retired authorization mint a fresh
+    // delivery after the gate had already stopped accepting it.
     let approval: Option<(String, String)> = tx
         .query_row(
-            "SELECT asset_id, status FROM asset_approvals WHERE asset_id=?1",
+            "SELECT asset_id, status FROM valid_asset_approvals
+             WHERE asset_id=?1 AND approval_stage IN ('model3d_final','texture_output')",
             [asset_id_for_approval.clone()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -11391,7 +15212,7 @@ pub fn create_unity_delivery(
         let _now = now_ms();
         tx.execute(
             "INSERT INTO unity_deliveries (delivery_id, asset_id, approval_id, processing_job_id, target_id, approved_artifact_checksum, unity_project_root, unity_destination_folder, delivery_revision, status, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, (SELECT approval_id FROM asset_approvals WHERE asset_id=?1), ?3, ?4, ?5, ?6, ?7, ?8, 'preparing', ?9, ?9)",
+             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'preparing', ?9, ?9)",
             rusqlite::params![
                 delivery_id,
                 asset_id_for_insert,
@@ -11411,6 +15232,89 @@ pub fn create_unity_delivery(
     Ok(delivery_id)
 }
 
+/// The one identity a delivery's import evidence can have.
+///
+/// An engine reports an import as a path inside its own project, but a caller
+/// may hand us either that relative path or the absolute path it resolves to.
+/// They are the same file, so both are recorded as the same project-relative
+/// value with `/` separators; otherwise one delivery would read differently
+/// depending on who reported it, and a relative path would mean whatever the
+/// process working directory happened to be.
+///
+/// This is evidence, so it fails closed. No project root, a root that is not a
+/// directory, an empty path, a `..` segment, a drive prefix, a missing file, a
+/// directory instead of a file, or a resolved path outside the root (a symlink
+/// included) are all refused. Nothing is guessed or silently reinterpreted.
+fn canonical_import_path(project_root: &str, reported: &str) -> Result<String, String> {
+    let reported = reported.trim();
+    if reported.is_empty() {
+        return Err("marking a delivery delivered requires the imported asset path".into());
+    }
+    // Windows-style separators in a relative path name the same file on every
+    // platform; normalising them first keeps the identity stable.
+    let reported = reported.replace('\\', "/");
+    if reported.split('/').any(|segment| segment == "..") {
+        return Err("the imported asset path must not leave the project".into());
+    }
+    let reported_path = Path::new(&reported);
+    // `C:Assets/x` is drive-relative: not absolute, not inside the project, and
+    // not worth resolving. An absolute path legitimately carries its prefix and
+    // is checked for containment below instead.
+    if !reported_path.is_absolute()
+        && reported_path
+            .components()
+            .any(|component| matches!(component, Component::Prefix(_)))
+    {
+        return Err("the imported asset path must be a path inside the project".into());
+    }
+    let root_text = project_root.trim();
+    if root_text.is_empty() {
+        return Err(
+            "this delivery has no project root, so the imported asset path cannot be verified"
+                .into(),
+        );
+    }
+    let root = Path::new(root_text);
+    if !root.is_dir() {
+        return Err(format!(
+            "the delivery's project root is not a folder: {}",
+            root.display()
+        ));
+    }
+    let resolved = if reported_path.is_absolute() {
+        reported_path.to_path_buf()
+    } else {
+        root.join(reported_path)
+    };
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|error| format!("the delivery's project root cannot be resolved: {error}"))?;
+    let canonical_resolved = resolved.canonicalize().map_err(|_| {
+        format!("the imported asset path does not exist in the project: {reported}")
+    })?;
+    if !canonical_resolved.starts_with(&canonical_root) {
+        return Err("the imported asset path must not leave the project".into());
+    }
+    if !canonical_resolved.is_file() {
+        return Err(format!("the imported asset path is not a file: {reported}"));
+    }
+    let relative = canonical_resolved
+        .strip_prefix(&canonical_root)
+        .map_err(|_| "the imported asset path must not leave the project".to_string())?;
+    let mut segments = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => segments.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => return Err("the imported asset path must not leave the project".into()),
+        }
+    }
+    if segments.is_empty() {
+        return Err("the imported asset path must name a file inside the project".into());
+    }
+    Ok(segments.join("/"))
+}
+
 pub fn update_unity_delivery_status(
     project: &ProjectState,
     delivery_id: &str,
@@ -11426,10 +15330,59 @@ pub fn update_unity_delivery_status(
         .map_err(|_| JobError::Database(rusqlite::Error::ExecuteReturnedResults))?;
     let tx = db.transaction()?;
 
+    // The backend owns this row: a caller may report an outcome, never an
+    // arbitrary transition, and "delivered" needs evidence of an import.
+    const KNOWN: [&str; 5] = [
+        "ready_for_import",
+        "importing",
+        "delivered",
+        "needs_review",
+        "failed",
+    ];
+    if !KNOWN.contains(&status) {
+        return Err(JobError::InvalidInput(format!(
+            "unknown delivery status '{status}' — expected one of {KNOWN:?}"
+        )));
+    }
+    // The root is part of the row: the import is evidence about *this*
+    // delivery's project, so the path is checked against the root recorded with
+    // it, never against the process working directory or the live project.
+    let current: Option<(String, String)> = tx
+        .query_row(
+            "SELECT status, unity_project_root FROM unity_deliveries WHERE delivery_id=?1",
+            [delivery_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (current, project_root) = current
+        .ok_or_else(|| JobError::InvalidInput(format!("delivery not found: {delivery_id}")))?;
+    let allowed = match (current.as_str(), status) {
+        ("preparing", "ready_for_import" | "failed") => true,
+        ("ready_for_import", "importing" | "delivered" | "needs_review" | "failed") => true,
+        ("importing", "delivered" | "needs_review" | "failed") => true,
+        ("needs_review", "delivered" | "failed") => true,
+        _ => false,
+    };
+    if !allowed {
+        return Err(JobError::InvalidInput(format!(
+            "a delivery in '{current}' cannot move to '{status}'"
+        )));
+    }
+    // The evidence is stored in its canonical form, so a relative and an
+    // absolute report of one import produce one identical record.
+    let imported_asset_path = if status == "delivered" {
+        Some(
+            canonical_import_path(&project_root, imported_asset_path.as_deref().unwrap_or(""))
+                .map_err(JobError::InvalidInput)?,
+        )
+    } else {
+        imported_asset_path
+    };
+
     let now = now_ms();
     tx.execute(
-        "UPDATE unity_deliveries SET status=?1, error_message=?2, imported_asset_path=?3, prefab_path=?4, validation_report=?5, updated_at_ms=?6, completed_at_ms=CASE WHEN ?1 IN ('delivered', 'needs_review', 'failed') THEN ?2 ELSE completed_at_ms END WHERE delivery_id=?7",
-        rusqlite::params![status, error_message, imported_asset_path, prefab_path, validation_report, now, now, delivery_id],
+        "UPDATE unity_deliveries SET status=?1, error_message=?2, imported_asset_path=?3, prefab_path=?4, validation_report=?5, updated_at_ms=?6, completed_at_ms=CASE WHEN ?1 IN ('delivered', 'needs_review', 'failed') THEN ?6 ELSE completed_at_ms END WHERE delivery_id=?7",
+        rusqlite::params![status, error_message, imported_asset_path, prefab_path, validation_report, now, delivery_id],
     )?;
 
     tx.commit()?;
@@ -11466,7 +15419,7 @@ pub fn get_unity_delivery(
     );
     let row: Option<UnityDeliveryRow> = db
         .query_row(
-            "SELECT delivery_id, asset_id, approval_id, processing_job_id, target_id, approved_artifact_checksum, unity_project_root, unity_destination_folder, delivery_revision, status, error_message, imported_asset_path, prefab_path, validation_report, created_at_ms, updated_at_ms, completed_at_ms FROM unity_deliveries WHERE delivery_id=?1",
+            "SELECT delivery_id, asset_id, approval_id, processing_job_id, COALESCE(target_id, ''), approved_artifact_checksum, unity_project_root, unity_destination_folder, delivery_revision, status, error_message, imported_asset_path, prefab_path, validation_report, created_at_ms, updated_at_ms, completed_at_ms FROM unity_deliveries WHERE delivery_id=?1",
             [delivery_id],
             |row| Ok((
                 row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?,
@@ -11531,7 +15484,7 @@ pub fn list_unity_deliveries(
         .map_err(|_| JobError::Database(rusqlite::Error::ExecuteReturnedResults))?;
 
     let mut query = String::from(
-        "SELECT delivery_id, asset_id, approval_id, processing_job_id, target_id, approved_artifact_checksum, unity_project_root, unity_destination_folder, delivery_revision, status, error_message, imported_asset_path, prefab_path, validation_report, created_at_ms, updated_at_ms, completed_at_ms FROM unity_deliveries WHERE 1=1",
+        "SELECT delivery_id, asset_id, approval_id, processing_job_id, COALESCE(target_id, ''), approved_artifact_checksum, unity_project_root, unity_destination_folder, delivery_revision, status, error_message, imported_asset_path, prefab_path, validation_report, created_at_ms, updated_at_ms, completed_at_ms FROM unity_deliveries WHERE 1=1",
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
@@ -11543,7 +15496,7 @@ pub fn list_unity_deliveries(
         query.push_str(" AND asset_id = ?");
         params.push(Box::new(asset_id));
     }
-    query.push_str(" ORDER BY created_at_ms DESC");
+    query.push_str(" ORDER BY created_at_ms DESC, delivery_revision DESC");
 
     let mut stmt = db.prepare(&query)?;
     let rows = stmt.query_map(
@@ -11584,18 +15537,27 @@ pub fn verify_asset_approved_for_unity_delivery(
         .lock()
         .map_err(|_| JobError::Database(rusqlite::Error::ExecuteReturnedResults))?;
 
-    let row: Option<(String, String, String)> = db
+    // The canonical gate, not the raw decision: an approval whose autonomy grant
+    // was revoked, retired or expired authorizes no delivery. `asset_approvals`
+    // has no `approval_id` column (it is keyed by `asset_id`), so the review row
+    // must never be referenced as if it did.
+    let row: Option<(String, String)> = db
         .query_row(
-            "SELECT a.asset_id, a.checksum, ap.approval_id FROM assets a JOIN asset_approvals ap ON a.asset_id = ap.asset_id WHERE a.asset_id=?1 AND a.project_id=?2 AND a.media_kind='model3d' AND a.status='ready' AND ap.status='approved'",
+            "SELECT a.asset_id, a.checksum
+             FROM assets a
+             JOIN valid_asset_approvals v
+               ON v.asset_id = a.asset_id
+              AND v.approval_stage IN ('model3d_final','texture_output')
+             WHERE a.asset_id=?1 AND a.project_id=?2
+               AND a.media_kind='model3d' AND a.status='ready'",
             rusqlite::params![asset_id, project.manifest.project_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
 
     row.ok_or(JobError::InvalidInput(
         "asset not approved for unity delivery".into(),
     ))
-    .map(|(asset_id, checksum, _approval_id)| (asset_id, checksum))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -11678,38 +15640,68 @@ mod vram_preflight_tests {
         }
     }
 
-    #[test]
-    fn high_quality_blocked_when_free_vram_below_threshold() {
-        let snapshot = snapshot_with(vec![gpu("nvidia", Some(1024), Confidence::High)]);
-        let error = hunyuan_vram_preflight(&request("high"), &snapshot).unwrap_err();
-        assert!(error.contains("2048 MiB free VRAM"));
-        assert!(error.contains("1024 MiB free"));
+    fn blocked(quality: &str, snapshot: &HardwareSnapshot) -> String {
+        hunyuan_vram_preflight(&request(quality), snapshot).unwrap_err()
     }
 
     #[test]
-    fn high_quality_allowed_at_threshold() {
-        let snapshot = snapshot_with(vec![gpu("nvidia", Some(2048), Confidence::High)]);
-        assert!(hunyuan_vram_preflight(&request("high"), &snapshot).is_ok());
+    fn every_quality_blocked_when_free_vram_below_floor() {
+        for quality in ["draft", "standard", "high"] {
+            let snapshot = snapshot_with(vec![gpu("nvidia", Some(1024), Confidence::High)]);
+            let error = blocked(quality, &snapshot);
+            // The `resource_blocked:` code prefix is added by the creation
+            // caller; the helper itself reports the requirement and reading.
+            assert!(error.contains("3500 MiB free VRAM"), "{quality}: {error}");
+            assert!(error.contains("1024 MiB free"), "{quality}: {error}");
+        }
     }
 
     #[test]
-    fn standard_quality_never_gated() {
-        let snapshot = snapshot_with(vec![gpu("nvidia", Some(0), Confidence::High)]);
-        assert!(hunyuan_vram_preflight(&request("standard"), &snapshot).is_ok());
-        assert!(hunyuan_vram_preflight(&request("draft"), &snapshot).is_ok());
+    fn every_quality_allowed_at_floor() {
+        for quality in ["draft", "standard", "high"] {
+            let snapshot = snapshot_with(vec![gpu("nvidia", Some(3500), Confidence::High)]);
+            assert!(
+                hunyuan_vram_preflight(&request(quality), &snapshot).is_ok(),
+                "{quality} at floor"
+            );
+        }
     }
 
     #[test]
-    fn low_confidence_probe_never_gates() {
-        let snapshot = snapshot_with(vec![gpu("nvidia", Some(100), Confidence::Medium)]);
-        assert!(hunyuan_vram_preflight(&request("high"), &snapshot).is_ok());
+    fn low_confidence_probe_fails_closed() {
+        let snapshot = snapshot_with(vec![gpu("nvidia", Some(4000), Confidence::Medium)]);
+        for quality in ["draft", "standard", "high"] {
+            let error = blocked(quality, &snapshot);
+            assert!(
+                error.contains("needs a high-confidence"),
+                "{quality}: {error}"
+            );
+        }
     }
 
     #[test]
-    fn missing_gpu_or_free_vram_never_gates() {
-        assert!(hunyuan_vram_preflight(&request("high"), &snapshot_with(vec![])).is_ok());
-        let snapshot = snapshot_with(vec![gpu("nvidia", None, Confidence::High)]);
-        assert!(hunyuan_vram_preflight(&request("high"), &snapshot).is_ok());
+    fn missing_gpu_or_free_vram_fails_closed() {
+        for quality in ["draft", "standard", "high"] {
+            let error = blocked(quality, &snapshot_with(vec![]));
+            assert!(
+                error.contains("needs a high-confidence"),
+                "{quality}: {error}"
+            );
+            let snapshot = snapshot_with(vec![gpu("nvidia", None, Confidence::High)]);
+            let error = blocked(quality, &snapshot);
+            assert!(error.contains("unknown"), "{quality}: {error}");
+        }
+    }
+
+    #[test]
+    fn unknown_snapshot_fails_closed() {
+        for quality in ["draft", "standard", "high"] {
+            let error = blocked(quality, &HardwareSnapshot::unknown());
+            assert!(
+                error.contains("needs a high-confidence"),
+                "{quality}: {error}"
+            );
+        }
     }
 
     // ---- Phase 2A.12: resource admission evidence on jobs -------------------

@@ -288,6 +288,7 @@ pub fn grant_consent(
     let now = crate::settings::now_ms() as i64;
     let expires_at_ms = now + AUTONOMY_CONSENT_TTL_MS;
     let db = project.db.lock().map_err(|error| error.to_string())?;
+    note_trusted_now(&db, now).map_err(|error| error.to_string())?;
     db.execute(
         "INSERT INTO autonomy_consents (consent_id, scope, plan_ref, surface, granted_at_ms, expires_at_ms, revoked_at_ms, project_id, actor)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, 'local-user')",
@@ -312,14 +313,76 @@ pub fn grant_consent(
     })
 }
 
-/// Revoke a grant. Revoking is idempotent and keeps the row for the audit trail.
-pub fn revoke_consent(project: &ProjectState, consent_id: &str) -> Result<(), String> {
+/// Why a grant stopped authorizing work.
+///
+/// Recorded beside the revocation so a later reader can explain the lifecycle
+/// instead of guessing at it. The reason never affects validity: a retired
+/// grant authorizes nothing whatever the reason says — it only keeps the
+/// explanation honest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetirementReason {
+    /// The autonomous flow finished the work the grant was created for.
+    FlowCompleted,
+    /// The flow stopped on an error and will not continue under this grant.
+    FlowFailed,
+    /// The user retired the grant (a cancelled run, or an explicit revoke).
+    UserRevoked,
+}
+
+impl RetirementReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RetirementReason::FlowCompleted => "flow_completed",
+            RetirementReason::FlowFailed => "flow_failed",
+            RetirementReason::UserRevoked => "user_revoked",
+        }
+    }
+
+    /// Read a caller-supplied reason. Unknown values are not errors — the grant
+    /// is retired either way — but they must not invent a lifecycle, so they
+    /// resolve to the user-revoked case, which claims the least.
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw {
+            Some("flow_completed") => RetirementReason::FlowCompleted,
+            Some("flow_failed") => RetirementReason::FlowFailed,
+            _ => RetirementReason::UserRevoked,
+        }
+    }
+}
+
+/// Advance the forward-only clock both approval views compare expiry against.
+///
+/// The mark only ever moves forward, so a grant that this app has already seen
+/// lapse cannot come back when the machine's clock is set back. Called on every
+/// project open and on every consent write; conservative by construction (a
+/// clock that jumps ahead makes grants expire early, never late).
+pub(crate) fn note_trusted_now(db: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO trusted_clock (id, high_water_ms) VALUES (1, ?1)
+         ON CONFLICT(id) DO UPDATE
+         SET high_water_ms=MAX(trusted_clock.high_water_ms, excluded.high_water_ms)",
+        [now_ms],
+    )?;
+    Ok(())
+}
+
+/// Retire a grant: record why, keep the row, and stop it authorizing anything.
+///
+/// Idempotent, and a repeated retirement never rewrites the first reason: the
+/// first explanation is the true one. Fails closed on an unknown id.
+pub fn retire_consent(
+    project: &ProjectState,
+    consent_id: &str,
+    reason: RetirementReason,
+) -> Result<(), String> {
     let now = crate::settings::now_ms() as i64;
     let db = project.db.lock().map_err(|error| error.to_string())?;
+    note_trusted_now(&db, now).map_err(|error| error.to_string())?;
     let changed = db
         .execute(
-            "UPDATE autonomy_consents SET revoked_at_ms=?2 WHERE consent_id=?1 AND revoked_at_ms IS NULL",
-            rusqlite::params![consent_id, now],
+            "UPDATE autonomy_consents SET revoked_at_ms=?2, retired_reason=?3
+             WHERE consent_id=?1 AND revoked_at_ms IS NULL",
+            rusqlite::params![consent_id, now, reason.as_str()],
         )
         .map_err(|error| error.to_string())?;
     if changed == 0 {
@@ -335,6 +398,11 @@ pub fn revoke_consent(project: &ProjectState, consent_id: &str) -> Result<(), St
         }
     }
     Ok(())
+}
+
+/// Revoke a grant as the user. The audit row is kept for the trail.
+pub fn revoke_consent(project: &ProjectState, consent_id: &str) -> Result<(), String> {
+    retire_consent(project, consent_id, RetirementReason::UserRevoked)
 }
 
 /// Read a consent inside an open transaction, so validation and the approval
@@ -363,7 +431,27 @@ pub fn consent_in_tx(
     .optional()
 }
 
+/// One engine delivery, as it was recorded when it happened.
+///
+/// A delivery is a historical fact: retiring the grant that authorized it does
+/// not remove the row, and the row never makes the asset deployable again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetDeliverySummary {
+    pub status: String,
+    pub revision: i64,
+    pub created_at_ms: i64,
+    pub completed_at_ms: Option<i64>,
+    pub unity_project_root: String,
+    pub destination_folder: String,
+    pub imported_asset_path: Option<String>,
+}
+
 /// What a user (and the Dashboard) should be told about one asset's approval.
+///
+/// One read, four separate facts: the approval decision, whether its
+/// authorization is still live (and if not, why), what the backend would accept
+/// next, and the latest delivery that actually happened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetApprovalState {
@@ -374,16 +462,84 @@ pub struct AssetApprovalState {
     pub state: String,
     /// A sentence the UI shows verbatim. Empty when the approval is usable.
     pub reason: String,
+    /// Why the authorization is (in)valid: `active`, `expired`, `revoked`,
+    /// `missing`, or `not_applicable` when a user decision needed no grant.
+    pub consent_state: String,
+    pub consent_expires_at_ms: Option<i64>,
+    pub consent_retired_at_ms: Option<i64>,
+    /// `flow_completed`, `flow_failed`, `user_revoked`, or none when the grant
+    /// was retired before retirement reasons were recorded.
+    pub consent_retired_reason: Option<String>,
+    /// The only next action the backend would accept, or `none`.
+    pub next_action: String,
+    /// The latest engine delivery, whether or not it is still authorized.
+    pub delivery: Option<AssetDeliverySummary>,
 }
 
 pub const REAPPROVAL_REASON: &str =
     "this approval predates provenance recording, so it cannot prove a human decision; approve it again as the user";
 
+/// A stored millisecond timestamp as a stable UTC string. Explanations are read
+/// by people comparing them against their own clock, not parsed by code.
+fn utc(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|| format!("{ms} ms since epoch"))
+}
+
+/// Explain an approval without collapsing its facts.
+///
+/// The sentence names which event invalidated the authorization and when, and
+/// never implies the asset itself was rejected, deleted or never delivered —
+/// those are separate facts the caller renders separately.
+fn approval_lifecycle_reason(
+    state: &str,
+    consent_state: &str,
+    retired_reason: Option<&str>,
+    retired_at_ms: Option<i64>,
+    expires_at_ms: Option<i64>,
+) -> String {
+    match state {
+        "approved" => String::new(),
+        "legacy_requires_reapproval" => REAPPROVAL_REASON.to_string(),
+        "revoked" => "this approval was revoked and no longer authorizes an operation".to_string(),
+        "rejected" => "this asset was rejected".to_string(),
+        "pending" => "this asset has no approval decision yet".to_string(),
+        "invalid_consent" => {
+            let retired = retired_at_ms.map(utc).unwrap_or_else(|| "an unrecorded time".to_string());
+            match consent_state {
+                "expired" => format!(
+                    "the autonomy consent that authorized this approval expired on {}; the asset itself is intact and any delivery that happened stays recorded, but a new deployment needs a fresh approval",
+                    expires_at_ms.map(utc).unwrap_or_else(|| "an unrecorded time".to_string())
+                ),
+                "missing" =>
+                    "this approval no longer names the autonomy consent that authorized it, so it cannot authorize anything; approve it again".to_string(),
+                _ => match retired_reason {
+                    Some("flow_completed") => format!(
+                        "the autonomy consent that authorized this approval was retired when the autonomous run finished ({retired}); the run's asset and any delivery it made stay recorded, but a new deployment needs a fresh approval"
+                    ),
+                    Some("flow_failed") => format!(
+                        "the autonomy consent that authorized this approval was retired because the autonomous run stopped on an error ({retired}); approve it again to allow a new deployment"
+                    ),
+                    Some("user_revoked") => format!(
+                        "the autonomy consent that authorized this approval was revoked ({retired}); approve it again to allow a new deployment"
+                    ),
+                    _ => format!(
+                        "the autonomy consent that authorized this approval is no longer live ({retired}); approve it again to allow a new deployment"
+                    ),
+                },
+            }
+        }
+        _ => "this asset has no approval decision yet".to_string(),
+    }
+}
+
 /// Read the hardened approval state for one asset.
 ///
 /// The gates read `valid_asset_approvals`, which excludes legacy rows; this is
 /// how the UI explains why an old asset now needs a fresh decision instead of
-/// showing a bare "approval required".
+/// showing a bare "approval required". It also reports the latest delivery, so
+/// a retired authorization never hides work that actually shipped.
 pub fn asset_approval_state(
     project: &ProjectState,
     asset_id: &str,
@@ -392,37 +548,74 @@ pub fn asset_approval_state(
     let db = project.db.lock().map_err(|error| error.to_string())?;
     let row = db
         .query_row(
-            "SELECT asset_id, approval_stage, state FROM asset_approval_states WHERE asset_id=?1",
+            "SELECT asset_id, approval_stage, state, consent_state,
+                    consent_expires_at_ms, consent_retired_at_ms, consent_retired_reason
+             FROM asset_approval_states WHERE asset_id=?1",
             [asset_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             },
         )
         .optional()
         .map_err(|error| error.to_string())?;
-    Ok(row.map(|(asset_id, stage, state)| {
-        let reason = match state.as_str() {
-            "approved" => String::new(),
-            "legacy_requires_reapproval" => REAPPROVAL_REASON.to_string(),
-            "invalid_consent" => {
-                "the autonomy consent that authorized this approval was revoked or is missing; approve it again"
-                    .to_string()
+    // History, not eligibility: the newest row that was actually written.
+    let delivery = db
+        .query_row(
+            "SELECT status, delivery_revision, created_at_ms, completed_at_ms,
+                    unity_project_root, unity_destination_folder, imported_asset_path
+             FROM unity_deliveries WHERE asset_id=?1
+             ORDER BY created_at_ms DESC, delivery_revision DESC LIMIT 1",
+            [asset_id],
+            |row| {
+                Ok(AssetDeliverySummary {
+                    status: row.get(0)?,
+                    revision: row.get(1)?,
+                    created_at_ms: row.get(2)?,
+                    completed_at_ms: row.get(3)?,
+                    unity_project_root: row.get(4)?,
+                    destination_folder: row.get(5)?,
+                    imported_asset_path: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    Ok(row.map(
+        |(asset_id, stage, state, consent_state, expires_at_ms, retired_at_ms, retired_reason)| {
+            let reason = approval_lifecycle_reason(
+                &state,
+                &consent_state,
+                retired_reason.as_deref(),
+                retired_at_ms,
+                expires_at_ms,
+            );
+            // Only actions the backend would actually accept are offered.
+            let next_action = match state.as_str() {
+                "approved" | "rejected" => "none",
+                _ => "approve_again",
+            };
+            AssetApprovalState {
+                asset_id,
+                stage,
+                state,
+                reason,
+                consent_state,
+                consent_expires_at_ms: expires_at_ms,
+                consent_retired_at_ms: retired_at_ms,
+                consent_retired_reason: retired_reason,
+                next_action: next_action.to_string(),
+                delivery,
             }
-            "revoked" => "this approval was revoked and no longer authorizes an operation".to_string(),
-            "rejected" => "this asset was rejected".to_string(),
-            _ => "this asset has no approval decision yet".to_string(),
-        };
-        AssetApprovalState {
-            asset_id,
-            stage,
-            state,
-            reason,
-        }
-    }))
+        },
+    ))
 }
 
 #[cfg(test)]

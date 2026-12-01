@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDirectoryDialog } from "@tauri-apps/plugin-dialog";
 import { Sidebar } from "./components/Sidebar";
@@ -20,6 +20,9 @@ const HunyuanGeneratorPage = lazy(() => import("./pages/HunyuanGeneratorPage").t
 const MaterialStudioPage = lazy(() => import("./pages/MaterialStudioPage").then(m => ({ default: m.MaterialStudioPage })));
 import LlmSettingsPage from "./pages/LlmSettingsPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
+import { CloseFailureBanner } from "./components/CloseFailureBanner";
+import { blocksAutoOpen, closeFailureOf, mirrorClosedState, type CloseFailure } from "./pages/projectClose";
+import { openRecoveryNotice, type OpenRecoveryNotice } from "./pages/projectRecovery";
 import { resolveWorkspaceId, workspaces, type WorkspaceId } from "./pages/workspaces";
 import { projectToOpenForWorkspace, scopeForWorkspace } from "./pages/workspaceScope";
 import { archiveProject, closeProject, createProject, deleteProject, diagnoseProjectOpen, getAppInfo, getCurrentProject, getLogLocation, getRecentProjects, loadSettings, openProject, openRecoveryOptions, projectDiagnosisSummary, saveSettings, setProjectAutoSelfEdit } from "./services/core";
@@ -108,6 +111,15 @@ export function App() {
   // studio an independent session without turning the Dashboard into a
   // parent/container for another studio.
   const [initial, setInitial] = useState<InitialState | null>(null);
+  /** Set only when `close_project` failed: the window then says so, on every
+   *  workspace, instead of presenting the project as normally open. */
+  const [closeFailure, setCloseFailure] = useState<CloseFailure | null>(null);
+  /** What the startup delivery sweep reported on the last open. Kept until
+   *  dismissed or replaced: a deferred, failed or unresolved recovery must not
+   *  look like a clean open. */
+  const [openRecovery, setOpenRecovery] = useState<OpenRecoveryNotice | null>(null);
+  /** Guards against a delayed close response acting on a newer project. */
+  const closeAttempt = useRef(0);
 
   /** Per-project self-edit opt-out (Settings): persists in the project
    *  manifest and refreshes the in-memory project so the chat's self-fix
@@ -199,12 +211,21 @@ export function App() {
     if (!initial) return;
     const target = projectToOpenForWorkspace(active, initial.currentProject, initial.engineProjects);
     if (!target) return;
+    // A project whose close failed still holds its lock: navigating to its
+    // engine workspace must not silently re-open it (it would be refused) — the
+    // user recovers it explicitly from the close-failure banner.
+    if (blocksAutoOpen(closeFailure, target.root)) return;
 
     let cancelled = false;
     setPendingWorkspaceProject(true);
+    // The previous project's recovery report does not describe this attempt.
+    setOpenRecovery(null);
     openProject(target.root)
       .then((result) => {
         if (cancelled) return;
+        // The auto-open is still an open: its sweep result must be surfaced, or
+        // a deferred/failed/unresolved recovery would look like a clean start.
+        setOpenRecovery(openRecoveryNotice(result));
         setInitial((state) => state ? {
           ...state,
           currentProject: result.project,
@@ -219,7 +240,7 @@ export function App() {
         if (!cancelled) setPendingWorkspaceProject(false);
       });
     return () => { cancelled = true; };
-  }, [active, initial]);
+  }, [active, initial, closeFailure]);
 
   const navigate = (workspace: WorkspaceId) => {
     window.location.hash = workspace;
@@ -303,6 +324,7 @@ export function App() {
 
   const handleCreateProject = async (root: string, name: string, scope?: EngineProjectScope) => {
     const result = await createProject(root, name, scope);
+    setOpenRecovery(null);
     updateProjectState(result);
     setShowProjectModal(null);
     // Return to the workspace that opened the modal if it is an engine
@@ -316,8 +338,17 @@ export function App() {
     setProjectModalReturnWorkspace(null);
   };
 
-  const handleOpenProject = async (root: string, scope?: EngineProjectScope, recoveries?: ProjectRecoveryAction[]) => {
-    const result = await openProject(root, scope, recoveries);
+  const handleOpenProject = async (
+    root: string,
+    scope?: EngineProjectScope,
+    recoveries?: ProjectRecoveryAction[],
+    forceUnlockConfirmation?: string,
+  ) => {
+    // A new attempt replaces the last report: a refusal must not keep showing
+    // the previous project's recovery state.
+    setOpenRecovery(null);
+    const result = await openProject(root, scope, recoveries, forceUnlockConfirmation);
+    setOpenRecovery(openRecoveryNotice(result));
     updateProjectState(result);
     setShowProjectModal(null);
     const projectScope = result.project.manifest.engineScope;
@@ -327,9 +358,33 @@ export function App() {
     setProjectModalReturnWorkspace(null);
   };
 
-  const handleCloseProject = async () => {
-    await closeProject();
-    setInitial((current) => current ? { ...current, currentProject: null } : current);
+  /** Close the open project, fail-closed.
+   *
+   *  The backend takes the project out of its slot before it releases the lock,
+   *  so a refused release leaves the backend with nothing open and the lock file
+   *  still held. The window mirrors exactly that: the project stops being
+   *  presented as active, nothing is forced or retried on the user's behalf, and
+   *  the reason is kept in a persistent banner with an explicit recovery path.
+   *  Returns true only when the backend really closed something — `Ok(false)`
+   *  (nothing was open) is a no-op, never a success message. */
+  const handleCloseProject = async (): Promise<boolean> => {
+    const project = initial?.currentProject ?? null;
+    const attempt = ++closeAttempt.current;
+    try {
+      const closed = await closeProject();
+      if (attempt !== closeAttempt.current) return false;
+      if (!closed) return false;
+      setCloseFailure(null);
+      setInitial((current) => mirrorClosedState(current, project?.root ?? null));
+      return true;
+    } catch (error) {
+      if (attempt !== closeAttempt.current) return false;
+      // The backend has already dropped the project; mirror it so no stale
+      // project action can run against a project whose close failed.
+      setInitial((current) => mirrorClosedState(current, project?.root ?? null));
+      if (project) setCloseFailure(closeFailureOf(error, project));
+      return false;
+    }
   };
 
   const handleDeleteProject = async (root: string) => {
@@ -512,6 +567,27 @@ export function App() {
             </span>
           </div>
         </header>
+        {openRecovery && (
+          <div
+            className={openRecovery.kind === "error" ? "error-banner" : "notice-banner"}
+            role={openRecovery.kind === "error" ? "alert" : "status"}
+          >
+            <span>{openRecovery.text}</span>
+            <button className="btn btn--ghost btn--sm" type="button" onClick={() => setOpenRecovery(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
+        {closeFailure && (
+          <CloseFailureBanner
+            failure={closeFailure}
+            onRecover={() => {
+              setCloseFailure(null);
+              openProjectModal("open");
+            }}
+            onDismiss={() => setCloseFailure(null)}
+          />
+        )}
         <div className="workspace__body">
           <div className="workspace-view">
             <Suspense fallback={<div className="loading-placeholder" role="status">Opening workspace…</div>}>
@@ -545,7 +621,7 @@ export function App() {
                 recentProjects={initial.recentProjects}
                 scope={projectModalScope ?? undefined}
                 currentProject={initial.currentProject}
-                onOpen={(root, recoveries) => handleOpenProject(root, projectModalScope ?? undefined, recoveries)}
+                onOpen={(root, recoveries, confirmation) => handleOpenProject(root, projectModalScope ?? undefined, recoveries, confirmation)}
                 onDelete={handleDeleteProject}
                 onRemove={handleRemoveProject}
                 onClose={() => setShowProjectModal(null)}
@@ -635,7 +711,12 @@ function ProjectPicker({
   recentProjects: RecentProjectInfo[];
   scope?: EngineProjectScope;
   currentProject: ProjectInfo | null;
-  onOpen: (root: string, recoveries?: ProjectRecoveryAction[]) => Promise<void>;
+  onOpen: (
+    root: string,
+    recoveries?: ProjectRecoveryAction[],
+    /** Identity of the lock the user chose to take over. */
+    forceUnlockConfirmation?: string,
+  ) => Promise<void>;
   onDelete: (root: string) => Promise<void>;
   /** List-only remove: keeps the folder on disk. */
   onRemove: (root: string) => Promise<void>;
@@ -664,13 +745,17 @@ function ProjectPicker({
     setInitCandidate(null);
   };
 
-  const openRoot = async (root: string, recoveries?: ProjectRecoveryAction[]) => {
+  const openRoot = async (
+    root: string,
+    recoveries?: ProjectRecoveryAction[],
+    forceUnlockConfirmation?: string,
+  ) => {
     setBusyRoot(root);
     setError("");
     setInitCandidate(null);
     if (!recoveries) setRecovery(null);
     try {
-      await onOpen(root, recoveries);
+      await onOpen(root, recoveries, forceUnlockConfirmation);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const presentable = message && message !== "[object Object]" ? message : "Could not open this project";
@@ -714,7 +799,7 @@ function ProjectPicker({
     if (!recovery) return;
     const root = recovery.root;
     setRecovery(null);
-    await openRoot(root, option.actions);
+    await openRoot(root, option.actions, option.confirmation);
   };
 
   const initializeHere = async (root: string) => {

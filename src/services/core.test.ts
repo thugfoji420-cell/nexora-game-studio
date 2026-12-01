@@ -4,7 +4,7 @@ const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 import { archiveProject, closeProject, createProject, deleteProject, diagnoseProjectOpen, getCurrentProject, getRecentProjects, openProject, openRecoveryOptions, presentProjectError, projectDiagnosisSummary } from "./core";
-import type { ProjectDiagnosis } from "../types/core";
+import type { ProjectDiagnosis, ProjectLockDiagnosis } from "../types/core";
 
 describe("project core service", () => {
   beforeEach(() => invoke.mockReset());
@@ -22,7 +22,7 @@ describe("project core service", () => {
 
     expect(invoke.mock.calls).toEqual([
       ["create_project", { root: "C:\\Games\\Nexora", name: "Nexora", engineScope: null }],
-      ["open_project", { root: "C:\\Games\\Nexora", engineScope: null, recoveries: null }],
+      ["open_project", { root: "C:\\Games\\Nexora", engineScope: null, recoveries: null, forceUnlockConfirmation: null }],
       ["close_project"],
       ["get_current_project"],
       ["get_recent_projects"],
@@ -39,7 +39,7 @@ describe("project core service", () => {
 
     expect(invoke.mock.calls).toEqual([
       ["create_project", { root: "C:\\Games\\Nexora", name: "Nexora", engineScope: "3d" }],
-      ["open_project", { root: "C:\\Games\\Nexora", engineScope: "image", recoveries: null }],
+      ["open_project", { root: "C:\\Games\\Nexora", engineScope: "image", recoveries: null, forceUnlockConfirmation: null }],
     ]);
   });
 
@@ -50,8 +50,23 @@ describe("project core service", () => {
     await diagnoseProjectOpen("C:\\Games\\Nexora");
 
     expect(invoke.mock.calls).toEqual([
-      ["open_project", { root: "C:\\Games\\Nexora", engineScope: null, recoveries: ["restore_manifest", "force_unlock"] }],
+      ["open_project", { root: "C:\\Games\\Nexora", engineScope: null, recoveries: ["restore_manifest", "force_unlock"], forceUnlockConfirmation: null }],
       ["project_open_diagnose", { root: "C:\\Games\\Nexora" }],
+    ]);
+  });
+
+  it("sends the violated lock's identity with a takeover", async () => {
+    invoke.mockResolvedValue(undefined);
+
+    await openProject("C:\\Games\\Nexora", undefined, ["force_unlock"], "0123456789abcdef0123456789abcdef");
+
+    expect(invoke.mock.calls).toEqual([
+      ["open_project", {
+        root: "C:\\Games\\Nexora",
+        engineScope: null,
+        recoveries: ["force_unlock"],
+        forceUnlockConfirmation: "0123456789abcdef0123456789abcdef",
+      }],
     ]);
   });
 
@@ -77,8 +92,21 @@ describe("project-open recovery options (pure)", () => {
     databasePresent: true,
     databaseOk: true,
     lock: null,
+    lockState: "free",
     recoverableProjectId: null,
     recoveries: [],
+    ...overrides,
+  });
+
+  const heldLock = (overrides: Partial<ProjectLockDiagnosis> = {}): ProjectLockDiagnosis => ({
+    pid: 4321,
+    host: "desktop",
+    acquiredAtMs: 1,
+    corrupt: false,
+    blocking: true,
+    state: "live",
+    confirmation: "0123456789abcdef0123456789abcdef",
+    detail: "owner pid 4321 on desktop",
     ...overrides,
   });
 
@@ -112,23 +140,81 @@ describe("project-open recovery options (pure)", () => {
   it("folds a blocking lock into every repair instead of a separate button", () => {
     const options = openRecoveryOptions(diagnosis({
       manifestOk: false,
-      lock: { pid: 4321, host: "desktop", acquiredAtMs: 1, corrupt: false, blocking: true },
+      lock: heldLock(),
       recoveries: ["restore_manifest", "force_unlock"],
     }));
 
     expect(options.map((option) => option.action)).toEqual(["restore_manifest"]);
     expect(options[0].actions).toEqual(["restore_manifest", "force_unlock"]);
+    // The takeover is bound to the lock the diagnosis showed, not to a boolean.
+    expect(options[0].confirmation).toBe(heldLock().confirmation);
+  });
+
+  it("marks a repair that must take over the lock as dangerous and names the holder", () => {
+    const options = openRecoveryOptions(diagnosis({
+      manifestOk: false,
+      lock: heldLock(),
+      recoveries: ["restore_manifest", "force_unlock"],
+    }));
+
+    expect(options).toHaveLength(1);
+    // The data-preserving repair is still risky here: it displaces a lock.
+    expect(options[0].danger).toBe(true);
+    expect(options[0].detail).toContain("Rebuilds nexora.project.json");
+    expect(options[0].detail).toContain("must be taken over first");
+    expect(options[0].detail).toContain("pid 4321");
+    expect(options[0].confirmation).toBe(heldLock().confirmation);
   });
 
   it("offers lock takeover alone only when the files are healthy", () => {
     const options = openRecoveryOptions(diagnosis({
-      lock: { pid: 4321, host: "desktop", acquiredAtMs: 1, corrupt: false, blocking: true },
+      lock: heldLock(),
       recoveries: ["force_unlock"],
     }));
 
     expect(options.map((option) => option.action)).toEqual(["force_unlock"]);
     expect(options[0].danger).toBe(true);
     expect(options[0].detail).toContain("4321");
+    expect(options[0].confirmation).toBe(heldLock().confirmation);
+  });
+
+  it("names an unverifiable or corrupt lock without inventing a pid", () => {
+    const corrupt = openRecoveryOptions(diagnosis({
+      lock: heldLock({ pid: null, host: null, acquiredAtMs: null, corrupt: true, state: "corrupt" }),
+      recoveries: ["force_unlock"],
+    }));
+    expect(corrupt[0].detail).toContain("could not be verified");
+    expect(corrupt[0].detail).toContain("never taken over automatically");
+    expect(corrupt[0].confirmation).toBe(heldLock().confirmation);
+  });
+
+  it("does not describe a foreign-host lock as a local session", () => {
+    const foreign = diagnosis({
+      lock: heldLock({ pid: 4294967294, host: "another-workstation", state: "unverifiable" }),
+      lockState: "unverifiable",
+      recoveries: ["force_unlock"],
+    });
+    const options = openRecoveryOptions(foreign);
+    expect(options[0].detail).toContain("another host");
+    expect(options[0].detail).not.toContain("Another Nexora session holds");
+    expect(projectDiagnosisSummary(foreign)).toContain("written by another-workstation");
+    expect(projectDiagnosisSummary(foreign)).not.toContain("Another Nexora session holds");
+  });
+
+  it("does not promise a takeover the backend did not offer", () => {
+    // An unreadable lock blocks the open but cannot be displaced, so the
+    // diagnosis offers no force_unlock. A repair must not carry one: it would
+    // run, then fail closed with a message about a takeover the user never got.
+    const options = openRecoveryOptions(diagnosis({
+      manifestOk: false,
+      lock: heldLock({ state: "unavailable", corrupt: true, confirmation: "" }),
+      lockState: "unavailable",
+      recoveries: ["restore_manifest"],
+    }));
+
+    expect(options.map((option) => option.action)).toEqual(["restore_manifest"]);
+    expect(options[0].actions).toEqual(["restore_manifest"]);
+    expect(options[0].confirmation).toBeUndefined();
   });
 
   it("never offers recovery for a healthy project or a plain folder", () => {
@@ -149,9 +235,9 @@ describe("project-open recovery options (pure)", () => {
     );
     expect(projectDiagnosisSummary(diagnosis({
       databaseOk: false,
-      lock: { pid: 77, host: "desktop", acquiredAtMs: 1, corrupt: false, blocking: true },
+      lock: heldLock({ pid: 77 }),
     }))).toBe(
-      "The project database (nexora.db) is damaged. Another Nexora session holds this project (pid 77).",
+      "The project database (nexora.db) is damaged. Another Nexora session holds this project (pid 77). Close that session (or quit Nexora) before opening it here: a live session releases its lock when it closes, and it cannot be taken over while it is running.",
     );
     expect(projectDiagnosisSummary(diagnosis({}))).toBe("");
   });

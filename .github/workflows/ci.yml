@@ -1,0 +1,161 @@
+name: Rust and evidence contract
+
+# The evidence contract is implemented twice - once in Python
+# (`nexora_evidence`), once in Rust (`blender_adapter`) - and both verifiers read
+# the same fixture corpus in `src-tauri/tests/fixtures/evidence-parity`. These
+# jobs run that corpus through both languages, compile every Rust target, and run
+# the Rust library suite, so a Rust failure cannot be reported as a green build.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Fast, hermetic gate: the contract itself. No Blender, no local installs.
+  evidence-contract:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # A missing toolchain breaks these steps loudly; dtolnay/rust-toolchain
+      # fails the job rather than silently skipping the Rust half of parity.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-ci-${{ hashFiles('src-tauri/Cargo.lock') }}
+
+      - name: Every Rust target compiles
+        run: cargo check --all-targets --manifest-path src-tauri/Cargo.toml
+
+      # Shared corpus, both verifiers, one command. The corpus is repository
+      # files and the command fails when it is missing or short, so a skip
+      # cannot be reported as a pass.
+      - name: Shared contract parity (Python + Rust)
+        run: python scripts/check_parity.py
+
+      # The scoring contract is implemented twice as well: production scoring and
+      # the standalone re-scorer. `--check` inspects the approved fingerprints and
+      # then re-runs the differential, so a forged baseline or receipt cannot pass
+      # by describing changed scoring. Static-only invocations are advisory.
+      - name: Scoring contract drift guard (static + behavioural parity)
+        run: python scripts/test_scorer_parity_guard.py --check --rescore scripts/rescore_nexora_2_1.py
+
+      # Tier A/B LOD0 evidence is a claim about artifact *bytes*, and JSON can be
+      # written by hand. `verify_lod0_evidence.py` re-hashes the artifact and
+      # recounts its geometry, so a self-consistent report cannot outlive a
+      # substituted, stale or truncated master. CI has no publication artifacts,
+      # so this runs the authored fixture corpus (synthetic GLBs covering digests,
+      # sizes, counts, path escapes and unsupported geometry); a real publication
+      # is verified with
+      #   python scripts/verify_lod0_evidence.py --report <report.json> --dir <artifacts>
+      - name: LOD0 artifact verifier fixtures
+        run: python scripts/test_verify_lod0_evidence.py
+
+      - name: Rust contract verifier suite
+        run: python scripts/ci_rust_verify.py --filter blender_adapter --min-passed 60
+
+      # Static contract for the frontend typecheck gate: the job installs from
+      # the lockfile, runs the declared `tsc --noEmit`, and stays Node-only. It
+      # does not replace the real typecheck, which the frontend job performs.
+      - name: CI typecheck gate contract
+        run: python scripts/test_ci_typecheck_gate.py
+
+      # The delivery evidence gate. `publication_gate` proves the staging copy is
+      # what gets verified and delivered; `r4q_adversarial_tests` attacks it with
+      # hand-built hostile publications (hard links, self-expanding manifests,
+      # stale attestations). Both are fixture-based, so no publication is needed.
+      - name: Delivery evidence gate
+        run: |
+          python scripts/ci_rust_verify.py --filter publication_gate --min-passed 13
+          python scripts/ci_rust_verify.py --filter r4q_adversarial --min-passed 9
+          python scripts/ci_rust_verify.py --filter r4r_escape_tests --min-passed 13
+          python scripts/ci_rust_verify.py --filter r4r_signature_tests --min-passed 11
+          # R-4s: the LOD0 tier is decided at the delivery boundary, not only at
+          # publication time.
+          python scripts/ci_rust_verify.py --filter lod0_evidence --min-passed 15
+          python scripts/ci_rust_verify.py --filter r4s_tier_tests --min-passed 7
+          python scripts/ci_rust_verify.py --filter r4t_delivery_tests --min-passed 5
+          python scripts/ci_rust_verify.py --filter r4u_publication_tests --min-passed 14
+          python scripts/ci_rust_verify.py --filter r4v_journal_tests --min-passed 15
+          python scripts/ci_rust_verify.py --filter r4w_fault_tests --min-passed 16
+          python scripts/ci_rust_verify.py --filter r4x_retention_tests --min-passed 10
+          python scripts/ci_rust_verify.py --filter r4y_acl_tests --min-passed 6
+          python scripts/ci_rust_verify.py --filter r4z_marker_tests --min-passed 6
+          python scripts/ci_rust_verify.py --filter r4aa_orphan_tests --min-passed 9
+          python scripts/ci_rust_verify.py --filter r4ab_gap_tests --min-passed 5
+          python scripts/test_delivery_policy_scan.py
+
+  # Frontend typecheck: the declared TypeScript compiler and the repository's
+  # strict `tsconfig.json`, installed from the committed lockfile. Node only —
+  # no Rust, no Blender, no asset pipeline, no build, no deployment, no secrets.
+  # A type error fails the job; `npm ci` also fails when package.json and
+  # package-lock.json disagree, so an uncommitted dependency change cannot pass.
+  frontend-typecheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies from the lockfile
+        run: npm ci
+
+      - name: TypeScript typecheck (strict tsconfig)
+        run: npm run typecheck
+
+  # The whole Rust library suite. `scripts/ci_rust_verify.py` requires a real
+  # test summary with zero failures and a minimum number of passing tests, so a
+  # filtered, truncated or skipped run fails instead of passing quietly.
+  rust-suite:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-suite-${{ hashFiles('src-tauri/Cargo.lock') }}
+
+      - name: Rust library test suite
+        run: python scripts/ci_rust_verify.py
+
+      # Blender-dependent suites need Blender, which the runner does not have.
+      # They stay a documented local requirement rather than a silent skip: this
+      # note exists so the gap is visible in CI rather than implied by its
+      # absence.
+      - name: Record the Blender suites as a local requirement
+        run: |
+          echo "Blender-backed suites (uv, lightmap, multi, lod, ao, materials," >> $env:GITHUB_STEP_SUMMARY
+          echo "evaluator, scoring, adversarial) run locally via" >> $env:GITHUB_STEP_SUMMARY
+          echo "python scripts/run_blender_suite.py scripts/<suite>.py" >> $env:GITHUB_STEP_SUMMARY
+          echo "because the runner has no Blender installation." >> $env:GITHUB_STEP_SUMMARY

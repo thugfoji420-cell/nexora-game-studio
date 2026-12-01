@@ -1331,6 +1331,66 @@ fn companion_destination(
 /// so Unity's native FBX importer brings the model in with colors/graphics
 /// even without a glTF importer package. Returns None (deployment continues
 /// with GLB only) whenever Blender or the conversion is unavailable.
+/// Convert the master into an FBX that this delivery can vouch for.
+///
+/// Unlike [`convert_glb_to_fbx_for_unity`], this never returns a cached twin and
+/// never silently succeeds with one: a cached `.fbx` may have been produced from
+/// a different master, and its size says nothing about that. The old output is
+/// removed first, so a conversion that writes nothing fails instead of looking
+/// like a fresh result. Refusing when no converter is available is deliberate:
+/// Unreal delivery cannot proceed without a conversion it derived itself.
+pub(crate) fn convert_glb_to_fbx_fresh(master_path: &Path) -> Result<PathBuf, String> {
+    let output_path = master_path.with_extension("fbx");
+    if output_path.exists() {
+        std::fs::remove_file(&output_path).map_err(|error| {
+            format!(
+                "a previous FBX twin at {} could not be removed, so it cannot be trusted as this delivery's output: {error}",
+                output_path.display()
+            )
+        })?;
+    }
+    let blender_exe = crate::blender::discover_blender()
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            "Unreal delivery needs an FBX derived from the verified master, and no Blender is installed to derive it; nothing was delivered".to_string()
+        })?;
+    let script_path = resolve_fbx_script_path(&blender_exe).ok_or_else(|| {
+        "Unreal delivery needs the FBX conversion script, and it was not found; nothing was delivered"
+            .to_string()
+    })?;
+    if !script_path.exists() {
+        return Err(format!(
+            "the FBX conversion script {} is missing; nothing was delivered",
+            script_path.display()
+        ));
+    }
+    let output = Command::new(&blender_exe)
+        .arg("--background")
+        .arg("--python")
+        .arg(&script_path)
+        .arg("--")
+        .arg("--input")
+        .arg(master_path)
+        .arg("--output")
+        .arg(&output_path)
+        .output()
+        .map_err(|error| format!("the FBX conversion could not be started: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "the FBX conversion failed (status {:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let produced = std::fs::metadata(&output_path)
+        .map_err(|error| format!("the FBX conversion produced no readable file: {error}"))?;
+    if produced.len() == 0 {
+        return Err("the FBX conversion produced an empty file; nothing was delivered".into());
+    }
+    Ok(output_path)
+}
+
 pub(crate) fn convert_glb_to_fbx_for_unity(master_path: &Path) -> Option<PathBuf> {
     let output_path = master_path.with_extension("fbx");
     let fallback = || output_path.exists().then_some(output_path.clone());
@@ -1416,10 +1476,10 @@ fn check_deploy_quality_gate(report_json: &serde_json::Value) -> Result<(), Stri
     match score {
         Some(s) if s >= AAA_DEPLOY_QUALITY_THRESHOLD => Ok(()), // AAA_GAME_READY
         Some(s) if s >= 75.0 => Err(format!(
-            "quality gate: asset scored {s:.0}/100 ({rating}) - below the AAA deployment bar of 90. Reprocess or improve the asset first."
+            "quality gate: asset scored {s}/100 ({rating}) - below the AAA deployment bar of 90. Reprocess or improve the asset first."
         )),
         Some(s) => Err(format!(
-            "quality gate: asset scored {s:.0}/100 ({rating}) - not production quality. Reprocess before deploying."
+            "quality gate: asset scored {s}/100 ({rating}) - not production quality. Reprocess before deploying."
         )),
         None => Err(
             "quality gate: processing report has no quality score - reprocess the asset with the current pipeline"
@@ -1511,6 +1571,20 @@ pub fn deploy_model3d_to_unity(
                 .map_err(|e| format!("quality gate: failed to read processing report: {e}"))?,
         )
         .map_err(|e| format!("quality gate: failed to parse processing report: {e}"))?;
+        // The report is evidence; the manifest is what makes it tamper-evident.
+        // A gate that reads an unbound report accepts evidence nobody verified,
+        // so the binding is enforced here as well as in the adapter that
+        // produced it. Legacy reports without a binding are refused rather than
+        // mistaken for verified production artifacts.
+        if let Some(dir) = report_path.parent() {
+            if let Some(problem) = crate::blender_adapter::run_manifest_problem(
+                dir,
+                "processing_report.json",
+                &report_json,
+            ) {
+                return Err(format!("quality gate: {problem}"));
+            }
+        }
         check_deploy_quality_gate(&report_json)?;
     }
 
@@ -1610,7 +1684,10 @@ ModelImporter:
     );
     let _ = std::fs::write(&meta_path, meta_content);
 
-    // Unity-native FBX twin with textures EMBEDDED: when the target project    // has no glTF importer (glbImporterAvailable=false), plain GLBs import    // as inert files. Blender converts the processed master to FBX with    // packed images so Unity's native importer shows colors/graphics.
+    // Unity-native FBX twin with textures EMBEDDED: when the target project
+    // has no glTF importer (glbImporterAvailable=false), plain GLBs import
+    // as inert files. Blender converts the processed master to FBX with
+    // packed images so Unity's native importer shows colors/graphics.
     if media_kind == "model3d" {
         match convert_glb_to_fbx_for_unity(&master_path) {
             Some(fbx_source) => {
@@ -2205,6 +2282,28 @@ PrefabImporter:
 mod deploy_quality_gate_tests {
     use super::check_deploy_quality_gate;
 
+    /// Read-only observation of the real gate against a captured run.
+    ///
+    /// Inert unless `NEXORA_GATE_RUN_DIR` names a directory, so a normal test
+    /// run is unchanged. It calls the same function the deployment path calls,
+    /// with the report that run published, and prints the gate's own decision.
+    /// It asserts nothing about the outcome and touches no approval state.
+    #[test]
+    fn captured_run_gate_decision_is_reported() {
+        let Ok(directory) = std::env::var("NEXORA_GATE_RUN_DIR") else {
+            return;
+        };
+        let path = std::path::Path::new(&directory).join("processing_report.json");
+        let report: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("the captured report must be readable"),
+        )
+        .expect("the captured report must be JSON");
+        match check_deploy_quality_gate(&report) {
+            Ok(()) => println!("GATE_DECISION accept"),
+            Err(problem) => println!("GATE_DECISION refuse: {problem}"),
+        }
+    }
+
     #[test]
     fn aaa_score_passes_gate() {
         let report = serde_json::json!({
@@ -2212,7 +2311,7 @@ mod deploy_quality_gate_tests {
             "quality_score": 91,
             "quality_rating": "AAA_GAME_READY"
         });
-        assert!(check_deploy_quality_gate(&report).is_ok());
+        assert_eq!(check_deploy_quality_gate(&report), Ok(()));
     }
 
     #[test]
@@ -2222,7 +2321,7 @@ mod deploy_quality_gate_tests {
             "quality_score": 90,
             "quality_rating": "AAA_GAME_READY"
         });
-        assert!(check_deploy_quality_gate(&report).is_ok());
+        assert_eq!(check_deploy_quality_gate(&report), Ok(()));
     }
 
     #[test]
@@ -2232,8 +2331,13 @@ mod deploy_quality_gate_tests {
             "quality_score": 84,
             "quality_rating": "PRODUCTION_READY"
         });
-        let err = check_deploy_quality_gate(&report).unwrap_err();
-        assert!(err.contains("below the AAA deployment bar"), "{err}");
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored 84/100 (PRODUCTION_READY) - below the AAA deployment bar of 90. Reprocess or improve the asset first."
+                    .to_string()
+            )
+        );
     }
 
     #[test]
@@ -2243,15 +2347,25 @@ mod deploy_quality_gate_tests {
             "quality_score": 74,
             "quality_rating": "NEEDS_REVIEW"
         });
-        let err = check_deploy_quality_gate(&report).unwrap_err();
-        assert!(err.contains("not production quality"), "{err}");
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored 74/100 (NEEDS_REVIEW) - not production quality. Reprocess before deploying."
+                    .to_string()
+            )
+        );
     }
 
     #[test]
     fn missing_score_is_blocked() {
         let report = serde_json::json!({ "final_status": "READY_FOR_REVIEW" });
-        let err = check_deploy_quality_gate(&report).unwrap_err();
-        assert!(err.contains("no quality score"), "{err}");
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: processing report has no quality score - reprocess the asset with the current pipeline"
+                    .to_string()
+            )
+        );
     }
 
     #[test]
@@ -2261,8 +2375,455 @@ mod deploy_quality_gate_tests {
             "quality_score": 95,
             "quality_rating": "AAA_GAME_READY"
         });
-        let err = check_deploy_quality_gate(&report).unwrap_err();
-        assert!(err.contains("did not complete"), "{err}");
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: processing did not complete (final_status=FAILED) - reprocess the asset before deploying"
+                    .to_string()
+            )
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Decision-contract tests (R-4g). Every expectation is exact: the
+    // decision and the whole reason string are compared literally, so a
+    // moved threshold, a reordered clause or a reworded message fails the
+    // suite. The numeric literals are deliberate — spelling them as
+    // AAA_DEPLOY_QUALITY_THRESHOLD would let a policy change pass unseen.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn captured_68_needs_review_run_is_refused_with_the_observed_reason() {
+        // R-4e-c: the processor published READY_FOR_REVIEW with a 68/100
+        // NEEDS_REVIEW score; this is the gate's own refusal, verbatim.
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 68,
+            "quality_rating": "NEEDS_REVIEW"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored 68/100 (NEEDS_REVIEW) - not production quality. Reprocess before deploying."
+                    .to_string()
+            ),
+            "the status clause must pass and the score clause must refuse"
+        );
+    }
+
+    #[test]
+    fn non_ready_status_refuses_before_a_perfect_score() {
+        let report = serde_json::json!({
+            "final_status": "BLOCKED",
+            "quality_score": 100,
+            "quality_rating": "AAA_GAME_READY"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: processing did not complete (final_status=BLOCKED) - reprocess the asset before deploying"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn unknown_status_text_is_echoed_in_the_refusal() {
+        let report = serde_json::json!({
+            "final_status": "REVIEW_READY",
+            "quality_score": 100,
+            "quality_rating": "AAA_GAME_READY"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: processing did not complete (final_status=REVIEW_READY) - reprocess the asset before deploying"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn missing_status_is_refused_with_an_empty_status_text() {
+        let report = serde_json::json!({
+            "quality_score": 100,
+            "quality_rating": "AAA_GAME_READY"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: processing did not complete (final_status=) - reprocess the asset before deploying"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn null_status_is_refused_like_a_missing_one() {
+        let report = serde_json::json!({
+            "final_status": null,
+            "quality_score": 100
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: processing did not complete (final_status=) - reprocess the asset before deploying"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn numeric_status_is_refused_as_a_non_string() {
+        let report = serde_json::json!({
+            "final_status": 1,
+            "quality_score": 100
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: processing did not complete (final_status=) - reprocess the asset before deploying"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn status_clause_precedes_the_missing_score_clause() {
+        let report = serde_json::json!({ "final_status": "INCOMPLETE" });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: processing did not complete (final_status=INCOMPLETE) - reprocess the asset before deploying"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn empty_report_object_is_refused_at_the_status_clause() {
+        let report = serde_json::json!({});
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: processing did not complete (final_status=) - reprocess the asset before deploying"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn json_null_report_is_refused_at_the_status_clause() {
+        let report = serde_json::Value::Null;
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: processing did not complete (final_status=) - reprocess the asset before deploying"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn json_array_report_is_refused_at_the_status_clause() {
+        let report = serde_json::json!(["READY_FOR_REVIEW", 95]);
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: processing did not complete (final_status=) - reprocess the asset before deploying"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn zero_score_is_refused_as_not_production_quality() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 0,
+            "quality_rating": "NEEDS_REVIEW"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored 0/100 (NEEDS_REVIEW) - not production quality. Reprocess before deploying."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn negative_score_is_refused_and_echoed() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": -5,
+            "quality_rating": "NEEDS_REVIEW"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored -5/100 (NEEDS_REVIEW) - not production quality. Reprocess before deploying."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn fractional_score_just_below_the_first_breakpoint_is_displayed_exactly() {
+        // 74.9 refuses as below production quality and the message must say so
+        // with the real score: a rounded 75 would name a threshold it missed.
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 74.9,
+            "quality_rating": "NEEDS_REVIEW"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored 74.9/100 (NEEDS_REVIEW) - not production quality. Reprocess before deploying."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn score_at_the_first_breakpoint_uses_the_aaa_bar_message() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 75,
+            "quality_rating": "PRODUCTION_READY"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored 75/100 (PRODUCTION_READY) - below the AAA deployment bar of 90. Reprocess or improve the asset first."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn score_just_above_the_first_breakpoint_uses_the_aaa_bar_message() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 76,
+            "quality_rating": "PRODUCTION_READY"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored 76/100 (PRODUCTION_READY) - below the AAA deployment bar of 90. Reprocess or improve the asset first."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn score_just_below_the_aaa_bar_is_refused() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 89,
+            "quality_rating": "PRODUCTION_READY"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored 89/100 (PRODUCTION_READY) - below the AAA deployment bar of 90. Reprocess or improve the asset first."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn fractional_score_just_below_the_aaa_bar_is_displayed_exactly() {
+        // 89.9 is below the bar and refuses; the message must show 89.9, not the
+        // rounded 90 that equals the threshold it failed.
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 89.9,
+            "quality_rating": "PRODUCTION_READY"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored 89.9/100 (PRODUCTION_READY) - below the AAA deployment bar of 90. Reprocess or improve the asset first."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn perfect_score_is_accepted_with_the_unit_result() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 100,
+            "quality_rating": "AAA_GAME_READY"
+        });
+        assert_eq!(check_deploy_quality_gate(&report), Ok(()));
+    }
+
+    #[test]
+    fn numeric_string_score_is_not_a_score() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": "90",
+            "quality_rating": "AAA_GAME_READY"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: processing report has no quality score - reprocess the asset with the current pipeline"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn null_score_is_refused_as_missing() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": null,
+            "quality_rating": "AAA_GAME_READY"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: processing report has no quality score - reprocess the asset with the current pipeline"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn boolean_score_is_not_a_score() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": true
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: processing report has no quality score - reprocess the asset with the current pipeline"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn classification_never_overrides_the_score() {
+        // The contract grades on the score alone; the label is text in the
+        // message, so a "bad" label on a passing score still deploys.
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 95,
+            "quality_rating": "NEEDS_REVIEW"
+        });
+        assert_eq!(check_deploy_quality_gate(&report), Ok(()));
+    }
+
+    #[test]
+    fn unknown_classification_is_echoed_in_the_refusal() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 40,
+            "quality_rating": "MYSTERY"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored 40/100 (MYSTERY) - not production quality. Reprocess before deploying."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn missing_classification_is_echoed_as_empty_parentheses() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 40
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored 40/100 () - not production quality. Reprocess before deploying."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn unrelated_fields_do_not_change_the_decision() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 92,
+            "quality_rating": "AAA_GAME_READY",
+            "run": { "run_id": "unrelated" },
+            "warnings": [],
+            "binding": { "status": "complete" },
+            "deliverables": { "fresh": true }
+        });
+        assert_eq!(check_deploy_quality_gate(&report), Ok(()));
+    }
+
+    #[test]
+    fn fractional_score_below_the_first_breakpoint_is_displayed_exactly() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 74.1,
+            "quality_rating": "NEEDS_REVIEW"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored 74.1/100 (NEEDS_REVIEW) - not production quality. Reprocess before deploying."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn fractional_score_above_the_first_breakpoint_is_displayed_exactly() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 75.1,
+            "quality_rating": "PRODUCTION_READY"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored 75.1/100 (PRODUCTION_READY) - below the AAA deployment bar of 90. Reprocess or improve the asset first."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn fractional_score_above_the_first_breakpoint_near_the_bar_is_displayed_exactly() {
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 89.1,
+            "quality_rating": "PRODUCTION_READY"
+        });
+        assert_eq!(
+            check_deploy_quality_gate(&report),
+            Err(
+                "quality gate: asset scored 89.1/100 (PRODUCTION_READY) - below the AAA deployment bar of 90. Reprocess or improve the asset first."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn fractional_score_above_the_aaa_bar_is_accepted() {
+        // Display is a property of refusals only: 90.1 has no message and the
+        // decision stays the inclusive `>= 90` acceptance.
+        let report = serde_json::json!({
+            "final_status": "READY_FOR_REVIEW",
+            "quality_score": 90.1,
+            "quality_rating": "AAA_GAME_READY"
+        });
+        assert_eq!(check_deploy_quality_gate(&report), Ok(()));
     }
 }
 

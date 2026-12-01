@@ -500,3 +500,251 @@ fn deployment_fails_closed_without_a_live_final_approval() {
     // by the real user decision and by nothing weaker.
     assert!(past.contains("quality gate"), "{past}");
 }
+
+// --- consent retirement lifecycle (migration 039) ---------------------------
+//
+// A grant authorizes one flow, then it is retired. These tests pin what stays
+// true afterwards: the approval stops authorizing, the *reason* survives, a
+// delivery that happened is still readable, and a fresh grant does not revive
+// the approval it replaced. Nothing here makes a retired authorization usable
+// again — that is the point.
+
+fn expire_consent(project: &ProjectState, consent_id: &str) {
+    project
+        .with_db(|db| {
+            db.execute(
+                "UPDATE autonomy_consents SET expires_at_ms = 1 WHERE consent_id=?1",
+                [consent_id],
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+}
+
+#[test]
+fn an_expired_consent_stops_authorizing_the_asset_it_approved() {
+    let (_dir, project) = project();
+    let asset = image_asset(&project);
+    let consent = approval::grant_consent(&project, AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-1"), "test")
+        .unwrap();
+    approve_image_asset_by_system(&project, &asset, None, &consent.consent_id, Some("plan-1")).unwrap();
+    assert_eq!(in_valid_view(&project, &asset), 1);
+
+    // The TTL was checked when the decision was made; the gate must not keep
+    // honouring it after the grant has lapsed.
+    expire_consent(&project, &consent.consent_id);
+
+    assert_eq!(in_valid_view(&project, &asset), 0, "an expired grant must not keep an approval alive");
+    let state = approval::asset_approval_state(&project, &asset).unwrap().unwrap();
+    assert_eq!(state.state, "invalid_consent");
+    assert_eq!(state.consent_state, "expired");
+    assert_eq!(state.next_action, "approve_again");
+    assert!(state.reason.contains("expired"), "{}", state.reason);
+    // Nothing about the asset itself is reported as broken.
+    assert!(!state.reason.contains("deleted"), "{}", state.reason);
+    assert_eq!(state.delivery, None);
+}
+
+#[test]
+fn a_finished_run_records_why_it_retired_its_grant() {
+    let (_dir, project) = project();
+    let asset = image_asset(&project);
+    let consent = approval::grant_consent(&project, AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-2"), "test")
+        .unwrap();
+    approve_image_asset_by_system(&project, &asset, None, &consent.consent_id, Some("plan-2")).unwrap();
+
+    approval::retire_consent(
+        &project,
+        &consent.consent_id,
+        approval::RetirementReason::FlowCompleted,
+    )
+    .unwrap();
+
+    assert_eq!(in_valid_view(&project, &asset), 0);
+    let state = approval::asset_approval_state(&project, &asset).unwrap().unwrap();
+    assert_eq!(state.state, "invalid_consent");
+    assert_eq!(state.consent_state, "revoked");
+    assert_eq!(state.consent_retired_reason.as_deref(), Some("flow_completed"));
+    let retired_at = state.consent_retired_at_ms.expect("the retirement is timestamped");
+    assert!(retired_at > 0);
+    // The explanation names the actual event instead of guessing "revoked".
+    assert!(state.reason.contains("finished"), "{}", state.reason);
+    assert!(!state.reason.contains("revoked"), "{}", state.reason);
+
+    // Retiring twice is safe and keeps the first, true explanation.
+    approval::retire_consent(&project, &consent.consent_id, approval::RetirementReason::FlowFailed)
+        .unwrap();
+    let again = approval::asset_approval_state(&project, &asset).unwrap().unwrap();
+    assert_eq!(again.consent_retired_reason.as_deref(), Some("flow_completed"));
+    assert_eq!(again.consent_retired_at_ms, Some(retired_at));
+    assert_eq!(approval_rows(&project, &asset), 1, "explaining a retirement must not fork the approval row");
+}
+
+#[test]
+fn a_delivery_stays_visible_after_the_approval_it_used_is_invalidated() {
+    let (_dir, project) = project();
+    let asset = model3d_asset(&project);
+    let consent = approval::grant_consent(&project, AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-3"), "test")
+        .unwrap();
+    project
+        .with_db(|db| {
+            db.execute(
+                "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,progress,attempt_count,max_attempts,cancellation_requested,retryable)
+                 VALUES ('pj-1','model3d.processing','completed','{}',1,1,1,100,1,1,0,0)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO asset_approvals (asset_id, status, approved_by, approved_at_ms, created_at_ms,
+                        updated_at_ms, decision_source, actor_type, actor_id, approval_stage, consent_id, decision_at_ms)
+                 VALUES (?1, 'approved', 'system:autonomy_consent', 5, 5, 5,
+                        'autonomy_consent', 'system', 'nexora', 'model3d_final', ?2, 5)",
+                params![asset, consent.consent_id],
+            )?;
+            // What delivery recorded when the files were copied: a historical
+            // fact, written while the grant was still live.
+            db.execute(
+                "INSERT INTO unity_deliveries (delivery_id, asset_id, approval_id, processing_job_id,
+                        approved_artifact_checksum, unity_project_root, unity_destination_folder,
+                        delivery_revision, status, created_at_ms, updated_at_ms, completed_at_ms, imported_asset_path)
+                 VALUES ('d-1', ?1, ?1, 'pj-1', 'checksum-1', 'C:/Unity', 'Assets/Props', 1, 'delivered', 10, 20, 20, 'Assets/Props/hero.glb')",
+                [&asset],
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+    assert_eq!(in_valid_view(&project, &asset), 1);
+
+    approval::retire_consent(
+        &project,
+        &consent.consent_id,
+        approval::RetirementReason::FlowCompleted,
+    )
+    .unwrap();
+
+    let state = approval::asset_approval_state(&project, &asset).unwrap().unwrap();
+    assert_eq!(state.state, "invalid_consent", "a delivery must never keep an approval alive");
+    let delivery = state.delivery.expect("the delivery that happened must stay readable");
+    assert_eq!(delivery.status, "delivered");
+    assert_eq!(delivery.revision, 1);
+    assert_eq!(delivery.completed_at_ms, Some(20));
+    assert_eq!(delivery.destination_folder, "Assets/Props");
+    assert_eq!(delivery.imported_asset_path.as_deref(), Some("Assets/Props/hero.glb"));
+
+    // History does not re-authorize anything: the gate still refuses.
+    let error = deploy_error(&project, &asset);
+    assert!(error.contains("final approval gate"), "{error}");
+    assert_eq!(approval_rows(&project, &asset), 1);
+}
+
+#[test]
+fn a_retired_approval_reads_the_same_from_a_fresh_connection() {
+    // The lifecycle is persisted state, not something the running process
+    // remembers: a second connection (what a restart opens) must answer
+    // identically.
+    let (_dir, project) = project();
+    let asset = image_asset(&project);
+    let consent = approval::grant_consent(&project, AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-5"), "test")
+        .unwrap();
+    approve_image_asset_by_system(&project, &asset, None, &consent.consent_id, Some("plan-5")).unwrap();
+    approval::retire_consent(&project, &consent.consent_id, approval::RetirementReason::FlowCompleted)
+        .unwrap();
+
+    let in_app = approval::asset_approval_state(&project, &asset).unwrap().unwrap();
+    let path = project.root.join(crate::project::DATABASE_FILENAME);
+    let fresh = rusqlite::Connection::open(&path).unwrap();
+    let (state, consent_state, retired_reason): (String, String, Option<String>) = fresh
+        .query_row(
+            "SELECT state, consent_state, consent_retired_reason FROM asset_approval_states WHERE asset_id=?1",
+            [&asset],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state, in_app.state);
+    assert_eq!(consent_state, in_app.consent_state);
+    assert_eq!(retired_reason, in_app.consent_retired_reason);
+    // The gate reads the same persisted rows and agrees.
+    let valid: i64 = fresh
+        .query_row(
+            "SELECT COUNT(*) FROM valid_asset_approvals WHERE asset_id=?1",
+            [&asset],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(valid, 0);
+}
+
+#[test]
+fn a_retired_consent_cannot_mint_a_new_delivery_row() {
+    // `create_unity_delivery` is an IPC command, not just bookkeeping: it
+    // authorizes a new delivery row. It used to read `asset_approvals.status`
+    // directly, so a retired or expired grant could still mint one.
+    let (_dir, project) = project();
+    let asset = model3d_asset(&project);
+    let consent = approval::grant_consent(&project, AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-6"), "test")
+        .unwrap();
+    project
+        .with_db(|db| {
+            db.execute(
+                "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,progress,attempt_count,max_attempts,cancellation_requested,retryable)
+                 VALUES ('pj-1','model3d.processing','completed','{}',1,1,1,100,1,1,0,0)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO unity_project_targets (target_id, display_name, project_root, created_at_ms, updated_at_ms)
+                 VALUES ('target-1','Unity','C:/Unity',1,1)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO asset_approvals (asset_id, status, approved_by, approved_at_ms, created_at_ms,
+                        updated_at_ms, decision_source, actor_type, actor_id, approval_stage, consent_id, decision_at_ms)
+                 VALUES (?1, 'approved', 'system:autonomy_consent', 5, 5, 5,
+                        'autonomy_consent', 'system', 'nexora', 'model3d_final', ?2, 5)",
+                params![asset, consent.consent_id],
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+
+    // Live grant: a delivery row can be created.
+    let live = crate::jobs::create_unity_delivery(&project, &asset, "pj-1", "target-1", 1);
+    assert!(live.is_ok(), "a live grant must still allow a delivery: {:?}", live.err());
+
+    approval::retire_consent(&project, &consent.consent_id, approval::RetirementReason::FlowCompleted)
+        .unwrap();
+
+    let refused = crate::jobs::create_unity_delivery(&project, &asset, "pj-1", "target-1", 2)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("not approved"), "{refused}");
+    // The delivery that happened is still recorded, and no second row appeared.
+    let deliveries: i64 = project
+        .with_db(|db| db.query_row("SELECT COUNT(*) FROM unity_deliveries WHERE asset_id=?1", [&asset], |row| row.get(0)))
+        .unwrap();
+    assert_eq!(deliveries, 1, "history is kept, new authorizations are not granted");
+}
+
+#[test]
+fn a_new_grant_does_not_revive_the_approval_it_replaced() {
+    let (_dir, project) = project();
+    let asset = image_asset(&project);
+    let first = approval::grant_consent(&project, AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-4"), "test")
+        .unwrap();
+    approve_image_asset_by_system(&project, &asset, None, &first.consent_id, Some("plan-4")).unwrap();
+    approval::retire_consent(&project, &first.consent_id, approval::RetirementReason::FlowCompleted)
+        .unwrap();
+
+    // A fresh grant is a new authorization context, not a resurrection.
+    let second = approval::grant_consent(&project, AUTONOMY_SCOPE_ASSET_PIPELINE, Some("plan-4"), "test")
+        .unwrap();
+    assert_ne!(first.consent_id, second.consent_id);
+    assert_eq!(in_valid_view(&project, &asset), 0, "a new grant must not revive the old approval");
+
+    // Approving again under the new grant is a new, explicit decision.
+    approve_image_asset_by_system(&project, &asset, None, &second.consent_id, Some("plan-4")).unwrap();
+    assert_eq!(in_valid_view(&project, &asset), 1);
+    assert_eq!(asset_row(&project, &asset).3.as_deref(), Some(second.consent_id.as_str()));
+    let state = approval::asset_approval_state(&project, &asset).unwrap().unwrap();
+    assert_eq!(state.state, "approved");
+    assert_eq!(state.consent_state, "active");
+    assert_eq!(state.next_action, "none");
+}

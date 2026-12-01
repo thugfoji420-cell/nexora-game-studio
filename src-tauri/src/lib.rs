@@ -1,7 +1,11 @@
 mod agent;
 mod approval;
+mod c1_hunyuan_probes;
+mod c2_hunyuan_execution;
 #[cfg(test)]
 mod approval_tests;
+#[cfg(test)]
+mod delivery_integrity_tests;
 mod asset_delete;
 mod asset_delivery;
 mod asset_index;
@@ -25,6 +29,7 @@ pub mod cost_evidence;
 mod creation_factory;
 mod diagnostics;
 mod ecosystem;
+mod delivery_journal;
 mod engine_delivery;
 mod engine_state;
 mod engine_timeline;
@@ -67,6 +72,85 @@ mod model_strategy;
 pub mod offline_replay;
 pub mod probe_error;
 mod project;
+mod publication_gate;
+mod publication_signature;
+mod lod0_evidence;
+#[cfg(test)]
+mod r4q_adversarial_tests;
+#[cfg(test)]
+mod r4r_escape_tests;
+#[cfg(test)]
+mod r4r_parity;
+#[cfg(test)]
+mod r4s_tier_probe;
+#[cfg(test)]
+mod r4s_tier_tests;
+#[cfg(test)]
+mod r4t_probe;
+#[cfg(test)]
+mod r4t_delivery_tests;
+#[cfg(test)]
+mod r4u_publication_tests;
+#[cfg(test)]
+mod r4v_journal_tests;
+#[cfg(test)]
+mod r4w_fault_tests;
+#[cfg(test)]
+mod r4x_retention_tests;
+#[cfg(test)]
+mod r4y_acl_tests;
+#[cfg(test)]
+mod r4z_marker_tests;
+#[cfg(test)]
+mod r4aa_orphan_tests;
+#[cfg(test)]
+mod r4ab_gap_tests;
+#[cfg(test)]
+mod r4ad_open_project_tests;
+#[cfg(test)]
+mod r4ae_open_command_tests;
+
+/// Test-only seams for the open orchestration: one observer that runs after the
+/// delivery sweep and before the opened project is written to
+/// `current_project`, and one one-shot publication fault.
+///
+/// They are thread-local and compiled out of every non-test build, so a test
+/// cannot affect another test's thread, a production build cannot reach them,
+/// and no process-wide flag or env variable exists to arm them. Production
+/// builds contain neither the storage nor the call sites.
+#[cfg(test)]
+thread_local! {
+    static OPEN_SEAMS: std::cell::RefCell<OpenSeams> =
+        const { std::cell::RefCell::new(OpenSeams::new()) };
+}
+
+#[cfg(test)]
+struct OpenSeams {
+    before_publication: Option<Box<dyn Fn()>>,
+    publication_fault: bool,
+}
+
+#[cfg(test)]
+impl OpenSeams {
+    const fn new() -> Self {
+        Self {
+            before_publication: None,
+            publication_fault: false,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_open_before_publication_seam(hook: Option<Box<dyn Fn()>>) {
+    OPEN_SEAMS.with(|seams| seams.borrow_mut().before_publication = hook);
+}
+
+#[cfg(test)]
+pub(crate) fn arm_open_publication_fault() {
+    OPEN_SEAMS.with(|seams| seams.borrow_mut().publication_fault = true);
+}
+#[cfg(test)]
+mod r4r_signature_tests;
 mod provider_orchestrator;
 mod provider_probe;
 pub mod providers;
@@ -114,7 +198,7 @@ use base64::Engine;
 use logging::JsonLogger;
 use project::{
     MANIFEST_FILENAME, OpenOptions, ProjectDiagnosis, ProjectInfo, ProjectManifest, ProjectState,
-    Recovery, resolve_new_project_root,
+    Recovery, RepairLock, resolve_new_project_root,
 };
 use providers::{Capability, ProviderHealth, ProviderRegistry, ProviderView};
 use runtime_manager::{
@@ -434,7 +518,18 @@ impl JobWorker {
                         // Only what this job type reads: an image job needs the
                         // image leg, a video job the video leg, and everything
                         // else (3D, code agent, diagnostics) needs neither, so
-                        // it touches no lock at all.
+                        // it touches no lock at all. A Hunyuan claim additionally
+                        // carries a fresh hardware probe: the claim-time VRAM
+                        // re-check must decide on post-claim data, not the
+                        // possibly stale creation snapshot (bounded subprocess
+                        // cost, paid once per generation, never in tests —
+                        // tests supply their snapshots explicitly).
+                        let hardware_snapshot =
+                            if job.job_type == crate::hunyuan_generation::HUNYUAN_JOB_TYPE {
+                            Some(crate::hardware::detect(Some(project.root.as_path())))
+                        } else {
+                            None
+                        };
                         let (config, image_failover, video, video_failover) =
                             match jobs::config_need(&job.job_type) {
                                 jobs::ConfigNeed::Image => (
@@ -482,6 +577,7 @@ impl JobWorker {
                                     stop: Some(&thread_stop),
                                     engine_healer: Some(&engine_healer),
                                     blender_manual_executable,
+                                    hardware_snapshot,
                                 },
                             )
                         }));
@@ -759,10 +855,32 @@ fn command_error(state: &AppState, event: &str, error: impl std::fmt::Display) -
     message
 }
 
+/// Same contract as `command_error`, for orchestration that only has the logger.
+fn command_error_logged(logger: &JsonLogger, event: &str, error: impl std::fmt::Display) -> String {
+    let message = error.to_string();
+    logger.error(event, &message);
+    message
+}
+
 fn retire_current_project(guard: &mut Option<Arc<ProjectState>>) -> Result<(), String> {
     if let Some(project) = guard.take() {
         project.disable_execution();
-        jobs::recover(&project).map_err(|error| error.to_string())?;
+        let recovered = jobs::recover(&project);
+        // Release the lock this session took. Without this the app leaves a
+        // live-looking lock behind for every project it ever opened, and the
+        // next open — even of the same project, in the same session — would be
+        // refused and demand a takeover of its own lock. Ownership-checked: a
+        // lock another session took over is never truncated.
+        let released = project.release_lock();
+        match recovered {
+            Ok(_) => {}
+            // A displaced or already-released session has nothing of its own
+            // to recover; the lock on disk is not ours to truncate, and a
+            // recovery pass would touch another session's work.
+            Err(jobs::JobError::NotProjectOwner) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        released.map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -1324,6 +1442,23 @@ fn save_recent_projects(path: &std::path::Path, recent: &[RecentProjectInfo]) {
 struct CreateProjectResult {
     project: ProjectInfo,
     recent: Vec<RecentProjectInfo>,
+    /// Result of the bounded delivery-recovery sweep that runs before the
+    /// project becomes usable. `None` for a freshly created project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery_recovery: Option<DeliveryRecoverySummary>,
+}
+
+/// What the pre-open recovery sweep did, surfaced to the caller and logged.
+/// A deferral (a live delivery owns the project lock) is not a failure; an
+/// error here is reported, never folded into a silent successful open.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct DeliveryRecoverySummary {
+    deferred: bool,
+    /// One entry per journal examined and per backup reconciled.
+    actions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[tauri::command]
@@ -1372,6 +1507,7 @@ fn create_project(
     Ok(CreateProjectResult {
         project: info,
         recent: recent.clone(),
+        delivery_recovery: None,
     })
 }
 
@@ -1414,58 +1550,265 @@ fn project_open_diagnose(root: String) -> ProjectDiagnosis {
     project::diagnose(Path::new(&root))
 }
 
+/// Operator-facing mirror of a takeover. The project-local record in
+/// `.nexora-recovery` is authoritative; this line is the durable app log and
+/// cannot gate recovery.
+fn log_project_recovery(state: &AppState, project_root: &Path, recovery: &project::RecoveryEvent) {
+    log_project_recovery_record(state.logger.as_ref(), project_root, recovery);
+}
+
+/// Same record as `log_project_recovery`, for orchestration that only has the
+/// logger. One implementation of the event text.
+fn log_project_recovery_record(
+    logger: &JsonLogger,
+    project_root: &Path,
+    recovery: &project::RecoveryEvent,
+) {
+    logger.info(
+        "project_force_unlock",
+        &format!(
+            "event={} root={} lock_state={} previous_pid={:?} previous_host={:?} \
+             previous_acquired_at_ms={:?} intent={} result={:?}",
+            recovery.event_id,
+            project_root.display(),
+            recovery.lock_state,
+            recovery.previous_pid,
+            recovery.previous_host,
+            recovery.previous_acquired_at_ms,
+            recovery.intent.display(),
+            recovery.result.as_ref().map(|path| path.display().to_string()),
+        ),
+    );
+}
+
 #[tauri::command]
 fn open_project(
     root: String,
     engine_scope: Option<String>,
     recoveries: Option<Vec<String>>,
+    force_unlock_confirmation: Option<String>,
     state: State<'_, AppState>,
+) -> Result<CreateProjectResult, String> {
+    let result = open_project_orchestrated(
+        root,
+        engine_scope,
+        recoveries,
+        force_unlock_confirmation,
+        OpenSinks {
+            logger: state.logger.as_ref(),
+            current_project: &state.current_project,
+            recent_projects: &state.recent_projects,
+            recent_projects_path: &state.recent_projects_path,
+        },
+    )?;
+    // Project-scoped hardware cache, refreshed only for a project that really
+    // became current. It does not participate in the open's state transitions.
+    state
+        .hardware_snapshot
+        .lock()
+        .unwrap()
+        .refresh(Some(&result.project.root));
+    Ok(result)
+}
+
+/// The destinations an open writes to, without the Tauri `State` wrapper, so the
+/// complete command orchestration can run outside a Tauri runtime.
+struct OpenSinks<'a> {
+    logger: &'a JsonLogger,
+    current_project: &'a Mutex<Option<Arc<ProjectState>>>,
+    recent_projects: &'a Mutex<Vec<RecentProjectInfo>>,
+    recent_projects_path: &'a Path,
+}
+
+/// The complete `open_project` orchestration: repair/force-unlock handling,
+/// root validation, lock acquisition, the delivery sweep, publication and the
+/// structured result. `open_project` is a thin wrapper over this function and
+/// tests drive the same code; there is no second implementation.
+fn open_project_orchestrated(
+    root: String,
+    engine_scope: Option<String>,
+    recoveries: Option<Vec<String>>,
+    force_unlock_confirmation: Option<String>,
+    sinks: OpenSinks<'_>,
 ) -> Result<CreateProjectResult, String> {
     let project_root = PathBuf::from(root);
     // User-approved repair actions (from the recovery panel) run before the
     // open attempt. An ordinary open never sends any.
     let mut options = OpenOptions::default();
+    let mut repairs: Vec<Recovery> = Vec::new();
     for raw in recoveries.unwrap_or_default() {
         let recovery = Recovery::parse(&raw)
-            .map_err(|error| command_error(&state, "project_recovery_invalid", error))?;
+            .map_err(|error| {
+                command_error_logged(sinks.logger, "project_recovery_invalid", error)
+            })?;
         match recovery {
-            Recovery::ForceUnlock => options.force_unlock = true,
+            Recovery::ForceUnlock => {
+                options.force_unlock = true;
+                // Identity-bound: the backend refuses a takeover whose
+                // confirmation does not match the lock it is about to displace.
+                options.force_unlock_confirmation = force_unlock_confirmation.clone();
+            }
+            repair => repairs.push(repair),
+        }
+    }
+    // Repairs mutate the project, so they run under the project lock: two
+    // sessions must not act on the same diagnosis at once. The guard also
+    // performs a takeover the repair bundles, and gives the lock back on every
+    // early return. A plain open (no repairs) takes no guard: it claims the
+    // lock itself, exactly as before.
+    let mut repair_lock = if repairs.is_empty() {
+        None
+    } else {
+        Some(
+            RepairLock::claim(
+                &project_root,
+                options.force_unlock,
+                options.force_unlock_confirmation.as_deref(),
+            )
+            .map_err(|error| {
+                command_error_logged(sinks.logger, "project_repair_lock_failed", error)
+            })?,
+        )
+    };
+    for repair in repairs {
+        match repair {
             Recovery::RestoreManifest => {
                 project::restore_manifest(&project_root).map_err(|error| {
-                    command_error(&state, "project_restore_manifest_failed", error)
+                    command_error_logged(sinks.logger, "project_restore_manifest_failed", error)
                 })?;
             }
             Recovery::ResetDatabase => {
                 project::reset_database(&project_root).map_err(|error| {
-                    command_error(&state, "project_reset_database_failed", error)
+                    command_error_logged(sinks.logger, "project_reset_database_failed", error)
                 })?;
             }
+            // Handled by the claim above, never as a file repair.
+            Recovery::ForceUnlock => {}
         }
+    }
+    if let Some(lock) = repair_lock.as_ref() {
+        if let Some(recovery) = lock.recovery() {
+            log_project_recovery_record(sinks.logger, &project_root, recovery);
+        }
+    }
+    // Give the lock back so the open below can claim it for real.
+    if let Some(mut lock) = repair_lock.take() {
+        lock.release()
+            .map_err(|error| {
+                command_error_logged(sinks.logger, "project_repair_lock_release_failed", error)
+            })?;
     }
     let project = ProjectState::open_scoped_with(&project_root, engine_scope.as_deref(), options)
         .map_err(|e| {
-        state.logger.error("project_open_failed", &e.to_string());
+        sinks.logger.error("project_open_failed", &e.to_string());
         e.to_string()
     })?;
 
+    // A takeover that actually happened, never one that was merely requested:
+    // the projection reports it only after its audit records exist. The
+    // project-local record in `.nexora-recovery` is authoritative; this line is
+    // the operator-facing mirror and cannot gate recovery.
+    if let Some(recovery) = project.last_recovery() {
+        log_project_recovery_record(sinks.logger, &project_root, &recovery);
+    }
+
+    // The publication boundary: the sweep runs inside this call, before the
+    // project is made current, so no command can act on it first.
+    publish_opened_project(
+        project,
+        sinks.logger,
+        sinks.current_project,
+        sinks.recent_projects,
+        sinks.recent_projects_path,
+    )
+}
+
+/// Publish a freshly opened project: run the bounded delivery-recovery sweep,
+/// then make the project current and record it.
+///
+/// Split out of the `open_project` command so the real sweep -> publication
+/// path can be exercised with a constructed project, logger and state slots and
+/// no Tauri runtime. It is the same code the command runs.
+fn publish_opened_project(
+    project: ProjectState,
+    logger: &JsonLogger,
+    current_project: &Mutex<Option<Arc<ProjectState>>>,
+    recent_projects: &Mutex<Vec<RecentProjectInfo>>,
+    recent_projects_path: &Path,
+) -> Result<CreateProjectResult, String> {
     let info = project.info();
     let manifest = project.manifest.clone();
 
-    let mut guard = state.current_project.lock().unwrap();
+    // Earliest safe sweep point: the root is resolved and validated, this
+    // session owns the project, and no UI command, engine or delivery has been
+    // started for it yet. The existing recovery engine runs under its bounded
+    // project-wide delivery lock; a live delivery defers instead of being
+    // mistaken for a crash. `recover` also reconciles the backups that a failed
+    // journal write left unnamed, using only journal-bound evidence.
+    let delivery_recovery = match crate::delivery_journal::sweep_on_open(&info.root) {
+        Ok(outcome) => {
+            let detail = if let Some(detail) = outcome.detail.as_deref() {
+                detail.to_string()
+            } else if outcome.reports.is_empty() {
+                "nothing pending".to_string()
+            } else {
+                outcome
+                    .reports
+                    .iter()
+                    .map(|report| {
+                        format!(
+                            "{}: {} ({})",
+                            report.delivery_id, report.action, report.detail
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            logger.info("delivery_recovery", &detail);
+            Some(DeliveryRecoverySummary {
+                deferred: outcome.deferred,
+                actions: outcome
+                    .reports
+                    .iter()
+                    .map(|report| format!("{}:{}", report.action, report.delivery_id))
+                    .collect(),
+                error: None,
+            })
+        }
+        Err(error) => {
+            // Surfaced to the caller and logged. The open itself is not
+            // refused: an unrelated permission problem must not make the
+            // project unusable, but it is never reported as a clean sweep.
+            logger.error("delivery_recovery_failed", &error);
+            Some(DeliveryRecoverySummary {
+                deferred: false,
+                actions: Vec::new(),
+                error: Some(error),
+            })
+        }
+    };
+
+    #[cfg(test)]
+    OPEN_SEAMS.with(|seams| {
+        if let Some(hook) = seams.borrow().before_publication.as_ref() {
+            hook();
+        }
+    });
+    #[cfg(test)]
+    if OPEN_SEAMS.with(|seams| std::mem::take(&mut seams.borrow_mut().publication_fault)) {
+        return Err("injected publication failure".into());
+    }
+
+    let mut guard = current_project.lock().unwrap();
     retire_current_project(&mut guard)?;
     *guard = Some(Arc::new(project));
     drop(guard);
-    state
-        .hardware_snapshot
-        .lock()
-        .unwrap()
-        .refresh(Some(&project_root));
 
-    let mut recent = state.recent_projects.lock().unwrap();
+    let mut recent = recent_projects.lock().unwrap();
     record_recent_project(&mut recent, info.root.clone(), manifest.clone());
-    save_recent_projects(&state.recent_projects_path, &recent);
+    save_recent_projects(recent_projects_path, &recent);
 
-    state.logger.info(
+    logger.info(
         "project_opened",
         &format!("{} at {}", manifest.name, info.root.display()),
     );
@@ -1473,6 +1816,7 @@ fn open_project(
     Ok(CreateProjectResult {
         project: info,
         recent: recent.clone(),
+        delivery_recovery,
     })
 }
 
@@ -1482,13 +1826,39 @@ fn close_project(state: State<'_, AppState>) -> Result<bool, String> {
     if let Some(project) = guard.take() {
         let manifest = project.manifest.clone();
         project.disable_execution();
-        jobs::recover(&project).map_err(|e| command_error(&state, "job_recovery_failed", e))?;
+        let recovered = jobs::recover(&project);
+        // Closing releases the lock, even when job recovery reports a problem:
+        // the session no longer owns this project.
+        let released = project.release_lock();
         state.hardware_snapshot.lock().unwrap().clear_project();
+        match recovered {
+            Ok(_) => {}
+            Err(jobs::JobError::NotProjectOwner) => {}
+            Err(error) => {
+                return Err(command_error(&state, "job_recovery_failed", error));
+            }
+        }
+        released.map_err(|e| command_error(&state, "project_lock_release_failed", e))?;
         state.logger.info("project_closed", &manifest.name);
         Ok(true)
     } else {
         Ok(false)
     }
+}
+
+/// E2E-only (Stage 24.8, Scenario G): arm a bounded number of injected
+/// lock-release failures for one project root. Refused unless the fixture gate
+/// (`NEXORA_E2E_FIXTURES=1`) is on; the ledger is process memory and is never
+/// persisted, so one run's injection cannot reach another process or run.
+#[tauri::command]
+fn e2e_arm_lock_release_failure(root: String, count: Option<u32>) -> Result<u32, String> {
+    project::arm_release_failure(Path::new(&root), count.unwrap_or(1))
+}
+
+/// E2E-only: how many injected release failures remain armed for `root`.
+#[tauri::command]
+fn e2e_lock_release_failure_status(root: String) -> u32 {
+    project::armed_release_failure_count(Path::new(&root))
 }
 
 #[tauri::command]
@@ -1830,7 +2200,15 @@ pub struct AssetInfo {
     pub model_metadata_schema_version: Option<u32>,
     pub model_metadata: Option<model3d_validation::Model3dMetadata>,
     pub processing_status: Option<String>,
+    /// The asset's *current* approval state, from `asset_approval_states`: the
+    /// decision plus whether its authorization is still live. `approved` here
+    /// means the backend would act on it, so a retired or expired consent reads
+    /// as `invalid_consent` rather than as a stale approval.
     pub approval_status: Option<String>,
+    /// The decision recorded at the gate (`approved`/`rejected`/`pending`),
+    /// independent of whether it still authorizes anything. Kept so history is
+    /// never hidden or confused with current authorization.
+    pub approval_decision: Option<String>,
     pub source_type: Option<String>,
     /// False when the managed master file is gone from disk (moved, deleted or
     /// a project restored without its assets). The library must never present
@@ -1992,6 +2370,7 @@ fn import_asset(path: String, state: State<'_, AppState>) -> Result<AssetInfo, S
         asset_id,
         original_filename,
         managed_master_path: master_path.to_string_lossy().to_string(),
+        approval_decision: None,
         file_size,
         checksum,
         image_width: Some(width),
@@ -2167,6 +2546,7 @@ fn import_model_asset(
             asset_id,
             original_filename,
             managed_master_path: master.to_string_lossy().into_owned(),
+            approval_decision: None,
             file_size: bytes.len() as u64,
             checksum,
             image_width: None,
@@ -2298,8 +2678,11 @@ fn extract_image_metadata(path: &PathBuf) -> Result<(u32, u32, String, bool), St
 
 /// Every asset read selects the same columns in the same order, so the library
 /// list and its search results can never disagree about what an asset is.
-/// Columns 26-31 are the lineage and delivery facts a creator needs before
-/// reusing an asset: review state, origin and Unity deployment.
+/// Column 25 is the current approval *state* (`asset_approval_states`), never
+/// the raw decision, so a retired or expired authorization cannot read as
+/// approved here. Columns 26-31 are the lineage and delivery facts a creator
+/// needs before reusing an asset, and column 32 keeps the raw decision so the
+/// history stays visible beside the current authorization.
 const ASSET_SELECT: &str = r#"
     SELECT assets.asset_id, assets.original_filename, assets.managed_master_path,
            assets.file_size, assets.checksum, assets.image_width, assets.image_height,
@@ -2309,7 +2692,8 @@ const ASSET_SELECT: &str = r#"
            assets.fps_numerator, assets.fps_denominator, assets.validation_level,
            assets.codec, assets.model_metadata_schema_version, assets.model_metadata_json,
            assets.source_type, assets.processing_status,
-           (SELECT status FROM asset_approvals WHERE asset_id=assets.asset_id),
+           (SELECT states.state FROM asset_approval_states states
+             WHERE states.asset_id=assets.asset_id),
            (SELECT parent_asset_id FROM asset_provenance WHERE asset_id=assets.asset_id),
            (SELECT original_filename FROM assets parent
              WHERE parent.asset_id =
@@ -2319,9 +2703,12 @@ const ASSET_SELECT: &str = r#"
            (SELECT unity_project_root FROM unity_deliveries
              WHERE asset_id=assets.asset_id
              ORDER BY delivery_revision DESC LIMIT 1),
-           (SELECT status FROM unity_deliveries
+                       (SELECT status FROM unity_deliveries
              WHERE asset_id=assets.asset_id
-             ORDER BY delivery_revision DESC LIMIT 1)
+             ORDER BY delivery_revision DESC LIMIT 1),
+           (SELECT decision.status FROM asset_approvals decision
+             WHERE decision.asset_id = assets.asset_id)
+
     FROM assets
 "#;
 
@@ -2361,6 +2748,7 @@ fn asset_info_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssetInfo> {
         source_type: row.get(23)?,
         processing_status: row.get(24)?,
         approval_status: row.get(25)?,
+        approval_decision: row.get(32)?,
         managed_master_exists,
         parent_asset_id: row.get(26)?,
         parent_filename: row.get(27)?,
@@ -2421,7 +2809,8 @@ fn search_assets(query: String, state: State<'_, AppState>) -> Result<Vec<AssetI
         WHERE assets.original_filename LIKE ?1 ESCAPE '\'
            OR assets.media_kind LIKE ?1 ESCAPE '\'
            OR assets.source_type LIKE ?1 ESCAPE '\'
-           OR COALESCE((SELECT status FROM asset_approvals WHERE asset_id=assets.asset_id), '')
+           OR COALESCE((SELECT states.state FROM asset_approval_states states
+                         WHERE states.asset_id=assets.asset_id), '')
                 LIKE ?1 ESCAPE '\'
            OR COALESCE((SELECT prompt FROM asset_provenance WHERE asset_id=assets.asset_id), '')
                 LIKE ?1 ESCAPE '\'
@@ -4613,6 +5002,7 @@ fn save_image_provider_config(
     *state.image_provider_config.lock().unwrap() = config.clone();
     // A probe result from before this change must not authorize the next run.
     provider_readiness::invalidate_cache();
+    provider_readiness::invalidate_hunyuan_cache();
     state
         .provider_registry
         .lock()
@@ -4740,6 +5130,265 @@ fn image_adapter_contract() -> Vec<ImageAdapterView> {
         .collect()
 }
 
+/// Why a reserved job never reached the queue. `code` is the stable identifier
+/// the command returns and logs; `message` is what the job row records, so the
+/// two cannot disagree.
+#[derive(Debug)]
+struct ReservationFailure {
+    code: &'static str,
+    message: String,
+}
+
+/// The image pipeline's historical name for the same failure shape. Both
+/// pipelines reserve, start and admit the same way, so they report the same way.
+type ReservedImageFailure = ReservationFailure;
+
+/// Hold a durable job row, then start the engine, then admit the job.
+///
+/// THE INVARIANT: `start` — the only engine side effect on the local image
+/// path — runs strictly after `reserve` committed the row and strictly before
+/// `admit` releases it. Nothing else on this path touches the runtime, so no
+/// engine can be started for a job that has no record, and an engine that was
+/// started always leaves a row naming why.
+///
+/// Any failure after the reservation fails that row in place, so a discovery,
+/// startup, timeout or admission refusal is recorded where a reader looks for
+/// it. A failure before the reservation committed leaves nothing behind,
+/// because nothing happened.
+///
+/// Generic over the three steps on purpose: a test can read the database at the
+/// moment `start` is invoked, which is exactly the claim "the row exists when
+/// the engine is started". Moving the reservation after the start — the defect
+/// this exists to prevent — makes that read fail.
+async fn start_reserved_image_job<Reserve, Start, StartFut, Admit, AdmitFut>(
+    project: &ProjectState,
+    reserve: Reserve,
+    start: Start,
+    admit: Admit,
+) -> Result<jobs::CreateImageGenerationJobResult, ReservedImageFailure>
+where
+    Reserve: FnOnce() -> Result<jobs::Reservation, ReservedImageFailure>,
+    Start: FnOnce(&str) -> StartFut,
+    StartFut: std::future::Future<Output = Result<(), ReservedImageFailure>>,
+    Admit: FnOnce(&str) -> AdmitFut,
+    AdmitFut: std::future::Future<
+        Output = Result<jobs::CreateImageGenerationJobResult, ReservedImageFailure>,
+    >,
+{
+    // Held for the whole start/admit window. Dropping it (every return below)
+    // tells the reservation expiry pass that this command stopped owning the
+    // hold, so a row whose command died is recoverable instead of stuck.
+    let reservation = reserve()?;
+    let job_id = reservation.id().to_string();
+    // Cancellation between the reservation and the start is a decision, not a
+    // failure to start: the row is already cancelled and its hold cleared, so no
+    // engine may be started for it. Checked here, before the only side effect.
+    if !jobs::holds_reservation(project, &job_id) {
+        return Err(reservation_no_longer_held(project, &job_id));
+    }
+    if let Err(failure) = start(&job_id).await {
+        return Err(fail_reserved_image_job(project, &job_id, failure));
+    }
+    match admit(&job_id).await {
+        Ok(created) => Ok(created),
+        Err(failure) => Err(fail_reserved_image_job(project, &job_id, failure)),
+    }
+}
+
+/// Hold a durable 3D job row, start the engine, then admit the job.
+///
+/// Deliberately the same sequence as [`start_reserved_image_job`], because the
+/// invariant is the same: the engine start is the only side effect on this path
+/// and it must find a committed, *held* row; admission then releases that exact
+/// hold. What differs is only what admission checks — Hunyuan's own sealed C1
+/// probe, VRAM floor, registry fit and payload shape — so it is passed in as a
+/// closure rather than shared, and a refusal there fails this one row in place.
+///
+/// A failure before the reservation committed leaves nothing behind: no row, no
+/// engine, nothing to recover. A failure after it fails the row that names why.
+async fn start_reserved_hunyuan_job<Reserve, Start, StartFut, Admit, AdmitFut>(
+    project: &ProjectState,
+    reserve: Reserve,
+    start: Start,
+    admit: Admit,
+) -> Result<jobs::CreateHunyuanGenerationJobResult, ReservationFailure>
+where
+    Reserve: FnOnce() -> Result<jobs::Reservation, ReservationFailure>,
+    Start: FnOnce(&str) -> StartFut,
+    StartFut: std::future::Future<Output = Result<(), ReservationFailure>>,
+    Admit: FnOnce(&str) -> AdmitFut,
+    AdmitFut: std::future::Future<
+        Output = Result<jobs::CreateHunyuanGenerationJobResult, ReservationFailure>,
+    >,
+{
+    let reservation = reserve()?;
+    let job_id = reservation.id().to_string();
+    // Cancellation between the reservation and the start is a decision, not a
+    // failure to start: the row is already cancelled and its hold cleared, so no
+    // engine may be started for it.
+    if !jobs::holds_reservation(project, &job_id) {
+        return Err(hunyuan_reservation_no_longer_held(project, &job_id));
+    }
+    if let Err(failure) = start(&job_id).await {
+        return Err(fail_reserved_hunyuan_job(project, &job_id, failure));
+    }
+    match admit(&job_id).await {
+        Ok(created) => Ok(created),
+        Err(failure) => Err(fail_reserved_hunyuan_job(project, &job_id, failure)),
+    }
+}
+
+/// Why a 3D reservation could not start its engine: cancelled by the user, or
+/// no longer holding its row for another reason. Neither is a silent success.
+fn hunyuan_reservation_no_longer_held(
+    project: &ProjectState,
+    job_id: &str,
+) -> ReservationFailure {
+    if jobs::get(project, job_id).is_ok_and(|job| job.status == "cancelled") {
+        ReservationFailure {
+            code: "hunyuan_generation_job_cancelled",
+            message: format!(
+                "job {job_id} was cancelled before its engine start; nothing was started and no 3D model was generated"
+            ),
+        }
+    } else {
+        ReservationFailure {
+            code: "hunyuan_generation_job_create_failed",
+            message: format!(
+                "job {job_id} no longer owns its reservation, so no engine was started and no 3D model was generated"
+            ),
+        }
+    }
+}
+
+/// Persist a 3D reservation failure on its own row, unless the user already
+/// decided it should not run. Mirrors [`fail_reserved_image_job`].
+fn fail_reserved_hunyuan_job(
+    project: &ProjectState,
+    job_id: &str,
+    failure: ReservationFailure,
+) -> ReservationFailure {
+    if jobs::get(project, job_id).is_ok_and(|job| job.status == "cancelled") {
+        return ReservationFailure {
+            code: "hunyuan_generation_job_cancelled",
+            message: format!(
+                "job {job_id} was cancelled while its engine was starting; no 3D model was generated"
+            ),
+        };
+    }
+    if let Err(error) = jobs::fail_reserved_job(project, job_id, failure.code, &failure.message) {
+        tracing::error!(?error, job_id, "reserved 3D job could not be failed");
+    }
+    failure
+}
+
+/// Why a reservation could not start its engine: cancelled by the user, or no
+/// longer holding its row for another reason. Neither is a silent success.
+fn reservation_no_longer_held(project: &ProjectState, job_id: &str) -> ReservedImageFailure {
+    if jobs::get(project, job_id).is_ok_and(|job| job.status == "cancelled") {
+        ReservedImageFailure {
+            code: "image_generation_job_cancelled",
+            message: format!(
+                "job {job_id} was cancelled before its engine start; nothing was started and no image was generated"
+            ),
+        }
+    } else {
+        ReservedImageFailure {
+            code: "image_generation_job_create_failed",
+            message: format!(
+                "job {job_id} no longer owns its reservation, so no engine was started and no image was generated"
+            ),
+        }
+    }
+}
+
+/// Persist a reservation failure on its own row, unless the user already decided
+/// it should not run.
+///
+/// A cancellation that lands while the engine is starting is not a failure: the
+/// row is already `cancelled` and its hold cleared, so the honest answer is that
+/// the job was cancelled — the guarded failure would affect zero rows and must
+/// not overwrite that decision. Everything else is best effort with a logged
+/// error: the caller still gets the failure, and a write that failed here leaves
+/// a row with no live owner that the worker's next expiry pass retires.
+fn fail_reserved_image_job(
+    project: &ProjectState,
+    job_id: &str,
+    failure: ReservedImageFailure,
+) -> ReservedImageFailure {
+    if jobs::get(project, job_id).is_ok_and(|job| job.status == "cancelled") {
+        return ReservedImageFailure {
+            code: "image_generation_job_cancelled",
+            message: format!(
+                "job {job_id} was cancelled while its engine was starting; no image was generated"
+            ),
+        };
+    }
+    if let Err(error) = jobs::fail_image_reservation(project, job_id, failure.code, &failure.message)
+    {
+        tracing::error!(?error, job_id, "reserved image job could not be failed");
+    }
+    failure
+}
+
+/// What a reserved local image job still needs before the worker may claim it.
+///
+/// Runs after the engine is ready, so the checkpoint it pins is one the engine
+/// actually has: the task's own selection wins, else the provider's saved
+/// checkpoint, else whatever is loaded — and validation proves it exists instead
+/// of substituting silently. Sealed evidence is bound to that checkpoint, the
+/// shared registry carries the admitted health onward, and the release writes
+/// the admitted payload onto the reserved row.
+///
+/// Blocking: engine probes plus one database write, so the caller runs it on the
+/// blocking pool.
+fn admit_reserved_image_job(
+    project: &ProjectState,
+    registry: &Arc<Mutex<ProviderRegistry>>,
+    snapshot: &crate::hardware::HardwareSnapshot,
+    config: &image_generation::ImageProviderConfig,
+    mut input: jobs::CreateImageGenerationJobInput,
+    job_id: &str,
+) -> Result<jobs::CreateImageGenerationJobResult, ReservedImageFailure> {
+    input.request.checkpoint =
+        image_generation::resolve_checkpoint(config, input.request.checkpoint.as_deref()).map_err(
+            |error| ReservedImageFailure {
+                code: "image_generation_checkpoint_unavailable",
+                message: error.to_string(),
+            },
+        )?;
+    let evidence = provider_readiness::verify_a1111(config, input.request.checkpoint.as_deref());
+    let admitted = evidence
+        .admit(config, input.request.checkpoint.as_deref())
+        .map_err(|refusal| ReservedImageFailure {
+            code: "image_generation_provider_unavailable",
+            message: format!("{}: {}", refusal.code, refusal.message()),
+        })?;
+    let registry = {
+        let mut guard = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .set_local_a1111_state(
+                config.enabled,
+                admitted.state.to_health(),
+                Some(admitted.detail.clone()),
+            )
+            .map_err(|error| ReservedImageFailure {
+                code: "image_generation_job_create_failed",
+                message: error.to_string(),
+            })?;
+        guard.clone()
+    };
+    jobs::admit_reserved_image_generation(
+        project, &registry, snapshot, input, &evidence, config, job_id,
+    )
+    .map_err(|error| ReservedImageFailure {
+        code: "image_generation_job_create_failed",
+        message: error.to_string(),
+    })
+}
+
 #[tauri::command]
 async fn create_image_generation_job(
     mut input: jobs::CreateImageGenerationJobInput,
@@ -4805,36 +5454,9 @@ async fn create_image_generation_job(
     if requested.as_deref() == Some(image_generation::CLOUD_PROVIDER_ID) {
         return create_cloud_image_job(&state, input).await;
     }
-    let mut health = image_generation::health_for(&config, image_generation::PROVIDER_ID);
-    if health.is_err()
-        && config.enabled
-        // A job aimed at another provider must never wait for the local engine.
-        && requested
-            .as_deref()
-            .is_none_or(|provider_id| provider_id == image_generation::PROVIDER_ID)
-    {
-        // Cold or mid-restart engine: kick the runtime and wait for the health
-        // probe instead of failing the generation outright ("kabhi image nahi
-        // banti" was a cold Automatic1111 losing the race at request time).
-        // Skipped when nothing was selected and cloud can take the job: that
-        // fallback is already decided, and the wait would only delay it.
-        let probe_config = config.clone();
-        let ready = wait_for_provider_ready(
-            &state,
-            "automatic1111",
-            &move || {
-                image_generation::health_for(&probe_config, image_generation::PROVIDER_ID).is_ok()
-            },
-            ENGINE_READY_MAX_WAIT,
-        )
-        .await;
-        if ready {
-            health = image_generation::health_for(&config, image_generation::PROVIDER_ID);
-        }
-    }
-    // Canonical selection admission happens before registry bookkeeping: any
-    // provider other than local.a1111 fails closed here, and the loopback
-    // health result above is only a cold-start wait trigger, never admission.
+    // Canonical selection admission happens before the reservation: any provider
+    // other than local.a1111 fails closed here, and the loopback health result
+    // below is only a cold-start wait trigger, never admission.
     if requested
         .as_deref()
         .is_some_and(|provider_id| provider_id != image_generation::PROVIDER_ID)
@@ -4851,75 +5473,119 @@ async fn create_image_generation_job(
             jobs::JobError::ProviderUnavailable(format!("{}: {}", refusal.code, refusal.message())),
         ));
     }
-    // Pin the model for this job: the task's own selection wins; otherwise the
-    // provider's saved checkpoint is the documented fallback. Validation proves
-    // the checkpoint exists, so an unavailable model is a clear error (with the
-    // available list) rather than a silent substitution during generation.
-    // Evidence is bound to this pinned checkpoint below.
-    input.request.checkpoint =
-        image_generation::resolve_checkpoint(&config, input.request.checkpoint.as_deref())
-            .map_err(|error| {
-                command_error(&state, "image_generation_checkpoint_unavailable", error)
-            })?;
-    let evidence = provider_readiness::verify_a1111(&config, input.request.checkpoint.as_deref());
-    let admitted = evidence
-        .admit(&config, input.request.checkpoint.as_deref())
-        .map_err(|refusal| {
-            command_error(
-                &state,
-                "image_generation_provider_unavailable",
-                jobs::JobError::ProviderUnavailable(format!(
-                    "{}: {}",
-                    refusal.code,
-                    refusal.message()
-                )),
-            )
-        })?;
-    state
-        .provider_registry
-        .lock()
-        .unwrap()
-        .set_local_a1111_state(
-            config.enabled,
-            admitted.state.to_health(),
-            Some(admitted.detail.clone()),
-        )
-        .map_err(|error| error.to_string())?;
     let snapshot = current_hardware_snapshot(&state);
     let registry = state.provider_registry.lock().unwrap().clone();
+    let provider_registry = state.provider_registry.clone();
     let project = ensure_project_for_jobs(&state)?;
-    let test_configuration = test_configuration_for(
-        &state,
-        &registry,
-        requested
-            .as_deref()
-            .unwrap_or(image_generation::PROVIDER_ID),
-    );
+    let test_configuration =
+        test_configuration_for(&state, &registry, image_generation::PROVIDER_ID);
     // The estimate is scaled by the request the job will actually run, captured
-    // before the request moves into the worker closure.
+    // before the request moves into the creation closure.
     let admission_inputs = job_creation::image_inputs(&input.request);
-    let worker_project = project.clone();
-    // Blocking validation/DB work stays off the async runtime (same reason as
-    // the cloud branch above). The sealed evidence travels with the pinned
-    // checkpoint so creation admits the exact job it verified.
-    let mut created = tauri::async_runtime::spawn_blocking(move || {
-        let created = jobs::create_image_generation(
-            &worker_project,
-            &registry,
-            &snapshot,
-            input,
-            &evidence,
-            &config,
-        );
-        if let (Ok(result), Some(configuration)) = (&created, test_configuration.as_ref()) {
-            let _ =
-                jobs::record_job_configuration(&worker_project, &result.job.job_id, configuration);
-        }
-        created
-    })
+    // The reserved row records the provider identity the registry already knows.
+    // Health is not consulted for it: whether a cold start is worth waiting for
+    // is decided below, and neither answer may precede the row.
+    let manifest = registry
+        .manifest(image_generation::PROVIDER_ID)
+        .cloned()
+        .ok_or_else(|| {
+            command_error(
+                &state,
+                "image_generation_job_create_failed",
+                "local.a1111 is not registered",
+            )
+        })?;
+    let health = image_generation::health_for(&config, image_generation::PROVIDER_ID);
+    // Cold or mid-restart engine: the readiness wait below kicks the runtime
+    // ("kabhi image nahi banti" was a cold Automatic1111 losing the race at
+    // request time). That start is the side effect the reservation precedes, so
+    // the row is committed first and the job is admitted after it.
+    let cold_start_is_worth_it = health.is_err() && config.enabled;
+    let reservation_id = uuid::Uuid::now_v7();
+    let reserve_project = project.clone();
+    let reserve_request = input.request.clone();
+    let start_runtime_manager = runtime_manager_handle(&state);
+    let start_config = config.clone();
+    let admit_project = project.clone();
+    let admit_registry = provider_registry;
+    let admit_snapshot = snapshot;
+    let admit_config = config.clone();
+    let mut created = start_reserved_image_job(
+        &project,
+        move || {
+            jobs::reserve_image_generation(
+                &reserve_project,
+                &reservation_id,
+                reserve_request,
+                &manifest,
+            )
+            .map_err(|error| ReservedImageFailure {
+                code: "image_generation_job_create_failed",
+                message: error.to_string(),
+            })
+        },
+        move |job_id: &str| {
+            let job_id = job_id.to_string();
+            let runtime_manager = start_runtime_manager.clone();
+            let probe_config = start_config.clone();
+            async move {
+                if !cold_start_is_worth_it {
+                    return Ok(());
+                }
+                let ready = wait_for_provider_ready(
+                    &runtime_manager,
+                    "automatic1111",
+                    &move || {
+                        image_generation::health_for(&probe_config, image_generation::PROVIDER_ID)
+                            .is_ok()
+                    },
+                    ENGINE_READY_MAX_WAIT,
+                )
+                .await;
+                if ready {
+                    return Ok(());
+                }
+                Err(ReservedImageFailure {
+                    code: "image_generation_engine_not_ready",
+                    message: format!(
+                        "automatic1111 did not answer within {}s; job {job_id} is recorded as failed and no image was generated",
+                        ENGINE_READY_MAX_WAIT.as_secs()
+                    ),
+                })
+            }
+        },
+        move |job_id: &str| {
+            let job_id = job_id.to_string();
+            let project = admit_project.clone();
+            let registry = admit_registry.clone();
+            let config = admit_config.clone();
+            let snapshot = admit_snapshot;
+            let configuration = test_configuration;
+            let input = input;
+            async move {
+                tauri::async_runtime::spawn_blocking(move || {
+                    let created = admit_reserved_image_job(
+                        &project, &registry, &snapshot, &config, input, &job_id,
+                    )?;
+                    if let Some(configuration) = configuration.as_ref() {
+                        let _ = jobs::record_job_configuration(
+                            &project,
+                            &created.job.job_id,
+                            configuration,
+                        );
+                    }
+                    Ok(created)
+                })
+                .await
+                .map_err(|error| ReservedImageFailure {
+                    code: "image_generation_job_create_failed",
+                    message: error.to_string(),
+                })?
+            }
+        },
+    )
     .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| command_error(&state, "image_generation_job_create_failed", error))?;
+    .map_err(|failure| command_error(&state, failure.code, &failure.message))?;
     let provider_id = jobs::stored_job_provider_id(&project, &created.job.job_id);
     attach_job_admission(
         &state,
@@ -5427,30 +6093,54 @@ async fn create_video_generation_job(
     enqueue_video_generation(&state, input).await
 }
 
-/// Enqueue one video job, starting a cold ComfyUI first.
+/// Commit the durable row, then — and only then — touch the engine.
 ///
-/// Shared by the Video Studio and the Dashboard dispatcher so both get the
-/// same cold-start behaviour, admission accounting and error text.
-async fn enqueue_video_generation(
+/// The video pipeline has no reservation (creation itself is refused until
+/// canonical ComfyUI execution evidence exists), so this is the smallest seam
+/// that still makes the ordering structural instead of conventional: `create`
+/// must return a committed row before `start` is called at all, and a failing
+/// `create` returns without ever reaching it. A test can therefore observe the
+/// database from inside `start`, which is exactly the claim "the row exists when
+/// the engine is touched".
+async fn commit_then_start<Create, Start, StartFut, Created, Failure>(
+    create: Create,
+    start: Start,
+) -> Result<Created, Failure>
+where
+    Create: FnOnce() -> Result<Created, Failure>,
+    Start: FnOnce(&Created) -> StartFut,
+    StartFut: std::future::Future<Output = Result<(), Failure>>,
+{
+    let created = create()?;
+    start(&created).await?;
+    Ok(created)
+}
+
+/// The one engine side effect on the video enqueue path.
+///
+/// Runs only for a job whose row is already committed. A cold ComfyUI is kicked
+/// and waited for; a reachable-but-incompatible engine fails fast because
+/// waiting cannot fix a configuration problem. If the engine still cannot run
+/// the job, that exact row is failed in place — the row is the record of the
+/// attempt, and leaving it queued would be work nothing can execute.
+async fn start_video_engine_for_job(
     state: &State<'_, AppState>,
-    input: jobs::CreateVideoGenerationJobInput,
-) -> Result<jobs::CreateVideoGenerationJobResult, String> {
-    let config = state.video_provider_config.lock().unwrap().clone();
-    let mut provider_state = video_generation::provider_state(&config);
+    project: &ProjectState,
+    job_id: String,
+    config: &video_generation::VideoProviderConfig,
+) -> Result<(), String> {
+    let mut provider_state = video_generation::provider_state(config);
     if !provider_state.compatible && config.enabled && !provider_state.reachable {
-        // Cold ComfyUI: kick the runtime and wait for compatibility instead of
-        // failing the video outright. (A reachable-but-incompatible engine is
-        // a configuration problem — waiting cannot fix that, so it fails fast.)
         let probe_config = config.clone();
         let ready = wait_for_provider_ready(
-            state,
+            &runtime_manager_handle(state),
             "comfyui",
             &move || video_generation::provider_state(&probe_config).compatible,
             ENGINE_READY_MAX_WAIT,
         )
         .await;
         if ready {
-            provider_state = video_generation::provider_state(&config);
+            provider_state = video_generation::provider_state(config);
         }
     }
     state
@@ -5465,20 +6155,103 @@ async fn enqueue_video_generation(
         )
         .map_err(|error| error.to_string())?;
     if !provider_state.compatible {
-        return Err(command_error(
-            state,
+        let detail = provider_state
+            .detail
+            .unwrap_or_else(|| "provider is incompatible".into());
+        let _ = jobs::fail_queued_job(
+            project,
+            &job_id,
             "video_generation_provider_incompatible",
-            provider_state
-                .detail
-                .unwrap_or_else(|| "provider is incompatible".into()),
-        ));
+            &detail,
+        );
+        // The caller owns the error code and the logging; the reason travels as
+        // a plain message so the composition can report it once.
+        return Err(detail);
     }
+    Ok(())
+}
+
+/// Why a video enqueue stopped, with the code the command reports for it.
+#[derive(Debug)]
+enum VideoEnqueueFailure {
+    /// The durable row was never created (today: the canonical refusal).
+    Create(String),
+    /// The row exists, but its engine could not be started for it.
+    Engine(String),
+}
+
+/// The video enqueue ordering: commit the durable row, then touch the engine.
+///
+/// This is the composition the command path runs — `enqueue_video_generation`
+/// passes the real creator and the real engine step. The two effects are
+/// parameters only so the ordering can be observed: production's creator is the
+/// canonical refusal stub, so a test could otherwise never reach the commit
+/// boundary, and the engine step must be intercepted rather than launching
+/// ComfyUI.
+///
+/// The ordering is the whole point: `create()` must return a committed row
+/// before `start` is called at all, and a failing `create` returns without ever
+/// reaching it. `start` receives only the job id of the row that was just
+/// created, so it cannot be pointed at another request's job.
+async fn enqueue_video_generation_with<Create, Start, StartFut>(
+    create: Create,
+    mut start: Start,
+) -> Result<jobs::CreateVideoGenerationJobResult, VideoEnqueueFailure>
+where
+    Create: FnOnce() -> Result<jobs::CreateVideoGenerationJobResult, VideoEnqueueFailure>,
+    Start: FnMut(&str) -> StartFut,
+    StartFut: std::future::Future<Output = Result<(), String>>,
+{
+    let created = commit_then_start(create, |created| {
+        let job_id = created.job.job_id.clone();
+        let engine = start(&job_id);
+        async move { engine.await.map_err(VideoEnqueueFailure::Engine) }
+    })
+    .await?;
+    Ok(created)
+}
+
+/// Enqueue one video job: durable row first, then a cold ComfyUI if needed.
+///
+/// Shared by the Video Studio and the Dashboard dispatcher so both get the
+/// same ordering, cold-start behaviour, admission accounting and error text.
+async fn enqueue_video_generation(
+    state: &State<'_, AppState>,
+    input: jobs::CreateVideoGenerationJobInput,
+) -> Result<jobs::CreateVideoGenerationJobResult, String> {
+    let config = state.video_provider_config.lock().unwrap().clone();
     let snapshot = current_hardware_snapshot(state);
     let registry = state.provider_registry.lock().unwrap().clone();
     let project = ensure_project_for_jobs(state)?;
     let admission_inputs = job_creation::video_inputs(&input.request);
-    let mut created = jobs::create_video_generation(&project, &registry, &snapshot, input)
-        .map_err(|error| command_error(state, "video_generation_job_create_failed", error))?;
+    // THE INVARIANT: the durable row is committed before any runtime side
+    // effect. `create_video_generation` refuses without canonical ComfyUI
+    // execution evidence, so on today's policy this returns before an engine
+    // could be started at all — which is the correct order: no job, no cold
+    // start. The cold-start block below is therefore reachable only for a
+    // creation that actually committed its row.
+    let mut created = enqueue_video_generation_with(
+        || {
+            jobs::create_video_generation(&project, &registry, &snapshot, input)
+                .map_err(|error| VideoEnqueueFailure::Create(error.to_string()))
+        },
+        |job_id: &str| {
+            let state = state.clone();
+            let project = project.clone();
+            let config = config.clone();
+            let job_id = job_id.to_string();
+            async move { start_video_engine_for_job(&state, &project, job_id, &config).await }
+        },
+    )
+    .await
+    .map_err(|failure| match failure {
+        VideoEnqueueFailure::Create(message) => {
+            command_error(state, "video_generation_job_create_failed", message)
+        }
+        VideoEnqueueFailure::Engine(message) => {
+            command_error(state, "video_generation_provider_incompatible", message)
+        }
+    })?;
     record_test_configuration(state, &project, &created.job.job_id);
     let provider_id = jobs::stored_job_provider_id(&project, &created.job.job_id);
     attach_job_admission(
@@ -6078,39 +6851,116 @@ fn sync_execution_plan(
     plan_id: String,
     state: State<'_, AppState>,
 ) -> Result<orchestrator::ExecutionPlan, String> {
+    // Single observation truth shared with the execution driver: persisted
+    // job rows in, canonical transitions, recompute, persist.
     let project = ensure_project_for_jobs(&state)?;
-    let mut plan = orchestrator::load_plan(&project, &plan_id)
-        .map_err(|error| command_error(&state, "orchestration_plan_read_failed", error))?
-        .ok_or_else(|| format!("no execution plan {plan_id}"))?;
-    let observed: Vec<(String, String, Option<String>)> = {
-        let db = project.db.lock().unwrap();
-        let mut observed = Vec::new();
-        for task in &plan.tasks {
-            let Some(job_id) = task.job_id.as_deref() else {
-                continue;
-            };
-            let row = db
-                .query_row(
-                    "SELECT status, error_message FROM jobs WHERE job_id=?1",
-                    rusqlite::params![job_id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-                )
-                .ok();
-            if let Some((status, error)) = row {
-                observed.push((task.task_id.clone(), status, error));
-            }
-        }
-        observed
+    orchestrator::synchronize_plan(&project, &plan_id)
+        .map_err(|error| command_error(&state, "orchestration_plan_sync_failed", error))
+}
+
+/// Run one driver pass over a persisted plan: synchronize linked jobs, then
+/// dispatch eligible tasks through the canonical creation paths. Idempotent
+/// and explicitly invoked — there is no background driver thread.
+#[tauri::command]
+fn advance_execution_plan(
+    plan_id: String,
+    state: State<'_, AppState>,
+) -> Result<orchestrator::AdvanceOutcome, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    let registry = state.provider_registry.lock().unwrap().clone();
+    let snapshot = current_hardware_snapshot(&state);
+    let image_config = state.image_provider_config.lock().unwrap().clone();
+    let blender_manual_executable = state
+        .settings
+        .lock()
+        .ok()
+        .and_then(|settings| settings.blender.executable_path.clone())
+        .map(PathBuf::from);
+    let ctx = orchestrator::DispatchContext {
+        registry: &registry,
+        snapshot: &snapshot,
+        image_config: &image_config,
+        blender_manual_executable,
     };
-    for (task_id, status, error) in observed {
-        if let Some(task) = plan.task_mut(&task_id) {
-            orchestrator::apply_job_status(task, &status, error.as_deref());
+    orchestrator::advance_plan(&project, &plan_id, &ctx)
+        .map_err(|error| command_error(&state, "orchestration_plan_advance_failed", error))
+}
+
+/// Release a task from `waiting_for_approval` with a recorded approver,
+/// then advance the plan so newly eligible tasks dispatch without a second
+/// user action. The approval records a reviewed gate — it never fabricates
+/// completion of work that never ran.
+#[tauri::command]
+fn approve_plan_task(
+    plan_id: String,
+    task_id: String,
+    approver: String,
+    state: State<'_, AppState>,
+) -> Result<orchestrator::ExecutionPlan, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    let plan = orchestrator::approve_plan_task(&project, &plan_id, &task_id, &approver)
+        .map_err(|error| command_error(&state, "orchestration_plan_approve_failed", error))?;
+    // Best-effort kick: approval succeeded; a refused dispatch stays in the
+    // persisted plan for the next pass instead of failing this command.
+    let registry = state.provider_registry.lock().unwrap().clone();
+    let snapshot = current_hardware_snapshot(&state);
+    let image_config = state.image_provider_config.lock().unwrap().clone();
+    let blender_manual_executable = state
+        .settings
+        .lock()
+        .ok()
+        .and_then(|settings| settings.blender.executable_path.clone())
+        .map(PathBuf::from);
+    let ctx = orchestrator::DispatchContext {
+        registry: &registry,
+        snapshot: &snapshot,
+        image_config: &image_config,
+        blender_manual_executable,
+    };
+    if let Err(error) = orchestrator::advance_plan(&project, &plan_id, &ctx) {
+        // Best-effort means the approval still succeeds; the failure is
+        // logged, never swallowed, so a stuck plan is diagnosable.
+        eprintln!("[orchestration] post-approval advance of {plan_id} failed: {error}");
+    }
+    Ok(plan)
+}
+
+/// Persist plan cancellation first, then ask every still-live linked job to
+/// stop. Terminal tasks and completed assets are preserved — cancellation
+/// stops future work, it never rolls anything back. Idempotent.
+#[tauri::command]
+fn cancel_plan(
+    plan_id: String,
+    state: State<'_, AppState>,
+) -> Result<orchestrator::ExecutionPlan, String> {
+    let project = ensure_project_for_jobs(&state)?;
+    let (plan, live_jobs) = orchestrator::cancel_plan(&project, &plan_id)
+        .map_err(|error| command_error(&state, "orchestration_plan_cancel_failed", error))?;
+    for job_id in live_jobs {
+        // Re-read before asking: a job that completed in the meantime is
+        // left untouched — the completed row is never mutated by a stale
+        // cancellation.
+        let live = project.with_db(|db| {
+            db.query_row(
+                "SELECT status FROM jobs WHERE job_id=?1",
+                rusqlite::params![job_id],
+                |row| row.get::<_, String>(0),
+            )
+        });
+        match live {
+            Ok(status) if status == "queued" || status == "running" => {
+                if let Err(error) = jobs::request_cancellation(&project, &job_id) {
+                    // The plan already records cancellation; a refused job
+                    // request must be visible, never silent, so the operator
+                    // knows that job may still be running.
+                    eprintln!(
+                        "[orchestration] cancellation request for {job_id} failed: {error}"
+                    );
+                }
+            }
+            _ => {}
         }
     }
-    plan.recompute_state();
-    plan.updated_at_ms = orchestrator::now_ms();
-    orchestrator::save_plan(&project, &plan)
-        .map_err(|error| command_error(&state, "orchestration_plan_save_failed", error))?;
     Ok(plan)
 }
 
@@ -6214,11 +7064,23 @@ fn grant_autonomy_consent(
 
 /// Revoke an autonomy grant. The audit row is kept; only future system
 /// decisions are refused.
+///
+/// `reason` is an explanation, never an authority: an unknown value retires the
+/// grant exactly like a known one (as `user_revoked`), so a caller can describe
+/// the retirement but cannot change what it means.
 #[tauri::command]
-fn revoke_autonomy_consent(consent_id: String, state: State<'_, AppState>) -> Result<(), String> {
+fn revoke_autonomy_consent(
+    consent_id: String,
+    reason: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     let project = ensure_project_for_jobs(&state)?;
-    approval::revoke_consent(&project, &consent_id)
-        .map_err(|error| command_error(&state, "autonomy_consent_revoke_failed", error))
+    approval::retire_consent(
+        &project,
+        &consent_id,
+        approval::RetirementReason::parse(reason.as_deref()),
+    )
+    .map_err(|error| command_error(&state, "autonomy_consent_revoke_failed", error))
 }
 
 /// Approve the concept image as a system decision inside a recorded consent.
@@ -6344,62 +7206,123 @@ async fn create_hunyuan_generation_job(
     enqueue_hunyuan_generation(&state, input).await
 }
 
-/// Enqueue one 3D generation job, starting a cold Hunyuan3D server first.
+/// Enqueue one 3D generation job: durable held row first, then a cold Hunyuan3D
+/// server, then admission.
 ///
 /// Hunyuan3D is a demand-started engine. Accepting the job only when the
 /// server happened to be running made the 3D Studio a dead end on a cold
 /// machine and reported it as "no compatible provider configured". This kicks
-/// the runtime and waits for the same probe A1111/ComfyUI use.
+/// the runtime and waits for the same probe A1111/ComfyUI use — but only after
+/// the reservation committed the row this start is for.
 async fn enqueue_hunyuan_generation(
     state: &State<'_, AppState>,
     input: jobs::CreateHunyuanGenerationJobInput,
 ) -> Result<jobs::CreateHunyuanGenerationJobResult, String> {
-    // Validate the handoff BEFORE touching the engine: an unapproved image or
-    // a duplicate request must not start a heavy 3D process at all.
+    // Validate the handoff and establish the durable row BEFORE any engine
+    // work: an unapproved image, a duplicate source or a second 3D generation
+    // must not start a heavy GPU process at all.
     let project = ensure_project_for_jobs(state)?;
-    jobs::ensure_hunyuan_source_available(&project, &input.request)
-        .map_err(|error| command_error(state, "hunyuan_generation_job_create_failed", error))?;
-    let mut reachable = local_hunyuan_reachable();
-    if !reachable
-        && installed_demand_engines()
-            .iter()
-            .any(|engine| engine == "hunyuan3d")
-    {
-        reachable = wait_for_provider_ready(
-            state,
-            "hunyuan3d",
-            &move || local_hunyuan_reachable(),
-            ENGINE_READY_MAX_WAIT,
-        )
-        .await;
-    }
-    state
-        .provider_registry
-        .lock()
-        .unwrap()
-        .set_local_hunyuan_state(
-            true,
-            reachable,
-            true,
-            Some(if reachable {
-                "Hunyuan3D server ready".to_string()
-            } else {
-                "Hunyuan3D server unreachable on http://127.0.0.1:8081".to_string()
-            }),
-        )
-        .map_err(|error| error.to_string())?;
-    if !reachable {
-        return Err(command_error(
-            state,
-            "hunyuan_generation_provider_unavailable",
-            "Hunyuan3D is not answering on http://127.0.0.1:8081 and could not be started. Install it or set its path in Settings, then retry.",
-        ));
-    }
-    let admission_inputs = job_creation::hunyuan_inputs(&input.request);
-    let snapshot = current_hardware_snapshot(state);
     let registry = state.provider_registry.lock().unwrap().clone();
-    let mut created = jobs::create_hunyuan_generation(&project, &registry, &snapshot, input)
-        .map_err(|error| command_error(state, "hunyuan_generation_job_create_failed", error))?;
+    let snapshot = current_hardware_snapshot(state);
+    let admission_inputs = job_creation::hunyuan_inputs(&input.request);
+    let provider_id = input
+        .provider_id
+        .clone()
+        .unwrap_or_else(|| hunyuan_generation::HUNYUAN_PROVIDER_ID.to_string());
+    let manifest = registry.manifest(&provider_id).cloned().ok_or_else(|| {
+        command_error(
+            state,
+            "hunyuan_generation_job_create_failed",
+            format!("{provider_id} is not registered"),
+        )
+    })?;
+    let reservation_id = uuid::Uuid::now_v7();
+    let reserve_project = project.clone();
+    let reserve_input = input.clone();
+    let start_runtime_manager = runtime_manager_handle(state);
+    let start_registry = state.provider_registry.clone();
+    let admit_project = project.clone();
+    let admit_registry = registry.clone();
+    let mut created = start_reserved_hunyuan_job(
+        &project,
+        move || {
+            jobs::reserve_hunyuan_generation(
+                &reserve_project,
+                &reservation_id,
+                &reserve_input,
+                &manifest,
+            )
+            .map_err(|error| ReservationFailure {
+                code: "hunyuan_generation_job_create_failed",
+                message: error.to_string(),
+            })
+        },
+        move |job_id: &str| {
+            let job_id = job_id.to_string();
+            let runtime_manager = start_runtime_manager.clone();
+            let registry = start_registry.clone();
+            async move {
+                let mut reachable = local_hunyuan_reachable();
+                if !reachable
+                    && installed_demand_engines()
+                        .iter()
+                        .any(|engine| engine == "hunyuan3d")
+                {
+                    reachable = wait_for_provider_ready(
+                        &runtime_manager,
+                        "hunyuan3d",
+                        &move || local_hunyuan_reachable(),
+                        ENGINE_READY_MAX_WAIT,
+                    )
+                    .await;
+                }
+                registry
+                    .lock()
+                    .unwrap()
+                    .set_local_hunyuan_state(
+                        true,
+                        reachable,
+                        true,
+                        Some(if reachable {
+                            "Hunyuan3D server ready".to_string()
+                        } else {
+                            "Hunyuan3D server unreachable on http://127.0.0.1:8081".to_string()
+                        }),
+                    )
+                    .map_err(|error| ReservationFailure {
+                        code: "hunyuan_generation_job_create_failed",
+                        message: error.to_string(),
+                    })?;
+                if reachable {
+                    Ok(())
+                } else {
+                    Err(ReservationFailure {
+                        code: "hunyuan_generation_provider_unavailable",
+                        message: format!(
+                            "Hunyuan3D is not answering on http://127.0.0.1:8081 and could not be started; job {job_id} is recorded as failed. Install it or set its path in Settings, then retry."
+                        ),
+                    })
+                }
+            }
+        },
+        move |job_id: &str| {
+            let job_id = job_id.to_string();
+            let project = admit_project.clone();
+            let registry = admit_registry.clone();
+            let snapshot = snapshot;
+            async move {
+                jobs::admit_reserved_hunyuan_generation(
+                    &project, &registry, &snapshot, input, &job_id,
+                )
+                .map_err(|error| ReservationFailure {
+                    code: "hunyuan_generation_job_create_failed",
+                    message: error.to_string(),
+                })
+            }
+        },
+    )
+    .await
+    .map_err(|failure| command_error(state, failure.code, &failure.message))?;
     record_test_configuration(state, &project, &created.job.job_id);
     let provider_id = jobs::stored_job_provider_id(&project, &created.job.job_id);
     attach_job_admission(
@@ -7255,22 +8178,28 @@ fn verify_asset_approved_for_unity_delivery(
 ) -> Result<jobs::UnityDelivery, String> {
     let guard = state.current_project.lock().unwrap();
     let project = guard.as_ref().ok_or("no project open")?;
-    // verify_asset_approved_for_unity_delivery returns (asset_id, checksum)
-    // We need to get the full UnityDelivery for the asset
-    let delivery_result = jobs::verify_asset_approved_for_unity_delivery(project, &asset_id);
+    verify_unity_delivery_for_asset(project, &asset_id)
+}
 
-    match delivery_result {
-        Ok((asset_id, _checksum)) => {
-            // Get the delivery record for this asset
-            let guard = state.current_project.lock().unwrap();
-            let project = guard.as_ref().ok_or("no project open")?;
-            jobs::list_unity_deliveries(project, None, Some(asset_id))
-                .map(|deliveries| deliveries.into_iter().next())
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "No delivery found for asset".to_string())
-        }
-        Err(e) => Err(e.to_string()),
-    }
+/// Current authorization plus the delivery that records it.
+///
+/// One project lock is held for the whole read: the previous version re-locked
+/// `current_project` inside the match while the first guard was still alive,
+/// which would deadlock the moment the authorization query succeeded.
+fn verify_unity_delivery_for_asset(
+    project: &project::ProjectState,
+    asset_id: &str,
+) -> Result<jobs::UnityDelivery, String> {
+    let (asset_id, _checksum) = jobs::verify_asset_approved_for_unity_delivery(project, asset_id)
+        .map_err(|error| error.to_string())?;
+    jobs::list_unity_deliveries(project, None, Some(asset_id))
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            "this asset is approved but has never been sent to Unity, so there is no delivery to verify"
+                .to_string()
+        })
 }
 
 #[tauri::command]
@@ -8098,13 +9027,24 @@ const ENGINE_READY_MAX_WAIT: std::time::Duration = std::time::Duration::from_sec
 /// same model-load reality as [`ENGINE_READY_MAX_WAIT`].
 const ENGINE_HEAL_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
 
+/// The shared runtime manager handle, cloned out of the app state so a call
+/// site can hold it across an `.await` without borrowing `State` — the reserved
+/// image-job path must pass it into a closure that starts the engine.
+fn runtime_manager_handle(state: &State<'_, AppState>) -> RuntimeManager {
+    (*state.runtime_manager.lock().unwrap()).clone()
+}
+
 /// Job-time engine readiness: when a generation provider's health probe
 /// fails, kick its runtime and wait for the probe to pass instead of failing
 /// the job on a cold or mid-restart engine. `start_runtime` is idempotent and
 /// the watchdog may already be mid-restart — waiting beats erroring. Returns
 /// true when `probe` passed within `max_wait`.
+///
+/// This is a real side effect (it launches the engine), so a caller that also
+/// creates a job must hold that job's durable row first: see
+/// [`start_reserved_image_job`].
 async fn wait_for_provider_ready(
-    state: &State<'_, AppState>,
+    runtime_manager: &RuntimeManager,
     runtime_id: &str,
     probe: &(dyn Fn() -> bool + Send + Sync),
     max_wait: std::time::Duration,
@@ -8112,7 +9052,6 @@ async fn wait_for_provider_ready(
     if probe() {
         return true;
     }
-    let runtime_manager = (*state.runtime_manager.lock().unwrap()).clone();
     if let Err(error) = runtime_manager.start_runtime(runtime_id).await {
         tracing::warn!(?error, runtime_id, "engine kick failed at job creation");
     }
@@ -9188,6 +10127,19 @@ async fn tick_create_delivery(
         return fail(format!("engine project target is not a valid Unity project: {unity_root}"));
     }
     let category = parse_delivery_category(project, &asset_id, Some(&record.spec.delivery_category));
+    // Reserve before the copy: a delivery that takes minutes cannot outlive its
+    // own history, and the pipeline links the row that actually exists.
+    let reservation = match engine_delivery::begin_delivery(
+        project,
+        &asset_id,
+        engine_delivery::Engine::Unity,
+        &unity_root,
+        "",
+        "",
+    ) {
+        Ok(reservation) => reservation,
+        Err(error) => return fail(format!("delivery authorization failed: {error}")),
+    };
     match asset_delivery::deploy_model3d_to_unity(project, &asset_id, "", &unity_root, category) {
         Ok(deployment) => {
             // The deployed bytes must be the approved bytes: hash what landed.
@@ -9213,15 +10165,16 @@ async fn tick_create_delivery(
                 backup_path: None,
                 import_confirmed: false,
             };
-            // History must never fail a proven delivery: a logging miss is a
-            // warning, not a second copy.
-            let recorded = engine_delivery::record_delivery(project, &asset_id, engine_delivery::Engine::Unity, &history)
-                .unwrap_or_else(|error| {
-                    state.logger.warn("pipeline_delivery_history_failed", &error);
-                    deployment.delivery_id.clone()
-                });
-            let _ = recorded;
-            if let Err(error) = sequential_pipeline::set_linkage(project, &record.pipeline_id, "delivery_id", &deployment.delivery_id) {
+            // The row was written before the copy, so finalization only records
+            // the paths. If it fails the row stays `preparing` and the warning
+            // says so — history is never lost, because it never depended on this
+            // write succeeding.
+            if let Err(error) =
+                engine_delivery::finalize_delivery(project, &reservation, &history)
+            {
+                state.logger.warn("pipeline_delivery_history_failed", &error);
+            }
+            if let Err(error) = sequential_pipeline::set_linkage(project, &record.pipeline_id, "delivery_id", &reservation.delivery_id) {
                 return fail(error.to_string());
             }
             let record = sequential_pipeline::transition(
@@ -9234,7 +10187,10 @@ async fn tick_create_delivery(
             .map_err(|error| command_error(state, "pipeline_tick_failed", error))?;
             Ok(sequential_pipeline::PipelineView::from(&record))
         }
-        Err(error) => fail(format!("delivery refused: {error}")),
+        Err(error) => {
+            let _ = engine_delivery::fail_delivery(project, &reservation, &error);
+            fail(format!("delivery refused: {error}"))
+        }
     }
 }
 
@@ -9523,23 +10479,65 @@ fn deploy_model3d_to_unity(
         }
     };
 
-    let deployment =
-        asset_delivery::deploy_model3d_to_unity(project, &asset_id, "", &target_id, cat)
-            .map_err(|e| command_error(&state, "unity_deploy_failed", e))?;
+    // Reservation first: the delivery row is the authorization decision *and* the
+    // durable evidence of the copy, and it exists before a byte moves.
+    let deployment = deploy_unity_with_history(project, &asset_id, &target_id, &target_id, cat)
+        .map_err(|e| command_error(&state, "unity_deploy_failed", e))?;
 
     state.logger.info(
         "unity_deploy_succeeded",
         &format!(
             "{} -> {} ({} bytes, category={:?})",
             deployment.asset_id,
-            deployment.deployed_path.display(),
+            deployment.deployed_path,
             deployment.bytes_written,
             cat
         ),
     );
 
-    // A real deployment now leaves a real delivery row: the Asset Library
-    // history used to stay empty because nothing recorded this copy.
+    Ok(deployment)
+}
+
+/// Authorize, copy, then record — in that order.
+///
+/// 1. `begin_delivery` checks the canonical gate and writes a `preparing` row.
+///    A refused authorization writes nothing and copies nothing.
+/// 2. The copy runs with no database lock held (Blender's FBX twin can take
+///    minutes); a failed copy marks the reservation `failed`, which is the
+///    truth: nothing was delivered.
+/// 3. `finalize_delivery` records what the copy did. It does not re-authorize:
+///    a grant that expires while the copy runs must not erase the evidence of a
+///    copy the gate had already allowed, and the row is the only delivery
+///    identifier the caller ever sees.
+///
+/// A finalization failure is returned as an error, never swallowed: the asset
+/// may well be on disk, and the message says so instead of claiming success.
+fn deploy_unity_with_history(
+    project: &project::ProjectState,
+    asset_id: &str,
+    unity_root: &str,
+    target_id: &str,
+    cat: asset_delivery::AssetCategory,
+) -> Result<UnityDeploymentDto, String> {
+    let reservation = engine_delivery::begin_delivery(
+        project,
+        asset_id,
+        engine_delivery::Engine::Unity,
+        "",
+        "",
+        target_id,
+    )?;
+    let mut deployment = match asset_delivery::deploy_model3d_to_unity(
+        project, asset_id, "", unity_root, cat,
+    ) {
+        Ok(deployment) => deployment,
+        Err(error) => {
+            let _ = engine_delivery::fail_delivery(project, &reservation, &error);
+            return Err(error);
+        }
+    };
+    // The caller's delivery id must name a real row.
+    deployment.delivery_id = reservation.delivery_id.clone();
     let history = engine_delivery::DeliveryOutcome {
         engine: engine_delivery::Engine::Unity,
         project_root: deployment.unity_project_root.to_string_lossy().into_owned(),
@@ -9557,19 +10555,17 @@ fn deploy_model3d_to_unity(
         backup_path: None,
         import_confirmed: false,
     };
-    let recorded_delivery_id = engine_delivery::record_delivery(
-        project,
-        &asset_id,
-        engine_delivery::Engine::Unity,
-        &history,
-    )
-    .unwrap_or_else(|error| {
-        state.logger.warn("unity_delivery_history_failed", &error);
-        deployment.delivery_id.clone()
-    });
-
+    engine_delivery::finalize_delivery(project, &reservation, &history).map_err(
+        |error| {
+            format!(
+                "the asset was copied to {} but delivery {} could not be recorded ({error}); the record stays 'preparing' so the copy is not lost",
+                deployment.destination_folder.display(),
+                reservation.delivery_id
+            )
+        },
+    )?;
     Ok(UnityDeploymentDto {
-        delivery_id: recorded_delivery_id,
+        delivery_id: reservation.delivery_id,
         asset_id: deployment.asset_id,
         target_id: deployment.target_id,
         unity_project_root: deployment.unity_project_root.to_string_lossy().into_owned(),
@@ -9643,7 +10639,7 @@ struct DeliverAssetToEngineInput {
     category: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EngineDeliveryResult {
     delivery_id: String,
@@ -9656,7 +10652,10 @@ struct EngineDeliveryResult {
 /// Deliver one approved 3D asset into a detected engine project.
 ///
 /// Unity keeps its existing prefab/meta deployer; every other engine goes
-/// through the shared adapter. Both enforce the final approval gate.
+/// through the shared adapter. Both enforce the final approval gate **and both
+/// reserve their delivery row before a byte reaches the destination**: the row
+/// is the authorization decision and the durable evidence of the attempt, so a
+/// copy can never outlive its own history.
 #[tauri::command]
 fn deliver_asset_to_engine(
     input: DeliverAssetToEngineInput,
@@ -9664,6 +10663,29 @@ fn deliver_asset_to_engine(
 ) -> Result<EngineDeliveryResult, String> {
     let guard = state.current_project.lock().unwrap();
     let project = guard.as_ref().ok_or("no project open")?;
+    let result = deliver_asset_to_engine_inner(project, &input, |_| {})?;
+
+    state.logger.info(
+        "engine_delivery_written",
+        &format!(
+            "{} ({}) -> {}",
+            input.asset_id, result.engine, result.outcome.target_path
+        ),
+    );
+    Ok(result)
+}
+
+/// The delivery itself, without the Tauri plumbing.
+///
+/// `after_reservation` runs once the delivery row is durable and **before** the
+/// copy starts. Production passes a no-op; the regression test uses it to expire
+/// the grant at exactly the moment the old code had not yet written its row, so
+/// the ordering is proven deterministically instead of with a sleep.
+fn deliver_asset_to_engine_inner(
+    project: &project::ProjectState,
+    input: &DeliverAssetToEngineInput,
+    after_reservation: impl FnOnce(&engine_delivery::DeliveryReservation),
+) -> Result<EngineDeliveryResult, String> {
     let engine = engine_delivery::parse_engine(&input.engine)?;
     if input.project_root.trim().is_empty() {
         return Err("choose the engine project folder first".into());
@@ -9672,43 +10694,58 @@ fn deliver_asset_to_engine(
 
     if engine == engine_delivery::Engine::Unity {
         let category = parse_delivery_category(project, &input.asset_id, input.category.as_deref());
-        let deployment = asset_delivery::deploy_model3d_to_unity(
+        // The shared reserve-first Unity path: begin_delivery -> copy ->
+        // finalize/fail. It owns the reservation, so this branch cannot copy
+        // before the row exists.
+        let deployment = deploy_unity_with_history(
             project,
             &input.asset_id,
-            "",
             project_root.to_string_lossy().as_ref(),
+            "",
             category,
-        )
-        .map_err(|error| command_error(&state, "unity_deploy_failed", error))?;
+        )?;
 
         let outcome = engine_delivery::DeliveryOutcome {
             engine,
-            project_root: deployment.unity_project_root.to_string_lossy().into_owned(),
-            destination_folder: deployment.destination_folder.to_string_lossy().into_owned(),
-            target_path: deployment.deployed_path.to_string_lossy().into_owned(),
+            project_root: deployment.unity_project_root.clone(),
+            destination_folder: deployment.destination_folder.clone(),
+            target_path: deployment.deployed_path.clone(),
             target_format: "glb".into(),
             conversion: Some("GLB + .meta + prefab; FBX twin when Blender is available".into()),
             status: "ready_for_import".into(),
             message: format!(
                 "Unity files written to {}; open Unity to import them",
-                deployment.destination_folder.display()
+                deployment.destination_folder
             ),
             bytes_written: deployment.bytes_written,
             replaced_existing: false,
             backup_path: None,
             import_confirmed: false,
         };
-        let delivery_id =
-            engine_delivery::record_delivery(project, &input.asset_id, engine, &outcome)?;
         return Ok(EngineDeliveryResult {
-            delivery_id,
+            delivery_id: deployment.delivery_id,
             engine: engine_delivery::engine_slug(engine).into(),
             engine_label: engine.label().into(),
             outcome,
         });
     }
 
+    // 1. Validate the asset, its current authorization and the approved
+    //    artifact before anything is written anywhere.
     let approved = engine_delivery::approved_model_for_delivery(project, &input.asset_id)?;
+    // 2. Validate that the chosen folder really is that engine's project, so a
+    //    reservation is not written for a destination that cannot receive it.
+    //    Generic export is exempt: it creates any folder the user picks.
+    if engine != engine_delivery::Engine::Generic {
+        let detected = engine_delivery::detect_engine_project(&project_root)?;
+        if detected.engine != engine {
+            return Err(format!(
+                "that folder is a {} project, not {}",
+                detected.label,
+                engine.label()
+            ));
+        }
+    }
     let mut fbx_twin =
         engine_delivery::fbx_twin_for(project, &approved.approved_job_id, &approved.master);
     if engine == engine_delivery::Engine::Unreal && fbx_twin.is_none() {
@@ -9717,7 +10754,37 @@ fn deliver_asset_to_engine(
         fbx_twin = asset_delivery::convert_glb_to_fbx_for_unity(&approved.master);
     }
 
-    let outcome = engine_delivery::deliver(&engine_delivery::DeliveryRequest {
+    // 3. Reserve before any destination byte moves. `begin_delivery` re-checks
+    //    the canonical gate, so an expired, retired or malformed grant writes
+    //    nothing here.
+    let reservation = engine_delivery::begin_delivery(
+        project,
+        &input.asset_id,
+        engine,
+        input.project_root.trim(),
+        input.destination.as_deref().unwrap_or(""),
+        "",
+    )?;
+    after_reservation(&reservation);
+
+    // 3b. Resolve anything a previous process left mid-flight before this
+    //     delivery starts. Recovery never publishes an unpublished temporary
+    //     file and never guesses: an ambiguity is reported instead of ignored.
+    if let Err(error) = crate::delivery_journal::recover(&project_root) {
+        // A live delivery holds the lock; its transaction is not pending, so
+        // this sweep simply has nothing to do.
+        if !error.starts_with(crate::delivery_journal::LOCK_TIMEOUT) {
+            return Err(format!(
+                "a previous delivery in that project could not be recovered: {error}"
+            ));
+        }
+    }
+
+    // 4. Copy with no database lock held. The delivery gate stages and verifies
+    //    the publication of the approved job before any destination byte moves,
+    //    so the copy takes its source from the verified staging directory.
+    let publication = engine_delivery::publication_dir(&project.root, &approved.approved_job_id);
+    let outcome = match engine_delivery::deliver(&engine_delivery::DeliveryRequest {
         engine,
         project_root: &project_root,
         destination: input.destination.as_deref(),
@@ -9726,21 +10793,34 @@ fn deliver_asset_to_engine(
         checksum: &approved.checksum,
         fbx_twin: fbx_twin.as_deref(),
         replace_existing: input.replace_existing.unwrap_or(false),
-    })?;
-    let delivery_id = engine_delivery::record_delivery(project, &input.asset_id, engine, &outcome)?;
+        evidence: engine_delivery::DeliveryEvidence::Publication(&publication),
+        // Production is integrity-verified today: there is no trust store in the
+        // product, so claiming signer authenticity here would be false.
+        policy: engine_delivery::DeliveryPolicy::IntegrityVerified,
+    }) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // The copy did not happen: the reservation must say so rather than
+            // stay `preparing` or, worse, look successful.
+            let _ = engine_delivery::fail_delivery(project, &reservation, &error);
+            return Err(error);
+        }
+    };
 
-    state.logger.info(
-        "engine_delivery_written",
-        &format!(
-            "{} ({}) -> {}",
-            input.asset_id,
-            engine_delivery::engine_slug(engine),
-            outcome.target_path
-        ),
-    );
+    // 5. Record what the copy did on the row that already exists. Finalization
+    //    is a fact-recording write, not a new authorization: a grant that lapses
+    //    mid-copy must not erase the evidence of an authorized copy.
+    if let Err(error) =
+        engine_delivery::finalize_delivery(project, &reservation, &outcome)
+    {
+        return Err(format!(
+            "the asset was copied to {} but delivery {} could not be recorded ({error}); the record stays 'preparing' so the copy is not lost",
+            outcome.destination_folder, reservation.delivery_id
+        ));
+    }
 
     Ok(EngineDeliveryResult {
-        delivery_id,
+        delivery_id: reservation.delivery_id,
         engine: engine_delivery::engine_slug(engine).into(),
         engine_label: engine.label().into(),
         outcome,
@@ -11306,6 +12386,8 @@ pub fn run() {
             open_project,
             project_open_diagnose,
             close_project,
+            e2e_arm_lock_release_failure,
+            e2e_lock_release_failure_status,
             get_current_project,
             get_recent_projects,
             archive_project,
@@ -11383,6 +12465,9 @@ pub fn run() {
             get_execution_plan,
             list_execution_plans,
             sync_execution_plan,
+            advance_execution_plan,
+            approve_plan_task,
+            cancel_plan,
             pipeline_start,
             pipeline_status,
             pipeline_set_target,

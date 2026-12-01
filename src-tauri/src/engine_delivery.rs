@@ -34,6 +34,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::project::ProjectState;
+use crate::publication_gate::{self, StagedPublication};
+pub use crate::publication_gate::{DeliveryEvidence, DeliveryPolicy};
+use crate::publication_signature;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -304,7 +307,27 @@ fn safe_stem(filename: &str, fallback: &str) -> String {
     }
 }
 
-fn sha256_of(path: &Path) -> Option<String> {
+/// A process that reaches this point with `NEXORA_R4V_CRASH` naming it stops
+/// immediately, without unwinding and without running any cleanup. Only the test
+/// binary reads the variable; production builds compile the call away.
+pub(crate) fn crash_boundary(name: &str) {
+    #[cfg(test)]
+    {
+        if std::env::var("NEXORA_R4V_CRASH").ok().as_deref() == Some(name) {
+            // The child is a separate process; aborting proves the state on disk
+            // is all a later process has to go on.
+            std::process::abort();
+        }
+    }
+    let _ = name;
+}
+
+/// Replace `target` with the complete file `source` in one rename.
+pub(crate) fn atomic_replace(source: &Path, target: &Path) -> std::io::Result<()> {
+    publish_replace(source, target)
+}
+
+pub(crate) fn sha256_of(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     Some(format!("{:x}", Sha256::digest(&bytes)))
 }
@@ -335,16 +358,169 @@ pub struct DeliveryRequest<'a> {
     pub checksum: &'a str,
     pub fbx_twin: Option<&'a Path>,
     pub replace_existing: bool,
+    /// Where the evidence comes from. `Publication` is the only production
+    /// variant; the test-only `Unverified` is always refused.
+    pub evidence: DeliveryEvidence<'a>,
+    /// What this delivery may claim. Integrity and signer authenticity are
+    /// separate decisions; approval and quality are separate again.
+    pub policy: DeliveryPolicy<'a>,
+}
+
+/// The publication directory of a processing job: where the producer wrote the
+/// manifest, the report and the attestation that bind its artifacts.
+pub fn publication_dir(project_root: &Path, job_id: &str) -> PathBuf {
+    project_root
+        .join(".nexora")
+        .join("jobs")
+        .join(job_id)
+        .join("model3d_processing")
+}
+
+/// Test-only injection points along the publication sequence.
+///
+/// Each hook runs at one boundary, so a test can substitute a file, drop a
+/// junction or fail a step exactly where an attacker would. Production builds
+/// pass [`Hooks::none()`], so no hook is reachable from the shipped binary.
+#[derive(Default)]
+pub(crate) struct Hooks<'a> {
+    pub after_staging: Option<&'a mut dyn FnMut(&StagedPublication)>,
+    pub after_copy: Option<&'a mut dyn FnMut(&Path)>,
+    pub after_verify: Option<&'a mut dyn FnMut(&Path)>,
+    pub after_close: Option<&'a mut dyn FnMut(&Path)>,
+    pub after_backup: Option<&'a mut dyn FnMut(&Path)>,
+    pub after_publish: Option<&'a mut dyn FnMut(&Path)>,
+}
+
+impl Hooks<'_> {
+    pub(crate) fn none() -> Self {
+        Self::default()
+    }
+}
+
+impl Hooks<'_> {
+    fn staging(&mut self, staged: &StagedPublication) {
+        if let Some(hook) = self.after_staging.as_mut() {
+            hook(staged);
+        }
+    }
+
+    fn copied(&mut self, temp: &Path) {
+        if let Some(hook) = self.after_copy.as_mut() {
+            hook(temp);
+        }
+    }
+
+    fn verified(&mut self, temp: &Path) {
+        if let Some(hook) = self.after_verify.as_mut() {
+            hook(temp);
+        }
+    }
+
+    fn closed(&mut self, temp: &Path) {
+        if let Some(hook) = self.after_close.as_mut() {
+            hook(temp);
+        }
+    }
+
+    fn backed_up(&mut self, backup: &Path) {
+        if let Some(hook) = self.after_backup.as_mut() {
+            hook(backup);
+        }
+    }
+
+    fn published(&mut self, target: &Path) {
+        if let Some(hook) = self.after_publish.as_mut() {
+            hook(target);
+        }
+    }
 }
 
 /// Copy the approved master (or its engine-specific twin) into a detected project.
 pub fn deliver(request: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, String> {
+    deliver_inner(request, &mut Hooks::none())
+}
+
+/// The delivery path with a hook after staging (R-4t's seam, kept for those tests).
+#[cfg(test)]
+pub(crate) fn deliver_with_tamper(
+    request: &DeliveryRequest<'_>,
+    after_staging: &mut dyn FnMut(&StagedPublication),
+) -> Result<DeliveryOutcome, String> {
+    let mut hooks = Hooks::none();
+    hooks.after_staging = Some(after_staging);
+    deliver_inner(request, &mut hooks)
+}
+
+/// The delivery path with arbitrary hooks (R-4u: every publication boundary).
+#[cfg(test)]
+pub(crate) fn deliver_with_hooks(
+    request: &DeliveryRequest<'_>,
+    hooks: &mut Hooks<'_>,
+) -> Result<DeliveryOutcome, String> {
+    deliver_inner(request, hooks)
+}
+
+/// The delivery body. `hooks` is empty in production; see [`Hooks`].
+fn deliver_inner(
+    request: &DeliveryRequest<'_>,
+    hooks: &mut Hooks<'_>,
+) -> Result<DeliveryOutcome, String> {
     if !request.master.is_file() {
         return Err(format!(
             "approved master file not found on disk: {}",
             request.master.display()
         ));
     }
+
+    // Evidence gate. Runs before the destination is touched: a publication whose
+    // staged copy fails verification never reaches the engine folder, and the
+    // bytes that are copied are the bytes that were verified.
+    let publication: Option<StagedPublication> = match request.evidence {
+        DeliveryEvidence::Publication(directory) => Some(
+            publication_gate::stage_and_copy(
+                directory,
+                &std::env::temp_dir(),
+                publication_gate::verify_staged_evidence,
+            )
+            .map_err(|error| format!("publication evidence refused: {error}"))?,
+        ),
+        // Test builds can name this variant; it never authorizes a copy. The
+        // variant does not exist in a production build at all, so there is no
+        // runtime path that can reach a delivery without evidence.
+        #[cfg(test)]
+        DeliveryEvidence::Unverified(reason) => {
+            return Err(format!(
+                "unverified delivery refused: {} names no publication, and every job artifact must be verified (policy {}; {reason})",
+                request.master.display(),
+                publication_gate::POLICY_VERSION
+            ));
+        }
+    };
+
+    if let Some(staged) = publication.as_ref() {
+        hooks.staging(staged);
+    }
+
+    // Signer authenticity is a second, independent decision. When it is required
+    // and the store or attestation is unusable, the delivery does not happen.
+    let authenticated_by = match request.policy {
+        DeliveryPolicy::IntegrityVerified => None,
+        DeliveryPolicy::SignerAuthenticated {
+            trust_store,
+            attestation,
+        } => {
+            let store = publication_signature::TrustStore::load(trust_store)
+                .map_err(|error| format!("signature verification refused: {error}"))?;
+            let (payload, key_id) = publication_signature::verify_file(attestation, &store)
+                .map_err(|error| format!("signature verification refused: {error}"))?;
+            let staged = publication.as_ref().ok_or_else(|| {
+                "signature verification refused: no staged publication to bind".to_string()
+            })?;
+            publication_gate::bind_payload(&payload, staged)
+                .map_err(|error| format!("signature verification refused: {error}"))?;
+            Some(key_id)
+        }
+    };
     if request.engine == Engine::Generic {
         // A generic export has no engine marker to validate; the chosen folder
         // is created when missing and is the only thing written to.
@@ -365,7 +541,17 @@ pub fn deliver(request: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, String>
         }
     }
 
-    let plan = plan_format(request.engine, request.master, request.fbx_twin);
+    let mut plan = plan_format(request.engine, request.master, request.fbx_twin);
+    // Under publication evidence an Unreal twin is derived from the verified
+    // master inside this delivery, so the caller does not need to have run the
+    // Blender pass first. Without publication evidence there is nothing to
+    // derive it from and the existing rule stands.
+    if request.engine == Engine::Unreal
+        && matches!(request.evidence, DeliveryEvidence::Publication(_))
+    {
+        plan.available = true;
+        plan.note = "the FBX twin is derived from the verified master in this delivery".into();
+    }
     if !plan.available {
         return Err(plan.note);
     }
@@ -390,21 +576,76 @@ pub fn deliver(request: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, String>
     std::fs::create_dir_all(&destination_folder)
         .map_err(|error| format!("could not create destination folder: {error}"))?;
 
-    let source = match request.engine {
-        Engine::Unreal => request
+    // Unreal cannot import glTF, so its delivered file is an FBX conversion.
+    // It is converted **fresh** from the verified master in this call and never
+    // taken from a cache: a cached FBX could belong to an older master, and its
+    // size says nothing about that. The master is re-hashed afterwards, so a
+    // staged master swapped during the conversion is refused rather than
+    // converted.
+    let source: PathBuf = match (&publication, request.engine) {
+        (Some(staged), Engine::Unreal) => {
+            let before = staged
+                .master_digest()
+                .ok_or_else(|| "the staged manifest records no master digest".to_string())?;
+            let fbx = crate::asset_delivery::convert_glb_to_fbx_fresh(&staged.master())?;
+            let after = sha256_of(&staged.master()).ok_or_else(|| {
+                "the staged master could not be re-read after conversion".to_string()
+            })?;
+            if after != before {
+                return Err(
+                    "the staged master changed while the FBX was derived; nothing was delivered"
+                        .into(),
+                );
+            }
+            fbx
+        }
+        (Some(staged), _) => staged.master(),
+        (None, Engine::Unreal) => request
             .fbx_twin
-            .ok_or_else(|| "an FBX twin is required for Unreal delivery".to_string())?,
-        _ => request.master,
+            .ok_or_else(|| "an FBX twin is required for Unreal delivery".to_string())?
+            .to_path_buf(),
+        (None, _) => request.master.to_path_buf(),
     };
     let stem = safe_stem(request.filename, "asset");
     let target_path = destination_folder.join(format!("{stem}.{}", plan.target_format));
 
-    let mut replaced_existing = false;
-    let mut backup_path = None;
+    // The destination must still be the approved one. A folder swapped for a
+    // junction or symlink since it was created resolves outside the project, so
+    // the publication is refused instead of writing through the link.
+    check_destination_identity(request.project_root, &destination_folder)?;
+
+    // The bytes that may be published, and the digest they must have.
+    let source_digest = sha256_of(&source)
+        .ok_or_else(|| format!("the approved source {} cannot be hashed", source.display()))?;
+    let source_len = std::fs::metadata(&source)
+        .map_err(|error| format!("could not measure the approved source: {error}"))?
+        .len();
+    if source_len == 0 {
+        return Err(format!(
+            "the approved source {} is empty; nothing was delivered",
+            source.display()
+        ));
+    }
+    // For a GLB the digest the publication must match is the manifest's master
+    // digest — not merely the digest of whatever file happens to be at the
+    // source path, which an attacker could have replaced after verification.
+    if request.engine != Engine::Unreal {
+        if let Some(digest) = publication
+            .as_ref()
+            .and_then(StagedPublication::master_digest)
+        {
+            if digest != source_digest {
+                return Err(format!(
+                    "the verified source does not hash to the manifest's master digest ({} != {}); nothing was delivered",
+                    source_digest, digest
+                ));
+            }
+        }
+    }
+
     if target_path.exists() {
-        let same_content = sha256_of(&target_path)
-            .zip(Some(request.checksum.to_string()))
-            .is_some_and(|(existing, approved)| existing == approved);
+        let same_content =
+            sha256_of(&target_path).is_some_and(|existing| existing == source_digest);
         if same_content {
             return Ok(DeliveryOutcome {
                 engine: request.engine,
@@ -430,52 +671,244 @@ pub fn deliver(request: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, String>
                 target_path.display()
             ));
         }
-        // Replacing is explicit, and the previous file is preserved beside it.
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let backup = destination_folder.join(format!("{stem}.{}.{stamp}.bak", plan.target_format));
-        std::fs::copy(&target_path, &backup)
-            .map_err(|error| format!("could not back up the existing file: {error}"))?;
+    }
+
+    // 0. Record the delivery durably before any temporary file exists. The
+    //    journal is what lets a later process tell a crashed attempt from a
+    //    finished one; it is removed only after the publication is committed.
+    let previous_digest = if target_path.exists() {
+        sha256_of(&target_path)
+    } else {
+        None
+    };
+    let previous_size = previous_digest.as_ref().and_then(|_| {
+        std::fs::metadata(&target_path)
+            .ok()
+            .map(|metadata| metadata.len())
+    });
+    crash_boundary("before_journal");
+    let mut journal = crate::delivery_journal::DeliveryJournal::begin(
+        request.project_root,
+        &target_path,
+        &destination_folder,
+        &source_digest,
+        source_len,
+        previous_digest,
+        previous_size,
+        request.engine.label(),
+    )?;
+
+    // 1. A private temporary file on the destination volume, created exclusively
+    //    so a name someone else planted cannot be reused or linked. Its name
+    //    carries the delivery id, which is what lets recovery prove the file is
+    //    its own before deleting it.
+    if crate::delivery_journal::fault("delivery_temp_create") {
+        return Err("could not create a private temporary file: injected failure".into());
+    }
+    let (temp_path, mut temp_file) = create_private_temp(
+        &destination_folder,
+        &stem,
+        &plan.target_format,
+        journal.id(),
+    )?;
+    journal.advance(
+        crate::delivery_journal::JournalState::TempAllocated,
+        Some(&temp_path),
+        None,
+    )?;
+    crash_boundary("temp_created");
+    let publish = (|| -> Result<(), String> {
+        // 2. Copy the verified bytes into it.
+        {
+            if crate::delivery_journal::fault("delivery_copy") {
+                return Err("could not copy the approved asset: injected copy failure".into());
+            }
+            let mut from = std::fs::File::open(&source)
+                .map_err(|error| format!("could not open the approved source: {error}"))?;
+            std::io::copy(&mut from, &mut temp_file)
+                .map_err(|error| format!("could not copy the approved asset: {error}"))?;
+        }
+        if crate::delivery_journal::fault("delivery_flush") {
+            return Err("could not flush the delivered copy: injected flush failure".into());
+        }
+        temp_file
+            .sync_all()
+            .map_err(|error| format!("could not flush the delivered copy: {error}"))?;
+        hooks.copied(&temp_path);
+
+        // 3. Verify the exact temporary file: size and digest of the bytes that
+        //    are about to be published, read back through the same handle.
+        if crate::delivery_journal::fault("delivery_digest") {
+            return Err("the temporary copy could not be verified: injected read failure".into());
+        }
+        let (temp_len, temp_digest) = digest_of_open_file(&mut temp_file)?;
+        if temp_len != source_len || temp_digest != source_digest {
+            return Err(format!(
+                "the temporary copy is not the verified source ({temp_len} bytes, {temp_digest}); nothing was published"
+            ));
+        }
+        hooks.verified(&temp_path);
+        // Re-check size and digest *after* the hook, so a file substituted in the
+        // window between verification and publication is still caught. This is a
+        // detection window of microseconds, and the check below is the last word
+        // before the bytes become visible.
+        let (temp_len, temp_digest) = digest_of_open_file(&mut temp_file)?;
+        if temp_len != source_len || temp_digest != source_digest {
+            return Err(format!(
+                "the temporary copy changed after verification ({temp_len} bytes, {temp_digest}); nothing was published"
+            ));
+        }
+        drop(temp_file);
+        // The private handle is closed now: the file is still not at the final
+        // name, and the last identity checks run before the rename.
+        hooks.closed(&temp_path);
+        journal.advance(
+            crate::delivery_journal::JournalState::TempVerified,
+            Some(&temp_path),
+            None,
+        )?;
+        crash_boundary("temp_verified");
+        // The handle is closed for the rename; re-check identity right before it.
+        check_destination_identity(request.project_root, &destination_folder)?;
+        if target_path.exists() && !request.replace_existing {
+            return Err(format!(
+                "{} appeared during the delivery; nothing was published",
+                target_path.display()
+            ));
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = publish {
+        return Err(cleanup_failure(&temp_path, error));
+    }
+
+    // 4. Back up an existing destination, then publish the verified temporary
+    //    file under the final name in one filesystem operation.
+    let mut replaced_existing = false;
+    let mut backup_path: Option<String> = None;
+    if target_path.exists() {
+        // The backup name carries the delivery id: recovery may only delete a
+        // backup it can prove belongs to this transaction.
+        let backup = destination_folder.join(format!(
+            "{stem}.{}.{}.bak",
+            journal.id(),
+            plan.target_format
+        ));
+        if crate::delivery_journal::fault("delivery_backup_copy") {
+            return Err(cleanup_failure(
+                &temp_path,
+                "could not back up the existing file: injected copy failure".to_string(),
+            ));
+        }
+        if let Err(error) = std::fs::copy(&target_path, &backup) {
+            // Nothing was replaced: the existing file is untouched and the
+            // verified temporary copy is removed rather than left behind.
+            return Err(cleanup_failure(
+                &temp_path,
+                format!("could not back up the existing file: {error}"),
+            ));
+        }
+        if crate::delivery_journal::fault("delivery_backup_digest") {
+            let _ = std::fs::remove_file(&backup);
+            return Err(cleanup_failure(
+                &temp_path,
+                "the backup cannot be read back: injected digest failure".to_string(),
+            ));
+        }
+        let backup_digest =
+            sha256_of(&backup).ok_or_else(|| "the backup cannot be read back".to_string())?;
+        let original_digest = sha256_of(&target_path)
+            .ok_or_else(|| "the existing file cannot be read".to_string())?;
+        if backup_digest != original_digest {
+            let _ = std::fs::remove_file(&backup);
+            return Err(cleanup_failure(
+                &temp_path,
+                "the backup does not match the file it copied; nothing was replaced".to_string(),
+            ));
+        }
+        hooks.backed_up(&backup);
+        if let Err(error) = journal.advance(
+            crate::delivery_journal::JournalState::BackupReady,
+            Some(&temp_path),
+            Some(&backup),
+        ) {
+            // The backup and the marker stay (recovery names them); the
+            // temporary file is ours and must not leak.
+            return Err(cleanup_failure(&temp_path, error));
+        }
+        crash_boundary("backup_ready");
         backup_path = Some(backup.to_string_lossy().into_owned());
         replaced_existing = true;
     }
 
-    // Temporary name + rename: a failed copy can never leave a partial asset.
-    let temp_path = destination_folder.join(format!(".{stem}.{}.nexora-tmp", plan.target_format));
-    std::fs::copy(source, &temp_path)
-        .map_err(|error| format!("could not copy the approved asset into the project: {error}"))?;
-    if target_path.exists() {
-        std::fs::remove_file(&target_path)
-            .map_err(|error| format!("could not replace the existing asset: {error}"))?;
+    // Publication intent is durable before the rename: a later process that
+    // finds this state may conclude the rename could have happened.
+    if let Err(error) = journal.advance(
+        crate::delivery_journal::JournalState::Replacing,
+        Some(&temp_path),
+        backup_path.as_deref().map(Path::new),
+    ) {
+        // Publication intent could not be recorded, so nothing was replaced;
+        // the temporary file is removed and the marker is left for recovery.
+        return Err(cleanup_failure(&temp_path, error));
     }
-    std::fs::rename(&temp_path, &target_path).map_err(|error| {
-        let _ = std::fs::remove_file(&temp_path);
-        format!("could not finish writing the asset: {error}")
-    })?;
-    // Success is only reported for a file that is really on disk with the
-    // approved bytes. A short or empty copy must not look like a delivery.
-    let bytes_written = std::fs::metadata(&target_path)
-        .map_err(|error| format!("the deployed file could not be read back: {error}"))?
-        .len();
-    if bytes_written == 0 {
+    crash_boundary("before_replace");
+    if crate::delivery_journal::fault("delivery_replace") {
+        return Err(cleanup_failure(
+            &temp_path,
+            "could not finish writing the asset: injected replace failure".to_string(),
+        ));
+    }
+    if let Err(error) = publish_replace(&temp_path, &target_path) {
+        return Err(cleanup_failure(
+            &temp_path,
+            format!("could not finish writing the asset: {error}"),
+        ));
+    }
+
+    // 5. Confirmation after publication. The bytes were verified before the
+    //    rename, so this cannot be what makes them trusted; it catches the
+    //    narrow case where someone modified the file in the moment between the
+    //    rename and this read, and it never leaves those bytes in place.
+    let published = sha256_of(&target_path);
+    let published_len = std::fs::metadata(&target_path)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    if crate::delivery_journal::fault("delivery_post_publish")
+        || published.as_deref() != Some(source_digest.as_str())
+        || published_len != source_len
+    {
+        let mut detail = String::new();
+        if let Err(remove) = std::fs::remove_file(&target_path) {
+            detail.push_str(&format!(
+                " (the rejected file could not be removed: {remove})"
+            ));
+        }
+        if let Some(backup) = backup_path.as_deref() {
+            if crate::delivery_journal::fault("delivery_rollback") {
+                detail.push_str(" (the previous file was not restored: injected rollback failure)");
+            } else if let Err(restore) = std::fs::copy(backup, &target_path) {
+                detail.push_str(&format!(
+                    " (the previous file could not be restored: {restore})"
+                ));
+            }
+        }
         return Err(format!(
-            "the deployed file {} is empty; the approved asset was kept",
+            "the published file {} does not match the verified bytes; it was removed and any previous file restored{detail}",
             target_path.display()
         ));
     }
-    if source == request.master {
-        let expected = std::fs::metadata(request.master)
-            .map_err(|error| format!("could not re-read the approved asset: {error}"))?
-            .len();
-        if bytes_written != expected {
-            return Err(format!(
-                "the deployed file is {bytes_written} bytes but the approved asset is {expected} bytes"
-            ));
-        }
-    }
+    hooks.published(&target_path);
+    crash_boundary("after_replace");
+    journal.advance(
+        crate::delivery_journal::JournalState::Published,
+        Some(&temp_path),
+        backup_path.as_deref().map(Path::new),
+    )?;
+    crash_boundary("after_publish_verified");
 
+    let bytes_written = source_len;
     let import_confirmed = import_confirmed(request.engine, &target_path);
     let status = if import_confirmed {
         "delivered"
@@ -499,6 +932,20 @@ pub fn deliver(request: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, String>
     if let Some(backup) = backup_path.as_deref() {
         message.push_str(&format!(" Previous file kept at {backup}."));
     }
+    message.push_str(&format!(" Evidence: {}.", request.evidence.label()));
+    message.push_str(&format!(" Policy: {}.", request.policy.label()));
+    if let Some(key_id) = authenticated_by {
+        message.push_str(&format!(" Signed by {key_id}."));
+    }
+
+    // Everything the caller will be told is true on disk. Commit the journal,
+    // then remove it: a crash between the two leaves a `committed` record, which
+    // recovery verifies and clears.
+    if crate::delivery_journal::fault("delivery_commit") {
+        return Err("could not record the delivery commit: injected failure".into());
+    }
+    journal.finish()?;
+    crash_boundary("committed");
 
     Ok(DeliveryOutcome {
         engine: request.engine,
@@ -514,6 +961,138 @@ pub fn deliver(request: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, String>
         backup_path,
         import_confirmed,
     })
+}
+
+/// The destination folder must still resolve inside the project.
+fn check_destination_identity(project_root: &Path, destination: &Path) -> Result<(), String> {
+    let root = std::fs::canonicalize(project_root)
+        .map_err(|error| format!("the project folder cannot be resolved: {error}"))?;
+    let folder = std::fs::canonicalize(destination)
+        .map_err(|error| format!("the destination folder cannot be resolved: {error}"))?;
+    if !folder.starts_with(&root) {
+        return Err(format!(
+            "the destination folder {} no longer resolves inside the project (a junction, symlink \
+             or replaced parent was refused)",
+            destination.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Remove a temporary file and fold any failure into the caller's error.
+///
+/// A cleanup that fails silently would hide a file that is neither published nor
+/// obviously abandoned; the message says where it is so it can be inspected.
+fn cleanup_failure(temp: &Path, error: String) -> String {
+    match std::fs::remove_file(temp) {
+        Ok(()) => error,
+        Err(cleanup) => format!(
+            "{error} (the temporary file {} could not be removed: {cleanup})",
+            temp.display()
+        ),
+    }
+}
+
+/// Create a uniquely named temporary file next to the destination, exclusively
+/// and without sharing: another process cannot open it for writing while the
+/// verified bytes are written and hashed.
+fn create_private_temp(
+    folder: &Path,
+    stem: &str,
+    extension: &str,
+    delivery_id: &str,
+) -> Result<(PathBuf, std::fs::File), String> {
+    use std::io::ErrorKind;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..16u32 {
+        let name = format!(".{stem}.{delivery_id}-{nanos}-{attempt}.{extension}.nexora-tmp");
+        let path = folder.join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Deny other processes read/write/delete while the file is open.
+            options.share_mode(0);
+        }
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "could not create a private temporary file in {}: {error}",
+                    folder.display()
+                ))
+            }
+        }
+    }
+    Err("could not create a private temporary file: every candidate name exists".into())
+}
+
+/// Length and SHA-256 of an open file, read from its current contents.
+fn digest_of_open_file(file: &mut std::fs::File) -> Result<(u64, String), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| format!("could not rewind the temporary copy: {error}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("could not read the temporary copy: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        total += read as u64;
+    }
+    Ok((total, format!("{:x}", hasher.finalize())))
+}
+
+/// Publish `temp` at `target`, replacing an existing file in one operation.
+#[cfg(windows)]
+fn publish_replace(temp: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use winapi::um::winbase::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    // A consumer (an engine, an editor) may hold the destination open for a few
+    // milliseconds; Windows then refuses the replace with a sharing violation.
+    // Retrying a bounded number of times turns that transient into success
+    // without hiding a real failure: if it still fails, the delivery fails.
+    let mut last = None;
+    for attempt in 0..6 {
+        let result = unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if result != 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        let code = error.raw_os_error().unwrap_or(0);
+        // 5 = access denied (open without delete sharing), 32 = sharing violation.
+        if code != 5 && code != 32 {
+            return Err(error);
+        }
+        last = Some(error);
+        if attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("the replace failed")))
+}
+
+#[cfg(not(windows))]
+fn publish_replace(temp: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::rename(temp, target)
 }
 
 /// Engine-side evidence that the file was really imported.
@@ -673,12 +1252,40 @@ fn now_ms() -> i64 {
 /// `unity_destination_folder` hold the project and destination for every engine,
 /// and `engine` says which one. Nothing here claims an import.
 #[allow(clippy::too_many_arguments)]
-pub fn record_delivery(
+/// A delivery row written *before* the copy starts.
+///
+/// The reservation is the authorization decision and the durable evidence of
+/// intent in one write: a long copy (Blender FBX conversion can take minutes)
+/// can no longer outlive its own history, and a crash mid-copy leaves a
+/// `preparing` row that says exactly what is known — the copy was started and
+/// its outcome was never recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryReservation {
+    pub delivery_id: String,
+    pub revision: i64,
+    /// The asset the authorization was granted for. Finalization checks this
+    /// against the row, so one delivery's reservation cannot be used to record
+    /// another asset's copy.
+    pub asset_id: String,
+    pub engine: Engine,
+}
+
+/// Authorize a delivery and persist its `preparing` row, before any file moves.
+///
+/// The same canonical gate every other delivery writer uses
+/// (`valid_asset_approvals`, final stages), so an expired, revoked, retired or
+/// malformed grant still refuses here and writes nothing.
+/// The engine project root and destination folder are filled in on finalization:
+/// this row records the authorization and the intent, not a copy that has not
+/// happened yet.
+pub fn begin_delivery(
     project: &ProjectState,
     asset_id: &str,
     engine: Engine,
-    outcome: &DeliveryOutcome,
-) -> Result<String, String> {
+    project_root: &str,
+    destination_folder: &str,
+    target_id: &str,
+) -> Result<DeliveryReservation, String> {
     let db = project.db.lock().map_err(|error| error.to_string())?;
     // `asset_approvals` is keyed by asset_id, which is the approval reference a
     // delivery row can always carry.
@@ -702,11 +1309,15 @@ pub fn record_delivery(
         .ok()
         .flatten()
         .ok_or_else(|| "asset has no processing job to trace".to_string())?;
+    // Revision counts attempts for this asset and engine. It deliberately does
+    // not key on the project root: a reservation is written before the root is
+    // resolved, so keying on it would hand a retry the same number as the row it
+    // finalized.
     let revision: i64 = db
         .query_row(
             "SELECT COALESCE(MAX(delivery_revision), 0) + 1 FROM unity_deliveries
-             WHERE asset_id=?1 AND engine=?2 AND unity_project_root=?3",
-            rusqlite::params![asset_id, engine_slug(engine), outcome.project_root.clone()],
+             WHERE asset_id=?1 AND engine=?2",
+            rusqlite::params![asset_id, engine_slug(engine)],
             |row| row.get(0),
         )
         .unwrap_or(1);
@@ -723,35 +1334,126 @@ pub fn record_delivery(
         "INSERT INTO unity_deliveries (
             delivery_id, asset_id, approval_id, processing_job_id, target_id,
             approved_artifact_checksum, unity_project_root, unity_destination_folder,
-            delivery_revision, status, error_message, imported_asset_path, prefab_path,
-            validation_report, created_at_ms, updated_at_ms, completed_at_ms,
-            engine, target_path, target_format, conversion_note, verification_note
-         ) VALUES (
-            ?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, NULL, ?10, NULL, NULL,
-            ?11, ?11, NULL, ?12, ?13, ?14, ?15, ?16
-         )",
+            delivery_revision, status, created_at_ms, updated_at_ms, completed_at_ms, engine
+         ) VALUES (?1, ?2, ?3, ?4, ?11, ?5, ?6, ?7, ?8, 'preparing', ?9, ?9, NULL, ?10)",
         rusqlite::params![
             delivery_id,
             asset_id,
             approval_id,
             processing_job_id,
             approved_checksum,
-            outcome.project_root,
-            outcome.destination_folder,
+            project_root,
+            destination_folder,
             revision,
-            outcome.status,
-            outcome.target_path,
             now,
             engine_slug(engine),
-            outcome.target_path,
-            outcome.target_format,
-            outcome.conversion.clone(),
-            outcome.message.clone(),
+            // A reservation made before the target is resolved records no
+            // target rather than pretending one.
+            if target_id.is_empty() {
+                None
+            } else {
+                Some(target_id)
+            },
         ],
     )
     .map_err(|error| format!("could not record the delivery: {error}"))?;
-    Ok(delivery_id)
+    Ok(DeliveryReservation {
+        delivery_id,
+        revision,
+        asset_id: asset_id.to_string(),
+        engine,
+    })
 }
+
+/// Record what the copy actually did on the row the reservation created.
+///
+/// Finalization is a fact-recording write, not an authorization decision: the
+/// authorization already happened in [`begin_delivery`]. That is deliberate — a
+/// grant that expires while Blender converts must not erase the evidence of a
+/// copy the gate had already allowed.
+///
+/// The reservation is the identity: the update is bound to its delivery id,
+/// asset and engine, and only a row still in `preparing` can be finalized. One
+/// delivery's reservation therefore cannot record another delivery, and a retry
+/// or a duplicate request can never rewrite a recorded outcome. The destination
+/// is taken from the copy itself (the caller passes what actually happened) —
+/// the reservation records the authorization, not the path.
+pub fn finalize_delivery(
+    project: &ProjectState,
+    reservation: &DeliveryReservation,
+    outcome: &DeliveryOutcome,
+) -> Result<(), String> {
+    let db = project.db.lock().map_err(|error| error.to_string())?;
+    let now = now_ms();
+    let changed = db
+        .execute(
+            "UPDATE unity_deliveries SET status=?2, error_message=NULL,
+                 unity_project_root=?3, unity_destination_folder=?4,
+                 target_path=?5, target_format=?6, conversion_note=?7, verification_note=?8,
+                 updated_at_ms=?9,
+                 completed_at_ms=CASE WHEN ?2 IN ('delivered','needs_review','failed') THEN ?9 ELSE NULL END
+             WHERE delivery_id=?1 AND asset_id=?10 AND engine=?11 AND status='preparing'",
+            rusqlite::params![
+                reservation.delivery_id,
+                outcome.status,
+                outcome.project_root,
+                outcome.destination_folder,
+                outcome.target_path,
+                outcome.target_format,
+                outcome.conversion.clone(),
+                outcome.message.clone(),
+                now,
+                reservation.asset_id,
+                engine_slug(reservation.engine),
+            ],
+        )
+        .map_err(|error| format!("could not record the delivery: {error}"))?;
+    if changed == 0 {
+        return Err(
+            "the delivery record is not awaiting finalization for this asset and engine"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Mark a reserved delivery failed: the copy did not happen.
+///
+/// Nothing on disk is touched — a failed copy owns no files, and recovery must
+/// never delete anything it did not create. Bound to the same reservation
+/// identity as finalization.
+pub fn fail_delivery(
+    project: &ProjectState,
+    reservation: &DeliveryReservation,
+    error: &str,
+) -> Result<(), String> {
+    let db = project.db.lock().map_err(|error| error.to_string())?;
+    let now = now_ms();
+    let changed = db
+        .execute(
+            "UPDATE unity_deliveries SET status='failed', error_message=?2, updated_at_ms=?3,
+                 completed_at_ms=?3
+             WHERE delivery_id=?1 AND asset_id=?4 AND engine=?5 AND status='preparing'",
+            rusqlite::params![
+                reservation.delivery_id,
+                error,
+                now,
+                reservation.asset_id,
+                engine_slug(reservation.engine),
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    if changed == 0 {
+        return Err(
+            "the delivery record is not awaiting a failure for this asset and engine".to_string(),
+        );
+    }
+    Ok(())
+}
+
+// `record_delivery` (copy first, reserve afterwards) is deliberately gone: it
+// was the shape of the delivered-but-unrecorded defect. A caller reserves with
+// `begin_delivery`, copies, then calls `finalize_delivery`/`fail_delivery`.
 
 pub fn parse_engine(value: &str) -> Result<Engine, String> {
     match value.trim().to_ascii_lowercase().as_str() {
@@ -844,7 +1546,7 @@ mod tests {
     #[test]
     fn a_unity_project_is_never_mistaken_for_another_engine() {
         let unity = temp_project(&["Assets/", "ProjectSettings/"]);
-        let (_dir, master, checksum) = approved_master();
+        let (_dir, master, checksum) = evidence_master();
         let request = DeliveryRequest {
             engine: Engine::Godot,
             project_root: unity.path(),
@@ -854,15 +1556,21 @@ mod tests {
             checksum: &checksum,
             fbx_twin: None,
             replace_existing: false,
+            evidence: DeliveryEvidence::Publication(_dir.path()),
+            policy: DeliveryPolicy::IntegrityVerified,
         };
         let error = deliver(&request).unwrap_err();
         assert!(error.contains("Unity project"), "{error}");
     }
 
+    /// R-4u: under publication evidence, Unreal's twin is derived here, so the
+    /// caller no longer needs a pre-existing FBX. The only acceptable outcomes
+    /// are a delivered FBX derived from the verified master, or a refusal that
+    /// names the missing converter.
     #[test]
-    fn unreal_refuses_a_glb_without_an_fbx_twin() {
+    fn unreal_derives_its_own_twin_or_refuses_without_a_converter() {
         let unreal = temp_project(&["MyGame.uproject", "Content/"]);
-        let (_dir, master, checksum) = approved_master();
+        let (_dir, master, checksum) = evidence_master();
         let request = DeliveryRequest {
             engine: Engine::Unreal,
             project_root: unreal.path(),
@@ -872,16 +1580,216 @@ mod tests {
             checksum: &checksum,
             fbx_twin: None,
             replace_existing: false,
+            evidence: DeliveryEvidence::Publication(_dir.path()),
+            policy: DeliveryPolicy::IntegrityVerified,
         };
-        let error = deliver(&request).unwrap_err();
-        assert!(error.contains("FBX"), "{error}");
-        assert!(!unreal.path().join("Content/Nexora").exists());
+        match deliver(&request) {
+            Ok(outcome) => {
+                assert!(
+                    outcome.target_path.ends_with(".fbx"),
+                    "{}",
+                    outcome.target_path
+                );
+                assert!(PathBuf::from(&outcome.target_path).is_file());
+            }
+            Err(error) => {
+                assert!(error.contains("no Blender is installed"), "{error}");
+                assert!(!unreal.path().join("Content/Nexora").exists());
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Publication evidence gate (R-4q)
+    // ------------------------------------------------------------------
+
+    fn publication() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        crate::blender_adapter::test_support::valid_publication(dir.path());
+        dir
+    }
+
+    /// A publication whose master is exactly `glb-bytes`, so delivery tests run
+    /// through the real evidence path instead of an unverified shortcut.
+    fn evidence_master() -> (tempfile::TempDir, PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = crate::blender_adapter::test_support::artifact_bytes("master");
+        crate::blender_adapter::test_support::valid_publication_with_master(dir.path(), &bytes);
+        let master = dir.path().join("clean_master.glb");
+        let checksum = format!("{:x}", Sha256::digest(&bytes));
+        (dir, master, checksum)
+    }
+
+    fn master_checksum() -> String {
+        let bytes = crate::blender_adapter::test_support::artifact_bytes("master");
+        format!("{:x}", Sha256::digest(&bytes))
+    }
+
+    #[test]
+    fn delivery_refuses_a_publication_with_no_manifest() {
+        let publication = tempfile::tempdir().unwrap();
+        let godot = temp_project(&["project.godot"]);
+        let (_dir, master, checksum) = evidence_master();
+        let error = deliver(&DeliveryRequest {
+            engine: Engine::Godot,
+            project_root: godot.path(),
+            destination: None,
+            master: &master,
+            filename: "sword.glb",
+            checksum: &checksum,
+            fbx_twin: None,
+            replace_existing: false,
+            evidence: DeliveryEvidence::Publication(publication.path()),
+            policy: DeliveryPolicy::IntegrityVerified,
+        })
+        .unwrap_err();
+        assert!(error.contains("publication evidence refused"), "{error}");
+        assert!(
+            !godot.path().join("nexora").exists(),
+            "a refused publication must not create the destination folder"
+        );
+    }
+
+    #[test]
+    fn delivery_refuses_unverified_bytes_when_a_manifest_is_present() {
+        let publication = publication();
+        let master = publication.path().join("clean_master.glb");
+        let godot = temp_project(&["project.godot"]);
+        let checksum = master_checksum();
+        let error = deliver(&DeliveryRequest {
+            engine: Engine::Godot,
+            project_root: godot.path(),
+            destination: None,
+            master: &master,
+            filename: "sword.glb",
+            checksum: &checksum,
+            fbx_twin: None,
+            replace_existing: false,
+            evidence: DeliveryEvidence::Unverified("test"),
+            policy: DeliveryPolicy::IntegrityVerified,
+        })
+        .unwrap_err();
+        assert!(error.contains("must be verified"), "{error}");
+        assert!(!godot.path().join("nexora").exists());
+    }
+
+    #[test]
+    fn a_job_output_cannot_escape_the_gate_by_lacking_a_manifest() {
+        let job = tempfile::tempdir().unwrap();
+        let run_dir = job.path().join(".nexora/jobs/j1/model3d_processing");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let master = run_dir.join("clean_master.glb");
+        std::fs::write(&master, b"glb-bytes").unwrap();
+        let checksum = format!("{:x}", Sha256::digest(b"glb-bytes"));
+        let godot = temp_project(&["project.godot"]);
+        let error = deliver(&DeliveryRequest {
+            engine: Engine::Godot,
+            project_root: godot.path(),
+            destination: None,
+            master: &master,
+            filename: "sword.glb",
+            checksum: &checksum,
+            fbx_twin: None,
+            replace_existing: false,
+            evidence: DeliveryEvidence::Unverified("test"),
+            policy: DeliveryPolicy::IntegrityVerified,
+        })
+        .unwrap_err();
+        assert!(error.contains("must be verified"), "{error}");
+        assert!(!godot.path().join("nexora").exists());
+    }
+
+    #[test]
+    fn a_verified_publication_is_delivered_from_its_staged_copy() {
+        let publication = publication();
+        let master = publication.path().join("clean_master.glb");
+        let godot = temp_project(&["project.godot"]);
+        let checksum = master_checksum();
+        let outcome = deliver(&DeliveryRequest {
+            engine: Engine::Godot,
+            project_root: godot.path(),
+            destination: None,
+            master: &master,
+            filename: "sword.glb",
+            checksum: &checksum,
+            fbx_twin: None,
+            replace_existing: false,
+            evidence: DeliveryEvidence::Publication(publication.path()),
+            policy: DeliveryPolicy::IntegrityVerified,
+        })
+        .unwrap();
+        let delivered = std::fs::read(&outcome.target_path).unwrap();
+        assert_eq!(
+            delivered,
+            crate::blender_adapter::test_support::artifact_bytes("master")
+        );
+        assert!(
+            outcome.message.contains(publication_gate::POLICY_VERSION),
+            "{}",
+            outcome.message
+        );
+        assert!(
+            outcome.message.contains("verified publication"),
+            "{}",
+            outcome.message
+        );
+    }
+
+    #[test]
+    fn a_publication_with_an_unlisted_file_is_refused_before_any_copy() {
+        let publication = publication();
+        std::fs::write(publication.path().join("payload.exe"), b"MZ").unwrap();
+        let master = publication.path().join("clean_master.glb");
+        let godot = temp_project(&["project.godot"]);
+        let checksum = master_checksum();
+        let error = deliver(&DeliveryRequest {
+            engine: Engine::Godot,
+            project_root: godot.path(),
+            destination: None,
+            master: &master,
+            filename: "sword.glb",
+            checksum: &checksum,
+            fbx_twin: None,
+            replace_existing: false,
+            evidence: DeliveryEvidence::Publication(publication.path()),
+            policy: DeliveryPolicy::IntegrityVerified,
+        })
+        .unwrap_err();
+        assert!(error.contains("not a permitted"), "{error}");
+        assert!(!godot.path().join("nexora").exists());
+    }
+
+    #[test]
+    fn a_tampered_artifact_is_refused_before_any_copy() {
+        let publication = publication();
+        std::fs::write(publication.path().join("vehicle_lod1.glb"), b"tampered").unwrap();
+        let master = publication.path().join("clean_master.glb");
+        let godot = temp_project(&["project.godot"]);
+        let checksum = master_checksum();
+        let error = deliver(&DeliveryRequest {
+            engine: Engine::Godot,
+            project_root: godot.path(),
+            destination: None,
+            master: &master,
+            filename: "sword.glb",
+            checksum: &checksum,
+            fbx_twin: None,
+            replace_existing: false,
+            evidence: DeliveryEvidence::Publication(publication.path()),
+            policy: DeliveryPolicy::IntegrityVerified,
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("does not match the manifest digest") || error.contains("wrong size"),
+            "{error}"
+        );
+        assert!(!godot.path().join("nexora").exists());
     }
 
     #[test]
     fn a_godot_delivery_writes_the_glb_inside_the_project() {
         let godot = temp_project(&["project.godot"]);
-        let (_dir, master, checksum) = approved_master();
+        let (_dir, master, checksum) = evidence_master();
         let outcome = deliver(&DeliveryRequest {
             engine: Engine::Godot,
             project_root: godot.path(),
@@ -891,6 +1799,8 @@ mod tests {
             checksum: &checksum,
             fbx_twin: None,
             replace_existing: false,
+            evidence: DeliveryEvidence::Publication(_dir.path()),
+            policy: DeliveryPolicy::IntegrityVerified,
         })
         .unwrap();
 
@@ -899,13 +1809,16 @@ mod tests {
         let target = PathBuf::from(&outcome.target_path);
         assert!(target.is_file());
         assert!(target.ends_with("assets/weapons/iron_sword_.glb"));
-        assert_eq!(std::fs::read(&target).unwrap(), b"glb-bytes");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            crate::blender_adapter::test_support::artifact_bytes("master")
+        );
     }
 
     #[test]
     fn an_existing_different_asset_is_never_overwritten_without_approval() {
         let godot = temp_project(&["project.godot"]);
-        let (_dir, master, checksum) = approved_master();
+        let (_dir, master, checksum) = evidence_master();
         let target = godot.path().join("assets/nexora/sword.glb");
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::write(&target, b"someone-elses-model").unwrap();
@@ -919,6 +1832,8 @@ mod tests {
             checksum: &checksum,
             fbx_twin: None,
             replace_existing: false,
+            evidence: DeliveryEvidence::Publication(_dir.path()),
+            policy: DeliveryPolicy::IntegrityVerified,
         })
         .unwrap_err();
         assert!(error.contains("already exists"), "{error}");
@@ -928,7 +1843,7 @@ mod tests {
     #[test]
     fn an_approved_replacement_keeps_the_previous_file() {
         let godot = temp_project(&["project.godot"]);
-        let (_dir, master, checksum) = approved_master();
+        let (_dir, master, checksum) = evidence_master();
         let target = godot.path().join("assets/nexora/sword.glb");
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::write(&target, b"old-model").unwrap();
@@ -942,11 +1857,16 @@ mod tests {
             checksum: &checksum,
             fbx_twin: None,
             replace_existing: true,
+            evidence: DeliveryEvidence::Publication(_dir.path()),
+            policy: DeliveryPolicy::IntegrityVerified,
         })
         .unwrap();
 
         assert!(outcome.replaced_existing);
-        assert_eq!(std::fs::read(&target).unwrap(), b"glb-bytes");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            crate::blender_adapter::test_support::artifact_bytes("master")
+        );
         let backup = PathBuf::from(outcome.backup_path.unwrap());
         assert_eq!(std::fs::read(backup).unwrap(), b"old-model");
     }
@@ -954,10 +1874,14 @@ mod tests {
     #[test]
     fn identical_content_is_reused_instead_of_rewritten() {
         let godot = temp_project(&["project.godot"]);
-        let (_dir, master, checksum) = approved_master();
+        let (_dir, master, checksum) = evidence_master();
         let target = godot.path().join("assets/nexora/sword.glb");
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::write(&target, b"glb-bytes").unwrap();
+        std::fs::write(
+            &target,
+            crate::blender_adapter::test_support::artifact_bytes("master"),
+        )
+        .unwrap();
         let before = std::fs::metadata(&target).unwrap().modified().unwrap();
 
         let outcome = deliver(&DeliveryRequest {
@@ -969,6 +1893,8 @@ mod tests {
             checksum: &checksum,
             fbx_twin: None,
             replace_existing: false,
+            evidence: DeliveryEvidence::Publication(_dir.path()),
+            policy: DeliveryPolicy::IntegrityVerified,
         })
         .unwrap();
 
@@ -982,7 +1908,7 @@ mod tests {
     #[test]
     fn a_destination_cannot_escape_the_project() {
         let godot = temp_project(&["project.godot"]);
-        let (_dir, master, checksum) = approved_master();
+        let (_dir, master, checksum) = evidence_master();
         for folder in ["../../outside", "/etc", "C:/Windows"] {
             let error = deliver(&DeliveryRequest {
                 engine: Engine::Godot,
@@ -993,6 +1919,8 @@ mod tests {
                 checksum: &checksum,
                 fbx_twin: None,
                 replace_existing: false,
+                evidence: DeliveryEvidence::Publication(_dir.path()),
+                policy: DeliveryPolicy::IntegrityVerified,
             })
             .unwrap_err();
             assert!(error.contains("relative folder"), "{folder}: {error}");
@@ -1022,7 +1950,7 @@ mod tests {
     fn a_generic_export_lands_in_a_plain_folder() {
         let dir = tempfile::tempdir().unwrap();
         let export_root = dir.path().join("exports");
-        let (_master_dir, master, checksum) = approved_master();
+        let (_dir, master, checksum) = evidence_master();
 
         let outcome = deliver(&DeliveryRequest {
             engine: Engine::Generic,
@@ -1033,6 +1961,8 @@ mod tests {
             checksum: &checksum,
             fbx_twin: None,
             replace_existing: false,
+            evidence: DeliveryEvidence::Publication(_dir.path()),
+            policy: DeliveryPolicy::IntegrityVerified,
         })
         .unwrap();
 
@@ -1080,7 +2010,18 @@ mod tests {
             backup_path: None,
             import_confirmed: false,
         };
-        let delivery_id = record_delivery(&project, asset_id, Engine::Godot, &outcome).unwrap();
+        // Reserve first, then record: the row exists before the outcome is known.
+        let reservation = begin_delivery(
+            &project,
+            asset_id,
+            Engine::Godot,
+            &outcome.project_root,
+            &outcome.destination_folder,
+            "",
+        )
+        .unwrap();
+        finalize_delivery(&project, &reservation, &outcome).unwrap();
+        let delivery_id = reservation.delivery_id.clone();
 
         let stored: (String, String, String, i64, String, i64) = project
             .with_db(|db| {
@@ -1131,6 +2072,152 @@ mod tests {
             .expect("blender should start")
     }
 
+    // How much of a child process's output a failure message may show. Bounded
+    // so a chatty processor cannot flood the test log, and fixed so two runs of
+    // the same failure produce the same message.
+    const DIAGNOSTIC_TAIL_LINES: usize = 40;
+    const DIAGNOSTIC_TAIL_CHARS: usize = 4000;
+    const DIAGNOSTIC_MAX_REASONS: usize = 12;
+    const DIAGNOSTIC_REASON_CHARS: usize = 400;
+
+    /// The last `max_lines` lines of `text`, clipped to `max_chars` characters
+    /// counted from the end. Every bound that applies is named in the output, so
+    /// a truncated diagnostic can never be read as the whole stream.
+    fn bounded_tail(text: &str, max_lines: usize, max_chars: usize) -> String {
+        let normalised = text.replace("\r\n", "\n");
+        if normalised.trim().is_empty() {
+            return "(no output)".to_string();
+        }
+        let lines: Vec<&str> = normalised.lines().collect();
+        let first_shown = lines.len().saturating_sub(max_lines);
+        let mut tail = lines[first_shown..].join("\n");
+        if first_shown > 0 {
+            tail = format!("…[{first_shown} earlier lines omitted]…\n{tail}");
+        }
+        let chars = tail.chars().count();
+        if chars > max_chars {
+            let omitted = chars - max_chars;
+            let kept: String = tail.chars().skip(omitted).collect();
+            tail = format!("…[{omitted} characters omitted]…\n{kept}");
+        }
+        tail
+    }
+
+    /// The exit status as words, including the numeric code. Windows reports
+    /// every termination with a code, so `None` here means the platform did not
+    /// expose one rather than a success.
+    fn describe_exit(success: bool, code: Option<i32>) -> String {
+        match (success, code) {
+            (true, Some(0)) => "exit code 0 (success)".to_string(),
+            (true, Some(code)) => format!("exit code {code} (status reported success)"),
+            (true, None) => "no exit code (status reported success)".to_string(),
+            (false, Some(code)) => format!("exit code {code} (failure)"),
+            (false, None) => "no exit code (terminated without an exit status)".to_string(),
+        }
+    }
+
+    fn describe_status(status: &std::process::ExitStatus) -> String {
+        describe_exit(status.success(), status.code())
+    }
+
+    /// Why the processor's own report says the run failed. The processor writes
+    /// `exit.reasons` there; the test used to drop that file with its tempdir.
+    /// Read-only, bounded, and explicit about every way the report can be absent.
+    fn report_diagnostics(report_path: &Path) -> String {
+        let text = match std::fs::read_to_string(report_path) {
+            Ok(text) => text,
+            Err(error) => {
+                return format!(
+                    "processor report: unreadable at {} ({error})",
+                    report_path.display()
+                )
+            }
+        };
+        let report: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(report) => report,
+            Err(error) => {
+                return format!(
+                    "processor report: malformed JSON at {} ({error}); {} bytes were written",
+                    report_path.display(),
+                    text.len()
+                )
+            }
+        };
+        let final_status = report
+            .get("final_status")
+            .and_then(|value| value.as_str())
+            .unwrap_or("<missing>");
+        let exit_code = report
+            .get("exit")
+            .and_then(|exit| exit.get("code"))
+            .and_then(|code| code.as_i64());
+        let recorded: &[serde_json::Value] = report
+            .get("exit")
+            .and_then(|exit| exit.get("reasons"))
+            .and_then(|reasons| reasons.as_array())
+            .map(|reasons| reasons.as_slice())
+            .unwrap_or(&[]);
+        let mut described = format!(
+            "processor report {}: final_status={final_status}, exit.code={}",
+            report_path.display(),
+            match exit_code {
+                Some(code) => code.to_string(),
+                None => "<missing>".to_string(),
+            }
+        );
+        if recorded.is_empty() {
+            described.push_str(
+                "\n  exit.reasons: none recorded (the verdict came from elsewhere, \
+                 or the report was cut short)",
+            );
+        } else {
+            described.push_str(&format!(
+                "\n  exit.reasons ({} recorded, showing at most {DIAGNOSTIC_MAX_REASONS}):",
+                recorded.len()
+            ));
+            for reason in recorded.iter().take(DIAGNOSTIC_MAX_REASONS) {
+                let reason_text = reason.as_str().unwrap_or("<not a string>");
+                described.push_str(&format!(
+                    "\n    - {}",
+                    bounded_tail(reason_text, 4, DIAGNOSTIC_REASON_CHARS)
+                ));
+            }
+            if recorded.len() > DIAGNOSTIC_MAX_REASONS {
+                described.push_str(&format!(
+                    "\n    …[{} more reasons omitted]…",
+                    recorded.len() - DIAGNOSTIC_MAX_REASONS
+                ));
+            }
+        }
+        described
+    }
+
+    /// The whole failure message for the processor step: status first, because
+    /// that is what the assertion tests, then both captured streams, then the
+    /// processor's own verdict. Nothing here can turn a failure into a pass.
+    fn describe_processor_failure(processed: &std::process::Output, report_path: &Path) -> String {
+        format!(
+            "processor failed: {status}\n\
+             --- processor stdout (last {lines} lines / {chars} chars) ---\n{stdout}\n\
+             --- processor stderr (last {lines} lines / {chars} chars) ---\n{stderr}\n\
+             --- {report} ---",
+            status = describe_status(&processed.status),
+            lines = DIAGNOSTIC_TAIL_LINES,
+            chars = DIAGNOSTIC_TAIL_CHARS,
+            stdout = bounded_tail(
+                &String::from_utf8_lossy(&processed.stdout),
+                DIAGNOSTIC_TAIL_LINES,
+                DIAGNOSTIC_TAIL_CHARS,
+            ),
+            stderr = bounded_tail(
+                &String::from_utf8_lossy(&processed.stderr),
+                DIAGNOSTIC_TAIL_LINES,
+                DIAGNOSTIC_TAIL_CHARS,
+            ),
+            report = report_diagnostics(report_path),
+        )
+    }
+
     /// Real walkthrough of the stages that can run on this machine: the app's
     /// own Blender processor cleans a generated model, the delivery adapter
     /// writes the processed master into an actual Blender project, and Blender
@@ -1154,13 +2241,22 @@ mod tests {
         assert!(saved.status.success(), "could not create the test .blend");
 
         // A generated model, then the real pipeline processor on it.
+        //
+        // The fixture is subdivided and carries a material because the
+        // processor's own gates describe the assets it accepts: a LOD must keep
+        // the master's materials, and the visual gate measures each LOD against
+        // the master from a fixed rig. A 12-triangle cube reduced to 50 % and
+        // 25 % loses a third of its silhouette at LOD1 and its entire top view at
+        // LOD2, which those gates correctly reject; a subdivided cube decimates
+        // without changing its outline, so this test still walks the whole
+        // pipeline instead of failing on a degenerate fixture.
         let job_dir = work.path().join("job");
         std::fs::create_dir_all(&job_dir).unwrap();
         let generated = job_dir.join("generated.glb");
         let exported = run_blender(
             &blender,
             &format!(
-                "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.mesh.primitive_cube_add(); bpy.ops.export_scene.gltf(filepath='{}', export_format='GLB')",
+                "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.mesh.primitive_cube_add(); bpy.ops.object.mode_set(mode='EDIT'); bpy.ops.mesh.select_all(action='SELECT'); bpy.ops.mesh.subdivide(number_cuts=6); bpy.ops.object.mode_set(mode='OBJECT'); material=bpy.data.materials.new('TestMaterial'); material.use_nodes=True; bpy.context.object.data.materials.append(material); bpy.ops.export_scene.gltf(filepath='{}', export_format='GLB')",
                 python_path(&generated)
             ),
         );
@@ -1189,10 +2285,27 @@ mod tests {
             .arg(&report_path)
             .output()
             .expect("the processor should run");
+        // Opt-in evidence retention: the processor's report is the only record
+        // of why a run was refused, and this test deletes its temp project. The
+        // helper is inert unless the caller names a directory, so normal runs
+        // are unchanged; when one is named, every registered artifact is
+        // copied and re-hashed, and a gap is an explicit failure instead of
+        // silently missing evidence. Nothing here can affect the assertions.
+        let evidence_opt_in = std::env::var_os("NEXORA_BLENDER_EVIDENCE_DIR");
+        if let Err(problem) = retain_evidence(
+            evidence_opt_in.as_deref().map(std::path::Path::new),
+            &out_dir,
+        ) {
+            panic!("evidence retention failed: {problem}");
+        }
+        // The assertion still requires a successful exit; only the failure
+        // message changed. stderr alone was misleading: it carries Blender's
+        // deprecation warnings whichever gate rejected the run, while the
+        // real reason is in the exit code and the processor's report.
         assert!(
             processed.status.success(),
-            "processor failed: {}",
-            String::from_utf8_lossy(&processed.stderr)
+            "{}",
+            describe_processor_failure(&processed, &report_path)
         );
         let report: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
@@ -1223,6 +2336,8 @@ mod tests {
             checksum: &checksum,
             fbx_twin: None,
             replace_existing: false,
+            evidence: DeliveryEvidence::Publication(&out_dir),
+            policy: DeliveryPolicy::IntegrityVerified,
         })
         .unwrap();
         assert!(
@@ -1250,6 +2365,80 @@ mod tests {
         );
     }
 
+    /// The diagnostics themselves, exercised without Blender: bounded tails,
+    /// every exit shape, and all three report states.
+    #[test]
+    fn processor_diagnostics_are_bounded_and_name_the_report_state() {
+        assert_eq!(describe_exit(true, Some(0)), "exit code 0 (success)");
+        assert!(describe_exit(false, Some(1)).contains("exit code 1"));
+        assert!(describe_exit(false, None).contains("no exit code"));
+
+        assert_eq!(bounded_tail(" \n\t\n", 5, 100), "(no output)");
+        let chatty: String = (0..100)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tail = bounded_tail(&chatty, 5, 4000);
+        assert!(tail.contains("[95 earlier lines omitted]"), "{tail}");
+        assert!(!tail.contains("line 94"), "{tail}");
+        assert!(tail.ends_with("line 99"), "{tail}");
+        let clipped = bounded_tail(&"x".repeat(50), 5, 10);
+        assert!(clipped.contains("40 characters omitted"), "{clipped}");
+        assert_eq!(clipped.matches('x').count(), 10, "{clipped}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.json");
+        assert!(report_diagnostics(&missing).contains("unreadable at "));
+        assert!(report_diagnostics(dir.path()).contains("unreadable at "));
+
+        let malformed = dir.path().join("malformed.json");
+        std::fs::write(&malformed, b"{not json").unwrap();
+        assert!(report_diagnostics(&malformed).contains("malformed JSON"));
+
+        let good = dir.path().join("processing_report.json");
+        std::fs::write(
+            &good,
+            serde_json::json!({
+                "final_status": "FAILED",
+                "exit": {
+                    "code": 1,
+                    "reasons": ["a gate rejected the artifact", "a count did not reconcile"],
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let described = report_diagnostics(&good);
+        assert!(described.contains("final_status=FAILED"), "{described}");
+        assert!(described.contains("exit.code=1"), "{described}");
+        assert!(described.contains("(2 recorded"), "{described}");
+        assert!(
+            described.contains("a gate rejected the artifact"),
+            "{described}"
+        );
+        assert!(
+            described.contains("a count did not reconcile"),
+            "{described}"
+        );
+
+        let many: Vec<String> = (0..30).map(|i| format!("reason {i}")).collect();
+        std::fs::write(
+            &good,
+            serde_json::json!({"final_status": "FAILED", "exit": {"code": 1, "reasons": many}})
+                .to_string(),
+        )
+        .unwrap();
+        let bounded = report_diagnostics(&good);
+        assert!(bounded.contains("(30 recorded"), "{bounded}");
+        assert!(bounded.contains("18 more reasons omitted"), "{bounded}");
+        assert!(!bounded.contains("reason 12"), "{bounded}");
+
+        std::fs::write(&good, b"{}").unwrap();
+        let empty = report_diagnostics(&good);
+        assert!(empty.contains("final_status=<missing>"), "{empty}");
+        assert!(empty.contains("none recorded"), "{empty}");
+    }
+
     #[test]
     fn format_plan_never_claims_a_conversion_it_cannot_do() {
         let (_dir, master, _) = approved_master();
@@ -1264,10 +2453,314 @@ mod tests {
         assert!(unreal_with_twin.available);
         assert_eq!(unreal_with_twin.target_format, "fbx");
 
-        assert!(
-            plan_format(Engine::Godot, &master, None)
-                .conversion
-                .is_none()
+        assert!(plan_format(Engine::Godot, &master, None)
+            .conversion
+            .is_none());
+    }
+
+    /// Retain a run's publication evidence, opt-in and read-only.
+    ///
+    /// Without a destination this is inert: no directory is created, nothing is
+    /// read and nothing is written. With one, the report, manifest and
+    /// attestation are copied, then every artifact the manifest registers is
+    /// copied and checked against the digest and size the manifest recorded, so
+    /// a truncated or substituted file cannot pass for evidence. Relative paths
+    /// are preserved, and a manifest cannot place a file outside the directory
+    /// the caller named.
+    fn retain_evidence(
+        destination: Option<&std::path::Path>,
+        out_dir: &std::path::Path,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let Some(destination) = destination else {
+            return Ok(Vec::new());
+        };
+        std::fs::create_dir_all(destination)
+            .map_err(|e| format!("evidence directory {}: {e}", destination.display()))?;
+
+        let manifest_path = out_dir.join("run_manifest.json");
+        let manifest = if manifest_path.is_file() {
+            let text = std::fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+            Some(
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .map_err(|e| format!("{}: {e}", manifest_path.display()))?,
+            )
+        } else {
+            None
+        };
+
+        let mut retained = Vec::new();
+        for name in [
+            "processing_report.json",
+            "run_manifest.json",
+            "run_attestation.json",
+        ] {
+            let from = out_dir.join(name);
+            if !from.is_file() {
+                continue;
+            }
+            retained.push(blind_copy(&from, &destination.join(name))?);
+        }
+
+        if let Some(manifest) = manifest {
+            let rows = manifest["artifacts"]
+                .as_array()
+                .ok_or_else(|| "manifest carries no artifacts array".to_string())?;
+            for row in rows {
+                let relative = row["path"]
+                    .as_str()
+                    .ok_or_else(|| "manifest artifact row has no path".to_string())?;
+                let source = safe_join(out_dir, relative)?;
+                let target = safe_join(destination, relative)?;
+                if !source.is_file() {
+                    return Err(format!(
+                        "registered artifact {relative} is missing from {}",
+                        out_dir.display()
+                    ));
+                }
+                let bytes = std::fs::read(&source)
+                    .map_err(|e| format!("registered artifact {relative} is unreadable: {e}"))?;
+                let digest = format!("{:x}", Sha256::digest(&bytes));
+                let expected = row["sha256"]
+                    .as_str()
+                    .ok_or_else(|| format!("registered artifact {relative} has no digest"))?;
+                if !expected.eq_ignore_ascii_case(&digest) {
+                    return Err(format!(
+                        "registered artifact {relative} no longer matches the manifest digest"
+                    ));
+                }
+                let expected_bytes = row["bytes"]
+                    .as_u64()
+                    .ok_or_else(|| format!("registered artifact {relative} has no size"))?;
+                if expected_bytes != bytes.len() as u64 {
+                    return Err(format!(
+                        "registered artifact {relative} no longer matches the manifest size"
+                    ));
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+                std::fs::write(&target, &bytes)
+                    .map_err(|e| format!("{}: {e}", target.display()))?;
+                let written =
+                    std::fs::read(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+                if written != bytes {
+                    return Err(format!(
+                        "retained artifact {relative} does not match the source bytes"
+                    ));
+                }
+                retained.push(serde_json::json!({
+                    "path": relative,
+                    "bytes": bytes.len(),
+                    "sha256": digest,
+                }));
+            }
+        }
+
+        let index = destination.join("retained_files.json");
+        let index_text = serde_json::to_string_pretty(&retained)
+            .map_err(|e| format!("{}: {e}", index.display()))?;
+        std::fs::write(&index, index_text).map_err(|e| format!("{}: {e}", index.display()))?;
+        Ok(retained)
+    }
+
+    /// Copy one evidence record and prove the copy matches the bytes read.
+    fn blind_copy(
+        from: &std::path::Path,
+        to: &std::path::Path,
+    ) -> Result<serde_json::Value, String> {
+        let bytes = std::fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(to, &bytes).map_err(|e| format!("{}: {e}", to.display()))?;
+        let written = std::fs::read(to).map_err(|e| format!("{}: {e}", to.display()))?;
+        if written != bytes {
+            return Err(format!(
+                "retained copy {} does not match {}",
+                to.display(),
+                from.display()
+            ));
+        }
+        Ok(serde_json::json!({
+            "path": from.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
+            "bytes": bytes.len(),
+            "sha256": format!("{:x}", Sha256::digest(&bytes)),
+        }))
+    }
+
+    /// A manifest is data, so its paths must not be able to escape the
+    /// directory the caller named: only plain relative components are allowed.
+    fn safe_join(base: &std::path::Path, relative: &str) -> Result<std::path::PathBuf, String> {
+        let path = std::path::Path::new(relative);
+        let plain = !relative.is_empty()
+            && !path.is_absolute()
+            && path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)));
+        if !plain {
+            return Err(format!("unsafe artifact path: {relative:?}"));
+        }
+        Ok(base.join(path))
+    }
+
+    fn sample_publication(root: &std::path::Path) {
+        let master: &[u8] = b"master-bytes";
+        let lod: &[u8] = b"lod1-bytes";
+        std::fs::write(root.join("clean_master.glb"), master).unwrap();
+        std::fs::write(root.join("vehicle_lod1.glb"), lod).unwrap();
+        let manifest = serde_json::json!({
+            "artifacts": [
+                {
+                    "path": "clean_master.glb",
+                    "bytes": master.len(),
+                    "sha256": format!("{:x}", Sha256::digest(master)),
+                },
+                {
+                    "path": "vehicle_lod1.glb",
+                    "bytes": lod.len(),
+                    "sha256": format!("{:x}", Sha256::digest(lod)),
+                },
+            ],
+        });
+        std::fs::write(root.join("run_manifest.json"), manifest.to_string()).unwrap();
+        std::fs::write(root.join("run_attestation.json"), b"{\"manifest\":{}}").unwrap();
+        std::fs::write(
+            root.join("processing_report.json"),
+            b"{\"binding\":{\"status\":\"complete\"}}",
+        )
+        .unwrap();
+    }
+
+    fn listing(root: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn evidence_retention_is_inert_without_opt_in() {
+        let source = tempfile::tempdir().unwrap();
+        sample_publication(source.path());
+        let before = listing(source.path());
+        let holder = tempfile::tempdir().unwrap();
+        let unused = holder.path().join("evidence");
+
+        let retained = retain_evidence(None, source.path()).unwrap();
+        assert!(retained.is_empty(), "no opt-in must retain nothing");
+        assert_eq!(
+            listing(source.path()),
+            before,
+            "an inert call touches nothing"
         );
+        assert!(!unused.exists());
+        assert_eq!(
+            std::fs::read_dir(holder.path()).unwrap().count(),
+            0,
+            "an inert call creates no directory"
+        );
+    }
+
+    #[test]
+    fn evidence_retention_copies_records_and_registered_artifacts() {
+        let source = tempfile::tempdir().unwrap();
+        sample_publication(source.path());
+        let holder = tempfile::tempdir().unwrap();
+        let destination = holder.path().join("evidence");
+        assert!(!destination.exists());
+
+        let retained = retain_evidence(Some(destination.as_path()), source.path()).unwrap();
+        assert_eq!(retained.len(), 5, "{retained:?}");
+        for name in [
+            "processing_report.json",
+            "run_manifest.json",
+            "run_attestation.json",
+            "clean_master.glb",
+            "vehicle_lod1.glb",
+        ] {
+            assert_eq!(
+                std::fs::read(destination.join(name)).unwrap(),
+                std::fs::read(source.path().join(name)).unwrap(),
+                "{name} must be retained byte for byte"
+            );
+        }
+        let index: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(destination.join("retained_files.json")).unwrap(),
+        )
+        .unwrap();
+        let rows = index.as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            let name = row["path"].as_str().unwrap();
+            let bytes = std::fs::read(destination.join(name)).unwrap();
+            assert_eq!(row["bytes"].as_u64().unwrap(), bytes.len() as u64, "{name}");
+            assert_eq!(
+                row["sha256"].as_str().unwrap(),
+                format!("{:x}", Sha256::digest(&bytes)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn evidence_retention_refuses_a_missing_registered_artifact() {
+        let source = tempfile::tempdir().unwrap();
+        sample_publication(source.path());
+        std::fs::remove_file(source.path().join("clean_master.glb")).unwrap();
+        let holder = tempfile::tempdir().unwrap();
+        let destination = holder.path().join("evidence");
+
+        let error = retain_evidence(Some(destination.as_path()), source.path()).unwrap_err();
+        assert!(error.contains("clean_master.glb"), "{error}");
+        assert!(error.contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn evidence_retention_refuses_a_substituted_artifact() {
+        let source = tempfile::tempdir().unwrap();
+        sample_publication(source.path());
+        std::fs::write(source.path().join("clean_master.glb"), b"tampered").unwrap();
+        let holder = tempfile::tempdir().unwrap();
+        let destination = holder.path().join("evidence");
+
+        let error = retain_evidence(Some(destination.as_path()), source.path()).unwrap_err();
+        assert!(
+            error.contains("no longer matches the manifest digest"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn evidence_retention_refuses_paths_that_leave_the_destination() {
+        for relative in [
+            "../escape.glb",
+            "C:/Windows/escape.glb",
+            "..",
+            "/etc/passwd",
+        ] {
+            let source = tempfile::tempdir().unwrap();
+            sample_publication(source.path());
+            let manifest = serde_json::json!({
+                "artifacts": [{"path": relative, "bytes": 1, "sha256": "00"}],
+            });
+            std::fs::write(
+                source.path().join("run_manifest.json"),
+                manifest.to_string(),
+            )
+            .unwrap();
+            let holder = tempfile::tempdir().unwrap();
+            let destination = holder.path().join("evidence");
+
+            let error = retain_evidence(Some(destination.as_path()), source.path()).unwrap_err();
+            assert!(
+                error.contains("unsafe artifact path"),
+                "{relative}: {error}"
+            );
+        }
     }
 }

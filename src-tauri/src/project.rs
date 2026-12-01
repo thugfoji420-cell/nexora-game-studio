@@ -16,6 +16,10 @@ pub const PROJECT_SCHEMA_VERSION: u32 = 1;
 pub const MANIFEST_FILENAME: &str = "nexora.project.json";
 pub const DATABASE_FILENAME: &str = "nexora.db";
 const LOCK_FILENAME: &str = ".nexora.lock";
+/// Project-scoped evidence for a lock takeover. Outside the lock file, so it
+/// survives the displacement it records.
+const RECOVERY_DIR: &str = ".nexora-recovery";
+const RECOVERY_SCHEMA: &str = "nexora-project-recovery/1.0";
 
 #[derive(Debug, Error)]
 pub enum ProjectError {
@@ -82,10 +86,13 @@ impl Recovery {
 
 /// Per-open behavior switches used by the recovery flow (and the scratch
 /// project, which self-heals its disposable database).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct OpenOptions {
-    /// Take over a held/corrupt lock instead of refusing to open.
+    /// Take over a held lock instead of refusing to open. Never enough on its
+    /// own: the confirmation below must match the lock being displaced.
     pub force_unlock: bool,
+    /// Identity digest of the lock the user was shown in the diagnosis.
+    pub force_unlock_confirmation: Option<String>,
     /// Create a fresh database when the file is missing instead of refusing.
     pub create_missing_database: bool,
 }
@@ -97,11 +104,19 @@ pub struct LockDiagnosis {
     pub pid: Option<u32>,
     pub host: Option<String>,
     pub acquired_at_ms: Option<u128>,
-    /// Lock content could not be parsed — holder cannot be verified.
+    /// Lock content could not be parsed or could not be read — holder cannot be
+    /// verified.
     pub corrupt: bool,
-    /// True when this lock would refuse an ordinary open (recoverable via
-    /// `force_unlock`). False for stale locks, which auto-recover.
+    /// True when this lock would refuse an ordinary open. False for stale locks,
+    /// which auto-recover. An `unavailable` lock blocks but cannot be taken over.
     pub blocking: bool,
+    /// One of `live`, `stale`, `corrupt`, `unverifiable`, `unavailable`.
+    pub state: String,
+    /// Identity digest a takeover must echo back. Empty when there is nothing to
+    /// displace (a free lock) or nothing that can be read.
+    pub confirmation: String,
+    /// Human-readable explanation of the state.
+    pub detail: String,
 }
 
 /// Read-only open diagnosis: which project files are present/usable and which
@@ -116,6 +131,9 @@ pub struct ProjectDiagnosis {
     pub database_present: bool,
     pub database_ok: bool,
     pub lock: Option<LockDiagnosis>,
+    /// Lock state even when no holder exists: `free`, `unavailable`, … A path
+    /// that is not a project directory is `unavailable`, never `free`.
+    pub lock_state: String,
     /// Project id recovered from the database — what `restore_manifest` would
     /// rebuild the manifest with, so existing asset rows stay linked.
     pub recoverable_project_id: Option<String>,
@@ -191,6 +209,1043 @@ struct LockData {
     pid: u32,
     acquired_at_ms: u128,
     host: String,
+    /// The machine that wrote the lock. `host` has always held the OS user
+    /// name, so on its own it cannot tell two machines apart; this can. Absent
+    /// in locks written before it existed, which keeps those classified
+    /// exactly as they were (fail-closed for anything already unverifiable).
+    #[serde(default)]
+    machine: Option<String>,
+    /// Process creation time (Windows FILETIME). Absent in locks written
+    /// before Stage 17; an absent value cannot prove PID reuse, so such a lock
+    /// is treated as live while its PID exists.
+    #[serde(default)]
+    process_created: Option<u64>,
+}
+
+/// How an existing project lock is classified at one point in time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockState {
+    /// No lock content: the project is not held.
+    Free,
+    /// A live process on this host owns it.
+    Live,
+    /// The owner is provably gone (dead PID, or the PID now belongs to a
+    /// different process). Recovered automatically, as before.
+    Stale,
+    /// Content that cannot be parsed. Never taken over automatically.
+    Corrupt,
+    /// A lock this instance cannot verify: another host, or an owner whose
+    /// creation time could not be read while it looks alive.
+    Unverifiable,
+    /// The path exists but the lock cannot be read at all (permissions, or a
+    /// directory in its place).
+    Unavailable,
+}
+
+impl LockState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LockState::Free => "free",
+            LockState::Live => "live",
+            LockState::Stale => "stale",
+            LockState::Corrupt => "corrupt",
+            LockState::Unverifiable => "unverifiable",
+            LockState::Unavailable => "unavailable",
+        }
+    }
+
+    /// An ordinary open refuses in these states.
+    pub fn blocking(self) -> bool {
+        !matches!(self, LockState::Free | LockState::Stale)
+    }
+}
+
+/// One observation of a project lock: the policy decision, the bytes it was
+/// based on, and the parsed owner when the content is well formed.
+struct LockObservation {
+    state: LockState,
+    raw: Vec<u8>,
+    data: Option<LockData>,
+    detail: String,
+}
+
+impl LockObservation {
+    /// The identity a takeover must echo back. Binds the resolved project
+    /// directory and this exact lock: its owner fields when they parse, its
+    /// bytes when they do not.
+    fn confirmation(&self, root: &Path) -> String {
+        lock_confirmation(root, &self.raw, self.data.as_ref())
+    }
+
+    fn refusal(&self, root: &Path, confirmation: &str) -> ProjectError {
+        let path = root.join(LOCK_FILENAME);
+        let detail = match (&self.data, self.state) {
+            (Some(lock), LockState::Live) => format!(
+                "project locked by pid {} on {} since {} (the process is still running)",
+                lock.pid, lock.host, lock.acquired_at_ms
+            ),
+            (Some(lock), LockState::Unverifiable) => format!(
+                "the project lock was written by {} pid {} on another host, so this \
+                 instance cannot verify whether its owner is still running",
+                lock.host, lock.pid
+            ),
+            _ => format!(
+                "the project lock content cannot be verified ({})",
+                self.detail
+            ),
+        };
+        let message = format!(
+            "{} ({}). It is not taken over automatically; taking it over requires the \
+             recovery confirmation {}.",
+            detail,
+            path.display(),
+            confirmation
+        );
+        if self.state == LockState::Live {
+            ProjectError::StaleLock(message)
+        } else {
+            ProjectError::Lock(message)
+        }
+    }
+
+    /// A live owner's refusal. There is deliberately no confirmation that
+    /// changes this answer: a takeover is a recovery for an owner that is
+    /// provably gone, and a running process is not.
+    fn live_refusal(&self, root: &Path) -> ProjectError {
+        let detail = match &self.data {
+            Some(lock) => format!(
+                "project locked by pid {} on {} since {} (the process is still running)",
+                lock.pid, lock.host, lock.acquired_at_ms
+            ),
+            None => "the project lock is held by a live process".to_string(),
+        };
+        ProjectError::StaleLock(format!(
+            "{} ({}). A live owner cannot be taken over, with or without a confirmation: \
+             close that Nexora session (or quit it) so it releases the lock, then open \
+             the project here.",
+            detail,
+            root.join(LOCK_FILENAME).display()
+        ))
+    }
+
+    fn previous_owner(&self) -> serde_json::Value {
+        match &self.data {
+            Some(lock) => serde_json::json!({
+                "pid": lock.pid,
+                "host": lock.host,
+                "machine": lock.machine,
+                "acquired_at_ms": lock.acquired_at_ms,
+                "process_created": lock.process_created,
+                "metadata_readable": true,
+            }),
+            None => serde_json::json!({
+                "metadata_readable": false,
+                "lock_file_sha256": sha256_hex(&self.raw),
+            }),
+        }
+    }
+}
+
+/// A takeover the application must report: recorded before the lock moves.
+#[derive(Clone, Debug)]
+pub struct RecoveryEvent {
+    pub event_id: String,
+    pub audit_dir: PathBuf,
+    pub intent: PathBuf,
+    pub result: Option<PathBuf>,
+    pub lock_state: &'static str,
+    pub previous_pid: Option<u32>,
+    pub previous_host: Option<String>,
+    pub previous_acquired_at_ms: Option<u128>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// Process creation time in 100 ns units, or `None` when it cannot be read.
+#[cfg(windows)]
+fn process_created(pid: u32) -> Option<u64> {
+    use winapi::shared::minwindef::FILETIME;
+    use winapi::um::handleapi::CloseHandle;
+    use winapi::um::processthreadsapi::{GetProcessTimes, OpenProcess};
+    use winapi::um::winnt::PROCESS_QUERY_LIMITED_INFORMATION;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut created = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exited = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        Some(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
+    }
+}
+
+#[cfg(not(windows))]
+fn process_created(_pid: u32) -> Option<u64> {
+    None
+}
+
+fn classify_lock(lock: &LockData) -> LockState {
+    if lock.host != whoami::username() {
+        return LockState::Unverifiable;
+    }
+    // `host` is the OS user name, not a machine name. Two machines sharing a
+    // project directory under the same account would otherwise be judged by
+    // *this* machine's PID table: the remote owner's PID is absent here (or
+    // belongs to something else), so a live session's lock would read as stale
+    // and be displaced automatically, with no record and no user decision.
+    // When the lock names its machine, a different machine is unverifiable.
+    if let Some(recorded) = lock.machine.as_deref() {
+        if !recorded.eq_ignore_ascii_case(&whoami::hostname()) {
+            return LockState::Unverifiable;
+        }
+    }
+    if !ProjectState::process_is_alive(lock.pid) {
+        return LockState::Stale;
+    }
+    // A live PID whose creation time differs is a recycled PID: the lock's
+    // owner is gone even though the number is in use again.
+    match (lock.process_created, process_created(lock.pid)) {
+        (Some(recorded), Some(actual)) if recorded != actual => LockState::Stale,
+        _ => LockState::Live,
+    }
+}
+
+fn observe_lock(root: &Path) -> LockObservation {
+    let path = root.join(LOCK_FILENAME);
+    if !root.is_dir() {
+        return LockObservation {
+            state: LockState::Unavailable,
+            raw: Vec::new(),
+            data: None,
+            detail: format!("not a project directory: {}", root.display()),
+        };
+    }
+    let raw = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return LockObservation {
+                state: LockState::Free,
+                raw: Vec::new(),
+                data: None,
+                detail: "no lock file".into(),
+            };
+        }
+        Err(error) => {
+            return LockObservation {
+                state: LockState::Unavailable,
+                raw: Vec::new(),
+                data: None,
+                detail: format!("the lock file cannot be read: {error}"),
+            };
+        }
+    };
+    if raw.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return LockObservation {
+            state: LockState::Free,
+            raw,
+            data: None,
+            detail: "the lock file is empty (released)".into(),
+        };
+    }
+    match serde_json::from_slice::<LockData>(&raw) {
+        Ok(lock) => {
+            let state = classify_lock(&lock);
+            let detail = format!(
+                "owner pid {} on {} since {}, creation {:?}",
+                lock.pid, lock.host, lock.acquired_at_ms, lock.process_created
+            );
+            LockObservation {
+                state,
+                raw,
+                data: Some(lock),
+                detail,
+            }
+        }
+        Err(error) => LockObservation {
+            state: LockState::Corrupt,
+            raw,
+            data: None,
+            detail: format!("the lock content cannot be parsed: {error}"),
+        },
+    }
+}
+
+fn lock_confirmation(root: &Path, raw: &[u8], data: Option<&LockData>) -> String {
+    let resolved = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let material = match data {
+        Some(lock) => format!(
+            "{}\nmetadata\n{}\n{}\n{}\n{:?}",
+            resolved.display(),
+            lock.pid,
+            lock.host,
+            lock.acquired_at_ms,
+            lock.process_created
+        ),
+        None => format!("{}\nbytes\n{}", resolved.display(), sha256_hex(raw)),
+    };
+    sha256_hex(material.as_bytes())[..32].to_string()
+}
+
+struct Displaced {
+    quarantine: PathBuf,
+    bytes_sha256: String,
+}
+
+/// Move the observed lock aside and prove it is still the bytes examined. The
+/// moved file is left in place: the caller records the result and only then
+/// deletes it, so a failed record can put the lock back.
+fn displace_lock(
+    root: &Path,
+    observation: &LockObservation,
+    name: &str,
+) -> Result<Displaced, ProjectError> {
+    let path = root.join(LOCK_FILENAME);
+    let quarantine = path.with_file_name(name);
+    fs::rename(&path, &quarantine).map_err(|error| {
+        ProjectError::Lock(format!(
+            "the project lock could not be set aside: {error}. Nothing was changed."
+        ))
+    })?;
+    let moved = match fs::read(&quarantine) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let restored = restore_lock(&quarantine, &path);
+            return Err(ProjectError::Lock(format!(
+                "the displaced lock could not be read back: {error}. {}",
+                restore_note(restored, &quarantine)
+            )));
+        }
+    };
+    if moved != observation.raw {
+        let restored = restore_lock(&quarantine, &path);
+        return Err(ProjectError::Lock(format!(
+            "the project lock changed while it was being recovered; {}. Nothing was \
+             overwritten.",
+            match restored {
+                Ok(()) => "the newer lock was put back".to_string(),
+                Err(error) => format!(
+                    "the newer lock is preserved at {} ({error})",
+                    quarantine.display()
+                ),
+            }
+        )));
+    }
+    Ok(Displaced {
+        bytes_sha256: sha256_hex(&moved),
+        quarantine,
+    })
+}
+
+fn restore_note(result: Result<(), String>, quarantine: &Path) -> String {
+    match result {
+        Ok(()) => "the original lock was restored".to_string(),
+        Err(error) => format!(
+            "the original lock could not be restored ({error}); it is preserved at {}",
+            quarantine.display()
+        ),
+    }
+}
+
+/// Put a quarantined lock back. Never overwrites a lock that appeared meanwhile.
+///
+/// A hard link is the only portable primitive that *fails* when the destination
+/// exists: `fs::rename` replaces it on both Windows and POSIX, which turns a
+/// restore into a silent takeover of whatever session claimed the name while
+/// the lock was set aside. The set-aside name is removed only after the link
+/// succeeded, so a crash in between leaves the same bytes under two names — a
+/// duplicate the next clear can see — never a lost or clobbered lock.
+fn restore_lock(quarantine: &Path, path: &Path) -> Result<(), String> {
+    match fs::hard_link(quarantine, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(quarantine);
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(format!("a new lock already occupies {}", path.display()))
+        }
+        // Some filesystems (a FAT volume, a network share) refuse hard links
+        // outright. Distinguish "the name is taken" from "linking failed":
+        // the caller keeps the quarantine in both cases and never overwrites.
+        Err(_) if path.exists() => {
+            Err(format!("a new lock already occupies {}", path.display()))
+        }
+        Err(error) => Err(format!(
+            "the quarantined lock could not be put back ({error}); it is preserved at {}",
+            quarantine.display()
+        )),
+    }
+}
+
+/// Clear a released (empty) lock file without ever deleting a lock another
+/// session claimed in its place.
+///
+/// `observe_lock` seeing an empty file is an observation, not a reservation.
+/// Deleting whatever sits at the name afterwards can delete a lock a second
+/// session created in that window: Rust opens files with `FILE_SHARE_DELETE`,
+/// so Windows permits the delete while the new owner still holds its handle,
+/// and the opener would then take the freed name and believe it won. Moving the
+/// name aside first makes the bytes that are inspected and the bytes that are
+/// discarded the same file; anything that is no longer empty is put back and
+/// the open fails closed instead.
+fn clear_released_lock(root: &Path) -> Result<(), ProjectError> {
+    let path = root.join(LOCK_FILENAME);
+    let scratch = root.join(format!(
+        ".nexora.lock.clear-{}",
+        Uuid::now_v7().simple()
+    ));
+    match fs::rename(&path, &scratch) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(ProjectError::Io(error)),
+    }
+    let released = fs::read(&scratch)
+        .map(|bytes| bytes.iter().all(|byte| byte.is_ascii_whitespace()))
+        .unwrap_or(false);
+    if !released {
+        let restored = restore_lock(&scratch, &path);
+        return Err(ProjectError::Lock(format!(
+            "another session claimed the project lock while it was being cleared; \
+             {}. Nothing was overwritten.",
+            match restored {
+                Ok(()) => "its lock was put back".to_string(),
+                Err(error) => format!(
+                    "its lock is preserved at {} ({error})",
+                    scratch.display()
+                ),
+            }
+        )));
+    }
+    let _ = fs::remove_file(&scratch);
+    Ok(())
+}
+
+/// Open an existing released lock for writing while allowing only readers.
+///
+/// Windows grants this write handle to exactly one opener when no write sharing
+/// is offered, which is the atomic claim the empty-lock path needs: a second
+/// claimant gets a sharing violation instead of taking the name. Readers
+/// (`observe_lock`, `lock_ownership`) still see the record, so a live owner is
+/// still classified as live rather than as an unreadable lock.
+#[cfg(windows)]
+fn open_released_lock_exclusively(path: &Path) -> Result<Option<fs::File>, ProjectError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+            Err(ProjectError::Lock(
+                "another session acquired the project lock at the same time".into(),
+            ))
+        }
+        Err(error) => Err(ProjectError::Io(error)),
+    }
+}
+
+/// Write a complete lock record into an already-open handle.
+fn write_lock_record(file: &mut fs::File, data: &LockData) -> Result<(), ProjectError> {
+    file.set_len(0)?;
+    io::Seek::seek(file, io::SeekFrom::Start(0))?;
+    serde_json::to_writer(&mut *file, data)?;
+    file.flush()?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn prepare_recovery_dir(root: &Path) -> Result<PathBuf, ProjectError> {
+    let dir = root.join(RECOVERY_DIR);
+    fs::create_dir_all(&dir).map_err(|error| {
+        ProjectError::Lock(format!(
+            "the recovery audit directory {} cannot be used: {error}",
+            dir.display()
+        ))
+    })?;
+    let probe = dir.join(format!(".probe-{}", Uuid::now_v7().simple()));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&probe)
+        .map_err(|error| {
+            ProjectError::Lock(format!(
+                "the recovery audit directory {} is not writable: {error}",
+                dir.display()
+            ))
+        })?;
+    let proof = file.write_all(b"ok").and_then(|_| file.sync_all());
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    proof.map_err(|error| {
+        ProjectError::Lock(format!(
+            "the recovery audit directory {} failed a write test: {error}",
+            dir.display()
+        ))
+    })?;
+    Ok(dir)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Deterministic failure injection for the record writer (tests only).
+    static FAIL_RECOVERY_PHASE: std::cell::RefCell<Option<&'static str>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn write_record(
+    dir: &Path,
+    event_id: &str,
+    phase: &str,
+    record: &serde_json::Value,
+) -> Result<PathBuf, ProjectError> {
+    #[cfg(test)]
+    if FAIL_RECOVERY_PHASE.with(|slot| *slot.borrow()) == Some(phase) {
+        return Err(ProjectError::Lock(format!(
+            "simulated {phase} record failure"
+        )));
+    }
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let path = dir.join(format!("recovery-{stamp}-{event_id}.{phase}.json"));
+    let mut record = record.clone();
+    record["phase"] = serde_json::Value::String(phase.to_string());
+    let bytes = serde_json::to_vec_pretty(&record).map_err(|error| {
+        ProjectError::Lock(format!("the recovery record cannot be encoded: {error}"))
+    })?;
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .map_err(|error| {
+            ProjectError::Lock(format!(
+                "the recovery audit record {} could not be created: {error}",
+                path.display()
+            ))
+        })?;
+    if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(ProjectError::Lock(format!(
+            "the recovery audit record {} could not be written: {error}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+/// Audited takeover: intent record, quarantine, identity re-check, result
+/// record, then the displaced file is deleted. Any failure before the result
+/// record puts the original lock back.
+fn recover_lock(
+    root: &Path,
+    observation: &LockObservation,
+    confirmation: &str,
+) -> Result<RecoveryEvent, ProjectError> {
+    let audit_dir = prepare_recovery_dir(root)?;
+    let event_id = Uuid::now_v7().simple().to_string();
+    let user = whoami::username();
+    let base = serde_json::json!({
+        "schema": RECOVERY_SCHEMA,
+        "event_id": event_id.clone(),
+        "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "host": user.clone(),
+        "operator": {
+            "name": user,
+            "source": "local-session",
+            "identity_verified": false,
+            "note": "a local user decision; this record proves what was displaced, not who ran it",
+        },
+        "target_project_dir": root.to_string_lossy(),
+        "lock_path": root.join(LOCK_FILENAME).to_string_lossy(),
+        "lock_state": observation.state.as_str(),
+        "lock_identity": {
+            "confirmation": confirmation,
+            "sha256": sha256_hex(&observation.raw),
+            "bytes": observation.raw.len(),
+        },
+        "previous_owner": observation.previous_owner(),
+        "authorization": {
+            "method": "user-approved-force-unlock",
+            "confirmation": "matched the diagnosis identity",
+            "identity_verified": false,
+        },
+        "recovery_reason": "the user took over this project lock from the recovery panel",
+    });
+    let intent = write_record(&audit_dir, &event_id, "intent", &base)?;
+    let displaced = displace_lock(
+        root,
+        observation,
+        &format!(".nexora.lock.recovery-{event_id}"),
+    )?;
+    let mut result_record = base.clone();
+    result_record["result"] = serde_json::json!({
+        "outcome": "removed",
+        "removed": true,
+        "displaced_lock_sha256": displaced.bytes_sha256,
+        "displaced_lock_preview": String::from_utf8_lossy(
+            &observation.raw[..observation.raw.len().min(512)]
+        ),
+        "quarantine": displaced.quarantine.to_string_lossy(),
+    });
+    let result = match write_record(&audit_dir, &event_id, "result", &result_record) {
+        Ok(path) => path,
+        Err(error) => {
+            let restored = restore_lock(&displaced.quarantine, &root.join(LOCK_FILENAME));
+            return Err(ProjectError::Lock(format!(
+                "the takeover was not completed: its recovery record could not be written \
+                 ({error}). {}",
+                restore_note(restored, &displaced.quarantine)
+            )));
+        }
+    };
+    // The record exists: the displaced copy can go.
+    let _ = fs::remove_file(&displaced.quarantine);
+    Ok(RecoveryEvent {
+        event_id,
+        audit_dir,
+        intent,
+        result: Some(result),
+        lock_state: observation.state.as_str(),
+        previous_pid: observation.data.as_ref().map(|lock| lock.pid),
+        previous_host: observation.data.as_ref().map(|lock| lock.host.clone()),
+        previous_acquired_at_ms: observation.data.as_ref().map(|lock| lock.acquired_at_ms),
+    })
+}
+
+/// One session's claim on a project's lock file, without a [`ProjectState`].
+///
+/// An open claims through this type, and a repair guarded by [`RepairLock`]
+/// claims through the same code, so a repair can never take a lock with weaker
+/// rules than an open does. It owns no state beyond the paths: the caller keeps
+/// the returned handle and record.
+struct LockClaim {
+    root: PathBuf,
+    lock_path: PathBuf,
+}
+
+impl LockClaim {
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            lock_path: root.join(LOCK_FILENAME),
+        }
+    }
+
+    /// Take the lock, honoring an already-held lock unless it is recoverable.
+    ///
+    /// `force` is the recovery panel's takeover action, and `confirmation` is
+    /// the identity digest the diagnosis printed for *that* lock. A corrupt or
+    /// unverifiable lock is displaced only with both, and only after its intent
+    /// record exists; a provably stale lock (dead owner, or a recycled PID) is
+    /// still recovered automatically. A live owner is never displaced, with or
+    /// without either: only the owning session can release its own lock.
+    fn claim(
+        &self,
+        force: bool,
+        confirmation: Option<&str>,
+    ) -> Result<(fs::File, LockData, Option<RecoveryEvent>), ProjectError> {
+        let lock_data = LockData {
+            pid: std::process::id(),
+            acquired_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            host: whoami::username(),
+            machine: Some(whoami::hostname()),
+            process_created: process_created(std::process::id()),
+        };
+        let mut recovery = None;
+        let observation = observe_lock(&self.root);
+        match observation.state {
+            LockState::Free => {
+                // A released lock is an empty file (or no file at all). The
+                // existing name is reused through a handle that offers no
+                // write sharing, so exactly one claimant can hold it. Clearing
+                // or renaming the name first left a window in which a second
+                // opener took the freed name — or, worse, renamed a lock a
+                // first opener had just written, so both failed and the file
+                // was left holding a record nobody owned.
+                #[cfg(windows)]
+                if let Some(mut file) = open_released_lock_exclusively(&self.lock_path)? {
+                    let mut existing = Vec::new();
+                    io::Read::read_to_end(&mut file, &mut existing)?;
+                    if !existing.iter().all(|byte| byte.is_ascii_whitespace()) {
+                        return Err(ProjectError::Lock(
+                            "another session claimed the project lock at the same time".into(),
+                        ));
+                    }
+                    write_lock_record(&mut file, &lock_data)?;
+                    return Ok((file, lock_data, None));
+                }
+                #[cfg(not(windows))]
+                clear_released_lock(&self.root)?;
+            }
+            LockState::Stale => {
+                // Provably gone: recover it under the same rename-and-verify
+                // primitive as a forced takeover, without an operator record.
+                let displaced = displace_lock(
+                    &self.root,
+                    &observation,
+                    &format!(".nexora.lock.stale-{}", Uuid::now_v7().simple()),
+                )?;
+                let _ = fs::remove_file(&displaced.quarantine);
+            }
+            // A verified live owner is never displaced: not by force, not by a
+            // matching identity digest, and not by a UI that supplies both.
+            // A live session releases its own lock on close; taking it over
+            // while it runs is how two writers end up on one project.
+            LockState::Live => {
+                return Err(observation.live_refusal(&self.root));
+            }
+            LockState::Corrupt | LockState::Unverifiable => {
+                let expected = observation.confirmation(&self.root);
+                if !force {
+                    return Err(observation.refusal(&self.root, &expected));
+                }
+                match confirmation {
+                    Some(given) if given == expected => {}
+                    _ => {
+                        return Err(ProjectError::Lock(format!(
+                            "the takeover of {} was not confirmed for this lock: the \
+                             confirmation must be the value the diagnosis printed ({}). \
+                             Nothing was changed.",
+                            self.root.display(),
+                            expected
+                        )));
+                    }
+                }
+                recovery = Some(recover_lock(&self.root, &observation, &expected)?);
+            }
+            LockState::Unavailable => {
+                return Err(ProjectError::Lock(format!(
+                    "{} cannot be read ({}); refusing to open or overwrite it",
+                    self.root.join(LOCK_FILENAME).display(),
+                    observation.detail
+                )));
+            }
+        }
+
+        // Never truncating: a lock this session did not displace is not ours to
+        // shorten. `create_new` proves the name was free when we claimed it.
+        let mut lock_file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&self.lock_path)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    ProjectError::Lock(
+                        "another session acquired the project lock at the same time".into(),
+                    )
+                } else {
+                    ProjectError::Io(error)
+                }
+            })?;
+        serde_json::to_writer(&mut lock_file, &lock_data)?;
+        lock_file.flush()?;
+        lock_file.sync_all()?;
+
+        // Verify-after-write: a second opener racing this one must not both
+        // believe they hold the lock. Re-read what landed on disk; if it is
+        // not ours we lost the race.
+        let written: Option<LockData> = serde_json::from_slice(&fs::read(&self.lock_path)?).ok();
+        if written.as_ref() != Some(&lock_data) {
+            return Err(ProjectError::Lock(
+                "another session acquired the project lock at the same time".into(),
+            ));
+        }
+
+        Ok((lock_file, lock_data, recovery))
+    }
+}
+
+/// A claimed lock held by an open that has not finished yet.
+///
+/// The manifest adoption, the database open and the migrations all run after
+/// the claim, and every one of them can fail. Releasing on drop means a failed
+/// open gives the project back instead of leaving a live-looking lock for a
+/// session that never started.
+struct HeldLock {
+    path: PathBuf,
+    file: Option<fs::File>,
+    data: Option<LockData>,
+    recovery: Option<RecoveryEvent>,
+    handed_off: bool,
+}
+
+impl HeldLock {
+    fn new(root: &Path, claimed: (fs::File, LockData, Option<RecoveryEvent>)) -> Self {
+        let (file, data, recovery) = claimed;
+        Self {
+            path: root.join(LOCK_FILENAME),
+            file: Some(file),
+            data: Some(data),
+            recovery,
+            handed_off: false,
+        }
+    }
+
+    /// Give the claim to the [`ProjectState`] that now owns it.
+    fn into_parts(
+        mut self,
+    ) -> (Option<fs::File>, Option<LockData>, Option<RecoveryEvent>) {
+        self.handed_off = true;
+        (self.file.take(), self.data.take(), self.recovery.take())
+    }
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        if self.handed_off {
+            return;
+        }
+        let _ = release_claimed(&self.path, &mut self.file, &mut self.data);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// E2E release-failure seam (Stage 24.8, Scenario G)
+// ---------------------------------------------------------------------------
+
+/// Most injected failures that may be armed for one project root.
+const MAX_ARMED_RELEASE_FAILURES: u32 = 8;
+
+/// Per-project-root ledger of *injected* release failures.
+///
+/// Why this seam exists: the shipped binary opens its own lock handle with write
+/// access, so nothing reachable from the UI or IPC can make `set_len(0)` fail.
+/// Scenario G has to fail the release at the boundary where the claim is given
+/// back — with the real error propagation, the real handle/record restoration
+/// and the real "the lock is still taken" state afterwards — so the failure is
+/// injected at that statement instead of being simulated in the frontend.
+///
+/// Safety: arming requires the E2E fixture gate (`NEXORA_E2E_FIXTURES=1`, the
+/// same gate the Dashboard seeder uses) and a bounded count; each failure is
+/// consumed once; the ledger is plain process memory — never persisted, never
+/// read from a file, so it cannot cross into another process or another E2E run.
+/// The seam can only turn a release INTO a failure, never a failure into a
+/// success: it cannot force a release, bypass the ownership proof, or displace a
+/// lock. When nothing is armed ([`ARMED_RELEASE_FAILURE_ANY`] false) the release
+/// path is the production path plus one relaxed atomic load.
+static ARMED_RELEASE_FAILURES: std::sync::OnceLock<Mutex<std::collections::BTreeMap<String, u32>>> =
+    std::sync::OnceLock::new();
+static ARMED_RELEASE_FAILURE_ANY: AtomicBool = AtomicBool::new(false);
+
+/// Test-only gate override: 0 = defer to the fixture gate, 1 = force enabled,
+/// 2 = force disabled. Force-disable matters because another test's fixture
+/// override is process-wide, and a gate test must not race it.
+#[cfg(test)]
+static RELEASE_SEAM_TEST_GATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+const SEAM_GATE_FORCE_ON: u8 = 1;
+#[cfg(test)]
+const SEAM_GATE_FORCE_OFF: u8 = 2;
+
+fn armed_release_ledger() -> &'static Mutex<std::collections::BTreeMap<String, u32>> {
+    ARMED_RELEASE_FAILURES.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// A root's ledger key: canonical when the root exists, so two spellings of the
+/// same project cannot arm or consume each other's failures.
+fn release_seam_key(root: &Path) -> String {
+    fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+fn release_seam_enabled() -> bool {
+    #[cfg(test)]
+    match RELEASE_SEAM_TEST_GATE.load(Ordering::Relaxed) {
+        SEAM_GATE_FORCE_ON => return true,
+        SEAM_GATE_FORCE_OFF => return false,
+        _ => {}
+    }
+    crate::jobs::fixtures_enabled()
+}
+
+/// Arm `count` injected release failures for `root`. Refused without the E2E
+/// fixture gate and for counts outside `1..=MAX_ARMED_RELEASE_FAILURES`.
+/// Returns the armed count.
+pub fn arm_release_failure(root: &Path, count: u32) -> Result<u32, String> {
+    if !release_seam_enabled() {
+        return Err("lock-release fault injection requires NEXORA_E2E_FIXTURES=1".into());
+    }
+    if count == 0 || count > MAX_ARMED_RELEASE_FAILURES {
+        return Err(format!(
+            "lock-release fault injection count must be 1..={MAX_ARMED_RELEASE_FAILURES}"
+        ));
+    }
+    armed_release_ledger()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(release_seam_key(root), count);
+    ARMED_RELEASE_FAILURE_ANY.store(true, Ordering::Relaxed);
+    Ok(count)
+}
+
+/// How many injected failures are still armed for `root` (0 = none).
+pub fn armed_release_failure_count(root: &Path) -> u32 {
+    if !ARMED_RELEASE_FAILURE_ANY.load(Ordering::Relaxed) {
+        return 0;
+    }
+    *armed_release_ledger()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&release_seam_key(root))
+        .unwrap_or(&0)
+}
+
+/// Consume one armed failure for the project owning `lock_path`, if any.
+fn take_release_failure(lock_path: &Path) -> bool {
+    if !ARMED_RELEASE_FAILURE_ANY.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(root) = lock_path.parent() else {
+        return false;
+    };
+    let key = release_seam_key(root);
+    let mut ledger = armed_release_ledger()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let consumed = match ledger.get_mut(&key) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            true
+        }
+        _ => false,
+    };
+    if ledger.values().all(|count| *count == 0) {
+        ARMED_RELEASE_FAILURE_ANY.store(false, Ordering::Relaxed);
+    }
+    consumed
+}
+
+/// Give a claimed lock back: truncate it only while the bytes on disk are still
+/// this session's record.
+///
+/// A failed truncate is returned, and the handle and record are put back, so a
+/// retry can still prove ownership. Swallowing the error left a live-looking
+/// lock on disk until the process exited, which made the next open demand a
+/// takeover of a lock nobody held.
+fn release_claimed(
+    lock_path: &Path,
+    file: &mut Option<fs::File>,
+    data: &mut Option<LockData>,
+) -> Result<(), ProjectError> {
+    let Some(mut handle) = file.take() else {
+        let _ = data.take();
+        return Ok(());
+    };
+    let is_ours = match (data.as_ref(), fs::read(lock_path)) {
+        (Some(ours), Ok(raw)) => {
+            serde_json::from_slice::<LockData>(&raw).ok().as_ref() == Some(ours)
+        }
+        _ => false,
+    };
+    if !is_ours {
+        // The name belongs to another session now (a forced takeover): leave
+        // its bytes untouched and forget our record.
+        drop(handle);
+        let _ = data.take();
+        return Ok(());
+    }
+    // Stage 24.8: the E2E harness can ask for this exact release to fail. The
+    // claim goes back untouched — the same state a failed truncate leaves — so
+    // ownership stays provable and a retry can still succeed.
+    if take_release_failure(lock_path) {
+        *file = Some(handle);
+        return Err(ProjectError::Lock(
+            "the project lock could not be released: the release failure was injected by the \
+             E2E seam (NEXORA_E2E_FIXTURES=1); the claim is unchanged and still held"
+                .into(),
+        ));
+    }
+    if let Err(error) = handle.set_len(0).and_then(|()| handle.flush()) {
+        *file = Some(handle);
+        return Err(ProjectError::Lock(format!(
+            "the project lock could not be released: {error}"
+        )));
+    }
+    drop(handle);
+    let _ = data.take();
+    Ok(())
+}
+
+/// The project lock held for the duration of a repair.
+///
+/// Recoveries used to run before the lock was claimed, so two sessions could
+/// diagnose one project and both act on it — restoring a manifest or archiving
+/// a database under each other. A repair now claims the lock first, through the
+/// same [`LockClaim`] an open uses, and releases it on drop, so every early
+/// return inside the repair path gives it back. A plain open (no recoveries)
+/// never takes one: it claims the lock itself, as it always has.
+pub struct RepairLock {
+    path: PathBuf,
+    file: Option<fs::File>,
+    data: Option<LockData>,
+    recovery: Option<RecoveryEvent>,
+}
+
+impl RepairLock {
+    /// Claim the project lock for a repair, with an open's takeover rules.
+    pub fn claim(
+        root: &Path,
+        force: bool,
+        confirmation: Option<&str>,
+    ) -> Result<Self, ProjectError> {
+        let claim = LockClaim::new(root);
+        let (file, data, recovery) = claim.claim(force, confirmation)?;
+        Ok(Self {
+            path: claim.lock_path,
+            file: Some(file),
+            data: Some(data),
+            recovery,
+        })
+    }
+
+    /// The takeover this claim performed, if any (for the durable app log).
+    pub fn recovery(&self) -> Option<&RecoveryEvent> {
+        self.recovery.as_ref()
+    }
+
+    /// Give the lock back. A second call finds nothing to release.
+    pub fn release(&mut self) -> Result<(), ProjectError> {
+        release_claimed(&self.path, &mut self.file, &mut self.data)
+    }
+}
+
+impl Drop for RepairLock {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
 }
 
 #[derive(Debug)]
@@ -200,13 +1255,40 @@ pub struct ProjectState {
     pub db: Mutex<rusqlite::Connection>,
     lock_path: PathBuf,
     _lock_file: Mutex<Option<fs::File>>,
+    /// The lock record this session wrote, so release can prove ownership.
+    lock_data: Mutex<Option<LockData>>,
+    /// The takeover this open performed, if any (for the durable app log).
+    recovery: Mutex<Option<RecoveryEvent>>,
     execution_enabled: AtomicBool,
     /// Live mirror of the manifest's self-edit opt-out: the toggle updates
     /// this at once; [`Self::info`] reports it over the persisted snapshot.
     auto_self_edit: AtomicBool,
 }
 
+/// Proof that this session's own lock record is still the one on disk.
+///
+/// The field is private, so only [`ProjectState::lock_ownership`] can produce
+/// one. Recovery APIs take it by reference: a caller cannot recover, expire or
+/// claim project work without having established that the project session it
+/// is acting for still owns the project.
+pub struct LockOwnership(());
+
 impl ProjectState {
+    /// Open the project database with a bounded busy timeout. Two writers
+    /// (a second app instance, a backup tool, or a test holding its own
+    /// connection) serialize through SQLite's file locks; without a timeout
+    /// the loser fails immediately with `SQLITE_BUSY`, which callers could
+    /// mistake for a logic error. A bounded 5-second wait keeps contention a
+    /// retryable, observable condition instead: the driver surfaces a still-
+    /// busy database as a retryable error and never reports silent success.
+    /// Single-statement atomicity is unaffected — the timeout only bounds how
+    /// long a writer waits for the file lock, never a transaction's scope.
+    fn open_database(path: &Path) -> Result<rusqlite::Connection, ProjectError> {
+        let db = rusqlite::Connection::open(path)?;
+        db.pragma_update(None, "busy_timeout", 5_000)?;
+        Ok(db)
+    }
+
     pub fn open(root: &Path) -> Result<Self, ProjectError> {
         Self::open_scoped(root, None)
     }
@@ -237,6 +1319,7 @@ impl ProjectState {
         if !database_path.exists() && !options.create_missing_database {
             return Err(ProjectError::MissingDatabase(database_path));
         }
+        let mut adopt_scope = false;
         if let Some(expected_scope) = expected_scope {
             match manifest.engine_scope.as_deref() {
                 Some(actual_scope) if actual_scope != expected_scope => {
@@ -245,15 +1328,30 @@ impl ProjectState {
                     )));
                 }
                 None => {
+                    // Written below, after the lock is claimed: a session that
+                    // is refused the project must not change its manifest.
                     manifest.engine_scope = Some(expected_scope.to_string());
-                    save_manifest(&manifest_path, &manifest)?;
+                    adopt_scope = true;
                 }
                 _ => {}
             }
         }
 
-        let db = rusqlite::Connection::open(&database_path)?;
+        // Claim the project lock BEFORE the database is opened or migrated.
+        // The lock is what makes "one live writer per project database" true,
+        // so a session that will be refused must not have written anything
+        // first — and a successful claim is what every recovery below relies
+        // on for its ownership proof.
+        let claim = LockClaim::new(&canonical_root)
+            .claim(options.force_unlock, options.force_unlock_confirmation.as_deref())?;
+        let held = HeldLock::new(&canonical_root, claim);
+        if adopt_scope {
+            save_manifest(&manifest_path, &manifest)?;
+        }
+
+        let db = Self::open_database(&database_path)?;
         Self::run_migrations(&db)?;
+        let (lock_file, lock_data, recovery) = held.into_parts();
 
         let state = Self {
             root: canonical_root,
@@ -261,14 +1359,25 @@ impl ProjectState {
             manifest,
             db: Mutex::new(db),
             lock_path,
-            _lock_file: Mutex::new(None),
+            _lock_file: Mutex::new(lock_file),
+            lock_data: Mutex::new(lock_data),
+            recovery: Mutex::new(recovery),
             execution_enabled: AtomicBool::new(true),
         };
 
-        state.acquire_lock(options.force_unlock)?;
-        crate::model3d_import::recover(&state)
-            .map_err(|error| ProjectError::Manifest(format!("model import recovery: {error}")))?;
-        crate::jobs::recover(&state).map_err(|error| ProjectError::Manifest(error.to_string()))?;
+        if let Err(error) = crate::model3d_import::recover(&state) {
+            let _ = state.release_lock();
+            return Err(ProjectError::Manifest(format!(
+                "model import recovery: {error}"
+            )));
+        }
+        if let Err(error) = crate::jobs::recover(&state) {
+            // A recovery that cannot prove this session owns the project must
+            // not leave the lock behind: nothing was recovered, and the next
+            // open (of this session or another) has nothing to inherit.
+            let _ = state.release_lock();
+            return Err(ProjectError::Manifest(error.to_string()));
+        }
         Ok(state)
     }
 
@@ -305,7 +1414,7 @@ impl ProjectState {
         }
         save_manifest(&manifest_path, &manifest)?;
 
-        let db = rusqlite::Connection::open(&database_path)?;
+        let db = Self::open_database(&database_path)?;
         Self::run_migrations(&db)?;
 
         let state = Self {
@@ -315,10 +1424,12 @@ impl ProjectState {
             db: Mutex::new(db),
             lock_path,
             _lock_file: Mutex::new(None),
+            lock_data: Mutex::new(None),
+            recovery: Mutex::new(None),
             execution_enabled: AtomicBool::new(true),
         };
 
-        state.acquire_lock(false)?;
+        state.acquire_lock(false, None)?;
         crate::model3d_import::recover(&state)
             .map_err(|error| ProjectError::Manifest(format!("model import recovery: {error}")))?;
         crate::jobs::recover(&state).map_err(|error| ProjectError::Manifest(error.to_string()))?;
@@ -844,131 +1955,206 @@ impl ProjectState {
                 )?;
             }
         }
-        // Migration 38 (sequential pipeline): pipeline runs + transition events.
 
-        // Additive only: two new tables, nothing existing touched.
-
+        // Migration 36 (R10-G1): plan execution loop foundation. Additive
+        // approval-audit columns on the existing orchestration_tasks table;
+        // existing rows are untouched and keep their semantics (NULL means
+        // the task was never released through plan approval).
         let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
-
             row.get(0)
-
         })?;
-
-        if version < 38 {
-
-            let has_table: i64 = db.query_row(
-
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sequential_pipelines'",
-
+        if version < 36 {
+            let has_column: i64 = db.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('orchestration_tasks') WHERE name='approved_by'",
                 [],
-
                 |row| row.get(0),
-
             )?;
-
-            if has_table == 0 {
-
-                db.execute_batch(include_str!("../migrations/038_sequential_pipeline.sql"))?;
-
+            if has_column == 0 {
+                db.execute_batch(include_str!("../migrations/036_plan_execution.sql"))?;
             } else {
-
                 db.execute(
-
-                    "INSERT INTO schema_version (version, applied_at_ms) VALUES (38, strftime('%s','now') * 1000)",
-
+                    "INSERT INTO schema_version (version, applied_at_ms) VALUES (36, strftime('%s','now') * 1000)",
                     [],
-
                 )?;
-
             }
-
         }
 
+        // Migration 37 (R10-G3): genre-agnostic asset-pack orchestration.
+        // Additive only: pack_plans + pack_members tables. Nothing alters
+        // jobs, assets, orchestration plans/tasks, approvals or provenance.
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 37 {
+            let has_table: i64 = db.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pack_plans'",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_table == 0 {
+                db.execute_batch(include_str!("../migrations/037_asset_packs.sql"))?;
+            } else {
+                db.execute(
+                    "INSERT INTO schema_version (version, applied_at_ms) VALUES (37, strftime('%s','now') * 1000)",
+                    [],
+                )?;
+            }
+        }
 
+        // Migration 38 (sequential pipeline): pipeline runs + transition events.
+        // Additive only: two new tables, nothing existing touched.
+        let version: u32 = db.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+        if version < 38 {
+            let has_table: i64 = db.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sequential_pipelines'",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_table == 0 {
+                db.execute_batch(include_str!("../migrations/038_sequential_pipeline.sql"))?;
+            } else {
+                db.execute(
+                    "INSERT INTO schema_version (version, applied_at_ms) VALUES (38, strftime('%s','now') * 1000)",
+                    [],
+                )?;
+            }
+        }
 
+        // 039: a retired *or expired* grant stops authorizing, and the approval
+        // state can say which happened and when.
+        if version < 39 {
+            // SQLite has no `ADD COLUMN IF NOT EXISTS`, and this project's
+            // downgrade fixtures replay migrations over a schema that already
+            // carries the column, so the column is added here behind a
+            // presence check. The file re-creates the gate views either way.
+            let has_column: i64 = db.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('autonomy_consents') WHERE name='retired_reason'",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_column == 0 {
+                db.execute("ALTER TABLE autonomy_consents ADD COLUMN retired_reason TEXT", [])?;
+            }
+            db.execute_batch(include_str!("../migrations/039_consent_retirement.sql"))?;
+        }
+
+        // 040: the gate and the state read agree, a malformed expiry cannot read
+        // as live, and a clock rollback cannot revive a grant whose expiry this
+        // app has already observed.
+        if version < 40 {
+            db.execute_batch(include_str!("../migrations/040_approval_view_consistency.sql"))?;
+        }
+
+        // 041: an expiry only authorizes as an INTEGER. 040's CAST fails closed
+        // for non-numeric text but converts numeric text / REALs through their
+        // value, so an overflowed representation could read as a live grant.
+        // 040 may already be applied, so this is a new migration rather than an
+        // edit; it changes view logic only and rewrites no fact.
+        if version < 41 {
+            db.execute_batch(include_str!("../migrations/041_expiry_storage_class.sql"))?;
+        }
+
+        // 042: a grant is only a grant if its *grant time* is a real timestamp.
+        // 041's century ceiling trusted `granted_at_ms`, so corrupting that
+        // column defeated it (both columns '1e18' authorized a dead grant). The
+        // structural rule now lives in one view that both the gate and the
+        // lifecycle read consume, and it also decides which expiry may be shown
+        // as a date. View logic only; no stored fact is rewritten.
+        if version < 42 {
+            db.execute_batch(include_str!("../migrations/042_grant_time_domain.sql"))?;
+        }
+
+        // 043: a local image job must exist as a durable row before anything
+        // may start its engine. `reserved_at_ms` marks the row the creating
+        // command holds; it becomes claimable only when admission releases the
+        // same row in place. Additive: NULL means "not reserved".
+        if version < 43 {
+            // ALTER TABLE has no IF NOT EXISTS, and a restored older
+            // schema_version can sit on a database that already has the
+            // column. Apply only when it is absent.
+            let has_reserved: i64 = db.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name='reserved_at_ms'",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_reserved == 0 {
+                db.execute_batch(include_str!(
+                    "../migrations/043_job_engine_reservations.sql"
+                ))?;
+            } else {
+                // The column is already there (a downgrade fixture or a restored
+                // older ledger), so the ledger still has to learn 43 without
+                // re-running the ALTER.
+                db.execute(
+                    "INSERT INTO schema_version (version, applied_at_ms) VALUES (43, strftime('%s','now') * 1000)",
+                    [],
+                )?;
+            }
+        }
+
+        // The high-water mark only moves forward. Opening a project is an
+        // observation of "now", so it is folded in here; consent writes advance
+        // it too (approval::note_trusted_now). Guarded because a database from
+        // an older build may not carry the table yet.
+        let has_trusted_clock: i64 = db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='trusted_clock'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_trusted_clock > 0 {
+            crate::approval::note_trusted_now(db, crate::settings::now_ms() as i64)?;
+        }
 
         Ok(())
     }
 
-    /// Take the project lock, honoring an already-held lock unless it is
-    /// recoverable. `force` (the UI's "Force open" recovery) takes the lock
-    /// over even from a live holder — used when the user has confirmed the
-    /// other session is gone (e.g. PID reuse makes a dead holder look alive).
-    fn acquire_lock(&self, force: bool) -> Result<(), ProjectError> {
-        // Deliberately not truncating: the lock protocol detects a held lock
-        // by the pre-existing content of this file (len() > 0 below), so
-        // truncating here would destroy the lock before it can be honored.
-        let mut lock_file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&self.lock_path)?;
-        let lock_data = LockData {
-            pid: std::process::id(),
-            acquired_at_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-            host: whoami::username(),
-        };
-
-        let metadata = fs::metadata(&self.lock_path)?;
-        if metadata.len() > 0 {
-            let raw = fs::read(&self.lock_path)?;
-            let existing: Option<LockData> = serde_json::from_slice(&raw).ok();
-            match existing {
-                // A lock left behind by a process that is no longer running is
-                // a stale lock (crash / force-kill). Verify the PID is still
-                // alive on this host before honoring the lock; otherwise take
-                // it over below.
-                // With `force` the arm stops matching and control falls
-                // through to the stale takeover below — same behavior as the
-                // old empty body.
-                Some(existing)
-                    if existing.host == whoami::username()
-                        && Self::process_is_alive(existing.pid)
-                        && !force =>
-                {
-                    return Err(ProjectError::StaleLock(format!(
-                        "project locked by pid {} on {} since {}",
-                        existing.pid, existing.host, existing.acquired_at_ms
-                    )));
-                }
-                // Unparseable lock content cannot prove a live holder — after
-                // a crash mid-write this is exactly the stale artifact left
-                // behind, so recover it like any other stale lock instead of
-                // failing the open forever.
-                _ => {}
-            }
-            let mut lock_file = fs::OpenOptions::new().write(true).open(&self.lock_path)?;
-            lock_file.set_len(0)?;
-            lock_file.flush()?;
+    /// Take the project lock through the shared claim path.
+    fn acquire_lock(&self, force: bool, confirmation: Option<&str>) -> Result<(), ProjectError> {
+        let (file, data, recovery) = LockClaim::new(&self.root).claim(force, confirmation)?;
+        *self._lock_file.lock().unwrap() = Some(file);
+        *self.lock_data.lock().unwrap() = Some(data);
+        if let Some(recovery) = recovery {
+            *self.recovery.lock().unwrap() = Some(recovery);
         }
-
-        serde_json::to_writer(&mut lock_file, &lock_data)?;
-        lock_file.flush()?;
-
-        // Verify-after-write: a second opener racing this one must not both
-        // believe they hold the lock. Re-read what landed on disk; if it is
-        // not ours we lost the race.
-        let written: Option<LockData> = serde_json::from_slice(&fs::read(&self.lock_path)?).ok();
-        if written.as_ref() != Some(&lock_data) {
-            return Err(ProjectError::Lock(
-                "another session acquired the project lock at the same time".into(),
-            ));
-        }
-
-        *self._lock_file.lock().unwrap() = Some(lock_file);
         Ok(())
     }
 
+    /// Release this session's lock. Never truncates a lock this session does
+    /// not own: after a forced takeover the file belongs to the new owner.
     pub fn release_lock(&self) -> Result<(), ProjectError> {
-        let mut guard = self._lock_file.lock().unwrap();
-        if let Some(mut file) = guard.take() {
-            let _ = file.set_len(0);
-            let _ = file.flush();
+        let mut file = self._lock_file.lock().unwrap();
+        let mut data = self.lock_data.lock().unwrap();
+        release_claimed(&self.lock_path, &mut file, &mut data)
+    }
+
+    /// Whether the lock this session wrote is still the lock on disk.
+    ///
+    /// This is the ownership proof every recovery path requires. It compares
+    /// the exact record this session claimed with the bytes at
+    /// `<root>/.nexora.lock`, so a session whose lock was released or replaced
+    /// can no longer recover, expire or claim anything in the project.
+    pub fn owns_project_lock(&self) -> bool {
+        self.lock_ownership().is_some()
+    }
+
+    /// [`Self::owns_project_lock`] as a value the recovery API requires, so a
+    /// caller cannot forget to ask the question.
+    pub fn lock_ownership(&self) -> Option<LockOwnership> {
+        let file_held = self._lock_file.lock().ok()?.is_some();
+        if !file_held {
+            return None;
         }
-        Ok(())
+        let ours = self.lock_data.lock().ok()?.clone()?;
+        let raw = fs::read(&self.lock_path).ok()?;
+        let on_disk: LockData = serde_json::from_slice(&raw).ok()?;
+        (on_disk == ours).then_some(LockOwnership(()))
+    }
+
+    /// The takeover this open performed, if any (for the durable app log).
+    pub fn last_recovery(&self) -> Option<RecoveryEvent> {
+        self.recovery.lock().unwrap().clone()
     }
 
     /// Best-effort check whether a process with the given PID exists on this
@@ -1053,7 +2239,11 @@ impl ProjectState {
     where
         F: FnOnce(&mut rusqlite::Connection) -> Result<R, rusqlite::Error>,
     {
-        let mut db = self.db.lock().unwrap();
+        // A poisoned mutex means a previous holder panicked mid-operation;
+        // the SQLite connection itself remains valid (any open transaction
+        // fails closed on next use), so proceed with the guard instead of
+        // panicking a command thread. R10-G1: poisoned locks fail safely.
+        let mut db = self.db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         f(&mut db).map_err(ProjectError::Database)
     }
 }
@@ -1305,7 +2495,6 @@ pub fn reset_database(root: &Path) -> Result<ProjectManifest, ProjectError> {
 pub fn diagnose(root: &Path) -> ProjectDiagnosis {
     let manifest_path = root.join(MANIFEST_FILENAME);
     let database_path = root.join(DATABASE_FILENAME);
-    let lock_path = root.join(LOCK_FILENAME);
 
     let root_exists = root.is_dir();
     let manifest_present = manifest_path.exists();
@@ -1316,32 +2505,26 @@ pub fn diagnose(root: &Path) -> ProjectDiagnosis {
     let database_present = database_path.exists();
     let (database_ok, recoverable_project_id) = probe_database(&database_path);
 
-    let lock = match fs::read(&lock_path) {
-        // Released locks are truncated to zero bytes — there is no holder.
-        Ok(raw) if raw.is_empty() => None,
-        Ok(raw) => match serde_json::from_slice::<LockData>(&raw) {
-            Ok(existing) => {
-                let blocking = existing.host == whoami::username()
-                    && ProjectState::process_is_alive(existing.pid);
-                Some(LockDiagnosis {
-                    pid: Some(existing.pid),
-                    host: Some(existing.host),
-                    acquired_at_ms: Some(existing.acquired_at_ms),
-                    corrupt: false,
-                    blocking,
-                })
-            }
-            Err(_) => Some(LockDiagnosis {
-                pid: None,
-                host: None,
-                acquired_at_ms: None,
-                corrupt: true,
-                // Corrupt locks are taken over automatically (see
-                // `acquire_lock`), so they never refuse an open.
-                blocking: false,
-            }),
-        },
-        Err(_) => None,
+    let observation = observe_lock(root);
+    let lock_state = observation.state;
+    let lock = match lock_state {
+        LockState::Free => None,
+        // A path that is not a project directory has nothing to inspect.
+        LockState::Unavailable if !root_exists => None,
+        state => Some(LockDiagnosis {
+            pid: observation.data.as_ref().map(|lock| lock.pid),
+            host: observation.data.as_ref().map(|lock| lock.host.clone()),
+            acquired_at_ms: observation.data.as_ref().map(|lock| lock.acquired_at_ms),
+            corrupt: matches!(state, LockState::Corrupt | LockState::Unavailable),
+            blocking: state.blocking(),
+            state: state.as_str().to_string(),
+            confirmation: if observation.raw.is_empty() {
+                String::new()
+            } else {
+                observation.confirmation(root)
+            },
+            detail: observation.detail.clone(),
+        }),
     };
 
     let mut recoveries = Vec::new();
@@ -1349,7 +2532,17 @@ pub fn diagnose(root: &Path) -> ProjectDiagnosis {
     if !manifest_ok && database_ok {
         recoveries.push(Recovery::RestoreManifest.as_str().to_string());
     }
-    if lock.as_ref().is_some_and(|lock| lock.blocking) && (manifest_present || database_present) {
+    // Only a lock whose content can be read can be displaced and verified.
+    let lock_recoverable = lock
+        .as_ref()
+        // Only an unreadable *owner record* (corrupt bytes, or a lock this
+        // machine cannot verify) is offered as an operator-confirmed recovery.
+        // A live owner is not: `LockClaim` refuses it outright, so offering
+        // the action here would promise something the backend never does.
+        .is_some_and(|lock| {
+            matches!(lock.state.as_str(), "corrupt" | "unverifiable")
+        });
+    if lock_recoverable && (manifest_present || database_present) {
         recoveries.push(Recovery::ForceUnlock.as_str().to_string());
     }
     if !database_ok && (manifest_present || database_present) {
@@ -1364,6 +2557,7 @@ pub fn diagnose(root: &Path) -> ProjectDiagnosis {
         database_present,
         database_ok,
         lock,
+        lock_state: lock_state.as_str().to_string(),
         recoverable_project_id,
         recoveries,
     }
@@ -1712,7 +2906,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (assets, jobs, events, version, source.as_str()),
-            (1, 0, 0, 38, "imported")
+            (1, 0, 0, 43, "imported")
         );
     }
 
@@ -1745,7 +2939,7 @@ mod tests {
             db.query_row("SELECT COUNT(*) FROM job_events WHERE job_id='job-1'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved,             (1, 1, 1, 38));
+        assert_eq!(preserved,             (1, 1, 1, 43));
         project.with_db(|db| {
             db.execute("INSERT INTO jobs (job_id, job_type, status, payload_json, created_at_ms, updated_at_ms, max_attempts) VALUES ('job-2', 'provider.diagnostic', 'queued', '{}', 3, 3, 1)", [])?;
             Ok(())
@@ -1784,7 +2978,7 @@ mod tests {
             db.query_row("SELECT media_width FROM assets WHERE asset_id='image-asset'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 38));
+        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 43));
     }
 
     #[test]
@@ -1831,25 +3025,1220 @@ mod tests {
         .unwrap();
     }
 
+    /// Arms the record-writer failure injection for one phase on this thread.
+    struct FailPhase;
+
+    impl FailPhase {
+        fn arm(phase: &'static str) -> Self {
+            FAIL_RECOVERY_PHASE.with(|slot| *slot.borrow_mut() = Some(phase));
+            Self
+        }
+    }
+
+    impl Drop for FailPhase {
+        fn drop(&mut self) {
+            FAIL_RECOVERY_PHASE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    fn forced_open(root: &Path, confirmation: &str) -> Result<ProjectState, ProjectError> {
+        ProjectState::open_scoped_with(
+            root,
+            None,
+            OpenOptions {
+                force_unlock: true,
+                force_unlock_confirmation: Some(confirmation.to_string()),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn lock_bytes(root: &Path) -> Vec<u8> {
+        fs::read(root.join(LOCK_FILENAME)).unwrap()
+    }
+
+    fn audit_records(root: &Path, suffix: &str) -> Vec<String> {
+        fs::read_dir(root.join(RECOVERY_DIR))
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.ends_with(suffix))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     #[test]
-    fn corrupt_lock_is_taken_over_on_open() {
+    fn restoring_a_lock_never_replaces_one_that_took_the_name() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("RestoreOccupied");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(LOCK_FILENAME);
+        let quarantine = root.join(".nexora.lock.test-quarantine");
+        fs::write(&quarantine, b"the quarantined owner").unwrap();
+        fs::write(&path, b"the session that claimed it meanwhile").unwrap();
+
+        let error = restore_lock(&quarantine, &path).expect_err("an occupied name is refused");
+        assert!(error.contains("a new lock already occupies"), "{error}");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"the session that claimed it meanwhile",
+            "the newer lock is byte-for-byte untouched"
+        );
+        assert!(
+            quarantine.exists(),
+            "the quarantined lock is preserved, not consumed"
+        );
+    }
+
+    #[test]
+    fn restoring_a_lock_puts_the_quarantined_bytes_back() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("RestoreFree");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(LOCK_FILENAME);
+        let quarantine = root.join(".nexora.lock.test-quarantine");
+        fs::write(&quarantine, b"the original owner").unwrap();
+
+        restore_lock(&quarantine, &path).expect("a free name accepts the original lock");
+        assert_eq!(fs::read(&path).unwrap(), b"the original owner");
+        assert!(!quarantine.exists(), "the set-aside name is cleaned up");
+    }
+
+    #[test]
+    fn a_release_that_cannot_truncate_is_reported_and_retryable() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ReleaseError");
+        let state = ProjectState::create(&root, "Release Error").unwrap();
+
+        // A handle opened read-only cannot truncate, on Windows or POSIX.
+        let read_only = fs::File::open(root.join(LOCK_FILENAME)).unwrap();
+        *state._lock_file.lock().unwrap() = Some(read_only);
+
+        let error = state
+            .release_lock()
+            .expect_err("a failed truncate is reported, not swallowed");
+        assert!(
+            error.to_string().contains("could not be released"),
+            "{error}"
+        );
+        // The claim is kept, so a caller can correct the cause and retry.
+        assert!(state._lock_file.lock().unwrap().is_some());
+        assert!(state.lock_data.lock().unwrap().is_some());
+
+        let written: LockData = serde_json::from_slice(&lock_bytes(&root)).unwrap();
+        assert_eq!(written.pid, std::process::id());
+    }
+
+    /// Stage 24.8: the seam's gate is process-wide, so these tests serialise
+    /// instead of racing each other's gate writes.
+    static RELEASE_SEAM_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn seam_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        RELEASE_SEAM_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn seam_gate(on: bool) {
+        RELEASE_SEAM_TEST_GATE.store(
+            if on { SEAM_GATE_FORCE_ON } else { SEAM_GATE_FORCE_OFF },
+            Ordering::Relaxed,
+        );
+    }
+
+    fn arm_for_test(root: &Path, count: u32) -> u32 {
+        seam_gate(true);
+        arm_release_failure(root, count).expect("the test gate admits arming")
+    }
+
+    #[test]
+    fn a_release_failure_is_injected_at_the_boundary_and_the_claim_survives() {
+        let _serial = seam_test_guard();
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("InjectedRelease");
+        let state = ProjectState::create(&root, "Injected Release").unwrap();
+        let before = lock_bytes(&root);
+        assert!(!before.is_empty(), "the open project holds its lock");
+
+        assert_eq!(arm_for_test(&root, 1), 1);
+        let error = state
+            .release_lock()
+            .expect_err("the injected failure is reported, not swallowed");
+        assert!(error.to_string().contains("could not be released"), "{error}");
+
+        // Ownership is not discarded: handle and record are still here, and the
+        // bytes on disk are still this session's claim.
+        assert!(state._lock_file.lock().unwrap().is_some());
+        assert!(state.lock_data.lock().unwrap().is_some());
+        assert_eq!(lock_bytes(&root), before, "the record is untouched");
+        assert_eq!(armed_release_failure_count(&root), 0, "consumed exactly once");
+
+        // The existing retry contract: the next release succeeds.
+        state
+            .release_lock()
+            .expect("a retry after the corrected cause succeeds");
+        assert!(lock_bytes(&root).iter().all(|byte| byte.is_ascii_whitespace()));
+        seam_gate(false);
+    }
+
+    #[test]
+    fn injected_release_failures_are_scoped_to_one_project() {
+        let _serial = seam_test_guard();
+        let dir = tempdir().unwrap();
+        let armed_root = dir.path().join("ScopedArmed");
+        let other_root = dir.path().join("ScopedOther");
+        let armed = ProjectState::create(&armed_root, "Scoped Armed").unwrap();
+        let other = ProjectState::create(&other_root, "Scoped Other").unwrap();
+
+        assert_eq!(arm_for_test(&armed_root, 2), 2);
+        other.release_lock().expect("an unarmed project releases normally");
+        assert!(lock_bytes(&other_root)
+            .iter()
+            .all(|byte| byte.is_ascii_whitespace()));
+        assert_eq!(
+            armed_release_failure_count(&armed_root),
+            2,
+            "another project's release consumed nothing"
+        );
+
+        armed.release_lock().expect_err("the armed project fails");
+        assert_eq!(armed_release_failure_count(&armed_root), 1);
+        armed.release_lock().expect_err("the second armed attempt fails");
+        assert_eq!(armed_release_failure_count(&armed_root), 0);
+        armed
+            .release_lock()
+            .expect("the next attempt is the production path");
+        seam_gate(false);
+    }
+
+    #[test]
+    fn an_armed_failure_never_fires_for_a_lock_this_session_does_not_own() {
+        let _serial = seam_test_guard();
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ForeignLockArmed");
+        let state = ProjectState::create(&root, "Foreign Lock Armed").unwrap();
+
+        // Another session took the lock over while this one is open.
+        let other = serde_json::to_vec(&LockData {
+            pid: 4_294_967_294,
+            acquired_at_ms: now_ms(),
+            host: whoami::username(),
+            machine: None,
+            process_created: None,
+        })
+        .unwrap();
+        fs::write(root.join(LOCK_FILENAME), &other).unwrap();
+        assert_eq!(arm_for_test(&root, 2), 2);
+
+        // The seam sits after the ownership proof, so it cannot fabricate a
+        // release error for a lock this session does not own — and the foreign
+        // record is neither truncated nor consumed against.
+        state
+            .release_lock()
+            .expect("a foreign lock is left alone, not reported as a failure");
+        assert_eq!(fs::read(root.join(LOCK_FILENAME)).unwrap(), other);
+        assert_eq!(
+            armed_release_failure_count(&root),
+            2,
+            "an unowned release consumed no armed failure"
+        );
+        seam_gate(false);
+    }
+
+    #[test]
+    fn release_fault_injection_requires_the_fixture_gate_and_a_bounded_count() {
+        let _serial = seam_test_guard();
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("GateAndBound");
+
+        // Force-disabled, so this is deterministic even when another test has
+        // set the process-wide fixture override.
+        seam_gate(false);
+        let refused = arm_release_failure(&root, 1).expect_err("arming needs the fixture gate");
+        assert!(refused.contains("NEXORA_E2E_FIXTURES=1"), "{refused}");
+
+        seam_gate(true);
+        assert!(arm_release_failure(&root, 0).is_err(), "0 is not a bounded arm");
+        assert!(
+            arm_release_failure(&root, MAX_ARMED_RELEASE_FAILURES + 1).is_err(),
+            "the count is bounded"
+        );
+        assert_eq!(
+            arm_release_failure(&root, MAX_ARMED_RELEASE_FAILURES),
+            Ok(MAX_ARMED_RELEASE_FAILURES)
+        );
+        seam_gate(false);
+    }
+
+    #[test]
+    fn a_release_is_unchanged_when_nothing_is_armed() {
+        let _serial = seam_test_guard();
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("UnarmedRelease");
+        let state = ProjectState::create(&root, "Unarmed Release").unwrap();
+        assert_eq!(armed_release_failure_count(&root), 0);
+        state.release_lock().expect("the production release path runs");
+        assert!(lock_bytes(&root).iter().all(|byte| byte.is_ascii_whitespace()));
+    }
+
+    #[test]
+    fn a_repair_guard_holds_the_project_until_it_is_released() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("RepairGuard");
+        let created = ProjectState::create(&root, "Repair Guard").unwrap();
+        drop(created);
+
+        let mut guard = RepairLock::claim(&root, false, None).unwrap();
+        let blocked = ProjectState::open(&root)
+            .err()
+            .expect("a repair holds the project");
+        assert!(
+            blocked.to_string().contains("lock"),
+            "the refusal names the lock: {blocked}"
+        );
+        assert!(
+            RepairLock::claim(&root, false, None).is_err(),
+            "two repairs must not claim one project"
+        );
+
+        guard.release().unwrap();
+        RepairLock::claim(&root, false, None).expect("the lock is free once the repair ends");
+    }
+
+    #[test]
+    fn a_dropped_repair_guard_gives_the_lock_back() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("RepairDrop");
+        fs::create_dir_all(&root).unwrap();
+        {
+            let _guard = RepairLock::claim(&root, false, None).unwrap();
+        }
+        let again = RepairLock::claim(&root, false, None).expect("the guard released on drop");
+        assert!(again.recovery().is_none());
+    }
+
+    #[test]
+    fn a_repair_guard_performs_only_a_confirmed_takeover() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("RepairTakeover");
+        fs::create_dir_all(&root).unwrap();
+        let claim = LockData {
+            pid: 4242,
+            acquired_at_ms: 1,
+            host: "other-user".into(),
+            machine: Some("other-machine".into()),
+            process_created: Some(7),
+        };
+        fs::write(
+            root.join(LOCK_FILENAME),
+            serde_json::to_vec(&claim).unwrap(),
+        )
+        .unwrap();
+        let expected = observe_lock(&root).confirmation(&root);
+
+        let refused = RepairLock::claim(&root, false, None)
+            .err()
+            .expect("a repair never displaces a lock without force");
+        assert!(refused.to_string().contains("lock"), "{refused}");
+        assert!(
+            RepairLock::claim(&root, true, Some("not-this-lock")).is_err(),
+            "the confirmation must match the lock the diagnosis showed"
+        );
+        let guard = RepairLock::claim(&root, true, Some(&expected)).unwrap();
+        let recovery = guard
+            .recovery()
+            .expect("the takeover is reported for the log");
+        assert_eq!(recovery.previous_pid, Some(4242));
+    }
+
+    #[test]
+    fn clearing_a_released_lock_never_deletes_a_claim_that_took_the_name() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ClearReleased");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(LOCK_FILENAME);
+
+        // No lock file at all: the name is already free.
+        clear_released_lock(&root).expect("a missing lock file needs no clearing");
+        assert!(!path.exists());
+
+        // A released lock (empty bytes) is cleared so `create_new` can claim it.
+        fs::write(&path, b"").unwrap();
+        clear_released_lock(&root).expect("a released lock is clearable");
+        assert!(!path.exists(), "the released file is gone");
+        assert!(
+            fs::read_dir(&root).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".nexora.lock.clear-")
+            }),
+            "no set-aside name is left behind"
+        );
+
+        // The race this helper exists for: the name holds another session's
+        // lock although the caller observed it free. It must be put back
+        // byte-for-byte and the clear must fail closed.
+        let claim = LockData {
+            pid: 4242,
+            acquired_at_ms: 1,
+            host: "other-user".into(),
+            machine: Some("other-machine".into()),
+            process_created: Some(7),
+        };
+        let bytes = serde_json::to_vec(&claim).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let refused = clear_released_lock(&root).expect_err("a claim is never deleted");
+        assert!(matches!(&refused, ProjectError::Lock(_)), "{refused:?}");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "the claimed lock is back, byte-identical"
+        );
+    }
+
+    #[test]
+    fn corrupt_lock_is_not_taken_over_automatically() {
         let dir = tempdir().unwrap();
         let root = dir.path().join("CorruptLockProject");
         let project = ProjectState::create(&root, "Corrupt Lock").unwrap();
         let project_id = project.manifest.project_id.clone();
         project.close().unwrap();
 
-        // A crash mid-write leaves unreadable lock content behind. It cannot
-        // prove a live holder, so the open must recover instead of bricking.
+        // Unparseable content proves nothing about the holder: it is never
+        // taken over without a user-approved, identity-bound takeover.
         fs::write(root.join(LOCK_FILENAME), b"{definitely not json").unwrap();
+        let before = lock_bytes(&root);
 
-        let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(reopened.manifest.project_id, project_id);
+        let refused = ProjectState::open(&root).expect_err("corrupt content must fail closed");
+        assert!(matches!(&refused, ProjectError::Lock(_)), "{refused:?}");
+        assert_eq!(lock_bytes(&root), before, "the lock must not be touched");
+
+        let diagnosis = diagnose(&root);
+        let lock = diagnosis.lock.expect("a corrupt lock must be reported");
+        assert_eq!(lock.state, "corrupt");
+        assert!(lock.blocking && lock.corrupt);
+        assert_eq!(lock.confirmation.len(), 32);
+        assert!(diagnosis.recoveries.contains(&"force_unlock".to_string()));
+
+        // A confirmation that does not match this lock changes nothing.
+        let wrong = forced_open(&root, &"0".repeat(32)).expect_err("wrong confirmation");
+        assert!(matches!(&wrong, ProjectError::Lock(_)), "{wrong:?}");
+        assert_eq!(lock_bytes(&root), before);
+        assert!(!root.join(RECOVERY_DIR).exists(), "no record for a refused takeover");
+
+        let recovered = forced_open(&root, &lock.confirmation).expect("confirmed takeover");
+        assert_eq!(recovered.manifest.project_id, project_id);
+        let event = recovered.last_recovery().expect("the takeover is recorded");
+        assert_eq!(event.lock_state, "corrupt");
+        assert_eq!(event.previous_pid, None);
+        assert!(event.intent.exists());
+        assert!(event.audit_dir.starts_with(recovered.root()));
+        let result = fs::read_to_string(event.result.expect("a result record exists")).unwrap();
+        assert!(result.contains("displaced_lock_sha256"), "{result}");
+        assert!(
+            result.contains("definitely not json"),
+            "the displaced content is preserved in the record: {result}"
+        );
+        assert!(!result.contains("token"), "{result}");
+        recovered.close().unwrap();
+    }
+
+    #[test]
+    fn a_lock_from_another_host_is_unverifiable_not_stale() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ForeignHost");
+        let project = ProjectState::create(&root, "Foreign").unwrap();
+        project.close().unwrap();
+
+        // A dead PID alone cannot make a remote owner's lock safe to displace.
+        fs::write(
+            root.join(LOCK_FILENAME),
+            serde_json::to_vec(&LockData {
+                pid: 4_294_967_294,
+                acquired_at_ms: 7,
+                host: "another-workstation".into(),
+                machine: None,
+                process_created: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let before = lock_bytes(&root);
+
+        let refused = ProjectState::open(&root).expect_err("foreign locks fail closed");
+        assert!(matches!(&refused, ProjectError::Lock(_)), "{refused:?}");
+        assert_eq!(lock_bytes(&root), before);
+
+        let diagnosis = diagnose(&root);
+        assert_eq!(diagnosis.lock_state, "unverifiable");
+        let lock = diagnosis.lock.expect("an unverifiable lock is reported");
+        assert!(lock.blocking);
+        assert!(diagnosis.recoveries.contains(&"force_unlock".to_string()));
+
+        let recovered = forced_open(&root, &lock.confirmation).expect("confirmed takeover");
+        assert_eq!(recovered.last_recovery().unwrap().lock_state, "unverifiable");
+        recovered.close().unwrap();
+    }
+
+    #[test]
+    fn a_lock_from_another_machine_is_unverifiable_not_stale() {
+        // `host` holds the OS user name, so the same account opening the same
+        // (shared) project on another machine must be recognised by machine.
+        // Otherwise this machine's PID table decides, and a live remote
+        // session's lock reads as stale and is displaced with no record.
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ForeignMachine");
+        let project = ProjectState::create(&root, "Foreign machine").unwrap();
+        project.close().unwrap();
+
+        fs::write(
+            root.join(LOCK_FILENAME),
+            serde_json::to_vec(&LockData {
+                pid: 4_294_967_294,
+                acquired_at_ms: 9,
+                host: whoami::username(),
+                machine: Some("another-machine".into()),
+                process_created: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let before = lock_bytes(&root);
+
+        let refused = ProjectState::open(&root).expect_err("a foreign machine fails closed");
+        assert!(matches!(&refused, ProjectError::Lock(_)), "{refused:?}");
+        assert_eq!(lock_bytes(&root), before, "the lock must not be touched");
+
+        let diagnosis = diagnose(&root);
+        assert_eq!(diagnosis.lock_state, "unverifiable");
+        assert!(diagnosis.lock.expect("reported").blocking);
+        assert!(diagnosis.recoveries.contains(&"force_unlock".to_string()));
+
+        // The same record without the machine field — a lock written before it
+        // existed — is still classified from this machine's PID table, i.e. the
+        // pre-fix behaviour for such a lock. That residual case is documented.
+        fs::write(
+            root.join(LOCK_FILENAME),
+            serde_json::to_vec(&LockData {
+                pid: 4_294_967_294,
+                acquired_at_ms: 9,
+                host: whoami::username(),
+                machine: None,
+                process_created: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(diagnose(&root).lock_state, "stale");
+    }
+
+    #[test]
+    fn a_lock_without_identity_fields_is_corrupt_not_recovered() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("MissingIdentity");
+        let project = ProjectState::create(&root, "Missing").unwrap();
+        project.close().unwrap();
+
+        fs::write(root.join(LOCK_FILENAME), br#"{"host":"h","acquired_at_ms":1}"#).unwrap();
+        let before = lock_bytes(&root);
+        let refused = ProjectState::open(&root).expect_err("missing identity fails closed");
+        assert!(matches!(&refused, ProjectError::Lock(_)), "{refused:?}");
+        assert_eq!(lock_bytes(&root), before, "nothing may be displaced");
+        assert_eq!(diagnose(&root).lock.unwrap().state, "corrupt");
+    }
+
+    #[test]
+    fn an_unreadable_lock_blocks_and_is_never_offered_as_recoverable() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("Unreadable");
+        let project = ProjectState::create(&root, "Unreadable").unwrap();
+        project.close().unwrap();
+
+        // A directory where the lock file belongs: the content cannot be read,
+        // so it cannot be verified, recorded or safely displaced.
+        fs::remove_file(root.join(LOCK_FILENAME)).unwrap();
+        fs::create_dir(root.join(LOCK_FILENAME)).unwrap();
+
+        let diagnosis = diagnose(&root);
+        assert_eq!(diagnosis.lock_state, "unavailable");
+        assert!(
+            !diagnosis.recoveries.contains(&"force_unlock".to_string()),
+            "what cannot be read cannot be safely taken over"
+        );
+        let refused = ProjectState::open(&root).expect_err("unreadable lock fails closed");
+        assert!(matches!(&refused, ProjectError::Lock(_)), "{refused:?}");
+        assert!(root.join(LOCK_FILENAME).is_dir(), "the lock path was not deleted");
+    }
+
+    #[test]
+    fn confirmation_does_not_transfer_to_a_changed_lock() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ChangedLock");
+        let project = ProjectState::create(&root, "Changed").unwrap();
+        project.close().unwrap();
+
+        // An unreadable owner record is the operator-recovery case: the digest
+        // binds the takeover to these exact bytes.
+        fs::write(root.join(LOCK_FILENAME), b"corrupt-first-record").unwrap();
+        let confirmation = diagnose(&root).lock.unwrap().confirmation;
+
+        // The bytes changed underneath the confirmation.
+        fs::write(root.join(LOCK_FILENAME), b"corrupt-second-record").unwrap();
+        let before = lock_bytes(&root);
+
+        let refused = forced_open(&root, &confirmation).expect_err("stale confirmation");
+        assert!(matches!(&refused, ProjectError::Lock(_)), "{refused:?}");
+        assert_eq!(lock_bytes(&root), before, "the newer lock must survive");
+    }
+
+    #[test]
+    fn confirmation_is_bound_to_its_own_project() {
+        let dir = tempdir().unwrap();
+        let first_root = dir.path().join("First");
+        let second_root = dir.path().join("Second");
+        let first = ProjectState::create(&first_root, "First").unwrap();
+        first.close().unwrap();
+        let second = ProjectState::create(&second_root, "Second").unwrap();
+        second.close().unwrap();
+
+        // Both locks are unreadable owner records: the state an operator may
+        // confirm a takeover for. Their digests must still not be
+        // interchangeable.
+        fs::write(first_root.join(LOCK_FILENAME), b"corrupt-first-project").unwrap();
+        fs::write(second_root.join(LOCK_FILENAME), b"corrupt-second-project").unwrap();
+
+        let confirmation = diagnose(&first_root).lock.unwrap().confirmation;
+        let before = lock_bytes(&second_root);
+        let refused = forced_open(&second_root, &confirmation).expect_err("another lock's id");
+        assert!(matches!(&refused, ProjectError::Lock(_)), "{refused:?}");
+        assert_eq!(lock_bytes(&second_root), before);
+        assert_eq!(
+            first_root.join(LOCK_FILENAME).exists() && lock_bytes(&first_root).len() > 0,
+            true,
+            "the first project's lock is untouched"
+        );
+    }
+
+    #[test]
+    fn a_takeover_whose_intent_record_fails_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("IntentFailure");
+        let project = ProjectState::create(&root, "Intent Failure").unwrap();
+        project.close().unwrap();
+        fs::write(root.join(LOCK_FILENAME), b"corrupt-intent-probe").unwrap();
+        let confirmation = diagnose(&root).lock.unwrap().confirmation;
+        let before = lock_bytes(&root);
+
+        let _guard = FailPhase::arm("intent");
+        let refused = forced_open(&root, &confirmation).expect_err("no durable intent");
+        assert!(matches!(&refused, ProjectError::Lock(_)), "{refused:?}");
+        assert_eq!(
+            lock_bytes(&root),
+            before,
+            "nothing may be mutated before the intent record exists"
+        );
+        assert_eq!(audit_records(&root, ".result.json").len(), 0);
+    }
+
+    #[test]
+    fn a_takeover_without_an_audit_store_is_refused() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("NoAudit");
+        let project = ProjectState::create(&root, "No Audit").unwrap();
+        project.close().unwrap();
+        fs::write(root.join(LOCK_FILENAME), b"corrupt-audit-probe").unwrap();
+        let confirmation = diagnose(&root).lock.unwrap().confirmation;
+        // A file where the audit directory must be.
+        fs::write(root.join(RECOVERY_DIR), b"not a directory").unwrap();
+        let before = lock_bytes(&root);
+
+        let refused = forced_open(&root, &confirmation).expect_err("no durable intent");
+        assert!(matches!(&refused, ProjectError::Lock(_)), "{refused:?}");
+        assert_eq!(lock_bytes(&root), before, "fails closed before any mutation");
+    }
+
+    #[test]
+    fn a_takeover_whose_result_record_fails_restores_the_lock() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ResultFailure");
+        let project = ProjectState::create(&root, "Result Failure").unwrap();
+        project.close().unwrap();
+        fs::write(root.join(LOCK_FILENAME), b"corrupt-result-probe").unwrap();
+        let confirmation = diagnose(&root).lock.unwrap().confirmation;
+        let before = lock_bytes(&root);
+
+        let _guard = FailPhase::arm("result");
+        let refused = forced_open(&root, &confirmation).expect_err("no result record");
+        assert!(matches!(&refused, ProjectError::Lock(_)), "{refused:?}");
+        assert_eq!(
+            lock_bytes(&root),
+            before,
+            "a failed result record must put the original lock back"
+        );
+        assert_eq!(audit_records(&root, ".intent.json").len(), 1);
+        assert_eq!(audit_records(&root, ".result.json").len(), 0);
+    }
+
+    #[test]
+    fn a_replacement_lock_is_never_deleted_by_a_finishing_recovery() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ReplacementLock");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(LOCK_FILENAME);
+        fs::write(&path, br#"{"pid":1,"acquired_at_ms":1,"host":"h"}"#).unwrap();
+        let observation = observe_lock(&root);
+        let displaced = displace_lock(&root, &observation, ".nexora.lock.recovery-test").unwrap();
+
+        // A new session claims the freed name while the recovery finishes.
+        let replacement = br#"{"pid":2,"acquired_at_ms":2,"host":"h"}"#;
+        fs::write(&path, replacement).unwrap();
+        assert!(restore_lock(&displaced.quarantine, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), replacement, "never overwritten");
+        assert!(displaced.quarantine.exists(), "the displaced lock is preserved");
+    }
+
+    #[test]
+    fn a_lock_that_changes_before_the_rename_is_put_back() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("RacedLock");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(LOCK_FILENAME);
+        fs::write(&path, br#"{"pid":1,"acquired_at_ms":1,"host":"h"}"#).unwrap();
+        let observation = observe_lock(&root);
+
+        let newer = br#"{"pid":2,"acquired_at_ms":2,"host":"h"}"#;
+        fs::write(&path, newer).unwrap();
+        let outcome = displace_lock(&root, &observation, ".nexora.lock.recovery-raced");
+        assert!(outcome.is_err(), "a changed lock must not be displaced");
+        assert_eq!(fs::read(&path).unwrap(), newer, "the newer lock is back in place");
+    }
+
+    #[test]
+    fn releasing_lets_the_next_open_skip_the_takeover_panel() {
+        // The app now releases the lock when a project is closed or retired.
+        // Without that, the session's own live lock made the next open (even of
+        // the same project) demand an identity-bound takeover.
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ReleaseThenOpen");
+        let project = ProjectState::create(&root, "Release Then Open").unwrap();
+        assert!(!lock_bytes(&root).is_empty(), "an open project holds its lock");
+        project.release_lock().unwrap();
+        assert!(
+            lock_bytes(&root).iter().all(|byte| byte.is_ascii_whitespace()),
+            "release leaves the lock free, not held"
+        );
+
+        let reopened = ProjectState::open(&root).expect("a released lock needs no takeover");
+        assert!(reopened.last_recovery().is_none(), "no takeover was needed");
+        reopened.release_lock().unwrap();
+    }
+
+    #[test]
+    fn release_never_truncates_a_lock_it_does_not_own() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ReleaseGuard");
+        let project = ProjectState::create(&root, "Release Guard").unwrap();
+
+        // Another session takes the lock over while this one is open.
+        let other = serde_json::to_vec(&LockData {
+            pid: 4_294_967_294,
+            acquired_at_ms: now_ms(),
+            host: whoami::username(),
+            machine: None,
+            process_created: None,
+        })
+        .unwrap();
+        fs::write(root.join(LOCK_FILENAME), &other).unwrap();
+
+        project.release_lock().unwrap();
+        assert_eq!(
+            fs::read(root.join(LOCK_FILENAME)).unwrap(),
+            other,
+            "a lock we do not own survives our release"
+        );
+    }
+
+    #[test]
+    fn a_displaced_session_cannot_recover_expire_or_claim() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("Displaced");
+        let project = ProjectState::create(&root, "Displaced").unwrap();
+
+        // Work that belongs to this session: one running job, one held
+        // reservation, and the event that says the job started.
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts) VALUES ('running-job','image.generate','running','{}',1,1,1,1)",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts,reserved_at_ms) VALUES ('held-job','image.generate','queued','{}',1,2,2,1,12345)",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO job_events (job_id,event_type,from_status,to_status,attempt_count,created_at_ms) VALUES ('running-job','started','queued','running',1,1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let snapshot = |project: &ProjectState| {
+            project
+                .with_db(|db| {
+                    Ok((
+                        db.query_row(
+                            "SELECT status FROM jobs WHERE job_id='running-job'",
+                            [],
+                            |row| row.get::<_, String>(0),
+                        )?,
+                        db.query_row(
+                            "SELECT status || '/' || reserved_at_ms FROM jobs WHERE job_id='held-job'",
+                            [],
+                            |row| row.get::<_, String>(0),
+                        )?,
+                        db.query_row("SELECT COUNT(*) FROM job_events", [], |row| {
+                            row.get::<_, i64>(0)
+                        })?,
+                    ))
+                })
+                .unwrap()
+        };
+        let before = snapshot(&project);
+
+        // A second session took the lock: the same bytes a real takeover would
+        // leave on disk.
+        let other = serde_json::to_vec(&LockData {
+            pid: std::process::id(),
+            acquired_at_ms: now_ms() + 1,
+            host: whoami::username(),
+            machine: None,
+            process_created: process_created(std::process::id()),
+        })
+        .unwrap();
+        fs::write(root.join(LOCK_FILENAME), &other).unwrap();
+
+        assert!(!project.owns_project_lock(), "the lock is no longer ours");
+        assert!(matches!(
+            crate::jobs::recover(&project),
+            Err(crate::jobs::JobError::NotProjectOwner)
+        ));
+        assert!(matches!(
+            crate::jobs::recover_expired(&project),
+            Err(crate::jobs::JobError::NotProjectOwner)
+        ));
+        assert_eq!(
+            crate::jobs::expire_stale_engine_reservations(&project),
+            0,
+            "a displaced session must not expire anything"
+        );
+        assert!(matches!(
+            crate::jobs::claim_job(&project, "worker"),
+            Ok(None)
+        ));
+        assert_eq!(
+            snapshot(&project),
+            before,
+            "no row or event may change for work another session owns"
+        );
+
+        // And it must not truncate the new owner's lock.
+        project.release_lock().unwrap();
+        assert_eq!(fs::read(root.join(LOCK_FILENAME)).unwrap(), other);
+    }
+
+    #[test]
+    fn concurrent_claims_leave_exactly_one_owner() {
+        for _ in 0..8 {
+            let dir = tempdir().unwrap();
+            let root = dir.path().join("ClaimRace");
+            fs::create_dir_all(&root).unwrap();
+            // The state every reopen starts from: a released (empty) lock.
+            fs::write(root.join(LOCK_FILENAME), b"").unwrap();
+
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let root = root.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        LockClaim::new(&root).claim(false, None)
+                    })
+                })
+                .collect();
+            let results: Vec<_> = handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect();
+            let winners: Vec<_> = results.into_iter().filter_map(Result::ok).collect();
+            assert_eq!(
+                winners.len(),
+                1,
+                "exactly one claimant may believe it owns the project"
+            );
+            let (_file, data, _recovery) = winners.into_iter().next().unwrap();
+            let on_disk: LockData = serde_json::from_slice(&lock_bytes(&root))
+                .expect("the surviving lock is the winner's record");
+            assert_eq!(on_disk, data, "the winner's record is what is on disk");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_foreign_live_process_is_not_taken_over_and_is_recovered_when_dead() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ForeignLive");
+        let project = ProjectState::create(&root, "Foreign Live").unwrap();
+        project.close().unwrap();
+
+        let mut child = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a foreign process");
+        let pid = child.id();
+        // Bounded wait (not a sleep as synchronization): the lock must carry
+        // the owner's real creation time, so `classify_lock` can tell a live
+        // owner from a recycled PID.
+        let created = (0..100)
+            .find_map(|_| {
+                let created = process_created(pid);
+                if created.is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                created
+            })
+            .expect("the foreign process must be observable");
+
+        fs::write(
+            root.join(LOCK_FILENAME),
+            serde_json::to_vec(&LockData {
+                pid,
+                acquired_at_ms: now_ms(),
+                host: whoami::username(),
+                machine: None,
+                process_created: Some(created),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let before = lock_bytes(&root);
+
+        let diagnosis = diagnose(&root);
+        let lock = diagnosis.lock.as_ref().expect("a live owner is reported");
+        assert_eq!(lock.state, "live");
+        assert!(!diagnosis.recoveries.contains(&"force_unlock".to_string()));
+        let forced = forced_open(&root, &lock.confirmation);
+        assert!(
+            matches!(&forced, Err(ProjectError::StaleLock(_))),
+            "a foreign live owner must not be displaced: {forced:?}"
+        );
+        assert_eq!(lock_bytes(&root), before);
+        assert!(ProjectState::open(&root).is_err());
+
+        // The owner dies. The same lock is now provably stale and recovers
+        // without any confirmation.
+        let _ = child.kill();
+        let _ = child.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ProjectState::process_is_alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            !ProjectState::process_is_alive(pid),
+            "the test's owner process is gone"
+        );
+        let reopened = ProjectState::open(&root).expect("a dead owner is recovered");
+        assert!(reopened.last_recovery().is_none());
+        reopened.close().unwrap();
+    }
+
+    /// Spawn the test binary as a real second process for the cross-process
+    /// tests. The child has its own empty `LIVE_RESERVATIONS` registry, which
+    /// is exactly the situation the independent review exploited.
+    #[cfg(windows)]
+    fn run_lock_helper(mode: &str, root: &Path, digest: Option<&str>) -> std::process::Output {
+        let mut command = std::process::Command::new(
+            std::env::current_exe().expect("the test binary is addressable"),
+        );
+        command
+            .args([
+                "--exact",
+                "project::tests::lock_cross_process_helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("NEXORA_LOCK_HELPER", mode)
+            .env("NEXORA_LOCK_ROOT", root);
+        if let Some(digest) = digest {
+            command.env("NEXORA_LOCK_DIGEST", digest);
+        }
+        command.output().expect("spawn the second process")
+    }
+
+    /// The second process. It is a no-op unless the driver sets
+    /// `NEXORA_LOCK_HELPER`, so it costs nothing in an ordinary test run.
+    #[test]
+    fn lock_cross_process_helper() {
+        let Ok(mode) = std::env::var("NEXORA_LOCK_HELPER") else {
+            return;
+        };
+        let root = PathBuf::from(
+            std::env::var("NEXORA_LOCK_ROOT").expect("the driver passes the project root"),
+        );
+        match mode.as_str() {
+            "probe" => {
+                // The owner is alive. A normal open, a forced open carrying the
+                // exact digest the owner's diagnosis printed, and the diagnosis
+                // itself must all refuse to present a takeover.
+                assert!(matches!(
+                    ProjectState::open(&root),
+                    Err(ProjectError::StaleLock(_))
+                ));
+                let digest = std::env::var("NEXORA_LOCK_DIGEST").expect("a digest is passed");
+                let forced = ProjectState::open_scoped_with(
+                    &root,
+                    None,
+                    OpenOptions {
+                        force_unlock: true,
+                        force_unlock_confirmation: Some(digest),
+                        ..Default::default()
+                    },
+                );
+                assert!(
+                    matches!(forced, Err(ProjectError::StaleLock(_))),
+                    "a live owner was displaced by force: {forced:?}"
+                );
+                assert!(!diagnose(&root)
+                    .recoveries
+                    .contains(&"force_unlock".to_string()));
+                println!("PROBE=refused");
+            }
+            "recover" => {
+                // The owner released the project: this process may now open it
+                // and recover only the work that is genuinely abandoned.
+                let project = ProjectState::open(&root).expect("a released project opens");
+                let retired = crate::jobs::recover(&project).unwrap();
+                println!("RECOVER={retired}");
+                project.close().unwrap();
+            }
+            other => panic!("unknown helper mode {other}"),
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_second_process_cannot_open_or_recover_a_live_session() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("CrossProcess");
+        let project = ProjectState::create(&root, "Cross Process").unwrap();
+
+        // Work that belongs to this live session.
+        project
+            .with_db(|db| {
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts) VALUES ('running-job','image.generate','running','{}',1,1,1,1)",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,max_attempts,reserved_at_ms) VALUES ('held-job','image.generate','queued','{}',1,2,2,1,12345)",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO job_events (job_id,event_type,from_status,to_status,attempt_count,created_at_ms) VALUES ('running-job','started','queued','running',1,1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let snapshot = |project: &ProjectState| {
+            project
+                .with_db(|db| {
+                    Ok((
+                        db.query_row(
+                            "SELECT status FROM jobs WHERE job_id='running-job'",
+                            [],
+                            |row| row.get::<_, String>(0),
+                        )?,
+                        db.query_row(
+                            "SELECT status || '/' || reserved_at_ms FROM jobs WHERE job_id='held-job'",
+                            [],
+                            |row| row.get::<_, String>(0),
+                        )?,
+                        db.query_row("SELECT COUNT(*) FROM job_events", [], |row| {
+                            row.get::<_, i64>(0)
+                        })?,
+                    ))
+                })
+                .unwrap()
+        };
+        let before = snapshot(&project);
+        let digest = diagnose(&root)
+            .lock
+            .expect("the live owner is reported")
+            .confirmation;
+
+        // The second process is alive and has no reservation in its registry;
+        // it must still be unable to take the project or touch this work.
+        let probe = run_lock_helper("probe", &root, Some(&digest));
+        assert!(
+            probe.status.success(),
+            "the second process must only be refused, not crash: {}",
+            String::from_utf8_lossy(&probe.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&probe.stdout).contains("PROBE=refused"),
+            "{}",
+            String::from_utf8_lossy(&probe.stdout)
+        );
+        assert_eq!(snapshot(&project), before, "the owner's work is untouched");
+        assert!(project.owns_project_lock());
+
+        // Once the owner closes, the same second process opens the project and
+        // recovers genuinely abandoned work.
+        project.close().unwrap();
+        let recover = run_lock_helper("recover", &root, None);
+        assert!(
+            recover.status.success(),
+            "the released project must open: {}{}",
+            String::from_utf8_lossy(&recover.stdout),
+            String::from_utf8_lossy(&recover.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&recover.stdout).contains("RECOVER="),
+            "{}",
+            String::from_utf8_lossy(&recover.stdout)
+        );
+    }
+
+    #[test]
+    fn a_takeover_can_be_retried_after_an_interruption() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("Retry");
+        let project = ProjectState::create(&root, "Retry").unwrap();
+        project.close().unwrap();
+        fs::write(root.join(LOCK_FILENAME), b"corrupt-retry-probe").unwrap();
+
+        // An earlier attempt recorded its intent and died before moving the lock.
+        fs::create_dir_all(root.join(RECOVERY_DIR)).unwrap();
+        fs::write(
+            root.join(RECOVERY_DIR)
+                .join("recovery-20260101T000000Z-interrupted.intent.json"),
+            b"{}",
+        )
+        .unwrap();
+
+        let confirmation = diagnose(&root).lock.unwrap().confirmation;
+        let state = forced_open(&root, &confirmation).expect("a retry must succeed");
+        assert!(state.last_recovery().is_some());
+        assert_eq!(audit_records(&root, ".intent.json").len(), 2);
+        state.release_lock().unwrap();
+    }
+
+    #[test]
+    fn concurrent_takeovers_never_leave_an_invalid_lock() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("Concurrent");
+        let project = ProjectState::create(&root, "Concurrent").unwrap();
+        project.close().unwrap();
+        fs::write(root.join(LOCK_FILENAME), b"corrupt-race-probe").unwrap();
+        let confirmation = diagnose(&root).lock.unwrap().confirmation;
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let root = root.clone();
+                let confirmation = confirmation.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    forced_open(&root, &confirmation)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+        for result in &results {
+            if let Err(error) = result {
+                assert!(matches!(error, ProjectError::Lock(_)), "{error:?}");
+            }
+        }
+        assert!(results.iter().any(|result| result.is_ok()));
+        for result in results {
+            if let Ok(state) = result {
+                state.release_lock().unwrap();
+            }
+        }
+        let raw = fs::read(root.join(LOCK_FILENAME)).unwrap();
+        if !raw.iter().all(|byte| byte.is_ascii_whitespace()) {
+            serde_json::from_slice::<LockData>(&raw).expect("a leftover lock must be valid");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_recycled_pid_is_stale_and_recovers_without_a_confirmation() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("RecycledPid");
+        let project = ProjectState::create(&root, "Recycled").unwrap();
+        project.close().unwrap();
+
+        let created = process_created(std::process::id()).expect("own creation time");
+        fs::write(
+            root.join(LOCK_FILENAME),
+            serde_json::to_vec(&LockData {
+                pid: std::process::id(),
+                acquired_at_ms: 1,
+                host: whoami::username(),
+                machine: None,
+                // Alive PID, different process: the holder is gone.
+                process_created: Some(created + 1),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(diagnose(&root).lock.unwrap().state, "stale");
+        let reopened = ProjectState::open(&root).expect("stale locks still recover");
+        assert!(reopened.last_recovery().is_none(), "no takeover was recorded");
         reopened.close().unwrap();
     }
 
     #[test]
-    fn live_lock_blocks_open_until_forced() {
+    #[cfg(windows)]
+    fn a_new_lock_records_the_owner_creation_time() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("CreationTime");
+        let project = ProjectState::create(&root, "Creation").unwrap();
+        let lock: LockData = serde_json::from_slice(&lock_bytes(&root)).unwrap();
+        assert_eq!(lock.pid, std::process::id());
+        assert_eq!(lock.process_created, process_created(std::process::id()));
+        project.release_lock().unwrap();
+    }
+
+    #[test]
+    fn a_missing_or_non_directory_root_is_never_reported_free() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("NoSuchProject");
+        let diagnosis = diagnose(&missing);
+        assert!(!diagnosis.root_exists);
+        assert_eq!(diagnosis.lock_state, "unavailable");
+        assert!(diagnosis.lock.is_none());
+        assert!(diagnosis.recoveries.is_empty());
+
+        let file = dir.path().join("a-file");
+        fs::write(&file, b"x").unwrap();
+        let diagnosis = diagnose(&file);
+        assert!(!diagnosis.root_exists);
+        assert_eq!(diagnosis.lock_state, "unavailable");
+    }
+
+    #[test]
+    fn a_live_owner_is_never_taken_over_with_or_without_force() {
         let dir = tempdir().unwrap();
         let root = dir.path().join("LiveLockProject");
         let project = ProjectState::create(&root, "Live Lock").unwrap();
@@ -1862,29 +4251,85 @@ mod tests {
                 pid: std::process::id(),
                 acquired_at_ms: now_ms(),
                 host: whoami::username(),
+                machine: None,
+                process_created: process_created(std::process::id()),
             })
             .unwrap(),
         )
         .unwrap();
+        let before = lock_bytes(&root);
 
-        // Ordinary open must refuse — the holder is alive.
+        // Ordinary open must refuse: the holder is alive.
         let refused = ProjectState::open(&root).unwrap_err();
         assert!(
-            matches!(refused, ProjectError::StaleLock(_)),
+            matches!(&refused, ProjectError::StaleLock(_)),
             "expected a locked refusal, got: {refused:?}"
         );
+        assert!(
+            refused.to_string().contains("live owner cannot be taken over"),
+            "the refusal must say why: {refused}"
+        );
 
-        // The user-approved takeover path opens it.
-        let forced = ProjectState::open_scoped_with(
+        // The diagnosis reports the live owner as blocking and offers no
+        // takeover action for it — the confirmation is still printed for the
+        // backend's identity check, but it authorizes nothing.
+        let diagnosis = diagnose(&root);
+        let lock = diagnosis.lock.as_ref().expect("held lock is reported");
+        assert!(lock.blocking);
+        assert_eq!(lock.state, "live");
+        assert_eq!(lock.confirmation.len(), 32);
+        assert!(
+            !diagnosis.recoveries.contains(&"force_unlock".to_string()),
+            "a live owner must never be presented as recoverable"
+        );
+
+        // Force without the digest is refused.
+        let unconfirmed = ProjectState::open_scoped_with(
             &root,
             None,
             OpenOptions {
                 force_unlock: true,
                 ..Default::default()
             },
-        )
-        .unwrap();
-        forced.close().unwrap();
+        );
+        assert!(matches!(&unconfirmed, Err(ProjectError::StaleLock(_))));
+
+        // The digest without force is not an authorization either: the
+        // confirmation identifies a lock, it never stands in for the flag
+        // (and neither of them says the owner is gone).
+        let digest_without_force = ProjectState::open_scoped_with(
+            &root,
+            None,
+            OpenOptions {
+                force_unlock: false,
+                force_unlock_confirmation: Some(lock.confirmation.clone()),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            &digest_without_force,
+            Err(ProjectError::StaleLock(_))
+        ));
+
+        // Force WITH the exact digest the diagnosis printed is refused too:
+        // the digest proves which lock is meant, never that its owner died.
+        let forced = forced_open(&root, &lock.confirmation);
+        assert!(
+            matches!(&forced, Err(ProjectError::StaleLock(_))),
+            "a live owner must not be displaced: {forced:?}"
+        );
+        assert_eq!(lock_bytes(&root), before, "the live lock is untouched");
+        assert!(
+            audit_records(&root, ".intent.json").is_empty(),
+            "a refused takeover must not write a recovery record"
+        );
+
+        // A live session releases its own lock; then the same open succeeds
+        // with no takeover at all.
+        fs::write(root.join(LOCK_FILENAME), b"").unwrap();
+        let reopened = ProjectState::open(&root).expect("a released lock opens normally");
+        assert!(reopened.last_recovery().is_none());
+        reopened.close().unwrap();
     }
 
     #[test]
@@ -1904,6 +4349,8 @@ mod tests {
                 pid: 4_294_967_294,
                 acquired_at_ms: now_ms(),
                 host: whoami::username(),
+                machine: None,
+                process_created: None,
             })
             .unwrap(),
         )
@@ -2071,7 +4518,8 @@ mod tests {
         assert!(healthy.lock.is_none(), "released locks are not holders");
         assert!(healthy.recoveries.is_empty());
 
-        // Corrupt lock is flagged but auto-recovers — never a hard blocker.
+        // Corrupt content cannot prove a holder is gone: it is a blocking lock
+        // that only a confirmed takeover can displace.
         fs::write(root.join(LOCK_FILENAME), b"garbage").unwrap();
         let corrupt = diagnose(&root);
         let lock = corrupt
@@ -2079,7 +4527,10 @@ mod tests {
             .as_ref()
             .expect("corrupt lock must be reported");
         assert!(lock.corrupt);
-        assert!(!lock.blocking);
+        assert!(lock.blocking);
+        assert_eq!(lock.state, "corrupt");
+        assert_eq!(lock.confirmation.len(), 32);
+        assert!(corrupt.recoveries.contains(&"force_unlock".to_string()));
 
         // A lock held by a live process (this one) blocks an ordinary open.
         fs::write(
@@ -2088,6 +4539,8 @@ mod tests {
                 pid: std::process::id(),
                 acquired_at_ms: now_ms(),
                 host: whoami::username(),
+                machine: None,
+                process_created: process_created(std::process::id()),
             })
             .unwrap(),
         )
@@ -2096,7 +4549,10 @@ mod tests {
         let lock = locked.lock.as_ref().expect("held lock must be reported");
         assert!(lock.blocking);
         assert_eq!(lock.pid, Some(std::process::id()));
-        assert!(locked.recoveries.contains(&"force_unlock".to_string()));
+        assert!(
+            !locked.recoveries.contains(&"force_unlock".to_string()),
+            "a live owner is a blocking state, not a recoverable one"
+        );
 
         // A plain folder is not a broken project: no repair is offered (the
         // UI falls back to "initialize in place" instead).
@@ -2150,7 +4606,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path().join("FreshMigration");
         let project = ProjectState::create(&root, "Fresh").unwrap();
-        assert_eq!(schema_version_on_disk(&root), 38);
+        assert_eq!(schema_version_on_disk(&root), 43);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
         assert!(table_on_disk(&root, "routing_decisions"));
@@ -2193,7 +4649,7 @@ mod tests {
         assert!(!table_on_disk(&root, "job_configurations"));
 
         let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 38);
+        assert_eq!(schema_version_on_disk(&root), 43);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
         // Populated history survives the upgrade untouched.
@@ -2261,7 +4717,7 @@ mod tests {
             db.execute_batch("DROP TABLE job_configurations;").unwrap();
         }
         let recovered = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 38);
+        assert_eq!(schema_version_on_disk(&root), 43);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
         let jobs: i64 = recovered
@@ -2293,7 +4749,7 @@ mod tests {
         assert!(!table_on_disk(&root, "routing_decisions"));
 
         let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 38);
+        assert_eq!(schema_version_on_disk(&root), 43);
         assert!(table_on_disk(&root, "routing_decisions"));
         let (jobs, decisions, admissions): (i64, i64, i64) = reopened
             .with_db(|db| {
@@ -2341,7 +4797,7 @@ mod tests {
         assert!(!table_on_disk(&root, "job_resource_admissions"));
 
         let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 38);
+        assert_eq!(schema_version_on_disk(&root), 43);
         assert!(table_on_disk(&root, "job_resource_admissions"));
         let (jobs, admissions): (i64, i64) = reopened
             .with_db(|db| {

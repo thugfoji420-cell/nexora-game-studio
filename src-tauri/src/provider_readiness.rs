@@ -539,14 +539,63 @@ impl MeshSelectionGate {
     }
 }
 
+/// Sealed Hunyuan3D selection evidence plus the exact identity it was
+/// collected under. Binding revalidates endpoint, timeout, provider,
+/// capability and model before it names Hunyuan3D.
+pub struct HunyuanSelectionGate {
+    evidence: VerifiedHunyuan,
+    provider_id: String,
+    capability: String,
+    base_url: String,
+    timeout_seconds: u64,
+    model_identifier: String,
+}
+
+impl HunyuanSelectionGate {
+    fn verify(
+        provider_id: &str,
+        capability: &str,
+        base_url: &str,
+        timeout_seconds: u64,
+        model_identifier: &str,
+    ) -> Self {
+        Self {
+            evidence: verify_hunyuan(
+                provider_id,
+                capability,
+                base_url,
+                timeout_seconds,
+                model_identifier,
+            ),
+            provider_id: provider_id.to_string(),
+            capability: capability.to_string(),
+            base_url: base_url.trim().to_string(),
+            timeout_seconds,
+            model_identifier: model_identifier.to_string(),
+        }
+    }
+
+    fn admit(self) -> Result<(String, String, ProviderReadiness), ExecutionRefusal> {
+        let readiness = self.evidence.admit(
+            &self.provider_id,
+            &self.capability,
+            &self.base_url,
+            self.timeout_seconds,
+            &self.model_identifier,
+        )?;
+        Ok((self.provider_id, self.capability, readiness))
+    }
+}
+
 /// The only selection input the orchestrator accepts. Ordinary callers cannot
-/// construct an admitted variant: image and mesh gates run their real probes
-/// from the supplied configuration, while every other provider/capability is
-/// represented by an explicit canonical Unknown record. The gate is consumed
+/// construct an admitted variant: image, mesh and hunyuan gates run their real
+/// probes from the supplied configuration, while every other provider/capability
+/// is represented by an explicit canonical Unknown record. The gate is consumed
 /// when validated, so one probe cannot be held and rebound after a change.
 pub enum SelectionGate {
     Image(ImageSelectionGate),
     Mesh(MeshSelectionGate),
+    Hunyuan(HunyuanSelectionGate),
     Refused {
         record: ProviderReadiness,
     },
@@ -570,6 +619,26 @@ impl SelectionGate {
     /// path. Binding admits this gate only after revalidating that evidence.
     pub fn mesh(manual_executable: Option<&Path>) -> Self {
         Self::Mesh(MeshSelectionGate::verify(manual_executable))
+    }
+
+    /// Verified Hunyuan3D selection for the exact provider, capability,
+    /// endpoint, timeout and model supplied. Binding admits this gate only
+    /// when that fingerprint still matches and the lightweight probe found
+    /// the Hunyuan3D HTTP stack alive. Never claims generation verified.
+    pub fn hunyuan(
+        provider_id: &str,
+        capability: &str,
+        base_url: &str,
+        timeout_seconds: u64,
+        model_identifier: &str,
+    ) -> Self {
+        Self::Hunyuan(HunyuanSelectionGate::verify(
+            provider_id,
+            capability,
+            base_url,
+            timeout_seconds,
+            model_identifier,
+        ))
     }
 
     /// An explicitly refused provider/capability selection. The record names
@@ -613,6 +682,18 @@ impl SelectionGate {
                 );
                 (record, refusal)
             }),
+            Self::Hunyuan(gate) => {
+                let provider_id = gate.provider_id.clone();
+                let capability = gate.capability.clone();
+                gate.admit().map_err(|refusal| {
+                    let record = ProviderReadiness::unknown(
+                        &provider_id,
+                        &capability,
+                        &refusal.detail,
+                    );
+                    (record, refusal)
+                })
+            }
             Self::Refused { record } => {
                 let refusal = admit_execution(&record)
                     .err()
@@ -1001,6 +1082,11 @@ fn cache() -> &'static Mutex<HashMap<A1111ProbeIdentity, (Instant, ProviderReadi
 /// The whole map is dropped rather than one entry: after a configuration
 /// change no prior identity can be assumed current.
 pub fn invalidate_cache() {
+    // Test builds serialize every cache touch on the shared test lock so
+    // parallel tests cannot interleave wipes, probes and exact-count
+    // assertions (see `probe_cache_test_lock`). Compiled out in production.
+    #[cfg(test)]
+    let _test_serial = probe_cache_test_lock();
     if let Ok(mut guard) = cache().lock() {
         guard.clear();
     }
@@ -1015,6 +1101,14 @@ pub fn verify_a1111(
     config: &crate::image_generation::ImageProviderConfig,
     checkpoint: Option<&str>,
 ) -> VerifiedA1111 {
+    // NOTE: no test-lock acquisition here. This function is called from
+    // threads a test has spawned and joined (see the parallel cache test),
+    // so blocking on the shared test lock inside it can deadlock the
+    // joining test. Test-side serialization is enforced one level up:
+    // worker ticks (`jobs::tick_with_configs`), the test probe helper
+    // (`verified_local_probe_for_tests`), and explicit holding in tests
+    // that assert exact cache state. Compiled out in production either
+    // way; production behavior is unchanged.
     let identity = A1111ProbeIdentity::for_evidence(config, checkpoint);
     if let Ok(guard) = cache().lock()
         && let Some((at, cached)) = guard.get(&identity)
@@ -1063,20 +1157,354 @@ pub fn verify_a1111(
     evidence
 }
 
+/// Canonical Hunyuan3D identity, endpoint, and model identifier. Defined once
+/// in `crate::hunyuan_generation` and re-exported here so the sealed gate and
+/// the job payload cannot drift apart; the values are asserted by a test in
+/// `c1_hunyuan_probes`, and the sealed identity check below reads these names.
+/// Default endpoint semantics: identity-bound — a different base_url is a
+/// different deployment and prior evidence never authorizes it. The probe
+/// never treats the model string as evidence; it is part of the identity key
+/// so a model change invalidates prior evidence.
+pub use crate::hunyuan_generation::{
+    HUNYUAN_BASE_URL, HUNYUAN_MODEL_IDENTIFIER, HUNYUAN_PROVIDER_ID,
+};
+
+/// Capabilities the Hunyuan3D server type implements. An HTTP answer from a
+/// Hunyuan3D endpoint implies one of these 3D capabilities is served; any
+/// other capability for this provider is unsupported and stays Unknown even
+/// when the server is otherwise reachable.
+const HUNYUAN_SUPPORTED_CAPABILITIES: &[&str] = &[
+    "hunyuan.text_to_3d",
+    "hunyuan.image_to_3d",
+    "model3d.text_to_3d",
+    "model3d.image_to_3d",
+];
+
+/// Identity key for Hunyuan3D probe evidence. Every field is part of the key:
+/// changing provider, capability, endpoint, timeout or model invalidates prior
+/// evidence and forces re-probing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct HunyuanProbeIdentity {
+    provider_id: String,
+    capability: String,
+    base_url: String,
+    timeout_seconds: u64,
+    model_identifier: String,
+}
+
+impl HunyuanProbeIdentity {
+    fn for_evidence(
+        provider_id: &str,
+        capability: &str,
+        base_url: &str,
+        timeout_seconds: u64,
+        model_identifier: &str,
+    ) -> Self {
+        Self {
+            provider_id: provider_id.to_string(),
+            capability: capability.to_string(),
+            base_url: base_url.trim().to_string(),
+            timeout_seconds,
+            model_identifier: model_identifier.to_string(),
+        }
+    }
+}
+
+/// Sealed Hunyuan3D capability evidence.
+///
+/// There is intentionally no public constructor and no `Clone`. Ordinary
+/// callers cannot invent this value from health, reachability, configuration
+/// or an availability rung. The only way to obtain it is [`verify_hunyuan`],
+/// which runs the real lightweight probe under the supplied identity. It
+/// never triggers `/send`, never downloads weights, never loads models.
+///
+/// Admission must go through [`VerifiedHunyuan::admit`], which rejects
+/// evidence supplied with a different provider/capability or a changed
+/// endpoint, timeout, or model identifier.
+#[derive(Debug)]
+pub struct VerifiedHunyuan {
+    readiness: ProviderReadiness,
+    identity: HunyuanProbeIdentity,
+}
+
+impl VerifiedHunyuan {
+    /// Admit Hunyuan3D execution only when this evidence was collected under
+    /// the configuration now being used. A stale endpoint, timeout, provider
+    /// identity, capability or model fails closed with Unknown.
+    pub fn admit(
+        &self,
+        provider_id: &str,
+        capability: &str,
+        base_url: &str,
+        timeout_seconds: u64,
+        model_identifier: &str,
+    ) -> Result<ProviderReadiness, ExecutionRefusal> {
+        let expected = HunyuanProbeIdentity::for_evidence(
+            provider_id,
+            capability,
+            base_url,
+            timeout_seconds,
+            model_identifier,
+        );
+        if self.identity != expected {
+            return Err(ExecutionRefusal {
+                code: ReadinessState::Unknown.refusal_code(),
+                provider_id: provider_id.to_string(),
+                capability: capability.to_string(),
+                detail: format!(
+                    "sealed Hunyuan3D evidence no longer matches the current endpoint, timeout, provider, capability or model; collected under {} {} {} with model {}, now {} {} {} with model {}",
+                    self.identity.base_url,
+                    self.identity.provider_id,
+                    self.identity.capability,
+                    self.identity.model_identifier,
+                    expected.base_url,
+                    expected.provider_id,
+                    expected.capability,
+                    expected.model_identifier
+                ),
+            });
+        }
+        admit_execution(&self.readiness).map(|()| self.readiness.clone())
+    }
+
+    /// Diagnostic snapshot for planning and status views. Keeping or copying
+    /// this record never authorizes execution; only `admit` can.
+    pub fn diagnostic(&self) -> ProviderReadiness {
+        self.readiness.clone()
+    }
+}
+
+fn hunyuan_cache() -> &'static Mutex<HashMap<HunyuanProbeIdentity, (Instant, ProviderReadiness)>> {
+    static CACHE: OnceLock<Mutex<HashMap<HunyuanProbeIdentity, (Instant, ProviderReadiness)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drop cached Hunyuan probe evidence. Called when provider configuration
+/// changes so a prior result cannot authorize the next submission.
+pub fn invalidate_hunyuan_cache() {
+    // Test-build serialization, mirroring `invalidate_cache`.
+    #[cfg(test)]
+    let _test_serial = probe_cache_test_lock();
+    if let Ok(mut guard) = hunyuan_cache().lock() {
+        guard.clear();
+    }
+}
+
+/// Default Hunyuan probe timeout in seconds. Part of the identity key.
+pub const HUNYUAN_PROBE_TIMEOUT_SECS: u64 = 15;
+
+/// Run the real Hunyuan3D readiness probe and seal its result.
+///
+/// Lightweight only: TCP connect plus one HTTP GET with bounded timeouts.
+/// Never calls `/send`, never downloads weights, never loads models, never
+/// triggers GPU inference. An HTTP answer proves the Hunyuan3D HTTP stack is
+/// alive for one of the supported 3D capabilities; it cannot enumerate the
+/// loaded checkpoint, so the admissible outcome is `Degraded` (usable but
+/// evidence incomplete), never `Ready`. All other shapes fail closed.
+pub fn verify_hunyuan(
+    provider_id: &str,
+    capability: &str,
+    base_url: &str,
+    timeout_seconds: u64,
+    model_identifier: &str,
+) -> VerifiedHunyuan {
+    // NOTE: no test-lock acquisition here, mirroring `verify_a1111`:
+    // probes run on spawned worker threads that a test may join.
+    let identity = HunyuanProbeIdentity::for_evidence(
+        provider_id,
+        capability,
+        base_url,
+        timeout_seconds,
+        model_identifier,
+    );
+    if let Ok(guard) = hunyuan_cache().lock()
+        && let Some((at, cached)) = guard.get(&identity)
+        && at.elapsed() < CACHE_TTL
+    {
+        return VerifiedHunyuan {
+            readiness: cached.clone(),
+            identity: identity.clone(),
+        };
+    }
+    let readiness = probe_hunyuan_for(&identity);
+    let evidence = VerifiedHunyuan {
+        readiness,
+        identity: identity.clone(),
+    };
+    if let Ok(mut guard) = hunyuan_cache().lock() {
+        guard.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+        guard.insert(identity, (Instant::now(), evidence.readiness.clone()));
+    }
+    evidence
+}
+
+fn probe_hunyuan_for(identity: &HunyuanProbeIdentity) -> ProviderReadiness {
+    if identity.provider_id != HUNYUAN_PROVIDER_ID {
+        return ProviderReadiness::unknown(
+            &identity.provider_id,
+            &identity.capability,
+            "Hunyuan3D sealed evidence covers only local.hunyuan; this provider identity is unproven",
+        );
+    }
+    if !HUNYUAN_SUPPORTED_CAPABILITIES.contains(&identity.capability.as_str()) {
+        if let Some(reason) = unsupported_reason(&identity.provider_id, &identity.capability) {
+            return ProviderReadiness::unknown(&identity.provider_id, &identity.capability, reason);
+        }
+        return ProviderReadiness::unknown(
+            &identity.provider_id,
+            &identity.capability,
+            &format!(
+                "Hunyuan3D does not implement {}; supported capabilities are hunyuan.text_to_3d, hunyuan.image_to_3d, model3d.text_to_3d, model3d.image_to_3d",
+                identity.capability
+            ),
+        );
+    }
+    let socket = match hunyuan_socket_address(&identity.base_url) {
+        Ok(socket) => socket,
+        Err(detail) => {
+            return ProviderReadiness::new(
+                &identity.provider_id,
+                &identity.capability,
+                ReadinessState::Misconfigured,
+                detail,
+                ProbeKind::ApiOptions,
+            )
+        }
+    };
+    // TCP first: a closed port is Offline, never Unknown-guessing.
+    if std::net::TcpStream::connect_timeout(&socket, CONNECT_TIMEOUT).is_err() {
+        return ProviderReadiness::new(
+            &identity.provider_id,
+            &identity.capability,
+            ReadinessState::Offline,
+            "no Hunyuan3D API is listening; start the local server to generate 3D",
+            ProbeKind::ApiOptions,
+        );
+    }
+    // HTTP liveness without generation: one GET with a short timeout.
+    let url = format!("{}/", identity.base_url.trim_end_matches('/'));
+    let client = match reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(READ_TIMEOUT)
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            return ProviderReadiness::new(
+                &identity.provider_id,
+                &identity.capability,
+                ReadinessState::Starting,
+                format!("Hunyuan3D HTTP client failed: {error}"),
+                ProbeKind::ApiOptions,
+            )
+        }
+    };
+    match client.get(&url).send() {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            if status >= 500 {
+                return ProviderReadiness::new(
+                    &identity.provider_id,
+                    &identity.capability,
+                    ReadinessState::Unavailable,
+                    "Hunyuan3D answered with a server error, so it cannot generate right now",
+                    ProbeKind::ApiOptions,
+                );
+            }
+            // Any HTTP answer (200 from the server root, 404/405 from a
+            // minimal stack) proves the Hunyuan3D HTTP listener is alive for
+            // this endpoint identity. It cannot prove which checkpoint is
+            // loaded, so the honest state is Degraded: usable but incomplete.
+            // Output GLB validation and provenance record the post-execution
+            // verification; this probe never claims generation is verified.
+            ProviderReadiness::new(
+                &identity.provider_id,
+                &identity.capability,
+                ReadinessState::Degraded,
+                "Hunyuan3D HTTP stack answered; 3D capability usable but loaded-checkpoint evidence is incomplete — output validation applies on completion",
+                ProbeKind::ApiOptions,
+            )
+        }
+        Err(_) => ProviderReadiness::new(
+            &identity.provider_id,
+            &identity.capability,
+            ReadinessState::Starting,
+            "Hunyuan3D port is open but its API has not answered yet; it is probably still starting",
+            ProbeKind::ApiOptions,
+        ),
+    }
+}
+
+fn hunyuan_socket_address(base_url: &str) -> Result<SocketAddr, String> {
+    let url = reqwest::Url::parse(base_url.trim()).map_err(|_| {
+        "Hunyuan3D provider configuration must be a valid URL with an explicit loopback port".to_string()
+    })?;
+    let port = url.port().ok_or_else(|| {
+        "Hunyuan3D provider configuration must name an explicit loopback port".to_string()
+    })?;
+    match url.host_str() {
+        Some("127.0.0.1") => Ok(SocketAddr::from(([127, 0, 0, 1], port))),
+        Some("::1") => Ok(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))),
+        Some("localhost") => Ok(SocketAddr::from(([127, 0, 0, 1], port))),
+        _ => Err(
+            "Hunyuan3D provider configuration must use a loopback host with an explicit port"
+                .to_string(),
+        ),
+    }
+}
+
+/// Test hook: forget cached Hunyuan probe evidence.
+#[cfg(test)]
+pub fn clear_hunyuan_cache() {
+    // Serialized like every other cache touch (reentrant, so callers that
+    // already hold the lock are safe).
+    let _test_serial = probe_cache_test_lock();
+    if let Ok(mut guard) = hunyuan_cache().lock() {
+        guard.clear();
+    }
+}
+
 /// Test hook: forget the cached probe so the next call observes again.
 #[cfg(test)]
 pub fn clear_cache() {
+    // Serialized like every other cache touch (reentrant, so callers that
+    // already hold the lock are safe).
+    let _test_serial = probe_cache_test_lock();
     if let Ok(mut guard) = cache().lock() {
         guard.clear();
     }
 }
 
-/// Test-only serialization for probe-cache-sensitive tests. The cache is
-/// process-wide, so tests that assert exact probe counts or populate entries
-/// hold this lock to keep a concurrent `invalidate_cache`/`clear_cache` (or
-/// another cache-populating test) from changing the map mid-test. The lock
-/// ordering is always test-lock-then-cache-lock; production invalidation
-/// takes only the cache lock, so it can never deadlock against this.
+/// Per-thread reentrancy bookkeeping for [`probe_cache_test_lock`].
+/// Module-level so the lock function and the guard's `Drop` share them
+/// (each `thread_local!` block would otherwise get its own storage).
+#[cfg(test)]
+thread_local! {
+    static TEST_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_LOCK_OUTER: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only serialization for probe-cache-sensitive tests. The caches are
+/// process-wide, so every cache touch in test builds serializes on this
+/// lock: the invalidate/clear helpers acquire it internally, worker ticks
+/// (`jobs::tick_with_configs`) and the test probe helper
+/// (`verified_local_probe_for_tests`) hold it across their whole body, and
+/// tests that assert exact probe counts or map contents hold it explicitly
+/// across theirs. The raw `verify_*` probes deliberately do NOT acquire it
+/// internally — they run on threads a test may have spawned and joined,
+/// where blocking would deadlock the joiner. The lock ordering is always
+/// test-lock-then-cache-lock;
+/// production invalidation takes only the cache lock, so it can never
+/// deadlock against this.
+///
+/// The guard is reentrant per thread: a test holding it that calls a probe
+/// (directly or through a worker tick) re-enters instead of deadlocking on
+/// the non-reentrant mutex underneath. It is `!Send` by construction, so a
+/// guard can never migrate threads and corrupt the per-thread depth count.
+/// Only one mutex exists and holders never block on anything else while
+/// holding it, so no lock cycle is possible.
 ///
 /// This shared lock is the simplest safe design, kept deliberately. The
 /// alternatives were all worse: per-test cache instances would need a
@@ -1084,13 +1512,51 @@ pub fn clear_cache() {
 /// the lock) cannot stop a concurrent wipe from forcing an extra probe past
 /// a mock's exact canned responses; and serializing the whole suite would
 /// slow every unrelated test. Keying gives structural cross-identity
-/// isolation, the TTL gives expiry, and this lock only serializes the handful
-/// of tests that wipe the map or count its exchanges — production requests
-/// are never serialized by it.
+/// isolation, the TTL gives expiry, and this lock only serializes cache
+/// touches — production requests are never serialized by it.
 #[cfg(test)]
-pub(crate) fn probe_cache_test_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn probe_cache_test_lock() -> ProbeCacheTestGuard {
     static TEST_LOCK: Mutex<()> = Mutex::new(());
-    TEST_LOCK.lock().unwrap()
+    // Poison-resistant: a panic in one cache-sensitive test (e.g. an
+    // assertion while holding this guard) must not cascade into every other
+    // test that serializes on it. The cache maps themselves are cleared by
+    // each test, so recovering the guard is safe and keeps failures local.
+    TEST_LOCK_DEPTH.with(|depth| {
+        if depth.get() == 0 {
+            let guard = TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            TEST_LOCK_OUTER.with(|outer| *outer.borrow_mut() = Some(guard));
+        }
+        depth.set(depth.get() + 1);
+    });
+    ProbeCacheTestGuard {
+        _no_send: std::marker::PhantomData,
+    }
+}
+
+/// Reentrant guard returned by [`probe_cache_test_lock`]. Dropping the
+/// outermost guard releases the underlying mutex; inner (reentrant) drops
+/// only decrement the per-thread depth.
+#[cfg(test)]
+pub(crate) struct ProbeCacheTestGuard {
+    _no_send: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+impl Drop for ProbeCacheTestGuard {
+    fn drop(&mut self) {
+        TEST_LOCK_DEPTH.with(|depth| {
+            let inner = depth.get();
+            debug_assert!(inner > 0, "probe-cache test guard dropped too many times");
+            let outer = inner.saturating_sub(1);
+            depth.set(outer);
+            if outer == 0 {
+                // Release the mutex by dropping the stored guard.
+                TEST_LOCK_OUTER.with(|held| held.borrow_mut().take());
+            }
+        });
+    }
 }
 
 fn a1111_socket_address(url: &reqwest::Url) -> Result<SocketAddr, String> {
@@ -1771,6 +2237,10 @@ mod tests {
     #[test]
     fn expired_cache_entries_are_reobserved_not_reused() {
         let _cache = probe_cache_test_lock();
+        // Order independence: a previous cache-touching test may have left
+        // entries for other identities in this process-wide map. Reset first
+        // (reentrant under the guard) so only this test's entries exist.
+        clear_cache();
         let checkpoint = "ttl-expiry.safetensors";
         let server = test_support::MockHttpServer::serve(vec![ttl_test_probe_body(checkpoint)]);
         let config = ttl_test_config(&server);
@@ -1804,6 +2274,12 @@ mod tests {
     #[test]
     fn sealing_a_fresh_identity_prunes_stale_entries() {
         let _cache = probe_cache_test_lock();
+        // Order independence: this test asserts exact map contents, so it
+        // must not observe entries left behind by an earlier test that ran
+        // first (e.g. the TTL-expiry test plants a fresh entry it never
+        // removes). Reset first under the guard; concurrent wipes are
+        // already serialized by the same lock.
+        clear_cache();
         let checkpoint = "ttl-prune.safetensors";
         let server = test_support::MockHttpServer::serve(vec![ttl_test_probe_body(checkpoint)]);
         let config = ttl_test_config(&server);

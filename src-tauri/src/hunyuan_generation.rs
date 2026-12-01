@@ -58,12 +58,18 @@ thread_local! {
 /// mock several times inside a test. Clears the override on drop, including
 /// when an assertion fails mid-job.
 #[cfg(test)]
-struct TestEndpoint;
+pub(crate) struct TestEndpoint;
 
+/// Thread-local mock endpoint override for tests, so claim-time admission
+/// and the worker probe the same isolated mock instead of ambient network.
+#[cfg(test)]
+pub(crate) fn test_endpoint_override() -> Option<String> {
+    TEST_ENDPOINT.with(|slot| slot.borrow().as_ref().map(|(url, _)| url.clone()))
+}
 
 #[cfg(test)]
 impl TestEndpoint {
-    fn at(base_url: &str) -> Self {
+    pub(crate) fn at(base_url: &str) -> Self {
         let endpoint = (base_url.to_string(), std::time::Duration::from_millis(20));
         TEST_ENDPOINT.with(|slot| *slot.borrow_mut() = Some(endpoint));
         Self
@@ -641,6 +647,11 @@ fn commit_generated_model(
         let _ = fs::remove_file(job_output_dir.join(PENDING_UID));
         return Ok(asset_id);
     }
+    // C2 production wiring: shared GLB validation runs on every fresh commit
+    // before anything is staged or persisted. Invalid, empty or oversized
+    // output is rejected here and never becomes an asset.
+    crate::c2_hunyuan_execution::validate_glb_bytes(model_bytes)
+        .map_err(HunyuanError::InvalidRequest)?;
     let staged_temporary = job_output_dir.join("output.glb.tmp");
     fs::write(&staged_temporary, model_bytes)?;
     fs::rename(&staged_temporary, &staged)?;
