@@ -2336,6 +2336,22 @@ pub fn claim_task_for_dispatch(
 /// commands. This only records that the gate was reviewed and marks the
 /// task done so dependents may proceed. Idempotent: re-approving an already
 /// released task succeeds without changing state.
+/// What one approval attempt did, decided inside the approval transaction.
+enum ApprovalOutcome {
+    /// The task moved `waiting_for_approval` → `completed`.
+    Released,
+    /// An earlier approval already released it: idempotent success.
+    AlreadyReleased,
+    /// The task exists in this plan but is not awaiting approval.
+    NotWaiting { state: String },
+    /// No such task in this plan.
+    NotInPlan,
+    /// No such plan in this project's database.
+    MissingPlan,
+    /// The plan exists but belongs to another project.
+    ForeignPlan,
+}
+
 pub fn approve_plan_task(
     project: &ProjectState,
     plan_id: &str,
@@ -2346,40 +2362,82 @@ pub fn approve_plan_task(
     if approver.is_empty() {
         return Err(OrchestrationError("approver is required".into()));
     }
-    let changed = project.with_db(|db| {
-        db.execute(
+    // Ownership is decided first, in the same write transaction as the
+    // mutation: a plan row that belongs to another project must be refused
+    // before any approval state can move, and no writer can interleave
+    // between the check and the update.
+    let outcome = project.with_db(|db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT project_id FROM orchestration_plans WHERE plan_id=?1",
+                rusqlite::params![plan_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(owner) = owner else {
+            tx.commit()?;
+            return Ok(ApprovalOutcome::MissingPlan);
+        };
+        if owner != project.manifest.project_id {
+            tx.commit()?;
+            return Ok(ApprovalOutcome::ForeignPlan);
+        }
+        let changed = tx.execute(
             "UPDATE orchestration_tasks SET state='completed', approved_by=?1, approved_at_ms=?2, finished_at_ms=?2, error_kind=NULL, error_detail=NULL WHERE task_id=?3 AND plan_id=?4 AND state='waiting_for_approval'",
             rusqlite::params![approver, now_ms(), task_id, plan_id],
-        )
+        )?;
+        let outcome = if changed == 1 {
+            ApprovalOutcome::Released
+        } else {
+            let row: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT state, approved_by FROM orchestration_tasks WHERE task_id=?1 AND plan_id=?2",
+                    rusqlite::params![task_id, plan_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                None => ApprovalOutcome::NotInPlan,
+                Some((state, approved_by))
+                    if state == TaskState::Completed.as_str() && approved_by.is_some() =>
+                {
+                    ApprovalOutcome::AlreadyReleased
+                }
+                Some((state, _)) => ApprovalOutcome::NotWaiting { state },
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
     })?;
     let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
         OrchestrationError(format!("no execution plan {plan_id}"))
     })?;
-    if project.manifest.project_id != plan.project_id {
-        return Err(OrchestrationError(format!(
+    match outcome {
+        ApprovalOutcome::ForeignPlan => Err(OrchestrationError(format!(
             "plan {plan_id} does not belong to this project"
-        )));
+        ))),
+        ApprovalOutcome::MissingPlan => Err(OrchestrationError(format!(
+            "no execution plan {plan_id}"
+        ))),
+        ApprovalOutcome::NotInPlan => Err(OrchestrationError(format!(
+            "{task_id} is not part of plan {plan_id}"
+        ))),
+        // No row moved: either already released (idempotent success) or the
+        // task is not awaiting approval (explicit error, never a silent skip).
+        ApprovalOutcome::NotWaiting { state } => Err(OrchestrationError(format!(
+            "{task_id} is {state}, not waiting for approval"
+        ))),
+        ApprovalOutcome::AlreadyReleased => Ok(plan),
+        ApprovalOutcome::Released => {
+            plan.recompute_state();
+            plan.updated_at_ms = now_ms();
+            save_plan(project, &plan)?;
+            load_plan(project, plan_id)?.ok_or_else(|| {
+                OrchestrationError(format!("no execution plan {plan_id}"))
+            })
+        }
     }
-    if changed == 1 {
-        plan.recompute_state();
-        plan.updated_at_ms = now_ms();
-        save_plan(project, &plan)?;
-        return load_plan(project, plan_id)?.ok_or_else(|| {
-            OrchestrationError(format!("no execution plan {plan_id}"))
-        });
-    }
-    // No row moved: either already released (idempotent success) or the
-    // task is not awaiting approval (explicit error, never a silent skip).
-    let task = plan.task(&task_id).ok_or_else(|| {
-        OrchestrationError(format!("{task_id} is not part of plan {plan_id}"))
-    })?;
-    if task.state == TaskState::Completed && task.approved_by.is_some() {
-        return Ok(plan);
-    }
-    Err(OrchestrationError(format!(
-        "{task_id} is {}, not waiting for approval",
-        task.state.as_str()
-    )))
 }
 
 /// Cancel a plan and every non-terminal task in it.

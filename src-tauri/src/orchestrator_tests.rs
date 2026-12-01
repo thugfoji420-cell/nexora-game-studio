@@ -940,3 +940,236 @@ fn a_cancellation_after_a_driver_dispatch_reaps_the_job_through_the_snapshot() {
     assert_eq!(job_state(&project, &job_id).unwrap().0, "cancelled");
     assert_eq!(runnable_jobs(&project, &job_id), 0);
 }
+
+// ── R-4aq: approval ownership — order and atomicity ────────────────────────
+//
+// Ownership must be decided before the approval update, and both inside one
+// write transaction. These assert the persisted row, not just the error: a
+// refused approval must leave no trace on the task it aimed at.
+
+fn task_row(project: &ProjectState, task_id: &str) -> (String, Option<String>) {
+    project
+        .with_db(|db| {
+            db.query_row(
+                "SELECT state, approved_by FROM orchestration_tasks WHERE task_id=?1",
+                rusqlite::params![task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .unwrap()
+}
+
+/// A plan whose single task waits behind the approval gate.
+fn approval_plan(project: &ProjectState, goal: &str) -> ExecutionPlan {
+    let plan = sample_plan(project, goal, TaskCapability::Quality);
+    orchestrator::save_plan(project, &plan).unwrap();
+    plan
+}
+
+#[test]
+fn the_owning_project_can_approve_its_plan_task() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("ApproveOwn"), "ApproveOwn").unwrap();
+    let plan = approval_plan(&project, "review the exported model");
+    let task_id = plan.tasks[0].task_id.clone();
+
+    let approved =
+        orchestrator::approve_plan_task(&project, &plan.plan_id, &task_id, "  reviewer  ").unwrap();
+
+    assert_eq!(approved.state, TaskState::Completed);
+    assert_eq!(
+        task_row(&project, &task_id),
+        ("completed".into(), Some("reviewer".into())),
+        "the approver is recorded trimmed on the persisted row"
+    );
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    let task = stored.task(&task_id).unwrap();
+    assert!(task.approved_at_ms.is_some());
+    assert!(task.finished_at_ms.is_some());
+    assert_eq!(stored.state, TaskState::Completed);
+}
+
+#[test]
+fn a_repeated_approval_is_idempotent_and_keeps_the_first_approver() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("ApproveAgain"), "ApproveAgain").unwrap();
+    let plan = approval_plan(&project, "review the exported model");
+    let task_id = plan.tasks[0].task_id.clone();
+
+    orchestrator::approve_plan_task(&project, &plan.plan_id, &task_id, "first").unwrap();
+    let (stamp, _) = project
+        .with_db(|db| {
+            db.query_row(
+                "SELECT approved_at_ms, approved_by FROM orchestration_tasks WHERE task_id=?1",
+                rusqlite::params![task_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+        })
+        .unwrap();
+
+    let again =
+        orchestrator::approve_plan_task(&project, &plan.plan_id, &task_id, "second").unwrap();
+
+    assert_eq!(again.state, TaskState::Completed);
+    assert_eq!(
+        task_row(&project, &task_id),
+        ("completed".into(), Some("first".into())),
+        "a repeated approval never rewrites the recorded approver"
+    );
+    let (after, _) = project
+        .with_db(|db| {
+            db.query_row(
+                "SELECT approved_at_ms, approved_by FROM orchestration_tasks WHERE task_id=?1",
+                rusqlite::params![task_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        after, stamp,
+        "a repeated approval never rewrites the timestamp"
+    );
+}
+
+#[test]
+fn approving_a_task_of_another_plan_changes_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("ApproveTask"), "ApproveTask").unwrap();
+    let mine = approval_plan(&project, "review gate A");
+    let other = approval_plan(&project, "review gate B");
+    let other_task = other.tasks[0].task_id.clone();
+
+    let error = orchestrator::approve_plan_task(&project, &mine.plan_id, &other_task, "reviewer")
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("is not part of plan"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        task_row(&project, &other_task),
+        ("waiting_for_approval".into(), None),
+        "the other plan's task must not be released"
+    );
+}
+
+/// The finding: the update used to run before ownership was checked, so a plan
+/// row naming another project could still have its task released before the
+/// error was returned.
+#[test]
+fn approving_a_plan_of_another_project_leaves_its_task_untouched() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("ApproveForeign"), "ApproveForeign").unwrap();
+    let mut foreign = sample_plan(&project, "review gate", TaskCapability::Quality);
+    foreign.project_id = "another-project".to_string();
+    orchestrator::save_plan(&project, &foreign).unwrap();
+    let task_id = foreign.tasks[0].task_id.clone();
+
+    let error = orchestrator::approve_plan_task(&project, &foreign.plan_id, &task_id, "reviewer")
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("does not belong to this project"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        task_row(&project, &task_id),
+        ("waiting_for_approval".into(), None),
+        "a foreign plan's task must not be released"
+    );
+    let stored = orchestrator::load_plan(&project, &foreign.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, TaskState::WaitingForApproval);
+
+    // And the refusal leaves the owning project's own approval path intact.
+    let own = approval_plan(&project, "review the exported model");
+    let own_task = own.tasks[0].task_id.clone();
+    let approved =
+        orchestrator::approve_plan_task(&project, &own.plan_id, &own_task, "reviewer").unwrap();
+    assert_eq!(approved.state, TaskState::Completed);
+}
+
+#[test]
+fn a_missing_plan_or_task_fails_without_touching_anything() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("ApproveMissing"), "ApproveMissing").unwrap();
+    let plan = approval_plan(&project, "review the exported model");
+    let task_id = plan.tasks[0].task_id.clone();
+
+    let no_plan = orchestrator::approve_plan_task(&project, "no-such-plan", &task_id, "reviewer")
+        .unwrap_err();
+    assert!(
+        no_plan.to_string().contains("no execution plan"),
+        "unexpected error: {no_plan}"
+    );
+
+    let no_task =
+        orchestrator::approve_plan_task(&project, &plan.plan_id, "no-such-task", "reviewer")
+            .unwrap_err();
+    assert!(
+        no_task.to_string().contains("is not part of plan"),
+        "unexpected error: {no_task}"
+    );
+
+    assert_eq!(
+        task_row(&project, &task_id),
+        ("waiting_for_approval".into(), None),
+        "a failed lookup must not release the real task"
+    );
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, TaskState::WaitingForApproval);
+}
+
+#[test]
+fn concurrent_approvals_release_the_task_exactly_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("ApproveRace"), "ApproveRace").unwrap();
+    let plan = approval_plan(&project, "review the exported model");
+    let task_id = plan.tasks[0].task_id.clone();
+    let barrier = std::sync::Barrier::new(2);
+    let project = &project;
+    let plan_id = plan.plan_id.clone();
+
+    let results = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            barrier.wait();
+            orchestrator::approve_plan_task(project, &plan_id, &task_id, "first")
+        });
+        let second = scope.spawn(|| {
+            barrier.wait();
+            orchestrator::approve_plan_task(project, &plan_id, &task_id, "second")
+        });
+        vec![first.join().unwrap(), second.join().unwrap()]
+    });
+
+    assert!(
+        results.iter().all(|result| result.is_ok()),
+        "both callers see a released task: {:?}",
+        results
+            .iter()
+            .map(|r| r.as_ref().err().map(|e| e.to_string()))
+            .collect::<Vec<_>>()
+    );
+    let (state, approved_by) = task_row(&project, &task_id);
+    assert_eq!(state, "completed");
+    assert!(
+        matches!(approved_by.as_deref(), Some("first") | Some("second")),
+        "exactly one approver is recorded: {approved_by:?}"
+    );
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, TaskState::Completed);
+}
