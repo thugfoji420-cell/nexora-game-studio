@@ -2328,14 +2328,6 @@ pub fn claim_task_for_dispatch(
     Ok(claim)
 }
 
-/// Release a task from `WaitingForApproval` with a recorded approver.
-///
-/// The approval is a reviewed gate decision, not fabricated completion: the
-/// outputs it gates were validated at registration time by the canonical
-/// validators, and asset approval still happens through the asset-approval
-/// commands. This only records that the gate was reviewed and marks the
-/// task done so dependents may proceed. Idempotent: re-approving an already
-/// released task succeeds without changing state.
 /// What one approval attempt did, decided inside the approval transaction.
 enum ApprovalOutcome {
     /// The task moved `waiting_for_approval` → `completed`.
@@ -2352,6 +2344,14 @@ enum ApprovalOutcome {
     ForeignPlan,
 }
 
+/// Release a task from `WaitingForApproval` with a recorded approver.
+///
+/// The approval is a reviewed gate decision, not fabricated completion: the
+/// outputs it gates were validated at registration time by the canonical
+/// validators, and asset approval still happens through the asset-approval
+/// commands. This only records that the gate was reviewed and marks the
+/// task done so dependents may proceed. Idempotent: re-approving an already
+/// released task succeeds without changing state.
 pub fn approve_plan_task(
     project: &ProjectState,
     plan_id: &str,
