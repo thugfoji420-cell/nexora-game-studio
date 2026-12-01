@@ -191,6 +191,10 @@ fn a_repeated_request_reuses_its_live_plan_but_never_a_terminal_one() {
     // A finished plan must never be reused: a new request is new work.
     let mut finished = plan.clone();
     finished.tasks[0].state = TaskState::Completed;
+    // Runtime state is owned by its row; the plan save only summarizes it.
+    orchestrator::save_task(&project, &finished.tasks[0]).unwrap();
+    finished.recompute_state();
+    finished.updated_at_ms = orchestrator::now_ms();
     orchestrator::save_plan(&project, &finished).unwrap();
     assert!(
         orchestrator::reusable_plan(&project, "generate an image of a crate", TaskCapability::Image)
@@ -226,6 +230,9 @@ fn a_submitted_job_and_its_state_persist_without_claiming_completion() {
     plan.tasks[0].state = TaskState::Failed;
     plan.tasks[0].error_kind = Some(FailureKind::ProviderUnavailable);
     plan.tasks[0].error_detail = Some("Automatic1111 is not listening".into());
+    orchestrator::save_task(&project, &plan.tasks[0]).unwrap();
+    plan.recompute_state();
+    plan.updated_at_ms = orchestrator::now_ms();
     orchestrator::save_plan(&project, &plan).unwrap();
     let loaded = orchestrator::load_plan(&project, &plan.plan_id)
         .unwrap()
@@ -739,13 +746,13 @@ fn recovery_is_scoped_to_the_open_project() {
 
     // A plan row that names another project, with a cancelled task and a live
     // linked job, must never be swept from this project's recovery pass.
-    let mut foreign = sample_plan(
+    let foreign = sample_plan(
         &project,
         "generate an image of a crate",
         TaskCapability::Image,
     );
-    foreign.project_id = "another-project".to_string();
     orchestrator::save_plan(&project, &foreign).unwrap();
+    reassign_plan_owner(&project, &foreign.plan_id, "another-project");
     let task_id = foreign.tasks[0].task_id.clone();
     let job_id = claim_only_task(&project, &foreign);
     insert_claimed_job(&project, &job_id);
@@ -1065,9 +1072,9 @@ fn approving_a_plan_of_another_project_leaves_its_task_untouched() {
     let directory = tempfile::tempdir().unwrap();
     let project =
         ProjectState::create(&directory.path().join("ApproveForeign"), "ApproveForeign").unwrap();
-    let mut foreign = sample_plan(&project, "review gate", TaskCapability::Quality);
-    foreign.project_id = "another-project".to_string();
+    let foreign = sample_plan(&project, "review gate", TaskCapability::Quality);
     orchestrator::save_plan(&project, &foreign).unwrap();
+    reassign_plan_owner(&project, &foreign.plan_id, "another-project");
     let task_id = foreign.tasks[0].task_id.clone();
 
     let error = orchestrator::approve_plan_task(&project, &foreign.plan_id, &task_id, "reviewer")
@@ -1227,6 +1234,69 @@ fn row_counts(project: &ProjectState) -> (i64, i64) {
         .unwrap()
 }
 
+/// Every runtime-owned column of one task row. Structural saves must leave
+/// this fingerprint byte-identical; only the single-row writers change it.
+#[derive(Debug, PartialEq)]
+struct RuntimeTaskRow {
+    state: String,
+    attempts: i64,
+    job_id: Option<String>,
+    provider_id: Option<String>,
+    model: Option<String>,
+    output_refs_json: String,
+    error_kind: Option<String>,
+    error_detail: Option<String>,
+    started_at_ms: Option<i64>,
+    finished_at_ms: Option<i64>,
+    approved_by: Option<String>,
+    approved_at_ms: Option<i64>,
+    updated_at_ms: i64,
+}
+
+fn runtime_task_row(project: &ProjectState, task_id: &str) -> RuntimeTaskRow {
+    project
+        .with_db(|db| {
+            db.query_row(
+                "SELECT state, attempts, job_id, provider_id, model, output_refs_json,\n                        error_kind, error_detail, started_at_ms, finished_at_ms,\n                        approved_by, approved_at_ms, updated_at_ms\n                 FROM orchestration_tasks WHERE task_id=?1",
+                rusqlite::params![task_id],
+                |row| {
+                    Ok(RuntimeTaskRow {
+                        state: row.get(0)?,
+                        attempts: row.get(1)?,
+                        job_id: row.get(2)?,
+                        provider_id: row.get(3)?,
+                        model: row.get(4)?,
+                        output_refs_json: row.get(5)?,
+                        error_kind: row.get(6)?,
+                        error_detail: row.get(7)?,
+                        started_at_ms: row.get(8)?,
+                        finished_at_ms: row.get(9)?,
+                        approved_by: row.get(10)?,
+                        approved_at_ms: row.get(11)?,
+                        updated_at_ms: row.get(12)?,
+                    })
+                },
+            )
+        })
+        .unwrap()
+}
+
+/// Force a persisted plan row onto another owner. `save_plan` refuses this, so
+/// legacy or corrupt rows are simulated the way a pre-repair database holds
+/// them: the approval and recovery contracts must still refuse them.
+fn reassign_plan_owner(project: &ProjectState, plan_id: &str, owner: &str) {
+    project
+        .with_db(|db| {
+            let changed = db.execute(
+                "UPDATE orchestration_plans SET project_id=?2 WHERE plan_id=?1",
+                rusqlite::params![plan_id, owner],
+            )?;
+            assert_eq!(changed, 1, "the fixture plan row must exist");
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// The plan row's fingerprint; `updated_at_ms` moves only if a save ran.
 fn plan_snapshot(project: &ProjectState, plan_id: &str) -> (String, String, i64) {
     project
@@ -1249,9 +1319,11 @@ fn a_plan_whose_owner_is_empty_is_refused_without_mutation() {
     let directory = tempfile::tempdir().unwrap();
     let project =
         ProjectState::create(&directory.path().join("ApproveNoOwner"), "ApproveNoOwner").unwrap();
-    let mut malformed = sample_plan(&project, "review gate", TaskCapability::Quality);
-    malformed.project_id = String::new();
+    let malformed = sample_plan(&project, "review gate", TaskCapability::Quality);
     orchestrator::save_plan(&project, &malformed).unwrap();
+    // `save_plan` now refuses an unowned plan, so the legacy row is planted
+    // the way a pre-contract database would already hold it.
+    reassign_plan_owner(&project, &malformed.plan_id, "");
     let task_id = malformed.tasks[0].task_id.clone();
     let task_before = task_snapshot(&project, &task_id);
     let plan_before = plan_snapshot(&project, &malformed.plan_id);
@@ -1300,18 +1372,18 @@ fn a_foreign_plan_cannot_be_approved_through_its_idempotent_path() {
         "ApproveForeignReleased",
     )
     .unwrap();
-    let mut foreign = sample_plan(&project, "review gate", TaskCapability::Quality);
-    foreign.project_id = "another-project".to_string();
+    let foreign = sample_plan(&project, "review gate", TaskCapability::Quality);
+    orchestrator::save_plan(&project, &foreign).unwrap();
     let approved_at = orchestrator::now_ms();
     {
-        let task = &mut foreign.tasks[0];
+        let mut task = foreign.tasks[0].clone();
         task.state = TaskState::Completed;
         task.approved_by = Some("their-reviewer".to_string());
         task.approved_at_ms = Some(approved_at);
         task.finished_at_ms = Some(approved_at);
+        orchestrator::save_task(&project, &task).unwrap();
     }
-    foreign.recompute_state();
-    orchestrator::save_plan(&project, &foreign).unwrap();
+    reassign_plan_owner(&project, &foreign.plan_id, "another-project");
     let task_id = foreign.tasks[0].task_id.clone();
     let task_before = task_snapshot(&project, &task_id);
     let plan_before = plan_snapshot(&project, &foreign.plan_id);
@@ -1424,4 +1496,261 @@ fn every_approval_refusal_leaves_the_rows_untouched() {
     assert_eq!(released.0, "completed");
     assert_eq!(released.1.as_deref(), Some("reviewer"));
     assert!(released.2.is_some() && released.3.is_some());
+}
+
+// ── F3: save_plan ownership and stale snapshots ───────────────────────────
+
+/// The overwrite risk: a plan snapshot read before a claim must not rewrite
+/// the claimed row when it is saved afterwards. The claim is the real
+/// conditional production path, not a mocked transition.
+#[test]
+fn a_stale_plan_snapshot_cannot_revert_a_concurrent_claim() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("StaleClaim"), "StaleClaim").unwrap();
+    let plan = sample_plan(
+        &project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
+    orchestrator::save_plan(&project, &plan).unwrap();
+    let task_id = plan.tasks[0].task_id.clone();
+    assert_eq!(
+        runtime_task_row(&project, &task_id).state,
+        "planned",
+        "the fixture starts pristine"
+    );
+
+    // planned + no job -> queued, attempt 1, deterministic job id.
+    let job_id =
+        match orchestrator::claim_task_for_dispatch(&project, &task_id, &plan.plan_id, None)
+            .unwrap()
+        {
+            orchestrator::TaskClaim::Won { job_id, attempt } => {
+                assert_eq!(attempt, 1, "the first claim mints attempt 1");
+                job_id
+            }
+            other => panic!("expected the first claim to win, got {other:?}"),
+        };
+    let claimed = runtime_task_row(&project, &task_id);
+    assert_eq!(claimed.state, "queued");
+    assert_eq!(claimed.attempts, 1);
+    assert_eq!(claimed.job_id.as_deref(), Some(job_id.as_str()));
+
+    // The snapshot predates the claim and still says planned, attempt 0.
+    assert_eq!(plan.tasks[0].state, TaskState::Planned);
+    assert_eq!(plan.tasks[0].attempts, 0);
+    assert!(plan.tasks[0].job_id.is_none());
+    orchestrator::save_plan(&project, &plan).unwrap();
+
+    assert_eq!(
+        runtime_task_row(&project, &task_id),
+        claimed,
+        "a stale plan snapshot must not rewrite the claimed row"
+    );
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.task(&task_id).unwrap().state, TaskState::Queued);
+    assert_eq!(
+        stored.state,
+        TaskState::Queued,
+        "the plan row summarizes the merged rows"
+    );
+}
+
+#[test]
+fn save_plan_refuses_a_plan_without_an_owner() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("Unowned"), "Unowned").unwrap();
+    let mut unowned = sample_plan(&project, "review gate", TaskCapability::Quality);
+
+    for owner in ["", "   "] {
+        unowned.project_id = owner.to_string();
+        let error = orchestrator::save_plan(&project, &unowned).unwrap_err();
+        assert!(
+            error.to_string().contains("has no project owner"),
+            "unexpected error for owner {owner:?}: {error}"
+        );
+        assert_eq!(row_counts(&project), (0, 0), "nothing may be written");
+        assert!(
+            orchestrator::load_plan(&project, &unowned.plan_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn save_plan_refuses_a_foreign_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("ForeignSave"), "ForeignSave").unwrap();
+    let mut foreign = sample_plan(&project, "review gate", TaskCapability::Quality);
+    foreign.project_id = "another-project".to_string();
+
+    let error = orchestrator::save_plan(&project, &foreign).unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("does not belong to this project"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(row_counts(&project), (0, 0), "nothing may be written");
+    assert!(
+        orchestrator::load_plan(&project, &foreign.plan_id)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A row already owned by another project is never rewritten, even when the
+/// in-memory plan names this project: the stored owner is authoritative.
+#[test]
+fn save_plan_never_rewrites_a_plan_owned_by_another_project() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("OwnedElsewhere"), "OwnedElsewhere").unwrap();
+    let plan = sample_plan(&project, "review gate", TaskCapability::Quality);
+    orchestrator::save_plan(&project, &plan).unwrap();
+    let task_id = plan.tasks[0].task_id.clone();
+    reassign_plan_owner(&project, &plan.plan_id, "another-project");
+    let plan_before = plan_snapshot(&project, &plan.plan_id);
+    let task_before = runtime_task_row(&project, &task_id);
+    let counts_before = row_counts(&project);
+
+    let error = orchestrator::save_plan(&project, &plan).unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("does not belong to this project"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        plan_snapshot(&project, &plan.plan_id),
+        plan_before,
+        "the refused write must not move the plan row"
+    );
+    assert_eq!(
+        runtime_task_row(&project, &task_id),
+        task_before,
+        "the refused write must not move the task row"
+    );
+    assert_eq!(row_counts(&project), counts_before);
+}
+
+#[test]
+fn a_stale_plan_snapshot_preserves_an_approval() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("StaleApproval"), "StaleApproval").unwrap();
+    let plan = approval_plan(&project, "review the exported model");
+    let task_id = plan.tasks[0].task_id.clone();
+
+    let approved =
+        orchestrator::approve_plan_task(&project, &plan.plan_id, &task_id, "reviewer").unwrap();
+    assert_eq!(approved.state, TaskState::Completed);
+    let approved_row = runtime_task_row(&project, &task_id);
+    assert_eq!(approved_row.state, "completed");
+    assert_eq!(approved_row.approved_by.as_deref(), Some("reviewer"));
+
+    orchestrator::save_plan(&project, &plan).unwrap();
+
+    assert_eq!(
+        runtime_task_row(&project, &task_id),
+        approved_row,
+        "a stale gate snapshot must not reopen or rewrite the approval"
+    );
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, TaskState::Completed);
+    assert_eq!(
+        stored.task(&task_id).unwrap().approved_by.as_deref(),
+        Some("reviewer")
+    );
+}
+
+#[test]
+fn a_stale_plan_snapshot_preserves_cancellation_evidence() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("StaleCancel"), "StaleCancel").unwrap();
+    let plan = sample_plan(
+        &project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
+    orchestrator::save_plan(&project, &plan).unwrap();
+    let task_id = plan.tasks[0].task_id.clone();
+
+    let (cancelled, live) = orchestrator::cancel_plan(&project, &plan.plan_id).unwrap();
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+    assert!(live.is_empty());
+    let cancelled_row = runtime_task_row(&project, &task_id);
+    assert_eq!(cancelled_row.state, "cancelled");
+    assert_eq!(
+        cancelled_row.error_detail.as_deref(),
+        Some("cancelled with the plan")
+    );
+    assert!(cancelled_row.finished_at_ms.is_some());
+
+    orchestrator::save_plan(&project, &plan).unwrap();
+
+    assert_eq!(
+        runtime_task_row(&project, &task_id),
+        cancelled_row,
+        "a stale snapshot must not resurrect cancelled work"
+    );
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, TaskState::Cancelled);
+    assert_eq!(stored.tasks[0].state, TaskState::Cancelled);
+}
+
+#[test]
+fn a_structural_save_refreshes_the_definition_and_drops_removed_tasks() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("Structural"), "Structural").unwrap();
+    let plan = sample_plan(
+        &project,
+        "create a 3d model of a crate",
+        TaskCapability::Model3d,
+    );
+    assert!(plan.tasks.len() > 1, "the fixture needs a multi-task graph");
+    orchestrator::save_plan(&project, &plan).unwrap();
+    let kept = plan.tasks[0].task_id.clone();
+    let removed = plan.tasks.last().unwrap().task_id.clone();
+
+    let mut revised = plan.clone();
+    revised.goal = "create a 3d model of a crate, revised".to_string();
+    revised.updated_at_ms = orchestrator::now_ms();
+    revised.tasks.pop();
+    orchestrator::save_plan(&project, &revised).unwrap();
+
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.goal, revised.goal, "the definition is refreshed");
+    assert_eq!(stored.tasks.len(), revised.tasks.len());
+    assert!(
+        stored.task(&removed).is_none(),
+        "a task the definition no longer names is removed"
+    );
+    assert_eq!(
+        stored
+            .tasks
+            .iter()
+            .map(|task| task.task_id.clone())
+            .collect::<Vec<_>>(),
+        revised
+            .tasks
+            .iter()
+            .map(|task| task.task_id.clone())
+            .collect::<Vec<_>>(),
+        "identity and ordering follow the definition"
+    );
+    assert_eq!(stored.task(&kept).unwrap().position, 0);
 }

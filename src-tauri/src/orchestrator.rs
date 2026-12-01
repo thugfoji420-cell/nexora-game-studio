@@ -1025,6 +1025,30 @@ pub fn build_plan(
     plan
 }
 
+/// The one state-precedence table: running work dominates, a live retry
+/// outranks queued work, and completion requires every task to be completed.
+/// Shared by the in-memory recompute and the persisted merge so the plan row
+/// and the rows it summarizes can never disagree.
+fn plan_state_from_task_states(states: &[TaskState]) -> TaskState {
+    if states.iter().any(|state| *state == TaskState::Running) {
+        TaskState::Running
+    } else if states.iter().any(|state| *state == TaskState::Retrying) {
+        TaskState::Retrying
+    } else if states.iter().any(|state| state.is_active()) {
+        TaskState::Queued
+    } else if states.iter().any(|state| *state == TaskState::Failed) {
+        TaskState::Failed
+    } else if !states.is_empty() && states.iter().all(|state| *state == TaskState::Completed) {
+        TaskState::Completed
+    } else if states.iter().any(|state| *state == TaskState::WaitingForApproval) {
+        TaskState::WaitingForApproval
+    } else if states.iter().any(|state| *state == TaskState::Cancelled) {
+        TaskState::Cancelled
+    } else {
+        TaskState::Planned
+    }
+}
+
 impl ExecutionPlan {
     /// Stable topological order. A cycle yields the remaining tasks in position
     /// order so a malformed plan is visible instead of silently dropped.
@@ -1204,23 +1228,7 @@ impl ExecutionPlan {
     /// a task is unstarted or waiting: completion is an observation.
     pub fn recompute_state(&mut self) {
         let states: Vec<TaskState> = self.tasks.iter().map(|task| task.state).collect();
-        self.state = if states.iter().any(|state| *state == TaskState::Running) {
-            TaskState::Running
-        } else if states.iter().any(|state| *state == TaskState::Retrying) {
-            TaskState::Retrying
-        } else if states.iter().any(|state| state.is_active()) {
-            TaskState::Queued
-        } else if states.iter().any(|state| *state == TaskState::Failed) {
-            TaskState::Failed
-        } else if !states.is_empty() && states.iter().all(|state| *state == TaskState::Completed) {
-            TaskState::Completed
-        } else if states.iter().any(|state| *state == TaskState::WaitingForApproval) {
-            TaskState::WaitingForApproval
-        } else if states.iter().any(|state| *state == TaskState::Cancelled) {
-            TaskState::Cancelled
-        } else {
-            TaskState::Planned
-        };
+        self.state = plan_state_from_task_states(&states);
     }
 }
 
@@ -1804,19 +1812,47 @@ fn parse_list(value: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(value).unwrap_or_default()
 }
 
+/// Persist a plan and the **structure** of its task graph.
+///
+/// Field ownership is explicit, because a plan object can be older than the
+/// rows it describes:
+///
+/// * This function owns the plan row and each task's structure — identity,
+///   position, agent, capability, dependencies, attempt budget, input refs,
+///   and the provider/model a *new* row starts with.
+/// * Each task row owns its runtime columns — state, attempts, job linkage,
+///   output refs, error evidence, timestamps and approval. Those are written
+///   by [`save_task`], the claim/approval/cancellation SQL and the job
+///   observer, never by a plan snapshot. A stale snapshot therefore repairs
+///   structure without reverting work that happened after it was read.
+/// * The plan's own `state` is derived from the merged task rows inside the
+///   same transaction, so it can never contradict them.
+///
+/// Ownership is checked against the open project before anything is written.
+/// An empty or foreign `project_id` is refused, and a row already owned by
+/// another project is never rewritten.
 pub fn save_plan(
     project: &ProjectState,
     plan: &ExecutionPlan,
 ) -> Result<(), OrchestrationError> {
-    // Persist a snapshot whose plan state is derived from its tasks, so the
-    // stored state can never contradict the rows it summarizes.
-    let mut plan = plan.clone();
-    plan.recompute_state();
-    let plan = &plan;
+    if plan.project_id.trim().is_empty() {
+        return Err(OrchestrationError(format!(
+            "plan {} has no project owner; refusing to persist it",
+            plan.plan_id
+        )));
+    }
+    if plan.project_id != project.manifest.project_id {
+        return Err(OrchestrationError(format!(
+            "plan {} does not belong to this project",
+            plan.plan_id
+        )));
+    }
     let plan_id = plan.plan_id.clone();
     let project_id = plan.project_id.clone();
     let goal = plan.goal.clone();
     let task_kind = plan.task_kind.as_str();
+    // Placeholder for the INSERT; the authoritative value is derived from the
+    // merged task rows below and written in the same transaction.
     let state = plan.state.as_str();
     let provider = plan.route.provider_id.clone();
     let model = plan.route.model.clone();
@@ -1825,59 +1861,151 @@ pub fn save_plan(
     let authority = plan.route.decision_authority.clone();
     let created = plan.created_at_ms;
     let updated = plan.updated_at_ms;
-    project.with_db(|db| {
-        let transaction = db.transaction()?;
+    let outcome: Result<(), String> = project.with_db(|db| {
+        let transaction =
+            db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing_owner: Option<String> = transaction
+            .query_row(
+                "SELECT project_id FROM orchestration_plans WHERE plan_id=?1",
+                rusqlite::params![plan_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing_owner) = existing_owner {
+            if existing_owner != project_id {
+                transaction.commit()?;
+                return Ok(Err(format!(
+                    "plan {plan_id} does not belong to this project"
+                )));
+            }
+        }
         transaction.execute(
-            "INSERT OR REPLACE INTO orchestration_plans
+            "INSERT INTO orchestration_plans
              (plan_id, project_id, goal, task_kind, state, route_provider, route_model,
               route_basis, route_reason, decision_authority, created_at_ms, updated_at_ms)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+             ON CONFLICT(plan_id) DO UPDATE SET
+                project_id=excluded.project_id,
+                goal=excluded.goal,
+                task_kind=excluded.task_kind,
+                route_provider=excluded.route_provider,
+                route_model=excluded.route_model,
+                route_basis=excluded.route_basis,
+                route_reason=excluded.route_reason,
+                decision_authority=excluded.decision_authority,
+                created_at_ms=excluded.created_at_ms,
+                updated_at_ms=excluded.updated_at_ms",
             rusqlite::params![
                 plan_id, project_id, goal, task_kind, state, provider, model, basis, reason,
                 authority, created, updated
             ],
         )?;
-                    transaction.execute(
+        for task in &plan.tasks {
+            // A new row starts from the snapshot, including its initial state
+            // and binding. An existing row keeps every runtime column: only
+            // the definition is refreshed.
+            transaction.execute(
+                "INSERT INTO orchestration_tasks
+                 (task_id, plan_id, position, agent, capability, depends_on_json, provider_id,
+                  model, state, attempts, max_attempts, input_refs_json, output_refs_json,
+                  job_id, error_kind, error_detail, started_at_ms, finished_at_ms,
+                  created_at_ms, updated_at_ms, approved_by, approved_at_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
+                 ON CONFLICT(task_id) DO UPDATE SET
+                    plan_id=excluded.plan_id,
+                    position=excluded.position,
+                    agent=excluded.agent,
+                    capability=excluded.capability,
+                    depends_on_json=excluded.depends_on_json,
+                    max_attempts=excluded.max_attempts,
+                    input_refs_json=excluded.input_refs_json",
+                rusqlite::params![
+                    task.task_id,
+                    task.plan_id,
+                    task.position,
+                    task.agent.as_str(),
+                    task.capability.as_str(),
+                    json_list(&task.depends_on),
+                    task.provider_id,
+                    task.model,
+                    task.state.as_str(),
+                    task.attempts,
+                    task.max_attempts,
+                    json_list(&task.input_refs),
+                    json_list(&task.output_refs),
+                    task.job_id,
+                    task.error_kind.map(FailureKind::as_str),
+                    task.error_detail,
+                    task.started_at_ms,
+                    task.finished_at_ms,
+                    created,
+                    updated,
+                    task.approved_by,
+                    task.approved_at_ms,
+                ],
+            )?;
+        }
+        // Structural removal: a task the definition no longer names is gone.
+        // Existing rows keep their runtime columns, so this never resurrects
+        // or rewrites one that is still described.
+        if plan.tasks.is_empty() {
+            transaction.execute(
                 "DELETE FROM orchestration_tasks WHERE plan_id=?1",
                 rusqlite::params![plan_id],
             )?;
-            for task in &plan.tasks {
-                transaction.execute(
-                    "INSERT INTO orchestration_tasks
-                     (task_id, plan_id, position, agent, capability, depends_on_json, provider_id,
-                      model, state, attempts, max_attempts, input_refs_json, output_refs_json,
-                      job_id, error_kind, error_detail, started_at_ms, finished_at_ms,
-                      created_at_ms, updated_at_ms, approved_by, approved_at_ms)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
-                    rusqlite::params![
-                        task.task_id,
-                        task.plan_id,
-                        task.position,
-                        task.agent.as_str(),
-                        task.capability.as_str(),
-                        json_list(&task.depends_on),
-                        task.provider_id,
-                        task.model,
-                        task.state.as_str(),
-                        task.attempts,
-                        task.max_attempts,
-                        json_list(&task.input_refs),
-                        json_list(&task.output_refs),
-                        task.job_id,
-                        task.error_kind.map(FailureKind::as_str),
-                        task.error_detail,
-                        task.started_at_ms,
-                        task.finished_at_ms,
-                        created,
-                        updated,
-                        task.approved_by,
-                        task.approved_at_ms,
-                    ],
-                )?;
+        } else {
+            let placeholders = (0..plan.tasks.len())
+                .map(|index| format!("?{}", index + 2))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut values: Vec<String> = Vec::with_capacity(plan.tasks.len() + 1);
+            values.push(plan_id.clone());
+            values.extend(plan.tasks.iter().map(|task| task.task_id.clone()));
+            transaction.execute(
+                &format!(
+                    "DELETE FROM orchestration_tasks WHERE plan_id=?1 AND task_id NOT IN ({placeholders})"
+                ),
+                rusqlite::params_from_iter(values),
+            )?;
+        }
+        // The plan state summarizes the rows that actually exist after the
+        // merge, not the possibly stale in-memory copy.
+        let states = {
+            let mut statement =
+                transaction.prepare("SELECT state FROM orchestration_tasks WHERE plan_id=?1")?;
+            let mut rows = statement.query(rusqlite::params![plan_id])?;
+            let mut states = Vec::new();
+            while let Some(row) = rows.next()? {
+                let state: String = row.get(0)?;
+                states.push(TaskState::parse(&state).unwrap_or(TaskState::Planned));
             }
+            states
+        };
+        transaction.execute(
+            "UPDATE orchestration_plans SET state=?2 WHERE plan_id=?1",
+            rusqlite::params![plan_id, plan_state_from_task_states(&states).as_str()],
+        )?;
         transaction.commit()?;
-        Ok(())
+        Ok(Ok(()))
     })?;
+    outcome.map_err(OrchestrationError)
+}
+
+/// Persist the runtime columns of the tasks a transition just changed.
+///
+/// A plan snapshot must not rewrite rows it did not observe, so every state,
+/// failure or recovery move is written through the single-row writer before
+/// the structural save runs.
+fn persist_tasks(
+    project: &ProjectState,
+    plan: &ExecutionPlan,
+    task_ids: &[String],
+) -> Result<(), OrchestrationError> {
+    for task_id in task_ids {
+        if let Some(task) = plan.task(task_id) {
+            save_task(project, task)?;
+        }
+    }
     Ok(())
 }
 
@@ -2561,12 +2689,14 @@ pub fn synchronize_plan(
         Ok(observed)
     })?;
     let mut changed = false;
+    let mut changed_tasks: Vec<String> = Vec::new();
     let mut newly_failed: Vec<(String, FailureKind, String)> = Vec::new();
     for (task_id, status, code, error) in observed {
         if let Some(task) = plan.task_mut(&task_id) {
             let before = task.state;
             if apply_job_status_with_code(task, &status, code.as_deref(), error.as_deref()) {
                 changed = true;
+                changed_tasks.push(task_id.clone());
                 if task.state == TaskState::Failed && before != TaskState::Failed {
                     newly_failed.push((
                         task_id.clone(),
@@ -2589,7 +2719,9 @@ pub fn synchronize_plan(
             None => continue,
         };
         if terminal {
-            plan.record_failure(task_id, *kind, detail);
+            let cancelled = plan.record_failure(task_id, *kind, detail);
+            changed_tasks.push(task_id.clone());
+            changed_tasks.extend(cancelled);
         }
     }
     // Parent recovery: a task cancelled only because an upstream task had
@@ -2618,6 +2750,7 @@ pub fn synchronize_plan(
                 plan.tasks[index].error_kind = None;
                 plan.tasks[index].error_detail = None;
                 plan.tasks[index].finished_at_ms = None;
+                changed_tasks.push(plan.tasks[index].task_id.clone());
                 changed = true;
             }
         }
@@ -2625,6 +2758,7 @@ pub fn synchronize_plan(
     if changed {
         plan.recompute_state();
         plan.updated_at_ms = now_ms();
+        persist_tasks(project, &plan, &changed_tasks)?;
         save_plan(project, &plan)?;
         plan = load_plan(project, plan_id)?.ok_or_else(|| {
             OrchestrationError(format!("no execution plan {plan_id}"))
@@ -2876,7 +3010,10 @@ fn ineligible_task(
             .task(task_id)
             .and_then(|task| task.error_detail.clone())
             .unwrap_or_else(|| "dispatch budget exhausted".to_string());
-        plan.record_failure(task_id, classify_failure(&detail), &detail);
+        let cancelled = plan.record_failure(task_id, classify_failure(&detail), &detail);
+        let mut changed = cancelled;
+        changed.push(task_id.to_string());
+        persist_tasks(project, &plan, &changed)?;
         plan.recompute_state();
         plan.updated_at_ms = now_ms();
         save_plan(project, &plan)?;
@@ -3363,7 +3500,10 @@ fn compensate_claim(
         let detail = format!(
             "job identity {job_id} is already owned by an unverifiable row (type {row_type}, status {row_status}): {reason}"
         );
-        plan.record_failure(task_id, FailureKind::Permanent, &detail);
+        let cancelled = plan.record_failure(task_id, FailureKind::Permanent, &detail);
+        let mut changed = cancelled;
+        changed.push(task_id.to_string());
+        persist_tasks(project, &plan, &changed)?;
         plan.recompute_state();
         plan.updated_at_ms = now_ms();
         save_plan(project, &plan)?;
@@ -3393,7 +3533,9 @@ fn compensate_claim(
     {
         if attempts >= max_attempts {
             let cancelled = plan.record_failure(task_id, classify_failure(&reason), &reason);
-            let _ = cancelled;
+            let mut changed = cancelled;
+            changed.push(task_id.to_string());
+            persist_tasks(project, &plan, &changed)?;
             plan.recompute_state();
             plan.updated_at_ms = now_ms();
             save_plan(project, &plan)?;
@@ -3471,11 +3613,14 @@ fn triage_linkage(
         let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
             OrchestrationError(format!("no execution plan {plan_id}"))
         })?;
-        plan.record_failure(
+        let cancelled = plan.record_failure(
             task_id,
             FailureKind::Permanent,
             &format!("task links job {job_id} which has no row; manual reconciliation required"),
         );
+        let mut changed = cancelled;
+        changed.push(task_id.to_string());
+        persist_tasks(project, &plan, &changed)?;
         plan.recompute_state();
         plan.updated_at_ms = now_ms();
         save_plan(project, &plan)?;
@@ -3489,11 +3634,14 @@ fn triage_linkage(
         let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
             OrchestrationError(format!("no execution plan {plan_id}"))
         })?;
-        plan.record_failure(
+        let cancelled = plan.record_failure(
             task_id,
             FailureKind::InvalidInput,
             &format!("task links job {job_id} of incompatible type {job_type}"),
         );
+        let mut changed = cancelled;
+        changed.push(task_id.to_string());
+        persist_tasks(project, &plan, &changed)?;
         plan.recompute_state();
         plan.updated_at_ms = now_ms();
         save_plan(project, &plan)?;

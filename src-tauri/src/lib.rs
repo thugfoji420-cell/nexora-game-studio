@@ -6682,8 +6682,18 @@ async fn create_image_from_smart_brain(
                 task.job_id = Some(job_id.clone());
                 task.started_at_ms = Some(now);
             }
-            plan.state = orchestrator::TaskState::Queued;
+            plan.recompute_state();
             plan.updated_at_ms = now;
+            // The claim is runtime state owned by its row: persist the one
+            // task that moved, then the plan structure. The save must not
+            // rewrite rows this submission never observed.
+            if let Some(task) = plan
+                .tasks
+                .iter()
+                .find(|task| task.capability == capability)
+            {
+                let _ = orchestrator::save_task(&project, task);
+            }
             let _ = orchestrator::save_plan(&project, &plan);
             Ok(serde_json::json!({
                 "methodId": provider_id,
@@ -6711,6 +6721,7 @@ fn fail_first_task(
     detail: &str,
 ) {
     let now = orchestrator::now_ms();
+    let mut failed: Option<orchestrator::PlanTask> = None;
     if let Some(task) = plan
         .tasks
         .iter_mut()
@@ -6720,9 +6731,14 @@ fn fail_first_task(
         task.error_kind = Some(kind);
         task.error_detail = Some(detail.to_string());
         task.finished_at_ms = Some(now);
+        failed = Some(task.clone());
     }
     plan.updated_at_ms = now;
     plan.recompute_state();
+    // The failure is runtime state owned by its row, not by the plan snapshot.
+    if let Some(task) = failed.as_ref() {
+        let _ = orchestrator::save_task(project, task);
+    }
     let _ = orchestrator::save_plan(project, plan);
 }
 
