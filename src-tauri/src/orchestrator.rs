@@ -2758,6 +2758,11 @@ fn dispatch_task(
             return ineligible_task(project, plan_id, task_id, &state);
         }
     };
+    // Test-only: the composition point a cancellation can land on after the
+    // claim and before the row exists — the window the cancellation snapshot
+    // cannot see, and the one the ownership re-check below exists to close.
+    #[cfg(test)]
+    run_dispatch_hook(project, plan_id);
     // Everything below may fail; the compensation resets the claim so the
     // same attempt can be retried (same deterministic id) or, on an
     // exhausted budget, the task fails honestly instead of stranding.
@@ -3728,6 +3733,39 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn inject_reap_failure(job_id: &str) {
     REAP_FAILURE.with(|slot| *slot.borrow_mut() = Some(job_id.to_string()));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// One-shot hook run inside `dispatch_task`, after the canonical insert
+    /// and before the cancellation re-check.
+    static DISPATCH_HOOK: std::cell::Cell<Option<fn(&ProjectState, &str)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: run `hook` once, at the dispatch composition point a plan
+/// cancellation can land on (the job row exists; the plan has not been
+/// re-read yet). This is the only deterministic way to interleave the two —
+/// the alternative is a timing race — and a production build does not compile
+/// it at all.
+#[cfg(test)]
+pub(crate) fn inject_dispatch_hook(hook: fn(&ProjectState, &str)) {
+    DISPATCH_HOOK.with(|slot| slot.set(Some(hook)));
+}
+
+/// Test-only: drop any armed hook, so a test that aborted before its dispatch
+/// cannot leave one armed for the next test on the same thread.
+#[cfg(test)]
+pub(crate) fn clear_dispatch_hook() {
+    DISPATCH_HOOK.with(|slot| slot.set(None));
+}
+
+#[cfg(test)]
+fn run_dispatch_hook(project: &ProjectState, plan_id: &str) {
+    let hook = DISPATCH_HOOK.with(|slot| slot.take());
+    if let Some(hook) = hook {
+        hook(project, plan_id);
+    }
 }
 
 #[cfg(test)]

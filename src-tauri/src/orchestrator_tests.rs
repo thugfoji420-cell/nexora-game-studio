@@ -770,3 +770,173 @@ fn recovery_is_scoped_to_the_open_project() {
         "the foreign job stays untouched"
     );
 }
+
+// ── R-4ap: the production dispatch composition ──────────────────────────────
+//
+// The tests above call the pieces directly. These drive `advance_plan` into
+// `dispatch_task` itself, so removing the post-insert ownership re-check from
+// the production path cannot leave the suite green. A one-shot test hook stands
+// exactly where a cancellation can land (row inserted, plan not yet re-read);
+// nothing else about the dispatch is stubbed.
+
+struct ImageParts {
+    _server: test_support::MockHttpServer,
+    config: crate::image_generation::ImageProviderConfig,
+    registry: crate::providers::ProviderRegistry,
+    snapshot: crate::hardware::HardwareSnapshot,
+}
+
+/// A real image dispatch with no network: the mock probe server, a healthy
+/// local registry and an unknown hardware snapshot (image creation gates on
+/// evidence and registry fit, not on VRAM).
+fn image_parts() -> ImageParts {
+    let (server, config, _evidence) = crate::image_generation::verified_local_probe_for_tests(None);
+    let mut registry = crate::providers::ProviderRegistry::phase6(true).unwrap();
+    registry
+        .set_local_a1111_state(true, crate::providers::HealthState::Healthy, None)
+        .unwrap();
+    ImageParts {
+        _server: server,
+        config,
+        registry,
+        snapshot: crate::hardware::HardwareSnapshot::unknown(),
+    }
+}
+
+fn dispatch_ctx(parts: &ImageParts) -> orchestrator::DispatchContext<'_> {
+    orchestrator::DispatchContext {
+        registry: &parts.registry,
+        snapshot: &parts.snapshot,
+        image_config: &parts.config,
+        blender_manual_executable: None,
+    }
+}
+
+fn saved_image_plan(project: &ProjectState) -> ExecutionPlan {
+    let plan = sample_plan(
+        project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
+    orchestrator::save_plan(project, &plan).unwrap();
+    plan
+}
+
+/// The single job row a dispatch created, with its persisted status.
+fn only_job(project: &ProjectState) -> (String, String) {
+    project
+        .with_db(|db| {
+            db.query_row("SELECT job_id, status FROM jobs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+        })
+        .unwrap()
+}
+
+/// Cancels the plan from inside the dispatch window, where the claim has no
+/// job row yet, so the cancellation snapshot cannot see it.
+fn cancel_mid_dispatch(project: &ProjectState, plan_id: &str) {
+    let (plan, live) = orchestrator::cancel_plan(project, plan_id).unwrap();
+    assert_eq!(plan.state, TaskState::Cancelled);
+    assert!(
+        live.is_empty(),
+        "the claim has no row in the cancellation snapshot yet"
+    );
+}
+
+/// Ordering A through the real driver: the cancellation lands between the
+/// canonical insert and the ownership re-check. Removing that re-check from
+/// `dispatch_task` makes this test report a dispatch and fail.
+#[test]
+fn dispatch_stops_the_job_it_created_when_the_plan_is_cancelled_mid_dispatch() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("ComposeCancel"), "ComposeCancel").unwrap();
+    let plan = saved_image_plan(&project);
+    let task_id = plan.tasks[0].task_id.clone();
+    let parts = image_parts();
+
+    orchestrator::clear_dispatch_hook();
+    orchestrator::inject_dispatch_hook(cancel_mid_dispatch);
+    let outcome =
+        orchestrator::advance_plan(&project, &plan.plan_id, &dispatch_ctx(&parts)).unwrap();
+
+    assert!(
+        outcome.dispatched.is_empty(),
+        "a plan cancelled mid-dispatch must not report the task as dispatched: {:?}",
+        outcome.dispatched
+    );
+    assert_eq!(outcome.deferred.len(), 1);
+    assert!(
+        outcome.deferred[0].1.contains("released task"),
+        "the deferral must name the cancellation: {:?}",
+        outcome.deferred[0].1
+    );
+
+    let (job_id, status) = only_job(&project);
+    assert_eq!(status, "cancelled");
+    assert_eq!(job_state(&project, &job_id).unwrap().1, 1);
+    assert_eq!(runnable_jobs(&project, &job_id), 0);
+
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.task(&task_id).unwrap().state, TaskState::Cancelled);
+}
+
+/// The same composition without a cancellation: dispatch reports the task and
+/// leaves a runnable job, so the re-check is not an accidental canceller.
+#[test]
+fn dispatch_through_the_driver_keeps_an_uncancelled_job_runnable() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("ComposeLive"), "ComposeLive").unwrap();
+    let plan = saved_image_plan(&project);
+    let task_id = plan.tasks[0].task_id.clone();
+    let parts = image_parts();
+
+    orchestrator::clear_dispatch_hook();
+    let outcome =
+        orchestrator::advance_plan(&project, &plan.plan_id, &dispatch_ctx(&parts)).unwrap();
+
+    assert_eq!(outcome.dispatched, vec![task_id.clone()]);
+    assert!(outcome.deferred.is_empty());
+    let (job_id, status) = only_job(&project);
+    assert_eq!(status, "queued");
+    assert_eq!(runnable_jobs(&project, &job_id), 1);
+
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.task(&task_id).unwrap().state, TaskState::Queued);
+}
+
+/// Ordering B through the driver: the job row exists before the cancellation,
+/// so the plan snapshot sees it and the command cancels exactly that row.
+#[test]
+fn a_cancellation_after_a_driver_dispatch_reaps_the_job_through_the_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("ComposeAfter"), "ComposeAfter").unwrap();
+    let plan = saved_image_plan(&project);
+    let parts = image_parts();
+
+    orchestrator::clear_dispatch_hook();
+    orchestrator::advance_plan(&project, &plan.plan_id, &dispatch_ctx(&parts)).unwrap();
+    let (job_id, status) = only_job(&project);
+    assert_eq!(status, "queued");
+    assert_eq!(runnable_jobs(&project, &job_id), 1);
+
+    let (cancelled, live) = orchestrator::cancel_plan(&project, &plan.plan_id).unwrap();
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+    assert_eq!(
+        live,
+        vec![job_id.clone()],
+        "the snapshot sees the row the dispatch created"
+    );
+    for live_job in &live {
+        crate::jobs::request_cancellation(&project, live_job).unwrap();
+    }
+    assert_eq!(job_state(&project, &job_id).unwrap().0, "cancelled");
+    assert_eq!(runnable_jobs(&project, &job_id), 0);
+}
