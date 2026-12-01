@@ -2405,6 +2405,13 @@ pub fn cancel_plan(
         plan.state,
         TaskState::Completed | TaskState::Failed | TaskState::Cancelled
     ) {
+        // The plan is already retired, so it has no work of its own left to
+        // stop — but a dispatch that died between inserting a job and reaping
+        // it, or a cancellation that failed transiently, can still leave a
+        // runnable job linked to one of its cancelled tasks. A repeated
+        // cancel is the user asking for exactly that state to be resolved,
+        // so stop the work here. Nothing remains for the caller to cancel.
+        reap_cancelled_plan_jobs(project, plan_id)?;
         return Ok((plan, Vec::new()));
     }
     let now = now_ms();
@@ -2460,6 +2467,13 @@ pub fn synchronize_plan(
             "plan {plan_id} does not belong to this project"
         )));
     }
+    // Recovery for the dispatch/cancellation crash window: a job inserted
+    // after the cancellation snapshot (or one whose cancellation failed) is
+    // linked only to a cancelled task, and nothing else would look at it
+    // again — sync refuses cancelled tasks, triage skips them and the driver
+    // stops on a cancelled plan. Sync runs on every plan read and on every
+    // driver pass, so this is where that state converges after a restart.
+    reap_cancelled_plan_jobs(project, plan_id)?;
     let observed: Vec<(String, String, Option<String>, Option<String>)> = project.with_db(|db| {
         let mut observed = Vec::new();
         for task in &plan.tasks {
@@ -3603,6 +3617,129 @@ pub(crate) fn release_cancelled_dispatch(
     Ok(Some(format!(
         "plan {plan_id} released task {task_id} during dispatch; created job {job_id} was cancelled"
     )))
+}
+
+/// Stop every live job a cancelled task of `plan_id` still links.
+///
+/// A dispatch reaps the row it created when the plan released the task while
+/// it ran, but that re-check is a single in-process moment: a crash between
+/// the insert and the re-check, or a cancellation that failed transiently,
+/// leaves a `queued` (or just-started `running`) row linked to a `cancelled`
+/// task, and nothing in the plan lifecycle looked at it again.
+///
+/// This is the single recovery point for that state, derived only from rows
+/// that already exist — no new table, no tombstone, no parallel cancel flag:
+/// a task that is `cancelled` and a linked job that can still run. Terminal
+/// jobs are never selected, so a completed or failed attempt is preserved;
+/// a running job is only flagged once, so repeated passes stay quiet. Both are
+/// idempotent: a queued row becomes `cancelled` on the first pass and simply
+/// stops matching afterwards.
+///
+/// Returns the jobs it stopped. A refusal is not swallowed: every row is
+/// attempted, and the failures are reported together so the caller can retry
+/// (the next sync, cancel or recovery pass will) instead of seeing a success
+/// it did not get.
+pub fn reap_cancelled_plan_jobs(
+    project: &ProjectState,
+    plan_id: &str,
+) -> Result<Vec<String>, OrchestrationError> {
+    let linked: Vec<String> = project.with_db(|db| {
+        let mut statement = db.prepare(
+            "SELECT t.job_id FROM orchestration_tasks t JOIN jobs j ON j.job_id = t.job_id
+             WHERE t.plan_id=?1 AND t.state='cancelled'
+               AND (j.status='queued' OR (j.status='running' AND j.cancellation_requested=0))",
+        )?;
+        let mut rows = statement.query(rusqlite::params![plan_id])?;
+        let mut linked = Vec::new();
+        while let Some(row) = rows.next()? {
+            linked.push(row.get::<_, String>(0)?);
+        }
+        Ok(linked)
+    })?;
+    let mut stopped = Vec::new();
+    let mut failures = Vec::new();
+    for job_id in linked {
+        #[cfg(test)]
+        if let Some(injected) = take_injected_reap_failure(&job_id) {
+            failures.push(injected);
+            continue;
+        }
+        match crate::jobs::request_cancellation(project, &job_id) {
+            Ok(_) => stopped.push(job_id),
+            Err(error) => failures.push(format!("{job_id}: {error}")),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(OrchestrationError(format!(
+            "cancelled tasks of plan {plan_id} still link live jobs that could not be stopped: {}",
+            failures.join("; ")
+        )));
+    }
+    Ok(stopped)
+}
+
+/// [`reap_cancelled_plan_jobs`] for every plan of the open project.
+///
+/// The recovery scan (and the plan driver) work per project, not per plan, so
+/// this finds the plans that actually hold such a job and sweeps only those.
+/// The join on `orchestration_plans.project_id` keeps it inside the project:
+/// a row that names another project is never touched.
+pub fn recover_cancelled_plan_jobs(project: &ProjectState) -> Result<usize, OrchestrationError> {
+    let project_id = project.manifest.project_id.clone();
+    let plans: Vec<String> = project.with_db(|db| {
+        let mut statement = db.prepare(
+            "SELECT DISTINCT t.plan_id FROM orchestration_tasks t
+             JOIN jobs j ON j.job_id = t.job_id
+             JOIN orchestration_plans p ON p.plan_id = t.plan_id
+             WHERE t.state='cancelled' AND p.project_id=?1
+               AND (j.status='queued' OR (j.status='running' AND j.cancellation_requested=0))",
+        )?;
+        let mut rows = statement.query(rusqlite::params![project_id])?;
+        let mut plans = Vec::new();
+        while let Some(row) = rows.next()? {
+            plans.push(row.get::<_, String>(0)?);
+        }
+        Ok(plans)
+    })?;
+    let mut stopped = 0;
+    let mut failures = Vec::new();
+    for plan_id in plans {
+        match reap_cancelled_plan_jobs(project, &plan_id) {
+            Ok(job_ids) => stopped += job_ids.len(),
+            Err(error) => failures.push(error.0),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(OrchestrationError(failures.join("; ")));
+    }
+    Ok(stopped)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Job id whose cancellation the next sweep must refuse, so the recovery
+    /// path's error propagation and retry are testable without a seam in the
+    /// production path.
+    static REAP_FAILURE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: make the next sweep fail to cancel `job_id`.
+#[cfg(test)]
+pub(crate) fn inject_reap_failure(job_id: &str) {
+    REAP_FAILURE.with(|slot| *slot.borrow_mut() = Some(job_id.to_string()));
+}
+
+#[cfg(test)]
+fn take_injected_reap_failure(job_id: &str) -> Option<String> {
+    REAP_FAILURE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_deref() != Some(job_id) {
+            return None;
+        }
+        slot.take();
+        Some(format!("{job_id}: injected cancellation failure"))
+    })
 }
 
 #[cfg(test)]

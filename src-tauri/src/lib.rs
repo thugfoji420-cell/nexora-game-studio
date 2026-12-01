@@ -8819,7 +8819,21 @@ fn autopilot_recover_jobs(state: &AppState) -> autopilot::AutopilotOutcome {
             };
         }
     };
-    let total = retired + batches + imports;
+    // Plan-level orphan recovery: a job a cancellation left behind (dispatch
+    // crashed before its post-insert re-check, or the cancellation itself
+    // failed) is stopped here, on the same schedule that retires expired work.
+    let orphans = match orchestrator::recover_cancelled_plan_jobs(&project) {
+        Ok(count) => count,
+        Err(error) => {
+            return autopilot::AutopilotOutcome {
+                task_id: "jobs".into(),
+                title: "Job recovery".into(),
+                status: autopilot::TaskStatus::Failed,
+                detail: format!("orphaned plan-job recovery failed: {error}"),
+            };
+        }
+    };
+    let total = retired + batches + imports + orphans;
     autopilot::AutopilotOutcome {
         task_id: "jobs".into(),
         title: "Job recovery".into(),

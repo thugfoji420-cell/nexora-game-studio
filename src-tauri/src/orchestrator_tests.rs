@@ -553,3 +553,220 @@ fn an_uncancelled_dispatch_keeps_its_job_runnable() {
         .unwrap();
     assert_eq!(stored.task(&task_id).unwrap().state, TaskState::Queued);
 }
+
+// ── R-4ao: recovering jobs orphaned by plan cancellation ───────────────────
+//
+// The dispatch re-check is one in-process moment. These tests reproduce the
+// state a crash (or a refused cancellation) leaves behind — a cancelled task
+// whose job row exists and can still run — using only persisted rows, then
+// assert that the recovery paths stop it.
+
+fn cancellation_events(project: &ProjectState, job_id: &str) -> i64 {
+    project
+        .with_db(|db| {
+            db.query_row(
+                "SELECT COUNT(*) FROM job_events WHERE job_id=?1 AND to_status='cancelled'",
+                rusqlite::params![job_id],
+                |row| row.get(0),
+            )
+        })
+        .unwrap()
+}
+
+/// The crash window, exactly as the driver leaves it if the process dies
+/// between the canonical insert and the post-insert cancellation re-check:
+/// the task is cancelled before its row exists, the row is then inserted, and
+/// nothing reaps it.
+fn crash_window_orphan(project: &ProjectState) -> (ExecutionPlan, String, String) {
+    let plan = sample_plan(
+        project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
+    orchestrator::save_plan(project, &plan).unwrap();
+    let task_id = plan.tasks[0].task_id.clone();
+
+    let job_id = claim_only_task(project, &plan);
+    let (cancelled, live) = orchestrator::cancel_plan(project, &plan.plan_id).unwrap();
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+    assert!(
+        live.is_empty(),
+        "the cancellation snapshot cannot see a claim without a row"
+    );
+
+    insert_claimed_job(project, &job_id);
+    assert_eq!(
+        runnable_jobs(project, &job_id),
+        1,
+        "the crash window leaves a runnable job linked to a cancelled task"
+    );
+    (plan, task_id, job_id)
+}
+
+#[test]
+fn plan_sync_reaps_a_job_orphaned_by_a_crash_in_the_dispatch_window() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("ReapSync"), "ReapSync").unwrap();
+    let (plan, task_id, job_id) = crash_window_orphan(&project);
+
+    let synced = orchestrator::synchronize_plan(&project, &plan.plan_id).unwrap();
+
+    assert_eq!(job_state(&project, &job_id), Some(("cancelled".into(), 1)));
+    assert_eq!(
+        runnable_jobs(&project, &job_id),
+        0,
+        "no runnable job may survive the recovery pass"
+    );
+    assert_eq!(synced.task(&task_id).unwrap().state, TaskState::Cancelled);
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.task(&task_id).unwrap().state, TaskState::Cancelled);
+}
+
+#[test]
+fn a_refused_recovery_is_visible_and_retried_by_the_next_pass() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("ReapRetry"), "ReapRetry").unwrap();
+    let (plan, _task_id, job_id) = crash_window_orphan(&project);
+
+    orchestrator::inject_reap_failure(&job_id);
+    let error = orchestrator::synchronize_plan(&project, &plan.plan_id).unwrap_err();
+    assert!(
+        error.to_string().contains(&job_id),
+        "the refusal must name the job it could not stop: {error}"
+    );
+    assert_eq!(
+        runnable_jobs(&project, &job_id),
+        1,
+        "a refused cancellation leaves the row live, not silently stopped"
+    );
+
+    orchestrator::synchronize_plan(&project, &plan.plan_id).unwrap();
+    assert_eq!(job_state(&project, &job_id), Some(("cancelled".into(), 1)));
+    assert_eq!(runnable_jobs(&project, &job_id), 0);
+}
+
+#[test]
+fn repeated_recovery_and_repeated_cancellation_are_idempotent() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("ReapIdem"), "ReapIdem").unwrap();
+    let (plan, _task_id, job_id) = crash_window_orphan(&project);
+
+    orchestrator::synchronize_plan(&project, &plan.plan_id).unwrap();
+    assert_eq!(cancellation_events(&project, &job_id), 1);
+
+    orchestrator::synchronize_plan(&project, &plan.plan_id).unwrap();
+    let (again, live) = orchestrator::cancel_plan(&project, &plan.plan_id).unwrap();
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(again.state, TaskState::Cancelled);
+    assert!(live.is_empty());
+    assert_eq!(
+        cancellation_events(&project, &job_id),
+        1,
+        "recovery must not emit a second cancellation"
+    );
+    assert_eq!(job_state(&project, &job_id), Some(("cancelled".into(), 1)));
+    assert_eq!(runnable_jobs(&project, &job_id), 0);
+    assert_eq!(stored.state, TaskState::Cancelled);
+}
+
+#[test]
+fn recovery_leaves_terminal_jobs_and_other_plans_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("ReapScope"), "ReapScope").unwrap();
+
+    // A job that really finished under a task cancelled later: terminal work is
+    // preserved, not rewritten.
+    let finished = sample_plan(
+        &project,
+        "generate an image of a barrel",
+        TaskCapability::Image,
+    );
+    orchestrator::save_plan(&project, &finished).unwrap();
+    let finished_job = claim_only_task(&project, &finished);
+    insert_claimed_job(&project, &finished_job);
+    project
+        .with_db(|db| {
+            db.execute(
+                "UPDATE jobs SET status='completed' WHERE job_id=?1",
+                rusqlite::params![finished_job],
+            )
+        })
+        .unwrap();
+    let (cancelled, live) = orchestrator::cancel_plan(&project, &finished.plan_id).unwrap();
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+    assert!(live.is_empty(), "a completed row is not live work");
+
+    // A healthy plan's queued job in the same project.
+    let healthy = sample_plan(
+        &project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
+    orchestrator::save_plan(&project, &healthy).unwrap();
+    let healthy_job = claim_only_task(&project, &healthy);
+    insert_claimed_job(&project, &healthy_job);
+
+    let stopped = orchestrator::reap_cancelled_plan_jobs(&project, &finished.plan_id).unwrap();
+
+    assert!(stopped.is_empty());
+    assert_eq!(
+        job_state(&project, &finished_job),
+        Some(("completed".into(), 0)),
+        "terminal jobs keep their state and are never flagged"
+    );
+    assert_eq!(
+        job_state(&project, &healthy_job),
+        Some(("queued".into(), 0))
+    );
+    assert_eq!(runnable_jobs(&project, &healthy_job), 1);
+    assert_eq!(
+        orchestrator::recover_cancelled_plan_jobs(&project).unwrap(),
+        0,
+        "nothing in this project is orphaned"
+    );
+}
+
+#[test]
+fn recovery_is_scoped_to_the_open_project() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("ReapProject"), "ReapProject").unwrap();
+
+    // A plan row that names another project, with a cancelled task and a live
+    // linked job, must never be swept from this project's recovery pass.
+    let mut foreign = sample_plan(
+        &project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
+    foreign.project_id = "another-project".to_string();
+    orchestrator::save_plan(&project, &foreign).unwrap();
+    let task_id = foreign.tasks[0].task_id.clone();
+    let job_id = claim_only_task(&project, &foreign);
+    insert_claimed_job(&project, &job_id);
+    project
+        .with_db(|db| {
+            db.execute(
+                "UPDATE orchestration_tasks SET state='cancelled' WHERE task_id=?1",
+                rusqlite::params![task_id],
+            )
+        })
+        .unwrap();
+    assert_eq!(runnable_jobs(&project, &job_id), 1);
+
+    assert_eq!(
+        orchestrator::recover_cancelled_plan_jobs(&project).unwrap(),
+        0,
+        "a row naming another project is out of scope"
+    );
+    assert_eq!(
+        job_state(&project, &job_id),
+        Some(("queued".into(), 0)),
+        "the foreign job stays untouched"
+    );
+}
