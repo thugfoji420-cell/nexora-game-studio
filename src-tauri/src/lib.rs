@@ -6665,7 +6665,8 @@ async fn create_image_from_smart_brain(
             request,
             provider_id: Some(provider_id.clone()),
         },
-        state,
+        // Cloned so this command keeps its handle for the failure report.
+        state.clone(),
     )
     .await;
     match submitted {
@@ -6686,15 +6687,16 @@ async fn create_image_from_smart_brain(
             plan.updated_at_ms = now;
             // The claim is runtime state owned by its row: persist the one
             // task that moved, then the plan structure. The save must not
-            // rewrite rows this submission never observed.
-            if let Some(task) = plan
+            // rewrite rows this submission never observed. The job row exists
+            // already, so a failed save is reported with the job id instead of
+            // being discarded: the caller must not see a success whose plan
+            // does not link to the job.
+            let linked = plan
                 .tasks
                 .iter()
-                .find(|task| task.capability == capability)
-            {
-                let _ = orchestrator::save_task(&project, task);
-            }
-            let _ = orchestrator::save_plan(&project, &plan);
+                .find(|task| task.capability == capability);
+            persist_submitted_task(&project, &plan, linked)
+                .map_err(|error| submission_link_error(&state, &job_id, error))?;
             Ok(serde_json::json!({
                 "methodId": provider_id,
                 "reason": route.reason,
@@ -6710,6 +6712,46 @@ async fn create_image_from_smart_brain(
             Err(error)
         }
     }
+}
+
+/// Persist a submitted task's runtime claim, then the plan structure.
+///
+/// Both rows have to be written for a submission to be recorded: the task row
+/// carries the job link the driver observes, the plan row carries the derived
+/// state and timestamps. A failure is returned to the caller, never swallowed,
+/// so a command cannot report a submission whose linkage was not stored. The
+/// two writes are not one transaction, and nothing here pretends otherwise: if
+/// the task row moved and the plan save failed, the row keeps the truthful
+/// runtime claim and the next `synchronize_plan` reconciles the plan.
+fn persist_submitted_task(
+    project: &ProjectState,
+    plan: &orchestrator::ExecutionPlan,
+    linked: Option<&orchestrator::PlanTask>,
+) -> Result<(), orchestrator::OrchestrationError> {
+    if let Some(task) = linked {
+        orchestrator::save_task(project, task)?;
+    }
+    orchestrator::save_plan(project, plan)
+}
+
+/// The message a submission returns when its job exists but the plan could not
+/// record the link. It names the job so the caller can inspect or cancel it; no
+/// cleanup is attempted or claimed.
+fn submission_link_message(job_id: &str, error: impl std::fmt::Display) -> String {
+    format!("job {job_id} was created, but its execution plan could not be recorded: {error}")
+}
+
+/// Report a required linkage failure through the command error channel.
+fn submission_link_error(
+    state: &AppState,
+    job_id: &str,
+    error: impl std::fmt::Display,
+) -> String {
+    command_error(
+        state,
+        "orchestration_submission_link_failed",
+        submission_link_message(job_id, error),
+    )
 }
 
 /// Record a failed submission on the plan's first executable task. Best effort:
@@ -6736,10 +6778,25 @@ fn fail_first_task(
     plan.updated_at_ms = now;
     plan.recompute_state();
     // The failure is runtime state owned by its row, not by the plan snapshot.
+    // Both writes stay best effort because the caller already returns the
+    // submission's own error, which is the truth the user sees; a failure here
+    // is logged rather than discarded, so a lost failure record is observable.
     if let Some(task) = failed.as_ref() {
-        let _ = orchestrator::save_task(project, task);
+        if let Err(error) = orchestrator::save_task(project, task) {
+            tracing::warn!(
+                event = "orchestration_failure_task_save_failed",
+                task_id = %task.task_id,
+                %error
+            );
+        }
     }
-    let _ = orchestrator::save_plan(project, plan);
+    if let Err(error) = orchestrator::save_plan(project, plan) {
+        tracing::warn!(
+            event = "orchestration_failure_plan_save_failed",
+            plan_id = %plan.plan_id,
+            %error
+        );
+    }
 }
 
 /// Decompose a goal into a persisted, dependency-aware execution plan.
@@ -7499,7 +7556,17 @@ async fn plan_task(
                 );
                 match orchestrator::save_plan(&project, &plan) {
                     Ok(()) => Some(plan),
-                    Err(_) => None,
+                    // Pre-flight only: without a persisted plan the preview
+                    // simply carries no plan id, so Run cannot reuse a route
+                    // the user saw. Logged so the degradation is observable.
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "orchestration_preflight_plan_save_failed",
+                            plan_id = %plan.plan_id,
+                            %error
+                        );
+                        None
+                    }
                 }
             }
         };
@@ -7769,10 +7836,16 @@ async fn start_task(
         task.state = orchestrator::TaskState::Queued;
         task.provider_id = Some(provider.clone());
         task.started_at_ms = Some(orchestrator::now_ms());
-        let _ = orchestrator::save_task(&project, task);
     }
     plan.recompute_state();
-    let _ = orchestrator::save_plan(&project, &plan);
+    // The job exists now, so a failed linkage is reported with its id: this
+    // command never returns a started task whose plan lost the link.
+    let linked = plan
+        .tasks
+        .iter()
+        .find(|task| task.capability == capability);
+    persist_submitted_task(&project, &plan, linked)
+        .map_err(|error| submission_link_error(&state, &job_id, error))?;
     Ok(smart_brain::StartedTask {
         job_id,
         status,

@@ -1754,3 +1754,103 @@ fn a_structural_save_refreshes_the_definition_and_drops_removed_tasks() {
     );
     assert_eq!(stored.task(&kept).unwrap().position, 0);
 }
+
+// --- F3-FOLLOW-UP-A: a submission's linkage failure must reach its caller ----
+
+/// Queue the plan's first task the way the submit commands do, and return the
+/// pair they hand to `crate::persist_submitted_task`.
+fn submitted_fixture(project: &ProjectState) -> (ExecutionPlan, PlanTask) {
+    let mut plan = sample_plan(project, "generate an image of a crate", TaskCapability::Image);
+    orchestrator::save_plan(project, &plan).unwrap();
+    let mut task = plan.tasks[0].clone();
+    task.state = TaskState::Queued;
+    task.job_id = Some("job-submit-1".into());
+    task.started_at_ms = Some(orchestrator::now_ms());
+    plan.tasks[0] = task.clone();
+    plan.recompute_state();
+    plan.updated_at_ms = orchestrator::now_ms();
+    (plan, task)
+}
+
+#[test]
+fn a_submitted_link_persists_the_task_row_and_the_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("Submit"), "Submit").unwrap();
+    let (plan, task) = submitted_fixture(&project);
+
+    crate::persist_submitted_task(&project, &plan, Some(&task))
+        .expect("a valid submission link must persist");
+
+    let row = runtime_task_row(&project, &task.task_id);
+    assert_eq!(row.job_id.as_deref(), Some("job-submit-1"));
+    assert!(row.started_at_ms.is_some(), "the claim timestamp is stored");
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, TaskState::Queued);
+}
+
+#[test]
+fn a_failed_plan_save_is_returned_to_the_submission_caller() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("SubmitPlanFail"), "SubmitPlanFail")
+        .unwrap();
+    let (mut plan, task) = submitted_fixture(&project);
+    // A definition that does not own the stored plan is refused by `save_plan`.
+    plan.project_id = "another-project".into();
+
+    let error = crate::persist_submitted_task(&project, &plan, Some(&task))
+        .expect_err("a refused plan save must not be reported as a stored submission");
+    assert!(
+        error
+            .to_string()
+            .contains("does not belong to this project"),
+        "the caller receives the persistence cause: {error}"
+    );
+
+    // The runtime row moved first, and that partial progress is truthful and
+    // intentional: the helper claims no atomicity across the two writes.
+    assert_eq!(
+        runtime_task_row(&project, &task.task_id).job_id.as_deref(),
+        Some("job-submit-1")
+    );
+    // The plan row kept the state and owner of its last successful save.
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, TaskState::Planned);
+    assert_eq!(stored.project_id, project.manifest.project_id);
+}
+
+#[test]
+fn a_failed_task_save_is_returned_before_the_plan_is_written() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("SubmitTaskFail"), "SubmitTaskFail")
+        .unwrap();
+    let (plan, task) = submitted_fixture(&project);
+    let before = plan_snapshot(&project, &plan.plan_id);
+    // A persistence layer that cannot accept the row: the required write fails.
+    project
+        .with_db(|db| {
+            db.execute_batch("DROP TABLE orchestration_tasks")?;
+            Ok(())
+        })
+        .unwrap();
+
+    let error = crate::persist_submitted_task(&project, &plan, Some(&task))
+        .expect_err("a failed task save must reach the caller");
+    assert!(!error.to_string().is_empty());
+    assert_eq!(
+        plan_snapshot(&project, &plan.plan_id),
+        before,
+        "the plan save must not run after a task-save failure"
+    );
+}
+
+#[test]
+fn a_submission_link_failure_names_the_job_and_the_cause() {
+    let message = crate::submission_link_message("job-submit-1", "database is locked");
+    assert!(message.contains("job-submit-1"), "{message}");
+    assert!(message.contains("database is locked"), "{message}");
+    assert!(message.contains("could not be recorded"), "{message}");
+}
