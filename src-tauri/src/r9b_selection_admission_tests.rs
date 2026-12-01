@@ -32,7 +32,7 @@ fn a1111_options(checkpoint: &str) -> Vec<u8> {
 /// The A1111 probe cache is process-wide, so cache-sensitive tests
 /// serialize on the shared probe-cache test lock — plus a cache reset under
 /// it — to keep each test's exchange count deterministic.
-fn serial_probe() -> std::sync::MutexGuard<'static, ()> {
+fn serial_probe() -> crate::provider_readiness::ProbeCacheTestGuard {
     let guard = crate::provider_readiness::probe_cache_test_lock();
     crate::provider_readiness::clear_cache();
     guard

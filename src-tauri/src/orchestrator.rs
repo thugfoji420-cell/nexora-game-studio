@@ -40,6 +40,7 @@
 //! and the caller records the evidence. `run` returning a job id is not
 //! success.
 
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -362,15 +363,16 @@ pub fn needs_concept_image(goal: &str) -> bool {
 // ── Routing binding ────────────────────────────────────────────────────────
 
 /// Whether sealed selection evidence covers exactly this task. A verified
-/// Automatic1111 gate is text-to-image evidence only, and a verified Blender
-/// gate is mesh evidence only. Identity alone is not enough: evidence for one
-/// capability must fail closed for another.
+/// Automatic1111 gate is text-to-image evidence only, a verified Blender gate
+/// is mesh evidence only, and a verified Hunyuan3D gate is 3D evidence only.
+/// Identity alone is not enough: evidence for one capability must fail closed
+/// for another.
 fn selection_evidence_matches_capability(
     capability: TaskCapability,
     provider_id: &str,
     admission_capability: &str,
 ) -> bool {
-    matches!(
+    if matches!(
         (capability, provider_id, admission_capability),
         (
             TaskCapability::Image,
@@ -381,7 +383,25 @@ fn selection_evidence_matches_capability(
             crate::provider_readiness::BLENDER_PROVIDER_ID,
             crate::provider_readiness::BLENDER_MODEL_PROCESSING,
         )
-    )
+    ) {
+        return true;
+    }
+    // Hunyuan3D 3D evidence covers the Model3d task for any of the server
+    // type's own capabilities. Cross-provider or cross-capability reuse (e.g.
+    // Hunyuan evidence offered for Image) still fails closed below.
+    if capability == TaskCapability::Model3d
+        && provider_id == crate::provider_readiness::HUNYUAN_PROVIDER_ID
+        && matches!(
+            admission_capability,
+            "hunyuan.text_to_3d"
+                | "hunyuan.image_to_3d"
+                | "model3d.text_to_3d"
+                | "model3d.image_to_3d"
+        )
+    {
+        return true;
+    }
+    false
 }
 
 /// Map a factory selector to the actual provider it would submit to. Most
@@ -449,6 +469,17 @@ pub fn model_selection_gate(
         }
         (TaskCapability::Video, provider_id) => {
             SelectionGate::unproven_provider(provider_id, "text_to_video")
+        }
+        (TaskCapability::Model3d, provider_id)
+            if provider_id == crate::provider_readiness::HUNYUAN_PROVIDER_ID =>
+        {
+            SelectionGate::hunyuan(
+                provider_id,
+                "hunyuan.text_to_3d",
+                crate::provider_readiness::HUNYUAN_BASE_URL,
+                crate::provider_readiness::HUNYUAN_PROBE_TIMEOUT_SECS,
+                crate::provider_readiness::HUNYUAN_MODEL_IDENTIFIER,
+            )
         }
         (TaskCapability::Model3d, provider_id) => {
             SelectionGate::unproven_provider(provider_id, "hunyuan.text_to_3d")
@@ -757,6 +788,12 @@ pub struct PlanTask {
     pub error_detail: Option<String>,
     pub started_at_ms: Option<i64>,
     pub finished_at_ms: Option<i64>,
+    /// Who released this task from `WaitingForApproval`, if it ever waited.
+    /// Pure audit: approval never fabricates completion and never bypasses
+    /// mandatory validation — it only records the human (or authorized
+    /// policy) decision that unblocked the gate.
+    pub approved_by: Option<String>,
+    pub approved_at_ms: Option<i64>,
 }
 
 impl PlanTask {
@@ -835,6 +872,8 @@ fn make_task(
         error_detail: None,
         started_at_ms: None,
         finished_at_ms: None,
+        approved_by: None,
+        approved_at_ms: None,
     }
 }
 
@@ -878,10 +917,20 @@ pub fn build_plan(
         TaskCapability::Model3d => {
             let mut dependency = Vec::new();
             if needs_concept_image(&trimmed) {
+                // R10-G1 correction: the concept leg is local image work even
+                // when the goal routes to Hunyuan. The single decision binding
+                // names the 3D provider, which the autonomous image path must
+                // never silently substitute — so the leg carries the image
+                // default explicitly instead of inheriting it.
+                let mut image_binding = binding.clone();
+                image_binding.capability = TaskCapability::Image;
+                image_binding.provider_id =
+                    Some(crate::image_generation::PROVIDER_ID.to_string());
+                image_binding.model = None;
                 let image_id = push(
                     TaskCapability::Image,
                     Vec::new(),
-                    binding,
+                    &image_binding,
                     TaskState::Planned,
                     vec!["goal".into()],
                 );
@@ -894,10 +943,18 @@ pub fn build_plan(
                 TaskState::Planned,
                 vec!["goal".into()],
             );
+            // R10-G1 correction: same single-binding artifact on the mesh
+            // leg. The driver resolves the default Blender provider when the
+            // leg names none, so the leg stores none rather than the 3D
+            // provider it could never execute with.
+            let mut mesh_binding = binding.clone();
+            mesh_binding.capability = TaskCapability::Mesh;
+            mesh_binding.provider_id = None;
+            mesh_binding.model = None;
             let mesh_id = push(
                 TaskCapability::Mesh,
                 vec![model_id],
-                binding,
+                &mesh_binding,
                 TaskState::Planned,
                 vec!["model3d.generate".into()],
             );
@@ -1182,6 +1239,10 @@ pub enum FailureKind {
     Recoverable,
     Permanent,
     UpstreamFailed,
+    /// Structured evidence named a failure the table does not recognize, or
+    /// no evidence exists at all. Never retried automatically: an unknown
+    /// failure needs a person before a new attempt may spend budget.
+    Unknown,
 }
 
 impl FailureKind {
@@ -1197,6 +1258,7 @@ impl FailureKind {
             FailureKind::Recoverable => "recoverable",
             FailureKind::Permanent => "permanent",
             FailureKind::UpstreamFailed => "upstream_failed",
+            FailureKind::Unknown => "unknown",
         }
     }
 
@@ -1206,7 +1268,7 @@ impl FailureKind {
             .find(|kind| kind.as_str() == value)
     }
 
-    pub const ALL: [FailureKind; 10] = [
+    pub const ALL: [FailureKind; 11] = [
         FailureKind::ProviderUnavailable,
         FailureKind::ProviderMisconfigured,
         FailureKind::ResourceDenied,
@@ -1217,6 +1279,7 @@ impl FailureKind {
         FailureKind::Recoverable,
         FailureKind::Permanent,
         FailureKind::UpstreamFailed,
+        FailureKind::Unknown,
     ];
 
     /// Only these may be retried automatically. A permission or validation
@@ -1251,6 +1314,9 @@ impl FailureKind {
             FailureKind::Recoverable => "retry the task; completed upstream work is preserved",
             FailureKind::Permanent => "this cannot succeed as planned; change the request",
             FailureKind::UpstreamFailed => "fix the upstream task first; this task was not started",
+            FailureKind::Unknown => {
+                "this failure was not classified; needs a person to look before retrying"
+            }
         }
     }
 }
@@ -1287,6 +1353,84 @@ pub fn classify_failure(message: &str) -> FailureKind {
     FailureKind::Permanent
 }
 
+// ── Canonical failure classification (R10-G2) ──────────────────────────────
+//
+// One authoritative path: structured `error_code` evidence from the linked
+// job row first, the message heuristic second, an honest `Unknown` when
+// neither proves anything. The retry gate additionally requires the worker's
+// own per-row `retryable` flag (ambiguous executions such as
+// `IMAGE_SUBMISSION_UNKNOWN` stay parked even when their kind looks
+// transient), so this mapping only decides the *kind*, never permission.
+
+/// Map a structured job `error_code` to a [`FailureKind`]. Returns `None`
+/// when the code is unrecognized — the caller records `Unknown` rather than
+/// guessing from an unrelated message.
+pub fn classify_error_code(code: &str) -> Option<FailureKind> {
+    match code {
+        "IMAGE_PROVIDER_UNREACHABLE" | "HUNYUAN_UNAVAILABLE" | "IMAGE_PROVIDER_TRANSIENT" => {
+            Some(FailureKind::ProviderUnavailable)
+        }
+        "VIDEO_PROVIDER_TIMEOUT" => Some(FailureKind::Timeout),
+        // A quota park means the provider cannot serve right now; a retry
+        // re-enters the normal admission queue rather than failing outright.
+        "IMAGE_QUOTA_EXPIRED"
+        | "VIDEO_QUOTA_EXPIRED"
+        | "IMAGE_QUOTA_WAITING"
+        | "VIDEO_QUOTA_WAITING" => Some(FailureKind::ProviderUnavailable),
+        // The worker died mid-flight; nothing about the request itself failed.
+        "JOB_INTERRUPTED" => Some(FailureKind::Recoverable),
+        "HUNYUAN_ADAPTER_ERROR" | "IMAGE_OUTPUT_GATE_REJECTED" => {
+            Some(FailureKind::Recoverable)
+        }
+        "INVALID_JOB_PAYLOAD" | "INVALID_JOB_ID" | "IMAGE_PROMPT_INVALID" => {
+            Some(FailureKind::InvalidInput)
+        }
+        // Ambiguous or refused executions a retry must not repeat blindly:
+        // the provider may already have acted, or a person must intervene.
+        "IMAGE_SUBMISSION_UNKNOWN" | "REMOTE_STATUS_UNKNOWN" | "IMAGE_CANCELLATION_FAILED" => {
+            Some(FailureKind::Unknown)
+        }
+        "VIDEO_OUTPUT_MALFORMED" | "IMAGE_REGISTRATION_FAILED" => {
+            Some(FailureKind::ValidationFailed)
+        }
+        _ => {
+            let upper = code.to_ascii_uppercase();
+            if upper.contains("TIMEOUT") {
+                Some(FailureKind::Timeout)
+            } else if ["UNAVAILAB", "UNREACHABLE", "OFFLINE", "TRANSIENT"]
+                .iter()
+                .any(|needle| upper.contains(needle))
+            {
+                Some(FailureKind::ProviderUnavailable)
+            } else if upper.contains("INVALID") {
+                Some(FailureKind::InvalidInput)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Canonical classification for one linked job failure: structured
+/// `error_code` first, message heuristic when no code exists, `Unknown`
+/// when the evidence proves nothing. Cancellation never reaches this path —
+/// a cancelled job maps the task to `Cancelled`, which no retry may revive.
+pub fn classify_job_failure(
+    error_code: Option<&str>,
+    error_message: Option<&str>,
+) -> FailureKind {
+    if let Some(code) = error_code.map(str::trim).filter(|code| !code.is_empty()) {
+        if let Some(kind) = classify_error_code(code) {
+            return kind;
+        }
+        return FailureKind::Unknown;
+    }
+    match error_message {
+        Some(message) => classify_failure(message),
+        None => FailureKind::Unknown,
+    }
+}
+
 /// One retry decision, with the reason kept for the UI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1321,6 +1465,105 @@ pub fn retry_decision(kind: FailureKind, attempts: u32, max_attempts: u32) -> Re
             kind.guidance()
         ),
     }
+}
+
+// ── Retry authorization (R10-G2) ───────────────────────────────────────────
+//
+// Authorization and claiming are separate on purpose. Authorizing moves a
+// task `Failed` → `Retrying` without touching `attempts`: the attempt number
+// is minted exactly once, later, by the atomic dispatch claim (TX1), so a
+// crash or refusal between authorization and creation can never burn budget
+// on work that never started (G2-F2). The dispatch claim re-verifies every
+// condition below, so a stale authorization fails closed instead of
+// duplicating work.
+//
+// No new state, no scheduler, no new command: `Retrying` already exists,
+// retries dispatch immediately inside the normal bounded pass (no background
+// threads, no sleeps, no lock held across I/O), and the driver — not a
+// parallel pipeline — is the only producer.
+
+/// Authorize retries for failed tasks whose failure is retryable, whose
+/// budget remains, and whose previous attempt ended in a terminal,
+/// non-completed job the worker itself marked retryable.
+///
+/// Every condition is enforced again by the dispatch claim, so this
+/// function may run concurrently or repeatedly without duplicating work:
+/// one conditional `UPDATE` wins per task and the losers authorize nothing.
+/// Returns the authorized task ids. Never increments `attempts`.
+pub fn authorize_retries(
+    project: &ProjectState,
+    plan_id: &str,
+) -> Result<Vec<String>, OrchestrationError> {
+    let plan = load_plan(project, plan_id)?.ok_or_else(|| {
+        OrchestrationError(format!("no execution plan {plan_id}"))
+    })?;
+    if project.manifest.project_id != plan.project_id {
+        return Err(OrchestrationError(format!(
+            "plan {plan_id} does not belong to this project"
+        )));
+    }
+    if plan.state == TaskState::Cancelled {
+        return Ok(Vec::new());
+    }
+    let mut authorized = Vec::new();
+    for task in &plan.tasks {
+        if task.state != TaskState::Failed {
+            continue;
+        }
+        if !task.error_kind.map(FailureKind::is_retryable).unwrap_or(false) {
+            continue;
+        }
+        if task.attempts >= task.max_attempts {
+            continue;
+        }
+        // A retry without a verifiable previous attempt cannot prove the
+        // old work is terminal — leave it for explicit reconciliation.
+        let Some(old_id) = task.job_id.as_deref() else {
+            continue;
+        };
+        let row: Option<(String, bool)> = project.with_db(|db| {
+            db.query_row(
+                "SELECT status, retryable FROM jobs WHERE job_id=?1",
+                rusqlite::params![old_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+        })?;
+        let Some((old_status, worker_retryable)) = row else {
+            continue;
+        };
+        // Completed work stands: a task that disagrees with its completed
+        // job needs a person, not a duplicate execution.
+        // A live previous attempt is never overwritten (the claim refuses
+        // it again); only settled, non-completed work may be superseded.
+        if old_status == "completed" || worker_retryable != true {
+            continue;
+        }
+        if !matches!(old_status.as_str(), "failed" | "cancelled") {
+            continue;
+        }
+        // One atomic authorization per task: still failed, budget still
+        // open, kind still in the retryable set. Concurrent callers race
+        // here; exactly one wins and the losers authorize nothing.
+        let changed: usize = project.with_db(|db| {
+            db.execute(
+                "UPDATE orchestration_tasks SET state='retrying', updated_at_ms=?1 WHERE task_id=?2 AND plan_id=?3 AND state='failed' AND attempts<?4 AND error_kind IN ('provider_unavailable','timeout','recoverable')",
+                rusqlite::params![now_ms(), task.task_id, plan_id, task.max_attempts],
+            )
+        })?;
+        if changed == 1 {
+            authorized.push(task.task_id.clone());
+        }
+    }
+    if !authorized.is_empty() {
+        let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
+            OrchestrationError(format!("no execution plan {plan_id}"))
+        })?;
+        plan.recompute_state();
+        plan.updated_at_ms = now_ms();
+        save_plan(project, &plan)?;
+    }
+    Ok(authorized)
 }
 
 // ── Validation and bypass policy (B-04) ────────────────────────────────────
@@ -1459,6 +1702,20 @@ pub fn job_status_to_task_state(status: &str) -> Option<TaskState> {
 
 /// Apply an observed job status to one task. Returns whether it changed.
 pub fn apply_job_status(task: &mut PlanTask, status: &str, error: Option<&str>) -> bool {
+    apply_job_status_with_code(task, status, None, error)
+}
+
+/// [`apply_job_status`] with the linked job's structured `error_code`.
+/// Canonical G2 classification: the code decides when one exists, the message
+/// heuristic otherwise. A `Retrying` task never re-observes failure — the
+/// old job row still reports `failed` while the new attempt is pending, and
+/// re-recording it would undo the retry authorization (G2-F3).
+pub fn apply_job_status_with_code(
+    task: &mut PlanTask,
+    status: &str,
+    error_code: Option<&str>,
+    error: Option<&str>,
+) -> bool {
     let Some(next) = job_status_to_task_state(status) else {
         return false;
     };
@@ -1470,6 +1727,11 @@ pub fn apply_job_status(task: &mut PlanTask, status: &str, error: Option<&str>) 
         // silently turn it back into a success.
         return false;
     }
+    if task.state == TaskState::Retrying && next == TaskState::Failed {
+        // The failure was already recorded when this retry was authorized;
+        // the still-`failed` old job row must not drag the task back.
+        return false;
+    }
     if task.state == next {
         return false;
     }
@@ -1478,7 +1740,7 @@ pub fn apply_job_status(task: &mut PlanTask, status: &str, error: Option<&str>) 
     match next {
         TaskState::Failed => {
             let detail = error.unwrap_or("the job reported failure");
-            task.error_kind = Some(classify_failure(detail));
+            task.error_kind = Some(classify_job_failure(error_code, error));
             task.error_detail = Some(detail.to_string());
             task.finished_at_ms = Some(now);
         }
@@ -1568,42 +1830,44 @@ pub fn save_plan(
                 authority, created, updated
             ],
         )?;
-        transaction.execute(
-            "DELETE FROM orchestration_tasks WHERE plan_id=?1",
-            rusqlite::params![plan_id],
-        )?;
-        for task in &plan.tasks {
-            transaction.execute(
-                "INSERT INTO orchestration_tasks
-                 (task_id, plan_id, position, agent, capability, depends_on_json, provider_id,
-                  model, state, attempts, max_attempts, input_refs_json, output_refs_json,
-                  job_id, error_kind, error_detail, started_at_ms, finished_at_ms,
-                  created_at_ms, updated_at_ms)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
-                rusqlite::params![
-                    task.task_id,
-                    task.plan_id,
-                    task.position,
-                    task.agent.as_str(),
-                    task.capability.as_str(),
-                    json_list(&task.depends_on),
-                    task.provider_id,
-                    task.model,
-                    task.state.as_str(),
-                    task.attempts,
-                    task.max_attempts,
-                    json_list(&task.input_refs),
-                    json_list(&task.output_refs),
-                    task.job_id,
-                    task.error_kind.map(FailureKind::as_str),
-                    task.error_detail,
-                    task.started_at_ms,
-                    task.finished_at_ms,
-                    created,
-                    updated,
-                ],
+                    transaction.execute(
+                "DELETE FROM orchestration_tasks WHERE plan_id=?1",
+                rusqlite::params![plan_id],
             )?;
-        }
+            for task in &plan.tasks {
+                transaction.execute(
+                    "INSERT INTO orchestration_tasks
+                     (task_id, plan_id, position, agent, capability, depends_on_json, provider_id,
+                      model, state, attempts, max_attempts, input_refs_json, output_refs_json,
+                      job_id, error_kind, error_detail, started_at_ms, finished_at_ms,
+                      created_at_ms, updated_at_ms, approved_by, approved_at_ms)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                    rusqlite::params![
+                        task.task_id,
+                        task.plan_id,
+                        task.position,
+                        task.agent.as_str(),
+                        task.capability.as_str(),
+                        json_list(&task.depends_on),
+                        task.provider_id,
+                        task.model,
+                        task.state.as_str(),
+                        task.attempts,
+                        task.max_attempts,
+                        json_list(&task.input_refs),
+                        json_list(&task.output_refs),
+                        task.job_id,
+                        task.error_kind.map(FailureKind::as_str),
+                        task.error_detail,
+                        task.started_at_ms,
+                        task.finished_at_ms,
+                        created,
+                        updated,
+                        task.approved_by,
+                        task.approved_at_ms,
+                    ],
+                )?;
+            }
         transaction.commit()?;
         Ok(())
     })?;
@@ -1612,6 +1876,30 @@ pub fn save_plan(
 
 /// Persist one task's current state without rewriting the whole plan.
 pub fn save_task(project: &ProjectState, task: &PlanTask) -> Result<(), OrchestrationError> {
+    // Unconditional write preserved for existing callers (linking, sync):
+    // they own the row by construction. Concurrent-claim paths must use
+    // `save_task_expected` so a lost race surfaces instead of overwriting.
+    save_task_guarded(project, task, None).map(|_| ())
+}
+
+/// Persist one task's current state, optionally only when it still holds an
+/// expected state. Returns `true` when exactly one row moved: `false` means
+/// a concurrent claim won first or the task left the eligible state, and the
+/// caller must reload and reconcile instead of proceeding. Never silently
+/// reports success — the affected-row count is the election result.
+pub fn save_task_expected(
+    project: &ProjectState,
+    task: &PlanTask,
+    expected: TaskState,
+) -> Result<bool, OrchestrationError> {
+    save_task_guarded(project, task, Some(expected))
+}
+
+fn save_task_guarded(
+    project: &ProjectState,
+    task: &PlanTask,
+    expected: Option<TaskState>,
+) -> Result<bool, OrchestrationError> {
     let task_id = task.task_id.clone();
     let state = task.state.as_str();
     let attempts = task.attempts;
@@ -1622,21 +1910,59 @@ pub fn save_task(project: &ProjectState, task: &PlanTask) -> Result<(), Orchestr
     let error_detail = task.error_detail.clone();
     let started = task.started_at_ms;
     let finished = task.finished_at_ms;
+    let approved_by = task.approved_by.clone();
+    let approved_at = task.approved_at_ms;
     let now = now_ms();
-    project.with_db(|db| {
-        db.execute(
-            "UPDATE orchestration_tasks SET state=?2, attempts=?3, job_id=?4, provider_id=?5,
-                    model=?6, error_kind=?7, error_detail=?8, started_at_ms=?9,
-                    finished_at_ms=?10, updated_at_ms=?11
-             WHERE task_id=?1",
-            rusqlite::params![
-                task_id, state, attempts, job_id, provider, model, error_kind, error_detail,
-                started, finished, now
-            ],
-        )?;
-        Ok(())
+    let changed = project.with_db(|db| {
+        let changed = if let Some(expected) = expected {
+            db.execute(
+                "UPDATE orchestration_tasks SET state=?2, attempts=?3, job_id=?4, provider_id=?5,
+                        model=?6, error_kind=?7, error_detail=?8, started_at_ms=?9,
+                        finished_at_ms=?10, updated_at_ms=?11, approved_by=?12, approved_at_ms=?13
+                 WHERE task_id=?1 AND state=?14",
+                rusqlite::params![
+                    task_id,
+                    state,
+                    attempts,
+                    job_id,
+                    provider,
+                    model,
+                    error_kind,
+                    error_detail,
+                    started,
+                    finished,
+                    now,
+                    approved_by,
+                    approved_at,
+                    expected.as_str()
+                ],
+            )?
+        } else {
+            db.execute(
+                "UPDATE orchestration_tasks SET state=?2, attempts=?3, job_id=?4, provider_id=?5,
+                        model=?6, error_kind=?7, error_detail=?8, started_at_ms=?9,
+                        finished_at_ms=?10, updated_at_ms=?11, approved_by=?12, approved_at_ms=?13
+                 WHERE task_id=?1",
+                rusqlite::params![
+                    task_id,
+                    state,
+                    attempts,
+                    job_id,
+                    provider,
+                    model,
+                    error_kind,
+                    error_detail,
+                    started,
+                    finished,
+                    now,
+                    approved_by,
+                    approved_at
+                ],
+            )?
+        };
+        Ok(changed)
     })?;
-    Ok(())
+    Ok(changed == 1)
 }
 
 fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlanTask> {
@@ -1669,6 +1995,10 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlanTask> {
         error_detail: row.get("error_detail")?,
         started_at_ms: row.get("started_at_ms")?,
         finished_at_ms: row.get("finished_at_ms")?,
+        // Pre-migration databases lack these columns; fall back to NULL
+        // (never approved) instead of failing the project open.
+        approved_by: row.get::<_, Option<String>>("approved_by").unwrap_or(None),
+        approved_at_ms: row.get::<_, Option<i64>>("approved_at_ms").unwrap_or(None),
     })
 }
 
@@ -1798,6 +2128,1414 @@ pub fn first_job_task(plan: &ExecutionPlan) -> Option<&PlanTask> {
     plan.order()
         .into_iter()
         .find(|task| task.has_job_path() && task.state == TaskState::Planned)
+}
+
+// ── R10-G1: durable plan execution ─────────────────────────────────────────
+//
+// The driver (`advance_plan`) is explicitly invoked — by the
+// `advance_execution_plan` command, by approval/cancellation commands after
+// they mutate, and by tests simulating restart. There is no background
+// thread: the single in-process driver plus database-enforced elections
+// (conditional task claim, job PK, claim CAS) is the whole concurrency
+// story. Every dispatch flows through the canonical job-creation paths, so
+// provider admission, resource gates and validation are never bypassed.
+
+/// Deterministic job identity for one task attempt.
+///
+/// SHA-256 over a namespaced coordinate, truncated to 16 bytes with RFC 4122
+/// version and variant bits set. Same (namespace, plan, task, attempt) always
+/// yields the same UUID; different attempts differ; different tasks differ.
+/// 122 effective bits make accidental collision infeasible (~2^61 dispatches
+/// for a 50% chance). The output is canonical lowercase hyphenated, so it
+/// passes `validate_job_id` and is safe for job staging paths. No new
+/// dependency: `sha2` is already used for asset checksums.
+pub fn task_attempt_job_id(plan_id: &str, task_id: &str, attempt: u32) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"nexora-orchestrated-task-attempt/v1\0");
+    hasher.update(plan_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(task_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(attempt.to_be_bytes());
+    let digest = hasher.finalize();
+    let mut bytes: [u8; 16] = digest[..16].try_into().unwrap_or([0u8; 16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+/// What a dispatch-claim election decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskClaim {
+    /// This caller won: the task now names `job_id` for `attempt`, and only
+    /// this caller may create that job.
+    Won { job_id: String, attempt: u32 },
+    /// Another dispatcher already linked this attempt: adopt, do not create.
+    AlreadyLinked { job_id: String },
+    /// The task cannot be dispatched from its current state.
+    Ineligible { state: String },
+}
+
+/// The attempt budget inside the claim transaction: reading it in the same
+/// Immediate transaction as the conditional UPDATE keeps budget enforcement
+/// atomic with the claim itself.
+fn max_attempts_of(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: &str,
+) -> Result<i64, rusqlite::Error> {
+    tx.query_row(
+        "SELECT max_attempts FROM orchestration_tasks WHERE task_id=?1",
+        rusqlite::params![task_id],
+        |row| row.get::<_, i64>(0),
+    )
+}
+
+/// Claim a task for dispatch, exactly once per attempt.
+///
+/// Corrected design (Challenge A): the condition never accepts an arbitrary
+/// existing `job_id`. Two strict cases, each in one Immediate transaction:
+///
+/// - Fresh dispatch: `state='planned' AND job_id IS NULL`. Only a pristine
+///   task can be claimed; any existing linkage — related or not — refuses.
+/// - Retry dispatch: `state='retrying' AND (job_id IS NULL OR
+///   job_id=<verified-old>)`, where `<verified-old>` is the previously linked
+///   job, read and proven terminal in the SAME transaction. An unrelated or
+///   live job_id never matches, so it can never be overwritten.
+///
+/// The attempt counter increments only inside the winning UPDATE, so crash
+/// recovery of the same attempt re-derives the same identity without
+/// incrementing again, and two dispatchers cannot mint two attempt numbers
+/// for one task state.
+pub fn claim_task_for_dispatch(
+    project: &ProjectState,
+    task_id: &str,
+    plan_id: &str,
+    expected_old_job_id: Option<&str>,
+) -> Result<TaskClaim, OrchestrationError> {
+    let now = now_ms();
+    let claim = project
+        .with_db(|db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT state, job_id, attempts FROM orchestration_tasks WHERE task_id=?1 AND plan_id=?2",
+                rusqlite::params![task_id, plan_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((state, linked_job_id, attempts)) = row else {
+            return Ok(TaskClaim::Ineligible {
+                state: "missing".to_string(),
+            });
+        };
+        if state == TaskState::Planned.as_str() && linked_job_id.is_none() {
+            // The budget bounds dispatch tries: without it, a compensated
+            // refusal would re-dispatch forever on a task that can never be
+            // admitted. Exhaustion is reported distinctly so the driver
+            // fails the task instead of deferring forever.
+            let max_attempts = max_attempts_of(&tx, task_id)?;
+            if attempts >= max_attempts {
+                tx.commit()?;
+                return Ok(TaskClaim::Ineligible {
+                    state: "budget-exhausted".to_string(),
+                });
+            }
+            let attempt = attempts.max(0) + 1;
+            let job_id = task_attempt_job_id(plan_id, task_id, attempt as u32);
+            let changed = tx.execute(
+                "UPDATE orchestration_tasks SET state='queued', job_id=?1, attempts=?2, started_at_ms=?3, updated_at_ms=?3, error_kind=NULL, error_detail=NULL WHERE task_id=?4 AND state='planned' AND job_id IS NULL AND attempts < max_attempts",
+                rusqlite::params![job_id, attempt, now, task_id],
+            )?;
+            tx.commit()?;
+            if changed == 1 {
+                return Ok(TaskClaim::Won {
+                    job_id,
+                    attempt: attempt as u32,
+                });
+            }
+            // Lost the race between read and write: reload and reconcile.
+            return Ok(TaskClaim::Ineligible {
+                state: "contended".to_string(),
+            });
+        }
+        if state == TaskState::Retrying.as_str() {
+            // A retry claim without the previously linked job id cannot be
+            // verified: fail closed and let the caller reconcile from rows.
+            let Some(expected_old) = expected_old_job_id else {
+                return Ok(TaskClaim::Ineligible {
+                    state: "unverified-retry".to_string(),
+                });
+            };
+            // The old linkage must name this exact job (or nothing); anything
+            // else is a conflicting linkage and fails closed.
+            let old_matches =
+                linked_job_id.as_deref().map_or(true, |linked| linked == expected_old);
+            if !old_matches {
+                return Ok(TaskClaim::Ineligible {
+                    state: "conflicting-linkage".to_string(),
+                });
+            }
+            // The old job must be terminal (or absent) before a new attempt
+            // may take its place; a live job is never overwritten.
+            if let Some(old_id) = linked_job_id.as_deref() {
+                let old_status: Option<String> = tx
+                    .query_row(
+                        "SELECT status FROM jobs WHERE job_id=?1",
+                        rusqlite::params![old_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                match old_status.as_deref() {
+                    Some("completed") | Some("failed") | Some("cancelled") | None => {}
+                    Some(other) => {
+                        return Ok(TaskClaim::Ineligible {
+                            state: format!("old-job-{other}"),
+                        });
+                    }
+                }
+            }
+            let attempt = attempts.max(0) + 1;
+            let job_id = task_attempt_job_id(plan_id, task_id, attempt as u32);
+            // A new attempt starts with a clean slate: the previous failure
+            // evidence stays in the job row and event log, never on the
+            // live task (G2-F6).
+            let changed = tx.execute(
+                "UPDATE orchestration_tasks SET state='queued', job_id=?1, attempts=?2, error_kind=NULL, error_detail=NULL, updated_at_ms=?3 WHERE task_id=?4 AND state='retrying' AND (job_id IS NULL OR job_id=?5)",
+                rusqlite::params![job_id, attempt, now, task_id, expected_old],
+            )?;
+            tx.commit()?;
+            if changed == 1 {
+                return Ok(TaskClaim::Won {
+                    job_id,
+                    attempt: attempt as u32,
+                });
+            }
+            return Ok(TaskClaim::Ineligible {
+                state: "contended".to_string(),
+            });
+        }
+        // A task that already names a job for its current attempt was claimed
+        // before (crash between claim and creation, or a racing winner that
+        // committed first): adopt, do not create.
+        if let Some(linked) = linked_job_id {
+            if matches!(state.as_str(), "queued" | "running" | "retrying") {
+                return Ok(TaskClaim::AlreadyLinked { job_id: linked });
+            }
+        }
+        Ok(TaskClaim::Ineligible { state })
+        })?;
+    Ok(claim)
+}
+
+/// Release a task from `WaitingForApproval` with a recorded approver.
+///
+/// The approval is a reviewed gate decision, not fabricated completion: the
+/// outputs it gates were validated at registration time by the canonical
+/// validators, and asset approval still happens through the asset-approval
+/// commands. This only records that the gate was reviewed and marks the
+/// task done so dependents may proceed. Idempotent: re-approving an already
+/// released task succeeds without changing state.
+pub fn approve_plan_task(
+    project: &ProjectState,
+    plan_id: &str,
+    task_id: &str,
+    approver: &str,
+) -> Result<ExecutionPlan, OrchestrationError> {
+    let approver = approver.trim();
+    if approver.is_empty() {
+        return Err(OrchestrationError("approver is required".into()));
+    }
+    let changed = project.with_db(|db| {
+        db.execute(
+            "UPDATE orchestration_tasks SET state='completed', approved_by=?1, approved_at_ms=?2, finished_at_ms=?2, error_kind=NULL, error_detail=NULL WHERE task_id=?3 AND plan_id=?4 AND state='waiting_for_approval'",
+            rusqlite::params![approver, now_ms(), task_id, plan_id],
+        )
+    })?;
+    let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
+        OrchestrationError(format!("no execution plan {plan_id}"))
+    })?;
+    if project.manifest.project_id != plan.project_id {
+        return Err(OrchestrationError(format!(
+            "plan {plan_id} does not belong to this project"
+        )));
+    }
+    if changed == 1 {
+        plan.recompute_state();
+        plan.updated_at_ms = now_ms();
+        save_plan(project, &plan)?;
+        return load_plan(project, plan_id)?.ok_or_else(|| {
+            OrchestrationError(format!("no execution plan {plan_id}"))
+        });
+    }
+    // No row moved: either already released (idempotent success) or the
+    // task is not awaiting approval (explicit error, never a silent skip).
+    let task = plan.task(&task_id).ok_or_else(|| {
+        OrchestrationError(format!("{task_id} is not part of plan {plan_id}"))
+    })?;
+    if task.state == TaskState::Completed && task.approved_by.is_some() {
+        return Ok(plan);
+    }
+    Err(OrchestrationError(format!(
+        "{task_id} is {}, not waiting for approval",
+        task.state.as_str()
+    )))
+}
+
+/// Cancel a plan and every non-terminal task in it.
+///
+/// Persists the cancellation first, then reports the linked live jobs so the
+/// caller can issue cancellation requests. Terminal tasks are never touched;
+/// terminal jobs are never resurrected. Completed assets are preserved —
+/// cancellation stops future work, it does not roll anything back.
+/// Idempotent: cancelling a terminal plan succeeds with no live jobs.
+pub fn cancel_plan(
+    project: &ProjectState,
+    plan_id: &str,
+) -> Result<(ExecutionPlan, Vec<String>), OrchestrationError> {
+    let plan = load_plan(project, plan_id)?.ok_or_else(|| {
+        OrchestrationError(format!("no execution plan {plan_id}"))
+    })?;
+    if project.manifest.project_id != plan.project_id {
+        return Err(OrchestrationError(format!(
+            "plan {plan_id} does not belong to this project"
+        )));
+    }
+    if matches!(
+        plan.state,
+        TaskState::Completed | TaskState::Failed | TaskState::Cancelled
+    ) {
+        return Ok((plan, Vec::new()));
+    }
+    let now = now_ms();
+    let live_jobs: Vec<String> = project.with_db(|db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Snapshot the linked jobs that are still live BEFORE retiring the
+        // tasks, so the caller cancels exactly the work that was in flight.
+        let mut live = Vec::new();
+        {
+            let mut statement = tx.prepare(
+                "SELECT t.job_id FROM orchestration_tasks t JOIN jobs j ON j.job_id = t.job_id WHERE t.plan_id=?1 AND t.state IN ('queued','running','retrying') AND j.status IN ('queued','running')",
+            )?;
+            let mut rows = statement.query(rusqlite::params![plan_id])?;
+            while let Some(row) = rows.next()? {
+                live.push(row.get::<_, String>(0)?);
+            }
+        }
+        tx.execute(
+            "UPDATE orchestration_tasks SET state='cancelled', finished_at_ms=?1, error_kind=NULL, error_detail='cancelled with the plan', updated_at_ms=?1 WHERE plan_id=?2 AND state NOT IN ('completed','failed','cancelled')",
+            rusqlite::params![now, plan_id],
+        )?;
+        tx.commit()?;
+        Ok(live)
+    })?;
+    let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
+        OrchestrationError(format!("no execution plan {plan_id}"))
+    })?;
+    plan.recompute_state();
+    plan.updated_at_ms = now;
+    save_plan(project, &plan)?;
+    let plan = load_plan(project, plan_id)?.ok_or_else(|| {
+        OrchestrationError(format!("no execution plan {plan_id}"))
+    })?;
+    Ok((plan, live_jobs))
+}
+
+/// Observe linked job rows into task states (no dispatch).
+///
+/// Shared by the `sync_execution_plan` command and the execution driver so
+/// both read the same truth: persisted job rows in, `apply_job_status` per
+/// task, recompute, persist. Never fabricates: unknown job states leave the
+/// task untouched (`apply_job_status` returns false), terminal tasks are
+/// never resurrected, and a failed task waits for explicit retry.
+pub fn synchronize_plan(
+    project: &ProjectState,
+    plan_id: &str,
+) -> Result<ExecutionPlan, OrchestrationError> {
+    let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
+        OrchestrationError(format!("no execution plan {plan_id}"))
+    })?;
+    if project.manifest.project_id != plan.project_id {
+        return Err(OrchestrationError(format!(
+            "plan {plan_id} does not belong to this project"
+        )));
+    }
+    let observed: Vec<(String, String, Option<String>, Option<String>)> = project.with_db(|db| {
+        let mut observed = Vec::new();
+        for task in &plan.tasks {
+            let Some(job_id) = task.job_id.as_deref() else {
+                continue;
+            };
+            let row: Option<(String, Option<String>, Option<String>)> = db
+                .query_row(
+                    "SELECT status, error_code, error_message FROM jobs WHERE job_id=?1",
+                    rusqlite::params![job_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((status, code, error)) = row {
+                observed.push((task.task_id.clone(), status, code, error));
+            }
+            // A linked job row that no longer exists is missing evidence, not
+            // proof of anything: leave the task for explicit reconciliation.
+        }
+        Ok(observed)
+    })?;
+    let mut changed = false;
+    let mut newly_failed: Vec<(String, FailureKind, String)> = Vec::new();
+    for (task_id, status, code, error) in observed {
+        if let Some(task) = plan.task_mut(&task_id) {
+            let before = task.state;
+            if apply_job_status_with_code(task, &status, code.as_deref(), error.as_deref()) {
+                changed = true;
+                if task.state == TaskState::Failed && before != TaskState::Failed {
+                    newly_failed.push((
+                        task_id.clone(),
+                        task.error_kind.unwrap_or(FailureKind::Unknown),
+                        task.error_detail.clone().unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+    }
+    // G2 failure propagation (G2-F4): a retryable failure with budget left
+    // keeps dependants pending — the driver will authorize a retry on a
+    // later pass. Only a terminal failure (non-retryable kind, or budget
+    // spent) cancels dependants honestly, through the idempotent
+    // `record_failure` cascade. Repeated syncs converge: the gate reads the
+    // same persisted state every time.
+    for (task_id, kind, detail) in &newly_failed {
+        let terminal = match plan.task(task_id) {
+            Some(task) => !kind.is_retryable() || task.attempts >= task.max_attempts,
+            None => continue,
+        };
+        if terminal {
+            plan.record_failure(task_id, *kind, detail);
+        }
+    }
+    // Parent recovery: a task cancelled only because an upstream task had
+    // not completed (`UpstreamFailed`) becomes pending again once every
+    // dependency it waits on is genuinely completed. Tasks cancelled any
+    // other way, and every task on a cancelled plan, stay cancelled. The
+    // scan runs on every sync — not just when a completion is observed —
+    // so rows settled out of band (or before the cancellation) still
+    // converge; it is idempotent and cannot oscillate with the cascade
+    // above (a dependency is either completed or failed/cancelled, and
+    // terminal states never regress).
+    if plan.state != TaskState::Cancelled {
+        for index in 0..plan.tasks.len() {
+            if plan.tasks[index].state != TaskState::Cancelled
+                || plan.tasks[index].error_kind != Some(FailureKind::UpstreamFailed)
+            {
+                continue;
+            }
+            let ready = plan.tasks[index].depends_on.iter().all(|dependency| {
+                plan.tasks.iter().any(|other| {
+                    &other.task_id == dependency && other.state == TaskState::Completed
+                })
+            });
+            if ready {
+                plan.tasks[index].state = TaskState::Planned;
+                plan.tasks[index].error_kind = None;
+                plan.tasks[index].error_detail = None;
+                plan.tasks[index].finished_at_ms = None;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        plan.recompute_state();
+        plan.updated_at_ms = now_ms();
+        save_plan(project, &plan)?;
+        plan = load_plan(project, plan_id)?.ok_or_else(|| {
+            OrchestrationError(format!("no execution plan {plan_id}"))
+        })?;
+    }
+    Ok(plan)
+}
+
+// ── R10-G1 driver ──────────────────────────────────────────────────────────
+//
+// Explicitly invoked (command, approval/cancellation kick, tests): no
+// background thread. Each pass reloads the plan, so every decision reads
+// persisted state; the loop is bounded by task count + 1. The driver holds
+// no locks across provider calls — each creation function manages its own
+// short transactions, and the claim/linkage steps are separate short
+// transactions around (never inside) network I/O.
+
+/// What the driver may use to build canonical job inputs. Assembled by the
+/// caller (Tauri command from `State`, tests from fixtures): the driver
+/// never reaches into global state itself.
+pub struct DispatchContext<'a> {
+    pub registry: &'a crate::providers::ProviderRegistry,
+    pub snapshot: &'a crate::hardware::HardwareSnapshot,
+    pub image_config: &'a crate::image_generation::ImageProviderConfig,
+    pub blender_manual_executable: Option<std::path::PathBuf>,
+}
+
+/// One driver pass, for UI progress and audit.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AdvanceOutcome {
+    pub plan_id: String,
+    pub dispatched: Vec<String>,
+    pub deferred: Vec<(String, String)>,
+    pub synced: usize,
+    /// Tasks whose retry was authorized during this pass (`Failed` →
+    /// `Retrying`). The attempt number itself is minted later, atomically,
+    /// by the dispatch claim — authorization never consumes budget.
+    pub retried: Vec<String>,
+    pub plan_state: String,
+}
+
+/// Advance one plan: synchronize linked jobs, then dispatch eligible tasks.
+///
+/// Idempotent: calling it on a settled plan dispatches nothing. Dispatch
+/// refusal (provider, resource, unresolvable input) never fails the task —
+/// the task stays in its state with the reason recorded in the outcome, so
+/// a transient shortage retries on the next pass instead of burning the
+/// attempt budget on work that never started. Only an exhausted budget (or
+/// an unresolvable input) fails the task, through `record_failure`, so
+/// dependants cancel honestly.
+///
+/// No durable retry backoff (R10-G2 §5): invocation is explicit (command,
+/// approval/cancellation kick) — there is no background thread or timer to
+/// back off from, each pass dispatches at most once per task, refusals
+/// rewind without burning budget or creating jobs, and genuinely queued
+/// waits already park on the job row's `not_before_ms`. Immediate in-pass
+/// retry is therefore bounded and resource-safe without a scheduler, a new
+/// table, or a migration.
+pub fn advance_plan(
+    project: &ProjectState,
+    plan_id: &str,
+    ctx: &DispatchContext<'_>,
+) -> Result<AdvanceOutcome, OrchestrationError> {
+    let mut outcome = AdvanceOutcome {
+        plan_id: plan_id.to_string(),
+        ..AdvanceOutcome::default()
+    };
+    // R9 recovery first: retire what a dead worker left `running` past its
+    // lease, so the sync below observes settled rows. Safe while working —
+    // live heartbeats renew leases, and this only retires expired ones.
+    let _ = crate::jobs::recover_expired(project);
+    // Tasks deferred earlier in this pass are skipped on later iterations:
+    // a deferral blocks only its own task, and tasks behind a
+    // transiently-blocked head must still get their chance in the same pass.
+    let mut skipped: Vec<String> = Vec::new();
+    for _ in 0..=load_plan(project, plan_id)?.map_or(0, |plan| plan.tasks.len()) {
+        let plan = synchronize_plan(project, plan_id)?;
+        // Triage linked tasks that sync cannot move: a `Queued` task whose
+        // job row never materialized goes back to `Planned` so the same
+        // attempt re-dispatches onto its deterministic identity; anything
+        // ambiguous (work may have started) fails closed instead. Triage
+        // writes, so the plan is reloaded before any dispatch decision —
+        // deciding from the pre-triage snapshot would strand reset tasks.
+        triage_linked_tasks(project, plan_id)?;
+        // G2: authorize retries before the terminal-state check, so a
+        // retryable failure revives the plan (`Failed` → `Retrying`) instead
+        // of halting the driver. Authorization consumes no budget — the
+        // dispatch claim mints the attempt number atomically.
+        let retried = authorize_retries(project, plan_id)?;
+        outcome.retried.extend(retried);
+        let plan = load_plan(project, plan_id)?.ok_or_else(|| {
+            OrchestrationError(format!("no execution plan {plan_id}"))
+        })?;
+        if project.manifest.project_id != plan.project_id {
+            return Err(OrchestrationError(format!(
+                "plan {plan_id} does not belong to this project"
+            )));
+        }
+        outcome.plan_state = plan.state.as_str().to_string();
+        // A cancelled or completed plan never dispatches again. A failed
+        // plan still dispatches tasks no failure touches (G2-6.H: an
+        // independent branch stays schedulable while the failed branch
+        // reports honestly); with nothing dispatchable the selection below
+        // returns anyway. Authorization above already revived every
+        // retryable failure, so a still-`Failed` plan holds only terminal
+        // failures.
+        if plan.state.is_terminal() && plan.state != TaskState::Failed {
+            return Ok(outcome);
+        }
+        let Some(next) = plan
+            .order()
+            .into_iter()
+            .filter(|task| task.state == TaskState::Planned || task.state == TaskState::Retrying)
+            .filter(|task| !skipped.iter().any(|skipped_id| skipped_id == &task.task_id))
+            .filter(|task| {
+                task.depends_on.iter().all(|dependency| {
+                    plan.tasks.iter().any(|other| {
+                        &other.task_id == dependency && other.state == TaskState::Completed
+                    })
+                })
+            })
+            .find(|task| task.has_job_path())
+            .map(|task| task.task_id.clone())
+        else {
+            return Ok(outcome);
+        };
+        match dispatch_task(project, plan_id, &next, ctx)? {
+            DispatchResult::Dispatched { .. } => {
+                outcome.dispatched.push(next);
+            }
+            DispatchResult::Deferred { reason } => {
+                outcome.deferred.push((next.clone(), reason));
+                // A deferral blocks only this task: record it and keep the
+                // pass going so eligible tasks behind it still dispatch.
+                // The skip-set keeps the pass bounded — a task deferred
+                // once is not reconsidered until the next invocation.
+                skipped.push(next);
+            }
+            DispatchResult::Failed { .. } => {
+                // Terminal for this branch; reload on the next pass.
+                return Ok(outcome);
+            }
+        }
+    }
+    let plan = load_plan(project, plan_id)?.ok_or_else(|| {
+        OrchestrationError(format!("no execution plan {plan_id}"))
+    })?;
+    outcome.plan_state = plan.state.as_str().to_string();
+    Ok(outcome)
+}
+
+#[derive(Clone, Debug)]
+enum DispatchResult {
+    Dispatched { job_id: String },
+    Deferred { reason: String },
+    Failed { reason: String },
+}
+
+/// Dispatch one eligible task: claim (TX1) → canonical creation with the
+/// deterministic job id → verify linkage (read-only TX2).
+fn dispatch_task(
+    project: &ProjectState,
+    plan_id: &str,
+    task_id: &str,
+    ctx: &DispatchContext<'_>,
+) -> Result<DispatchResult, OrchestrationError> {
+    let plan = load_plan(project, plan_id)?.ok_or_else(|| {
+        OrchestrationError(format!("no execution plan {plan_id}"))
+    })?;
+    let task = plan.task(task_id).ok_or_else(|| {
+        OrchestrationError(format!("{task_id} is not part of plan {plan_id}"))
+    })?;
+    // Eligibility mirrors `next_ready` plus driver-constructability. Anything
+    // the driver cannot build an input for is deferred, never failed: the
+    // plan may still become dispatchable later (e.g. a capability G-later
+    // wires up), and a deferral consumes no attempt budget.
+    let input = match build_task_input(project, &plan, task, ctx)? {
+        TaskInput::Ready(input) => input,
+        TaskInput::Deferred(reason) => return Ok(DispatchResult::Deferred { reason }),
+    };
+    // G2 retry path: a `Retrying` task carries its superseded attempt as
+    // linkage, which the claim verifies (terminal, matching id) before
+    // minting the new attempt number. Fresh tasks pass nothing.
+    let expected_old = if task.state == TaskState::Retrying {
+        task.job_id.as_deref()
+    } else {
+        None
+    };
+    let claim = claim_task_for_dispatch(project, task_id, plan_id, expected_old)?;
+    let job_id = match claim {
+        TaskClaim::Won { job_id, .. } => job_id,
+        TaskClaim::AlreadyLinked { job_id } => {
+            return reconcile_linked_job(project, plan_id, task_id, &job_id);
+        }
+        TaskClaim::Ineligible { state } => {
+            return ineligible_task(project, plan_id, task_id, &state);
+        }
+    };
+    // Everything below may fail; the compensation resets the claim so the
+    // same attempt can be retried (same deterministic id) or, on an
+    // exhausted budget, the task fails honestly instead of stranding.
+    let outcome = (|| -> Result<DispatchResult, OrchestrationError> {
+        let created = create_task_job(project, &input, &job_id, ctx)?;
+        if created.job_id != job_id {
+            // Canonical creation must honor the predetermined identity; any
+            // other id means the linkage is not the one the claim authorized.
+            return Err(OrchestrationError(format!(
+                "creation returned unexpected job {}; expected the claimed identity",
+                created.job_id
+            )));
+        }
+        verify_linkage(project, plan_id, task_id, &job_id)?;
+        Ok(DispatchResult::Dispatched { job_id: job_id.clone() })
+    })();
+    match outcome {
+        Ok(done) => Ok(done),
+        Err(error) => compensate_claim(project, plan_id, task_id, &job_id, &error, &input),
+    }
+}
+
+/// A claim that did not win: distinguish a lost race (defer; the winner's
+/// linkage reconciles on the next pass) from a spent budget (fail the task
+/// with its last recorded reason so dependants cancel honestly).
+fn ineligible_task(
+    project: &ProjectState,
+    plan_id: &str,
+    task_id: &str,
+    state: &str,
+) -> Result<DispatchResult, OrchestrationError> {
+    if state == "budget-exhausted" {
+        let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
+            OrchestrationError(format!("no execution plan {plan_id}"))
+        })?;
+        let detail = plan
+            .task(task_id)
+            .and_then(|task| task.error_detail.clone())
+            .unwrap_or_else(|| "dispatch budget exhausted".to_string());
+        plan.record_failure(task_id, classify_failure(&detail), &detail);
+        plan.recompute_state();
+        plan.updated_at_ms = now_ms();
+        save_plan(project, &plan)?;
+        return Ok(DispatchResult::Failed {
+            reason: detail,
+        });
+    }
+    Ok(DispatchResult::Deferred {
+        reason: format!("task not dispatchable from state {state}"),
+    })
+}
+
+/// Canonical job input for one task, or a deferral reason.
+#[derive(Clone, Debug)]
+enum TaskInput {
+    Ready(BuiltInput),
+    Deferred(String),
+}
+
+#[derive(Clone, Debug)]
+struct BuiltInput {
+    capability: TaskCapability,
+    provider_id: String,
+    prompt: String,
+    checkpoint: Option<String>,
+    source_asset_id: Option<String>,
+    mode_is_image_to_3d: bool,
+}
+
+/// Resolve what a task needs before its claim: provider binding, prompt or
+/// source asset, checkpoint. Pure reads — no state changes, no budget spent.
+fn build_task_input(
+    project: &ProjectState,
+    plan: &ExecutionPlan,
+    task: &PlanTask,
+    ctx: &DispatchContext<'_>,
+) -> Result<TaskInput, OrchestrationError> {
+    let _ = ctx;
+    match task.capability {
+        TaskCapability::Image => {
+            let provider = task.provider_id.clone().unwrap_or_else(|| {
+                crate::image_generation::PROVIDER_ID.to_string()
+            });
+            // Autonomous dispatch only covers the local engine: cloud
+            // adapters need interactive credential/consent flows owned by the
+            // dashboard command path. Anything else fails closed here.
+            if provider != crate::image_generation::PROVIDER_ID {
+                return Ok(TaskInput::Deferred(format!(
+                    "image dispatch supports the local provider only, not {provider}"
+                )));
+            }
+            Ok(TaskInput::Ready(BuiltInput {
+                capability: task.capability,
+                provider_id: provider,
+                prompt: plan.goal.clone(),
+                checkpoint: task.model.clone(),
+                source_asset_id: None,
+                mode_is_image_to_3d: false,
+            }))
+        }
+        TaskCapability::Model3d => {
+            let provider = task.provider_id.clone().unwrap_or_else(|| {
+                crate::hunyuan_generation::HUNYUAN_PROVIDER_ID.to_string()
+            });
+            if provider != crate::hunyuan_generation::HUNYUAN_PROVIDER_ID {
+                return Ok(TaskInput::Deferred(format!(
+                    "3D dispatch supports the Hunyuan provider only, not {provider}"
+                )));
+            }
+            // A concept-image dependency means image-to-3D from that task's
+            // validated output; otherwise text-to-3D from the plan goal.
+            let mut source_asset_id = None;
+            let mut mode_is_image_to_3d = false;
+            for dependency in &task.depends_on {
+                let Some(upstream) = plan.task(dependency) else {
+                    continue;
+                };
+                if upstream.capability != TaskCapability::Image
+                    || upstream.state != TaskState::Completed
+                {
+                    continue;
+                }
+                let Some(upstream_job) = upstream.job_id.as_deref() else {
+                    continue;
+                };
+                match task_output_asset(project, upstream_job)? {
+                    Some(asset_id) => {
+                        source_asset_id = Some(asset_id);
+                        mode_is_image_to_3d = true;
+                    }
+                    None => {}
+                }
+            }
+            if !task.depends_on.is_empty() && !mode_is_image_to_3d {
+                return Ok(TaskInput::Deferred(format!(
+                    "3D task depends on upstream output that has no validated asset yet"
+                )));
+            }
+            Ok(TaskInput::Ready(BuiltInput {
+                capability: task.capability,
+                provider_id: provider,
+                prompt: plan.goal.clone(),
+                checkpoint: None,
+                source_asset_id,
+                mode_is_image_to_3d,
+            }))
+        }
+        TaskCapability::Mesh => {
+            // Mesh processing consumes the completed 3D task's validated
+            // master. Profile/quality are canonical G1 defaults (the plan
+            // carries no processing parameters yet; parameterized packs are
+            // G3 scope) — documented, not inferred per task.
+            let mut source_asset_id = None;
+            for dependency in &task.depends_on {
+                let Some(upstream) = plan.task(dependency) else {
+                    continue;
+                };
+                if upstream.state != TaskState::Completed {
+                    continue;
+                }
+                if let Some(upstream_job) = upstream.job_id.as_deref() {
+                    if let Some(asset_id) = task_output_asset(project, upstream_job)? {
+                        source_asset_id = Some(asset_id);
+                        break;
+                    }
+                }
+            }
+            let Some(source_asset_id) = source_asset_id else {
+                return Ok(TaskInput::Deferred(format!(
+                    "mesh task has no completed upstream validated output yet"
+                )));
+            };
+            Ok(TaskInput::Ready(BuiltInput {
+                capability: task.capability,
+                provider_id: task
+                    .provider_id
+                    .clone()
+                    .unwrap_or_else(|| crate::provider_readiness::BLENDER_PROVIDER_ID.to_string()),
+                prompt: plan.goal.clone(),
+                checkpoint: None,
+                source_asset_id: Some(source_asset_id),
+                mode_is_image_to_3d: false,
+            }))
+        }
+        _ => Ok(TaskInput::Deferred(format!(
+            "capability {} has no G1 autonomous dispatch path",
+            task.capability.as_str()
+        ))),
+    }
+}
+
+/// The validated output asset of a completed job, if the job registered one.
+/// Reads the canonical provenance (generating job id) and confirms the
+/// asset row still exists: a dangling reference resolves to nothing rather
+/// than to an unrelated file.
+fn task_output_asset(
+    project: &ProjectState,
+    job_id: &str,
+) -> Result<Option<String>, OrchestrationError> {
+    let found: Option<(String, String)> = project.with_db(|db| {
+        let asset_id: Option<String> = db
+            .query_row(
+                "SELECT asset_id FROM asset_provenance WHERE generating_job_id=?1 LIMIT 1",
+                rusqlite::params![job_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(asset_id) = asset_id else {
+            return Ok(None);
+        };
+        let row: Option<(String, String)> = db
+            .query_row(
+                "SELECT asset_id, project_id FROM assets WHERE asset_id=?1",
+                rusqlite::params![asset_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    })?;
+    let Some((asset_id, owner)) = found else {
+        return Ok(None);
+    };
+    if owner != project.manifest.project_id {
+        return Ok(None);
+    }
+    Ok(Some(asset_id))
+}
+
+/// Create the job through its canonical creation path with the claimed
+/// deterministic identity. Every gate (evidence, admission, VRAM,
+/// single-flight, validation) runs exactly as in dashboard creation — the
+/// only difference is the predetermined id, which turns the crash window
+/// into a reconcilable state instead of an orphan.
+fn create_task_job(
+    project: &ProjectState,
+    input: &BuiltInput,
+    job_id: &str,
+    ctx: &DispatchContext<'_>,
+) -> Result<crate::jobs::JobInfo, OrchestrationError> {
+    let job_uuid = uuid::Uuid::parse_str(job_id).map_err(|_| {
+        OrchestrationError(format!("claimed job id {job_id} is not a valid identity"))
+    })?;
+    let result = match input.capability {
+        TaskCapability::Image => {
+            let evidence = crate::provider_readiness::verify_a1111(
+                ctx.image_config,
+                input.checkpoint.as_deref(),
+            );
+            let request = crate::image_generation::ImageGenerationRequest {
+                schema_version: 1,
+                prompt: input.prompt.clone(),
+                negative_prompt: None,
+                width: 512,
+                height: 512,
+                seed: None,
+                steps: 20,
+                guidance: 7.0,
+                output_count: 1,
+                checkpoint: input.checkpoint.clone(),
+                intent: crate::image_generation::ImageIntent::ConceptArt,
+            };
+            crate::jobs::create_image_generation_with_id(
+                project,
+                ctx.registry,
+                ctx.snapshot,
+                crate::jobs::CreateImageGenerationJobInput {
+                    provider_id: Some(input.provider_id.clone()),
+                    request,
+                },
+                &evidence,
+                ctx.image_config,
+                job_uuid,
+            )
+            .map(|result| result.job)
+            .map_err(|error| OrchestrationError(error.to_string()))?
+        }
+        TaskCapability::Model3d => {
+            let (mode, source_asset_id) = if input.mode_is_image_to_3d {
+                let Some(source) = input.source_asset_id.clone() else {
+                    return Err(OrchestrationError(
+                        "image-to-3D dispatch without a resolved source asset".into(),
+                    ));
+                };
+                (
+                    crate::hunyuan_generation::HunyuanMode::ImageTo3d,
+                    Some(source),
+                )
+            } else {
+                (crate::hunyuan_generation::HunyuanMode::TextTo3d, None)
+            };
+            let request = crate::hunyuan_generation::HunyuanGenerationRequest {
+                schema_version: 1,
+                mode,
+                prompt: input.prompt.clone(),
+                negative_prompt: None,
+                source_asset_id,
+                profile: crate::hunyuan_generation::HUNYUAN_PROFILE_ID.to_string(),
+                quality: "standard".into(),
+                seed: None,
+                output_format: "glb".into(),
+                generate_texture: Some(true),
+            };
+            crate::jobs::create_hunyuan_generation_with_id(
+                project,
+                ctx.registry,
+                ctx.snapshot,
+                crate::jobs::CreateHunyuanGenerationJobInput {
+                    provider_id: Some(input.provider_id.clone()),
+                    request,
+                },
+                job_uuid,
+            )
+            .map(|result| result.job)
+            .map_err(|error| OrchestrationError(error.to_string()))?
+        }
+        TaskCapability::Mesh => {
+            let Some(source_asset_id) = input.source_asset_id.clone() else {
+                return Err(OrchestrationError(
+                    "mesh dispatch without a resolved source asset".into(),
+                ));
+            };
+            crate::jobs::create_model3d_processing_with_id(
+                project,
+                ctx.registry,
+                ctx.snapshot,
+                crate::jobs::CreateModel3dProcessingJobInput {
+                    schema_version: 1,
+                    source_asset_id,
+                    profile: "generic".into(),
+                    quality: "master".into(),
+                    provider_id: Some(input.provider_id.clone()),
+                },
+                ctx.blender_manual_executable.as_deref(),
+                job_uuid,
+            )
+            .map(|result| result.job)
+            .map_err(|error| OrchestrationError(error.to_string()))?
+        }
+        _ => {
+            return Err(OrchestrationError(format!(
+                "capability {} has no G1 autonomous dispatch path",
+                input.capability.as_str()
+            )));
+        }
+    };
+    Ok(result)
+}
+
+/// Compare an optional expected string against a JSON value that may be a
+/// string, null, or absent. Anything else (numbers, objects, arrays)
+/// mismatches: a twin builds the identical payload shape, so a shape
+/// difference is foreign evidence.
+fn opt_str_eq(expected: &Option<String>, actual: Option<&serde_json::Value>) -> bool {
+    match (expected, actual) {
+        (None, None) => true,
+        (None, Some(serde_json::Value::Null)) => true,
+        (Some(want), Some(serde_json::Value::String(got))) => want == got,
+        _ => false,
+    }
+}
+
+/// The row's `job_type` must be work this task could have created: an exact
+/// capability match, or the documented Model3d→Hunyuan equivalence. Reads
+/// the persisted plan, never caller memory. Any load failure refuses.
+fn row_type_compatible(
+    project: &ProjectState,
+    plan_id: &str,
+    task_id: &str,
+    row_type: &str,
+) -> bool {
+    let plan = match load_plan(project, plan_id) {
+        Ok(Some(plan)) => plan,
+        _ => return false,
+    };
+    let Some(task) = plan.task(task_id) else {
+        return false;
+    };
+    task.capability.job_type().map(str::to_string).as_deref() == Some(row_type)
+        || compatible_job_type(task.capability, row_type)
+}
+
+/// Semantic payload match: the surviving row must carry this dispatch's
+/// own inputs (provider, prompt/checkpoint/source asset, mode). Version
+/// and license drift are ignored — they describe the provider build, not
+/// the requested work — but every work-defining field must agree, and any
+/// unparseable or misshapen payload refuses. A concurrent twin builds the
+/// identical payload from the identical inputs, so it always passes; a
+/// planted row cannot pass without the full input preimage.
+fn payload_matches_input(
+    input: &BuiltInput,
+    job_type: &str,
+    payload_json: &str,
+) -> bool {
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(payload_json) else {
+        return false;
+    };
+    let Some(request) = payload.get("request") else {
+        return false;
+    };
+    if payload.get("providerId").and_then(serde_json::Value::as_str) != Some(input.provider_id.as_str())
+    {
+        return false;
+    }
+    match input.capability {
+        TaskCapability::Image => {
+            if job_type != crate::image_generation::IMAGE_JOB_TYPE {
+                return false;
+            }
+            request.get("prompt").and_then(serde_json::Value::as_str) == Some(input.prompt.as_str())
+                && opt_str_eq(&input.checkpoint, request.get("checkpoint"))
+        }
+        TaskCapability::Model3d => {
+            if job_type != crate::hunyuan_generation::HUNYUAN_JOB_TYPE {
+                return false;
+            }
+            let mode_ok = request.get("mode").and_then(serde_json::Value::as_str)
+                == Some(if input.mode_is_image_to_3d {
+                    "image_to_3d"
+                } else {
+                    "text_to_3d"
+                });
+            mode_ok
+                && request.get("prompt").and_then(serde_json::Value::as_str)
+                    == Some(input.prompt.as_str())
+                && opt_str_eq(&input.source_asset_id, request.get("sourceAssetId"))
+        }
+        TaskCapability::Mesh => {
+            if job_type != crate::jobs::MODEL3D_PROCESSING_JOB_TYPE {
+                return false;
+            }
+            opt_str_eq(&input.source_asset_id, request.get("sourceAssetId"))
+        }
+        _ => false,
+    }
+}
+
+/// Undo a claim whose creation was refused: return the task to `Planned`
+/// with the linkage cleared AND the claim's attempt rewound. A refused
+/// creation never reached a provider, so it must not consume execution
+/// budget: `attempts` counts jobs actually created, and recovery of a
+/// refused (or crashed-before-creation) claim reuses the same identity.
+/// A persistently refused task therefore stays `Deferred` with its reason
+/// visible on every pass instead of failing spuriously — failure comes
+/// from classified execution results or an explicitly spent budget, never
+/// from a busy provider. The pre-existing attempts>=max rail below only
+/// fires when the budget was spent out of band (e.g. lowered limits).
+///
+/// CollisionGate (post-G2 audit): a row already owns the claimed id. A
+/// deterministic id alone proves nothing about the row — the id is a
+/// one-way hash, and the jobs table persists no plan/task identity — so
+/// adoption requires every check below, not merely a primary-key
+/// conflict:
+///
+/// 1. The task still names this exact job (its claim is intact).
+/// 2. The id re-derives from this task's *persisted* attempt number
+///    (`task_attempt_job_id(plan, task, attempts)`), binding row to attempt.
+/// 3. The row's `job_type` is compatible with the task capability.
+/// 4. The row's payload semantically matches this dispatch's input
+///    (provider, prompt/checkpoint/source asset) — a twin builds the
+///    identical payload from the identical inputs; a planted row cannot
+///    match without full preimage knowledge, and a mismatch fails closed.
+///
+/// A verified twin row adopts in any lifecycle state (a fast worker may
+/// already have run it; sync then observes the truthful outcome — never a
+/// duplicate execution). A row the task names but cannot verify fails
+/// closed as `Permanent`, exactly as before. A row that materialized after
+/// a foreign reset cleared the linkage defers with no state change, so the
+/// next pass reclaims and converges.
+fn compensate_claim(
+    project: &ProjectState,
+    plan_id: &str,
+    task_id: &str,
+    job_id: &str,
+    error: &OrchestrationError,
+    input: &BuiltInput,
+) -> Result<DispatchResult, OrchestrationError> {
+    let reason = error.0.clone();
+    let row: Option<(String, String, String)> = project.with_db(|db| {
+        db.query_row(
+            "SELECT job_type, status, payload_json FROM jobs WHERE job_id=?1",
+            rusqlite::params![job_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+    })?;
+    if let Some((row_type, row_status, row_payload)) = row {
+        let task_row: Option<(Option<String>, i64)> = project.with_db(|db| {
+            db.query_row(
+                "SELECT job_id, attempts FROM orchestration_tasks WHERE task_id=?1",
+                rusqlite::params![task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+        })?;
+        let names_it = task_row
+            .as_ref()
+            .and_then(|(linked, _)| linked.as_deref())
+            == Some(job_id);
+        if !names_it {
+            return Ok(DispatchResult::Deferred {
+                reason: format!(
+                    "job {job_id} materialized while the claim was reset; re-dispatch converges"
+                ),
+            });
+        }
+        let identity_binds = task_row
+            .map(|(_, attempts)| {
+                task_attempt_job_id(plan_id, task_id, attempts.max(0) as u32) == job_id
+            })
+            .unwrap_or(false);
+        let verified = identity_binds
+            && row_type_compatible(project, plan_id, task_id, &row_type)
+            && payload_matches_input(input, &row_type, &row_payload);
+        if verified {
+            let _ = row_status;
+            return reconcile_linked_job(project, plan_id, task_id, job_id);
+        }
+        // The task names a row that is not verifiably its own attempt: a
+        // planted or foreign identity. Fail closed — never adopt, never
+        // overwrite, never mutate the row.
+        let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
+            OrchestrationError(format!("no execution plan {plan_id}"))
+        })?;
+        let detail = format!(
+            "job identity {job_id} is already owned by an unverifiable row (type {row_type}, status {row_status}): {reason}"
+        );
+        plan.record_failure(task_id, FailureKind::Permanent, &detail);
+        plan.recompute_state();
+        plan.updated_at_ms = now_ms();
+        save_plan(project, &plan)?;
+        return Ok(DispatchResult::Failed { reason: detail });
+    }
+    let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
+        OrchestrationError(format!("no execution plan {plan_id}"))
+    })?;
+    project.with_db(|db| {
+        db.execute(
+            "UPDATE orchestration_tasks SET state='planned', job_id=NULL, attempts=CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, error_detail=?1, updated_at_ms=?2 WHERE task_id=?3 AND state='queued' AND job_id=?4",
+            rusqlite::params![reason, now_ms(), task_id, job_id],
+        )
+    })?;
+    let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
+        OrchestrationError(format!("no execution plan {plan_id}"))
+    })?;
+    // The budget rail reads the RELOADED task, not a pre-reset snapshot:
+    // the reset above rewound the claim this call consumed, so judging a
+    // stale count could fail a task whose persisted budget is intact.
+    // (Unreachable through the driver today — a second reset cannot
+    // interleave single-threaded — but the rail must still judge rows,
+    // not memory, if the budget was changed out of band.)
+    if let Some((attempts, max_attempts)) = plan
+        .task(task_id)
+        .map(|task| (task.attempts, task.max_attempts))
+    {
+        if attempts >= max_attempts {
+            let cancelled = plan.record_failure(task_id, classify_failure(&reason), &reason);
+            let _ = cancelled;
+            plan.recompute_state();
+            plan.updated_at_ms = now_ms();
+            save_plan(project, &plan)?;
+            return Ok(DispatchResult::Failed { reason });
+        }
+    }
+    plan.recompute_state();
+    plan.updated_at_ms = now_ms();
+    save_plan(project, &plan)?;
+    Ok(DispatchResult::Deferred { reason })
+}
+
+/// What triage decided about one linked task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Triage {
+    /// The linkage names a compatible existing row: adopt, do not create.
+    Adopted,
+    /// A `Queued` task whose row never materialized: linkage cleared, the
+    /// same attempt may re-dispatch onto its deterministic identity.
+    Reset,
+    /// Ambiguous or incompatible linkage: the task was failed closed.
+    Failed,
+}
+
+/// Inspect one task/job linkage against the rows. Shared by the claim-race
+/// path and the per-pass triage so both enforce the same rule: compatible
+/// rows are adopted, `Queued` tasks with no row reset, anything else fails
+/// closed. Never creates a job, never silently adopts.
+fn triage_linkage(
+    project: &ProjectState,
+    plan_id: &str,
+    task_id: &str,
+    job_id: &str,
+    task_state: &str,
+    expected_type: Option<&str>,
+    capability: TaskCapability,
+) -> Result<Triage, OrchestrationError> {
+    let row: Option<(String, String)> = project.with_db(|db| {
+        db.query_row(
+            "SELECT job_id, job_type FROM jobs WHERE job_id=?1",
+            rusqlite::params![job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+    })?;
+    let Some((_, job_type)) = row else {
+        if task_state == TaskState::Queued.as_str() {
+            // The crash happened after the claim with no job row: nothing
+            // ever reached a provider. Reset the linkage AND rewind the
+            // attempt the claim consumed, so recovery re-runs THE SAME
+            // attempt (same deterministic identity, no double count) and
+            // converges on one row; never invent a job here. This is the
+            // Challenge-D guarantee: recovery of an attempt never mints a
+            // second attempt number for it. (A creation refusal is
+            // different: compensation there keeps the consumed attempt, so
+            // a persistently unadmittable task burns its budget instead of
+            // looping forever.)
+            project.with_db(|db| {
+                db.execute(
+                    "UPDATE orchestration_tasks SET state='planned', job_id=NULL, attempts=CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, error_detail=?1, updated_at_ms=?2 WHERE task_id=?3 AND state='queued' AND job_id=?4",
+                    rusqlite::params![
+                        format!("linked job {job_id} has no row; linkage reset for re-dispatch"),
+                        now_ms(),
+                        task_id,
+                        job_id
+                    ],
+                )
+            })?;
+            return Ok(Triage::Reset);
+        }
+        // Work may have started (or the row was removed out of band):
+        // re-dispatching could duplicate side effects, abandoning could
+        // orphan them. Fail closed as non-retryable with the evidence
+        // preserved; explicit retry (G2) may revisit it deliberately.
+        let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
+            OrchestrationError(format!("no execution plan {plan_id}"))
+        })?;
+        plan.record_failure(
+            task_id,
+            FailureKind::Permanent,
+            &format!("task links job {job_id} which has no row; manual reconciliation required"),
+        );
+        plan.recompute_state();
+        plan.updated_at_ms = now_ms();
+        save_plan(project, &plan)?;
+        return Ok(Triage::Failed);
+    };
+    // The linked row must name work this task could have created. A strict
+    // type match is too narrow (Model3d tasks dispatch Hunyuan jobs by
+    // design); the check is capability-compatibility instead.
+    if Some(job_type.as_str()) != expected_type && !compatible_job_type(capability, &job_type)
+    {
+        let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
+            OrchestrationError(format!("no execution plan {plan_id}"))
+        })?;
+        plan.record_failure(
+            task_id,
+            FailureKind::InvalidInput,
+            &format!("task links job {job_id} of incompatible type {job_type}"),
+        );
+        plan.recompute_state();
+        plan.updated_at_ms = now_ms();
+        save_plan(project, &plan)?;
+        return Ok(Triage::Failed);
+    }
+    Ok(Triage::Adopted)
+}
+
+/// Per-pass recovery for tasks sync cannot move: tasks that already name a
+/// job (claimed in this or a previous process) have their linkage verified.
+/// Resets re-enter the dispatchable set on the next reload; failures are
+/// already persisted. Never dispatches from here.
+fn triage_linked_tasks(project: &ProjectState, plan_id: &str) -> Result<(), OrchestrationError> {
+    let linked: Vec<(String, String, String, Option<String>, TaskCapability)> = {
+        let plan = load_plan(project, plan_id)?.ok_or_else(|| {
+            OrchestrationError(format!("no execution plan {plan_id}"))
+        })?;
+        plan.tasks
+            .iter()
+            .filter(|task| {
+                task.job_id.is_some()
+                    && matches!(
+                        task.state,
+                        TaskState::Queued | TaskState::Running | TaskState::Retrying
+                    )
+            })
+            .map(|task| {
+                (
+                    task.task_id.clone(),
+                    task.job_id.clone().unwrap_or_default(),
+                    task.state.as_str().to_string(),
+                    task.capability.job_type().map(str::to_string),
+                    task.capability,
+                )
+            })
+            .collect()
+    };
+    for (task_id, job_id, state, expected_type, capability) in linked {
+        triage_linkage(
+            project,
+            plan_id,
+            &task_id,
+            &job_id,
+            &state,
+            expected_type.as_deref(),
+            capability,
+        )?;
+    }
+    Ok(())
+}
+
+/// Adopt a task whose linkage already names a live job: verify the row
+/// exists, belongs to this project, names a compatible job type, and is in
+/// a state the task can observe — then sync it in. Anything else fails the
+/// task closed (never silently adopts, never creates a second job).
+fn reconcile_linked_job(
+    project: &ProjectState,
+    plan_id: &str,
+    task_id: &str,
+    job_id: &str,
+) -> Result<DispatchResult, OrchestrationError> {
+    let plan = load_plan(project, plan_id)?.ok_or_else(|| {
+        OrchestrationError(format!("no execution plan {plan_id}"))
+    })?;
+    let task = plan.task(task_id).ok_or_else(|| {
+        OrchestrationError(format!("{task_id} is not part of plan {plan_id}"))
+    })?;
+    let expected_type = task.capability.job_type().map(str::to_string);
+    let capability = task.capability;
+    let state = task.state.as_str().to_string();
+    match triage_linkage(
+        project,
+        plan_id,
+        task_id,
+        job_id,
+        &state,
+        expected_type.as_deref(),
+        capability,
+    )? {
+        Triage::Adopted => Ok(DispatchResult::Dispatched {
+            job_id: job_id.to_string(),
+        }),
+        Triage::Reset => Ok(DispatchResult::Deferred {
+            reason: format!(
+                "task {task_id} linked missing job {job_id}; linkage reset, re-dispatch converges"
+            ),
+        }),
+        Triage::Failed => Ok(DispatchResult::Failed {
+            reason: format!("task {task_id} linkage to {job_id} failed closed"),
+        }),
+    }
+}
+
+/// Capability-to-job-type compatibility for adoption checks. `Model3d` tasks
+/// dispatch Hunyuan jobs by design (the `model3d.generate` type has no
+/// production creation path); every other capability must match exactly.
+fn compatible_job_type(capability: TaskCapability, job_type: &str) -> bool {
+    matches!(capability, TaskCapability::Model3d)
+        && job_type == crate::hunyuan_generation::HUNYUAN_JOB_TYPE
+}
+
+/// Confirm the claimed linkage names the created row, read-only. Any
+/// mismatch fails closed: the task keeps its claim (recovery reconciles),
+/// but this dispatch reports failure instead of pretending success.
+fn verify_linkage(
+    project: &ProjectState,
+    plan_id: &str,
+    task_id: &str,
+    job_id: &str,
+) -> Result<(), OrchestrationError> {
+    let plan = load_plan(project, plan_id)?.ok_or_else(|| {
+        OrchestrationError(format!("no execution plan {plan_id}"))
+    })?;
+    let task = plan.task(task_id).ok_or_else(|| {
+        OrchestrationError(format!("{task_id} is not part of plan {plan_id}"))
+    })?;
+    if task.job_id.as_deref() != Some(job_id) {
+        return Err(OrchestrationError(format!(
+            "task {task_id} no longer links the claimed job {job_id}"
+        )));
+    }
+    let exists: bool = project.with_db(|db| {
+        db.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE job_id=?1",
+            rusqlite::params![job_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count == 1)
+    })?;
+    if !exists {
+        return Err(OrchestrationError(format!(
+            "claimed job {job_id} has no row; recovery re-dispatches it"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

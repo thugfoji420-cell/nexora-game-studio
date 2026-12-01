@@ -280,7 +280,7 @@ fn an_existing_v33_project_upgrades_additively_and_keeps_its_records() {
     }
 
     let project = ProjectState::open(&root).unwrap();
-    let (assets, version, tables): (i64, i64, i64) = project
+    let (assets, version, tables, packs): (i64, i64, i64, i64) = project
         .with_db(|db| {
             Ok((
                 db.query_row(
@@ -294,12 +294,18 @@ fn an_existing_v33_project_upgrades_additively_and_keeps_its_records() {
                     [],
                     |row| row.get(0),
                 )?,
+                db.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('pack_plans','pack_members')",
+                    [],
+                    |row| row.get(0),
+                )?,
             ))
         })
         .unwrap();
     assert_eq!(assets, 1, "the upgrade must not touch existing assets");
-    assert_eq!(version, 38);
+    assert_eq!(version, 43);
     assert_eq!(tables, 2);
+    assert_eq!(packs, 2, "the upgrade adds the pack tables additively");
 
     // And the upgraded project can persist a plan immediately.
     let plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
