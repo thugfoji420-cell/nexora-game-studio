@@ -4135,6 +4135,9 @@ mod tests {
         assert!(task.approved_at_ms.is_none());
         assert!(task.finished_at_ms.is_none());
         assert!(task.error_kind.is_none());
+        // `error_detail` is written only by the `Failed` arm; a refused
+        // observation must leave the build-time `None` exactly in place.
+        assert_eq!(task.error_detail, None);
     }
 
     #[test]

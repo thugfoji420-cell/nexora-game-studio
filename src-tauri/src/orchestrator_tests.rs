@@ -1208,6 +1208,25 @@ fn task_snapshot(
         .unwrap()
 }
 
+/// Every plan and task row in this project's own database. Each test owns a
+/// temp-dir project, so the whole database is the fixture and these counts
+/// cannot include another test's rows.
+fn row_counts(project: &ProjectState) -> (i64, i64) {
+    project
+        .with_db(|db| {
+            let plans: i64 =
+                db.query_row("SELECT COUNT(*) FROM orchestration_plans", [], |row| {
+                    row.get(0)
+                })?;
+            let tasks: i64 =
+                db.query_row("SELECT COUNT(*) FROM orchestration_tasks", [], |row| {
+                    row.get(0)
+                })?;
+            Ok((plans, tasks))
+        })
+        .unwrap()
+}
+
 /// The plan row's fingerprint; `updated_at_ms` moves only if a save ran.
 fn plan_snapshot(project: &ProjectState, plan_id: &str) -> (String, String, i64) {
     project
@@ -1236,6 +1255,12 @@ fn a_plan_whose_owner_is_empty_is_refused_without_mutation() {
     let task_id = malformed.tasks[0].task_id.clone();
     let task_before = task_snapshot(&project, &task_id);
     let plan_before = plan_snapshot(&project, &malformed.plan_id);
+    let counts_before = row_counts(&project);
+    assert_eq!(
+        counts_before,
+        (1, 1),
+        "the fixture owns one plan and one task"
+    );
     assert_eq!(task_before.0, "waiting_for_approval");
 
     let error = orchestrator::approve_plan_task(&project, &malformed.plan_id, &task_id, "reviewer")
@@ -1256,6 +1281,11 @@ fn a_plan_whose_owner_is_empty_is_refused_without_mutation() {
         plan_snapshot(&project, &malformed.plan_id),
         plan_before,
         "a refused approval must not re-save the plan"
+    );
+    assert_eq!(
+        row_counts(&project),
+        counts_before,
+        "a refused approval must not add or drop a plan or task row"
     );
 }
 
@@ -1285,6 +1315,12 @@ fn a_foreign_plan_cannot_be_approved_through_its_idempotent_path() {
     let task_id = foreign.tasks[0].task_id.clone();
     let task_before = task_snapshot(&project, &task_id);
     let plan_before = plan_snapshot(&project, &foreign.plan_id);
+    let counts_before = row_counts(&project);
+    assert_eq!(
+        counts_before,
+        (1, 1),
+        "the fixture owns one plan and one task"
+    );
     assert_eq!(task_before.1.as_deref(), Some("their-reviewer"));
 
     let error = orchestrator::approve_plan_task(&project, &foreign.plan_id, &task_id, "reviewer")
@@ -1305,6 +1341,11 @@ fn a_foreign_plan_cannot_be_approved_through_its_idempotent_path() {
         plan_snapshot(&project, &foreign.plan_id),
         plan_before,
         "the foreign plan row must not be rewritten"
+    );
+    assert_eq!(
+        row_counts(&project),
+        counts_before,
+        "a refused foreign approval must not add or drop a plan or task row"
     );
 }
 
@@ -1328,16 +1369,41 @@ fn every_approval_refusal_leaves_the_rows_untouched() {
     let task_before = task_snapshot(&project, &task_id);
     let plan_before = plan_snapshot(&project, &plan.plan_id);
 
+    let counts_before = row_counts(&project);
+    assert_eq!(
+        counts_before,
+        (1, 1),
+        "the fixture owns one plan and one task"
+    );
     let no_plan = orchestrator::approve_plan_task(&project, "no-such-plan", &task_id, "reviewer")
         .unwrap_err();
     assert!(no_plan.to_string().contains("no execution plan"));
+    assert_eq!(
+        row_counts(&project),
+        counts_before,
+        "a missing plan must not add or drop a row"
+    );
+
+    let counts_before = row_counts(&project);
     let no_task =
         orchestrator::approve_plan_task(&project, &plan.plan_id, "no-such-task", "reviewer")
             .unwrap_err();
     assert!(no_task.to_string().contains("is not part of plan"));
+    assert_eq!(
+        row_counts(&project),
+        counts_before,
+        "a missing task must not add or drop a row"
+    );
+
+    let counts_before = row_counts(&project);
     let empty_approver =
         orchestrator::approve_plan_task(&project, &plan.plan_id, &task_id, "   ").unwrap_err();
     assert!(empty_approver.to_string().contains("approver is required"));
+    assert_eq!(
+        row_counts(&project),
+        counts_before,
+        "an empty approver must not add or drop a row"
+    );
 
     assert_eq!(
         task_snapshot(&project, &task_id),
