@@ -1719,7 +1719,14 @@ pub fn apply_job_status_with_code(
     let Some(next) = job_status_to_task_state(status) else {
         return false;
     };
-    if matches!(task.state, TaskState::Completed | TaskState::Cancelled) {
+    // An approval gate is released only by `approve_plan_task`, which records
+    // who decided and never fabricates completion. A gate task owns no job, so
+    // an observed job status on one is stale evidence; honouring it would let
+    // a task complete without an approver.
+    if matches!(
+        task.state,
+        TaskState::Completed | TaskState::Cancelled | TaskState::WaitingForApproval
+    ) {
         return false;
     }
     if task.state == TaskState::Failed && next != TaskState::Failed {
@@ -4098,6 +4105,55 @@ mod tests {
         // A late poll cannot rewrite completed work or resurrect it.
         assert!(!apply_job_status(task, "failed", Some("late failure")));
         assert_eq!(task.state, TaskState::Completed);
+    }
+
+    #[test]
+    fn a_task_waiting_for_approval_is_never_advanced_by_a_job_status() {
+        let mut plan = build_plan(
+            "p",
+            "review the exported model",
+            &binding(TaskCapability::Quality),
+            1,
+        );
+        let task = &mut plan.tasks[0];
+        assert_eq!(task.state, TaskState::WaitingForApproval);
+        for status in [
+            "queued",
+            "running",
+            "completed",
+            "succeeded",
+            "failed",
+            "cancelled",
+        ] {
+            assert!(
+                !apply_job_status(task, status, Some("a late status")),
+                "{status} must not move a task waiting for approval"
+            );
+            assert_eq!(task.state, TaskState::WaitingForApproval);
+        }
+        assert!(task.approved_by.is_none());
+        assert!(task.approved_at_ms.is_none());
+        assert!(task.finished_at_ms.is_none());
+        assert!(task.error_kind.is_none());
+    }
+
+    #[test]
+    fn a_non_approval_task_still_follows_its_job() {
+        let mut plan = build_plan(
+            "p",
+            "generate an image of a crate",
+            &binding(TaskCapability::Image),
+            1,
+        );
+        let task = &mut plan.tasks[0];
+        assert!(apply_job_status(task, "queued", None));
+        assert_eq!(task.state, TaskState::Queued);
+        assert!(apply_job_status(task, "running", None));
+        assert_eq!(task.state, TaskState::Running);
+        assert!(task.started_at_ms.is_some());
+        assert!(apply_job_status(task, "completed", None));
+        assert_eq!(task.state, TaskState::Completed);
+        assert!(task.finished_at_ms.is_some());
     }
 
     #[test]

@@ -1131,8 +1131,17 @@ fn a_missing_plan_or_task_fails_without_touching_anything() {
     assert_eq!(stored.state, TaskState::WaitingForApproval);
 }
 
+/// Two attempts through the shared connection cannot double-release.
+///
+/// This is **not** a SQLite locking test. Every connection in the process is
+/// the same `Mutex<Connection>`, so the two threads are serialised before
+/// SQLite sees them and this test would still pass with a deferred
+/// transaction. What it pins is the contract of that serialisation — both
+/// callers succeed, exactly one approver is recorded — and idempotency under a
+/// real second attempt. `BEGIN IMMEDIATE` is verified by inspection of
+/// `approve_plan_task`, not by this test.
 #[test]
-fn concurrent_approvals_release_the_task_exactly_once() {
+fn two_approval_attempts_through_one_connection_release_once() {
     let directory = tempfile::tempdir().unwrap();
     let project =
         ProjectState::create(&directory.path().join("ApproveRace"), "ApproveRace").unwrap();
@@ -1172,4 +1181,181 @@ fn concurrent_approvals_release_the_task_exactly_once() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.state, TaskState::Completed);
+}
+
+// ── R-4aqa: refusal cases and the job-status boundary ──────────────────────
+
+/// The persistent fingerprint of one task row: any approval write changes it.
+fn task_snapshot(
+    project: &ProjectState,
+    task_id: &str,
+) -> (String, Option<String>, Option<i64>, Option<i64>) {
+    project
+        .with_db(|db| {
+            db.query_row(
+                "SELECT state, approved_by, approved_at_ms, finished_at_ms FROM orchestration_tasks WHERE task_id=?1",
+                rusqlite::params![task_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                },
+            )
+        })
+        .unwrap()
+}
+
+/// The plan row's fingerprint; `updated_at_ms` moves only if a save ran.
+fn plan_snapshot(project: &ProjectState, plan_id: &str) -> (String, String, i64) {
+    project
+        .with_db(|db| {
+            db.query_row(
+                "SELECT state, project_id, updated_at_ms FROM orchestration_plans WHERE plan_id=?1",
+                rusqlite::params![plan_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .unwrap()
+}
+
+/// Migration 034 declares `orchestration_plans.project_id TEXT NOT NULL`, so a
+/// plan whose ownership is *absent* cannot exist. The malformed owner the
+/// schema does permit is the empty string, and that must be refused like any
+/// other foreign owner.
+#[test]
+fn a_plan_whose_owner_is_empty_is_refused_without_mutation() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("ApproveNoOwner"), "ApproveNoOwner").unwrap();
+    let mut malformed = sample_plan(&project, "review gate", TaskCapability::Quality);
+    malformed.project_id = String::new();
+    orchestrator::save_plan(&project, &malformed).unwrap();
+    let task_id = malformed.tasks[0].task_id.clone();
+    let task_before = task_snapshot(&project, &task_id);
+    let plan_before = plan_snapshot(&project, &malformed.plan_id);
+    assert_eq!(task_before.0, "waiting_for_approval");
+
+    let error = orchestrator::approve_plan_task(&project, &malformed.plan_id, &task_id, "reviewer")
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("does not belong to this project"),
+        "an empty owner must be refused, not treated as unowned: {error}"
+    );
+    assert_eq!(
+        task_snapshot(&project, &task_id),
+        task_before,
+        "a refused approval must leave the task row untouched"
+    );
+    assert_eq!(
+        plan_snapshot(&project, &malformed.plan_id),
+        plan_before,
+        "a refused approval must not re-save the plan"
+    );
+}
+
+/// The idempotent path returns the plan when the task is already released —
+/// only for its owner. A foreign plan whose task looks released must still be
+/// refused, and ownership must be decided before that return.
+#[test]
+fn a_foreign_plan_cannot_be_approved_through_its_idempotent_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(
+        &directory.path().join("ApproveForeignReleased"),
+        "ApproveForeignReleased",
+    )
+    .unwrap();
+    let mut foreign = sample_plan(&project, "review gate", TaskCapability::Quality);
+    foreign.project_id = "another-project".to_string();
+    let approved_at = orchestrator::now_ms();
+    {
+        let task = &mut foreign.tasks[0];
+        task.state = TaskState::Completed;
+        task.approved_by = Some("their-reviewer".to_string());
+        task.approved_at_ms = Some(approved_at);
+        task.finished_at_ms = Some(approved_at);
+    }
+    foreign.recompute_state();
+    orchestrator::save_plan(&project, &foreign).unwrap();
+    let task_id = foreign.tasks[0].task_id.clone();
+    let task_before = task_snapshot(&project, &task_id);
+    let plan_before = plan_snapshot(&project, &foreign.plan_id);
+    assert_eq!(task_before.1.as_deref(), Some("their-reviewer"));
+
+    let error = orchestrator::approve_plan_task(&project, &foreign.plan_id, &task_id, "reviewer")
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("does not belong to this project"),
+        "an already-released foreign task must still be refused: {error}"
+    );
+    assert_eq!(
+        task_snapshot(&project, &task_id),
+        task_before,
+        "the foreign approver and timestamps must not be rewritten"
+    );
+    assert_eq!(
+        plan_snapshot(&project, &foreign.plan_id),
+        plan_before,
+        "the foreign plan row must not be rewritten"
+    );
+}
+
+/// A refused approval must leave no half-applied transaction behind.
+///
+/// A failure *after* the write inside the approval transaction cannot be
+/// induced without a failure seam in production code, which this task
+/// forbids — the only refusal that would follow a successful `UPDATE` is the
+/// post-commit plan reload, and that cannot fail for an existing plan whose
+/// ownership already passed. What is provable instead is the property that
+/// matters: every refusal path leaves both rows byte-identical (nothing was
+/// written, nothing was committed early), and the same project can still
+/// approve afterwards (nothing was left locked or poisoned).
+#[test]
+fn every_approval_refusal_leaves_the_rows_untouched() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("ApproveRefusals"), "ApproveRefusals").unwrap();
+    let plan = approval_plan(&project, "review the exported model");
+    let task_id = plan.tasks[0].task_id.clone();
+    let task_before = task_snapshot(&project, &task_id);
+    let plan_before = plan_snapshot(&project, &plan.plan_id);
+
+    let no_plan = orchestrator::approve_plan_task(&project, "no-such-plan", &task_id, "reviewer")
+        .unwrap_err();
+    assert!(no_plan.to_string().contains("no execution plan"));
+    let no_task =
+        orchestrator::approve_plan_task(&project, &plan.plan_id, "no-such-task", "reviewer")
+            .unwrap_err();
+    assert!(no_task.to_string().contains("is not part of plan"));
+    let empty_approver =
+        orchestrator::approve_plan_task(&project, &plan.plan_id, &task_id, "   ").unwrap_err();
+    assert!(empty_approver.to_string().contains("approver is required"));
+
+    assert_eq!(
+        task_snapshot(&project, &task_id),
+        task_before,
+        "no refusal may move the task row"
+    );
+    assert_eq!(
+        plan_snapshot(&project, &plan.plan_id),
+        plan_before,
+        "no refusal may re-save the plan row"
+    );
+
+    // The refusals released nothing and left the gate intact.
+    let approved =
+        orchestrator::approve_plan_task(&project, &plan.plan_id, &task_id, "reviewer").unwrap();
+    assert_eq!(approved.state, TaskState::Completed);
+    let released = task_snapshot(&project, &task_id);
+    assert_eq!(released.0, "completed");
+    assert_eq!(released.1.as_deref(), Some("reviewer"));
+    assert!(released.2.is_some() && released.3.is_some());
 }
