@@ -352,3 +352,204 @@ fn plan_tasks_carry_the_job_type_they_can_actually_run() {
         task.has_job_path() == (task.capability == TaskCapability::Image)
     }));
 }
+
+// ── R-4am: cancellation versus dispatch ────────────────────────────────────
+//
+// The race is a stale window, not a timing accident: `cancel_plan` retires the
+// tasks that link a live job, so a claim whose row has not been inserted yet is
+// invisible to it. These tests drive that exact sequence through the real
+// claim, cancellation, insert and reconciliation code — no sleeps, no
+// production test seams — and assert the resulting row state.
+
+fn job_state(project: &ProjectState, job_id: &str) -> Option<(String, i64)> {
+    use rusqlite::OptionalExtension;
+    project
+        .with_db(|db| {
+            db.query_row(
+                "SELECT status, cancellation_requested FROM jobs WHERE job_id=?1",
+                rusqlite::params![job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+        })
+        .unwrap()
+}
+
+/// The worker's own claim predicate (`jobs.rs`): a row is runnable only while
+/// it is queued, unflagged for cancellation and free of a reservation.
+fn runnable_jobs(project: &ProjectState, job_id: &str) -> i64 {
+    project
+        .with_db(|db| {
+            db.query_row(
+                "SELECT COUNT(*) FROM jobs WHERE job_id=?1 AND status='queued'
+                 AND cancellation_requested=0 AND reserved_at_ms IS NULL",
+                rusqlite::params![job_id],
+                |row| row.get(0),
+            )
+        })
+        .unwrap()
+}
+
+/// Claim the plan's only task exactly as the driver does, returning the
+/// deterministic job id the claim minted.
+fn claim_only_task(project: &ProjectState, plan: &ExecutionPlan) -> String {
+    let task_id = plan.tasks[0].task_id.clone();
+    match orchestrator::claim_task_for_dispatch(project, &task_id, &plan.plan_id, None).unwrap() {
+        orchestrator::TaskClaim::Won { job_id, .. } => job_id,
+        other => panic!("expected a won claim, got {other:?}"),
+    }
+}
+
+/// The insert the canonical creation path performs, under the claimed id.
+fn insert_claimed_job(project: &ProjectState, job_id: &str) {
+    crate::jobs::insert_job_with_id(
+        project,
+        &uuid::Uuid::parse_str(job_id).unwrap(),
+        crate::jobs::IMAGE_GENERATION_JOB_TYPE,
+        "{}".to_string(),
+        1,
+    )
+    .unwrap();
+}
+
+/// Ordering A — the cancellation commits between the claim and the insert.
+/// The snapshot cannot see the claim, so the re-check after creation is the
+/// only thing that can stop the row from running under a cancelled plan.
+#[test]
+fn a_cancellation_before_the_insert_still_reaps_the_created_job() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("CancelA"), "CancelA").unwrap();
+    let plan = sample_plan(
+        &project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
+    orchestrator::save_plan(&project, &plan).unwrap();
+    let task_id = plan.tasks[0].task_id.clone();
+
+    // Dispatch claims the task and is descheduled before it creates the row.
+    let job_id = claim_only_task(&project, &plan);
+    assert!(job_state(&project, &job_id).is_none());
+
+    // Cancellation arrives inside that window: the claim has no row, so the
+    // snapshot returns nothing to cancel.
+    let (cancelled, live) = orchestrator::cancel_plan(&project, &plan.plan_id).unwrap();
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+    assert!(
+        live.is_empty(),
+        "a claim without a job row is invisible to the cancellation snapshot"
+    );
+
+    // Creation resumes and inserts the row the claim authorized: runnable,
+    // and owned by a plan that has already been cancelled.
+    insert_claimed_job(&project, &job_id);
+    assert_eq!(runnable_jobs(&project, &job_id), 1);
+
+    // Dispatch re-reads ownership and reaps it.
+    let released =
+        orchestrator::release_cancelled_dispatch(&project, &plan.plan_id, &task_id, &job_id)
+            .unwrap();
+    assert!(
+        released.is_some(),
+        "dispatch must notice that the plan released the task"
+    );
+    let (status, cancellation_requested) = job_state(&project, &job_id).unwrap();
+    assert_eq!(status, "cancelled");
+    assert_eq!(cancellation_requested, 1);
+    assert_eq!(
+        runnable_jobs(&project, &job_id),
+        0,
+        "no runnable job may survive cancellation"
+    );
+
+    // The task stays cancelled: sync and retry authorization never revive it.
+    let synced = orchestrator::synchronize_plan(&project, &plan.plan_id).unwrap();
+    assert_eq!(synced.task(&task_id).unwrap().state, TaskState::Cancelled);
+    assert!(
+        orchestrator::authorize_retries(&project, &plan.plan_id)
+            .unwrap()
+            .is_empty()
+    );
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.task(&task_id).unwrap().state, TaskState::Cancelled);
+}
+
+/// Ordering B — the insert commits before the cancellation. The cancellation
+/// snapshot sees the linked row and reaps it through the normal live-job path;
+/// the re-check must then be a harmless no-op and repeated cancellation must
+/// stay idempotent.
+#[test]
+fn a_cancellation_after_the_insert_reaps_it_through_the_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("CancelB"), "CancelB").unwrap();
+    let plan = sample_plan(
+        &project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
+    orchestrator::save_plan(&project, &plan).unwrap();
+    let task_id = plan.tasks[0].task_id.clone();
+
+    let job_id = claim_only_task(&project, &plan);
+    insert_claimed_job(&project, &job_id);
+    assert_eq!(runnable_jobs(&project, &job_id), 1);
+
+    let (cancelled, live) = orchestrator::cancel_plan(&project, &plan.plan_id).unwrap();
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+    assert_eq!(
+        live,
+        vec![job_id.clone()],
+        "the snapshot sees a linked live job"
+    );
+    for live_job in &live {
+        crate::jobs::request_cancellation(&project, live_job).unwrap();
+    }
+    assert_eq!(job_state(&project, &job_id).unwrap().0, "cancelled");
+    assert_eq!(runnable_jobs(&project, &job_id), 0);
+
+    // The post-creation re-check runs here too: already terminal, no error,
+    // still cancelled, and no second state change.
+    let released =
+        orchestrator::release_cancelled_dispatch(&project, &plan.plan_id, &task_id, &job_id)
+            .unwrap();
+    assert!(released.is_some());
+    assert_eq!(job_state(&project, &job_id), Some(("cancelled".into(), 1)));
+
+    // Repeated cancellation is idempotent and reaps nothing twice.
+    let (again, live_again) = orchestrator::cancel_plan(&project, &plan.plan_id).unwrap();
+    assert_eq!(again.state, TaskState::Cancelled);
+    assert!(live_again.is_empty());
+    assert_eq!(job_state(&project, &job_id), Some(("cancelled".into(), 1)));
+}
+
+/// Control — a dispatch nobody cancelled keeps its job runnable, so the re-check
+/// cannot become an accidental cancellation path for healthy plans.
+#[test]
+fn an_uncancelled_dispatch_keeps_its_job_runnable() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("CancelC"), "CancelC").unwrap();
+    let plan = sample_plan(
+        &project,
+        "generate an image of a crate",
+        TaskCapability::Image,
+    );
+    orchestrator::save_plan(&project, &plan).unwrap();
+    let task_id = plan.tasks[0].task_id.clone();
+
+    let job_id = claim_only_task(&project, &plan);
+    insert_claimed_job(&project, &job_id);
+
+    let released =
+        orchestrator::release_cancelled_dispatch(&project, &plan.plan_id, &task_id, &job_id)
+            .unwrap();
+    assert!(released.is_none(), "a live plan owns its dispatch");
+    assert_eq!(job_state(&project, &job_id), Some(("queued".into(), 0)));
+    assert_eq!(runnable_jobs(&project, &job_id), 1);
+
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.task(&task_id).unwrap().state, TaskState::Queued);
+}

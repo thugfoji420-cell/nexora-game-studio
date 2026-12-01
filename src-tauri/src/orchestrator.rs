@@ -2761,7 +2761,16 @@ fn dispatch_task(
         Ok(DispatchResult::Dispatched { job_id: job_id.clone() })
     })();
     match outcome {
-        Ok(done) => Ok(done),
+        Ok(done) => {
+            // A cancellation can commit after the claim but before this row
+            // existed: its snapshot joins `jobs`, so it has nothing to
+            // cancel, and the row created here would run under a plan that
+            // no longer owns it. Re-read ownership now that the row exists.
+            if let Some(reason) = release_cancelled_dispatch(project, plan_id, task_id, &job_id)? {
+                return Ok(DispatchResult::Deferred { reason });
+            }
+            Ok(done)
+        }
         Err(error) => compensate_claim(project, plan_id, task_id, &job_id, &error, &input),
     }
 }
@@ -3536,6 +3545,64 @@ fn verify_linkage(
         )));
     }
     Ok(())
+}
+
+/// Reap a job whose plan released the task while the row was being created.
+///
+/// `cancel_plan` retires exactly the tasks that still link a live job, so a
+/// task claimed before its row exists is invisible to that pass: the task is
+/// cancelled, the caller has no job id to cancel, and the row this dispatch
+/// is about to insert would be owned by no live plan — yet perfectly
+/// runnable. That is the whole race, and it has exactly two orderings:
+///
+/// - The insert commits **before** the cancellation does: the cancellation's
+///   own snapshot sees the row and cancels it through the normal live-job
+///   path, so nothing is left to do here.
+/// - The insert commits **after** the cancellation does: the task (or its
+///   plan) is already `cancelled` in this read, and the freshly created row
+///   is cancelled here.
+///
+/// The read happens after the insert committed, so whichever side committed
+/// first, one of the two paths observes it. This writes no task state, so a
+/// cancelled task can never be resurrected by a dispatch that lost the race;
+/// a runnable job can never outlive the cancellation. A refused cancellation
+/// is returned as an error rather than swallowed: the row is still live, so
+/// the failure must reach the operator.
+pub(crate) fn release_cancelled_dispatch(
+    project: &ProjectState,
+    plan_id: &str,
+    task_id: &str,
+    job_id: &str,
+) -> Result<Option<String>, OrchestrationError> {
+    let states: Option<(String, String)> = project.with_db(|db| {
+        db.query_row(
+            "SELECT t.state, p.state FROM orchestration_tasks t
+             JOIN orchestration_plans p ON p.plan_id = t.plan_id
+             WHERE t.plan_id=?1 AND t.task_id=?2",
+            rusqlite::params![plan_id, task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+    })?;
+    // Missing rows mean no plan can confirm ownership of the work either.
+    let released = match states {
+        Some((task_state, plan_state)) => {
+            task_state == TaskState::Cancelled.as_str()
+                || plan_state == TaskState::Cancelled.as_str()
+        }
+        None => true,
+    };
+    if !released {
+        return Ok(None);
+    }
+    crate::jobs::request_cancellation(project, job_id).map_err(|error| {
+        OrchestrationError(format!(
+            "created job {job_id} had to be cancelled because plan {plan_id} released task {task_id} during dispatch, but cancellation failed: {error}"
+        ))
+    })?;
+    Ok(Some(format!(
+        "plan {plan_id} released task {task_id} during dispatch; created job {job_id} was cancelled"
+    )))
 }
 
 #[cfg(test)]
