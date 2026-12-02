@@ -2981,6 +2981,10 @@ pub struct AdvanceOutcome {
 /// waits already park on the job row's `not_before_ms`. Immediate in-pass
 /// retry is therefore bounded and resource-safe without a scheduler, a new
 /// table, or a migration.
+///
+/// A recovery failure fails the whole pass: nothing is synchronized or
+/// dispatched from a snapshot that may still hold rows a dead worker owns, and
+/// the failure is reported with its original cause instead of being discarded.
 pub fn advance_plan(
     project: &ProjectState,
     plan_id: &str,
@@ -2993,7 +2997,21 @@ pub fn advance_plan(
     // R9 recovery first: retire what a dead worker left `running` past its
     // lease, so the sync below observes settled rows. Safe while working —
     // live heartbeats renew leases, and this only retires expired ones.
-    let _ = crate::jobs::recover_expired(project);
+    //
+    // A failed recovery is fatal to this invocation, never a discarded
+    // `let _ =`: it is also the only ownership proof this pass has
+    // (`synchronize_plan` writes plan rows without asking who owns the
+    // project), so continuing would let a session whose lock was taken over
+    // rewrite the plan and dispatch from rows another session owns. The
+    // original `JobError` (lock, database, io) travels in the message so the
+    // command reports why the pass did not run. Recovery commits row by row,
+    // so a failure part way through leaves the rows it already settled
+    // settled; the next pass selects only rows still `running` and resumes.
+    crate::jobs::recover_expired(project).map_err(|error| {
+        OrchestrationError(format!(
+            "job recovery failed before advancing plan {plan_id}: {error}"
+        ))
+    })?;
     // Tasks deferred earlier in this pass are skipped on later iterations:
     // a deferral blocks only its own task, and tasks behind a
     // transiently-blocked head must still get their chance in the same pass.

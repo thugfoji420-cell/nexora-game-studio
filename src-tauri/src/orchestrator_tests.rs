@@ -2083,6 +2083,33 @@ fn a_refused_snapshot_leaves_other_tasks_and_plans_untouched() {
         other_task_before
     );
 }
+// --- F4: a plan recovery failure is reported, never discarded ---
+//
+// `advance_plan` starts with the lease-aware recovery pass, which is also the
+// only ownership proof the driver has: `synchronize_plan` writes plan rows
+// without asking who owns the project. These tests displace this session's
+// lock the way a takeover does (the bytes on disk stop being ours) and drive
+// the real driver, so discarding the recovery result again would let a
+// displaced session rewrite the plan and dispatch from it.
+
+/// The lock file this session's ownership proof is read from (the fixture for
+/// `project::LOCK_FILENAME`).
+fn plan_lock_path(project: &ProjectState) -> std::path::PathBuf {
+    project.root.join(".nexora.lock")
+}
+
+/// Replace this session's lock record with bytes that prove nothing and return
+/// the original record, so a caller can restore ownership for a retry.
+fn displace_plan_lock(project: &ProjectState) -> Vec<u8> {
+    let path = plan_lock_path(project);
+    let original = std::fs::read(&path).expect("an open session holds a lock record");
+    std::fs::write(&path, b"{ \"not\": \"this session's lock\" }\n").unwrap();
+    assert!(
+        !project.owns_project_lock(),
+        "the displacement must be observable as lost ownership"
+    );
+    original
+}
 
 fn job_count(project: &ProjectState) -> i64 {
     project
@@ -2090,6 +2117,208 @@ fn job_count(project: &ProjectState) -> i64 {
         .unwrap()
 }
 
+/// Recovery succeeds, and the pass it belongs to still advances the plan.
+#[test]
+fn a_settled_lease_does_not_stop_the_pass_from_advancing() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("RecoverAdvance"), "RecoverAdvance").unwrap();
+    let plan = saved_image_plan(&project);
+    let task_id = plan.tasks[0].task_id.clone();
+    // A dead worker's expired lease, unrelated to this plan.
+    let dead = uuid::Uuid::now_v7().to_string();
+    project
+        .with_db(|db| {
+            db.execute(
+                "INSERT INTO jobs (job_id,job_type,status,payload_json,payload_version,created_at_ms,updated_at_ms,started_at_ms,max_attempts,attempt_count,owner_token) VALUES (?1,'image.generate','running','{}',1,1,0,1,1,1,'dead-worker')",
+                rusqlite::params![&dead],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let parts = image_parts();
+    let outcome = orchestrator::advance_plan(&project, &plan.plan_id, &dispatch_ctx(&parts))
+        .expect("a recovery that succeeds must not fail the pass");
+
+    assert_eq!(
+        outcome.dispatched,
+        vec![task_id.clone()],
+        "the pass still dispatches after a successful recovery"
+    );
+    let retired = job_state(&project, &dead).expect("the recovered row survives as history");
+    assert_ne!(retired.0, "running", "the expired lease must be retired");
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.task(&task_id).unwrap().state, TaskState::Queued);
+}
+
+/// The failure reaches the caller with the original `JobError` intact: the
+/// command layer reports why the pass did not run instead of advancing.
+#[test]
+fn a_failed_recovery_is_reported_with_its_original_cause() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("RecoverFails"), "RecoverFails").unwrap();
+    let plan = saved_image_plan(&project);
+    let task_id = plan.tasks[0].task_id.clone();
+    let _original = displace_plan_lock(&project);
+
+    let parts = image_parts();
+    let error = orchestrator::advance_plan(&project, &plan.plan_id, &dispatch_ctx(&parts))
+        .expect_err("a recovery this pass cannot perform must fail it");
+
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "job recovery failed before advancing plan {}: {}",
+            plan.plan_id,
+            crate::jobs::JobError::NotProjectOwner
+        ),
+        "the original recovery error is preserved, not translated"
+    );
+    let stored = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.task(&task_id).unwrap().state,
+        TaskState::Planned,
+        "the failed task must not be marked dispatched"
+    );
+}
+
+/// A failed recovery advances nothing and dispatches nothing: no job row and
+/// no plan write may follow it.
+#[test]
+fn a_failed_recovery_writes_neither_a_job_nor_a_plan_update() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("RecoverNoWrite"), "RecoverNoWrite").unwrap();
+    let plan = saved_image_plan(&project);
+    let plan_before = plan_snapshot(&project, &plan.plan_id);
+    let tasks_before: Vec<RuntimeTaskRow> = plan
+        .tasks
+        .iter()
+        .map(|task| runtime_task_row(&project, &task.task_id))
+        .collect();
+    let jobs_before = job_count(&project);
+    let _original = displace_plan_lock(&project);
+
+    let parts = image_parts();
+    let error = orchestrator::advance_plan(&project, &plan.plan_id, &dispatch_ctx(&parts))
+        .expect_err("a failed recovery must fail the pass");
+    assert!(error.to_string().contains("job recovery failed"));
+
+    assert_eq!(
+        job_count(&project),
+        jobs_before,
+        "no dispatch may create a job after a failed recovery"
+    );
+    assert_eq!(
+        plan_snapshot(&project, &plan.plan_id),
+        plan_before,
+        "the plan row is not rewritten from a snapshot recovery did not settle"
+    );
+    for (task, before) in plan.tasks.iter().zip(tasks_before.iter()) {
+        assert_eq!(
+            &runtime_task_row(&project, &task.task_id),
+            before,
+            "no task may move when recovery failed"
+        );
+    }
+}
+
+/// A failed pass leaves every other plan and task exactly as it was.
+#[test]
+fn a_failed_recovery_leaves_unrelated_plans_untouched() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("RecoverScope"), "RecoverScope").unwrap();
+    let plan = saved_image_plan(&project);
+    let other = sample_plan(
+        &project,
+        "generate an image of a different crate",
+        TaskCapability::Image,
+    );
+    orchestrator::save_plan(&project, &other).unwrap();
+    let other_plan_before = plan_snapshot(&project, &other.plan_id);
+    let other_task_before = runtime_task_row(&project, &other.tasks[0].task_id);
+    let own_task_before = runtime_task_row(&project, &plan.tasks[0].task_id);
+    let _original = displace_plan_lock(&project);
+
+    let parts = image_parts();
+    assert!(orchestrator::advance_plan(&project, &plan.plan_id, &dispatch_ctx(&parts)).is_err());
+
+    assert_eq!(
+        plan_snapshot(&project, &other.plan_id),
+        other_plan_before,
+        "another plan is never part of this pass"
+    );
+    assert_eq!(
+        runtime_task_row(&project, &other.tasks[0].task_id),
+        other_task_before,
+        "another plan's task is untouched"
+    );
+    assert_eq!(
+        runtime_task_row(&project, &plan.tasks[0].task_id),
+        own_task_before,
+        "the target plan's own task is untouched by a pass that never ran"
+    );
+    assert_eq!(job_count(&project), 0);
+}
+
+/// The failure is transient: once ownership is restored the same call runs a
+/// normal pass, so a lock dispute costs one refused pass, not a lost plan.
+#[test]
+fn a_pass_refused_by_a_failed_recovery_succeeds_once_ownership_returns() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("RecoverRetry"), "RecoverRetry").unwrap();
+    let plan = saved_image_plan(&project);
+    let task_id = plan.tasks[0].task_id.clone();
+    let original = displace_plan_lock(&project);
+
+    let parts = image_parts();
+    let error = orchestrator::advance_plan(&project, &plan.plan_id, &dispatch_ctx(&parts))
+        .expect_err("the displaced session cannot recover");
+    assert!(
+        error.to_string().contains("does not own the project lock"),
+        "{error}"
+    );
+
+    std::fs::write(plan_lock_path(&project), &original).unwrap();
+    assert!(
+        project.owns_project_lock(),
+        "the fixture restored this session's record"
+    );
+    let outcome = orchestrator::advance_plan(&project, &plan.plan_id, &dispatch_ctx(&parts))
+        .expect("the retry runs the pass the failed one refused");
+
+    assert_eq!(outcome.dispatched, vec![task_id]);
+    assert_eq!(job_count(&project), 1);
+}
+
+/// The non-error contract is unchanged: a settled plan still returns the
+/// outcome the callers read, with nothing dispatched.
+#[test]
+fn a_settled_plan_still_returns_its_outcome_after_a_successful_recovery() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("RecoverSettled"), "RecoverSettled").unwrap();
+    let plan = saved_image_plan(&project);
+    orchestrator::cancel_plan(&project, &plan.plan_id).unwrap();
+
+    let parts = image_parts();
+    let outcome = orchestrator::advance_plan(&project, &plan.plan_id, &dispatch_ctx(&parts))
+        .expect("a recoverable pass on a settled plan still succeeds");
+
+    assert_eq!(outcome.plan_id, plan.plan_id);
+    assert_eq!(outcome.plan_state, "cancelled");
+    assert!(outcome.dispatched.is_empty());
+    assert!(outcome.deferred.is_empty());
+    assert_eq!(job_count(&project), 0);
+}
 // --- F3-B FOLLOW-UP: the reconciliation writers are fenced too ---
 //
 // `record_failure_fenced` is the one write behind the five previously unfenced
