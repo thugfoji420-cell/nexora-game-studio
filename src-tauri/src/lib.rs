@@ -6673,6 +6673,14 @@ async fn create_image_from_smart_brain(
         Ok(created) => {
             let job_id = created.job.job_id.clone();
             let now = orchestrator::now_ms();
+            // The persisted row this submission observed, captured before the
+            // in-memory claim is applied: job creation awaited, so a
+            // cancellation or a driver claim may own the row by now.
+            let observed = plan
+                .tasks
+                .iter()
+                .find(|task| task.capability == capability)
+                .map(orchestrator::TaskVersion::of);
             if let Some(task) = plan
                 .tasks
                 .iter_mut()
@@ -6695,7 +6703,7 @@ async fn create_image_from_smart_brain(
                 .tasks
                 .iter()
                 .find(|task| task.capability == capability);
-            persist_submitted_task(&project, &plan, linked)
+            persist_submitted_task(&project, &plan, linked, observed.as_ref())
                 .map_err(|error| submission_link_error(&state, &job_id, error))?;
             Ok(serde_json::json!({
                 "methodId": provider_id,
@@ -6723,13 +6731,32 @@ async fn create_image_from_smart_brain(
 /// two writes are not one transaction, and nothing here pretends otherwise: if
 /// the task row moved and the plan save failed, the row keeps the truthful
 /// runtime claim and the next `synchronize_plan` reconciles the plan.
-fn persist_submitted_task(
+///
+/// The claim is written only over the row this submission observed
+/// (`observed`, captured when the plan was persisted). Job creation is an
+/// `await`, so a cancellation or a driver claim can commit in between; writing
+/// the claim unconditionally would overwrite that newer state (and clear an
+/// approver with it). A refusal is reported to the caller with the job id, not
+/// turned into a success.
+pub(crate) fn persist_submitted_task(
     project: &ProjectState,
     plan: &orchestrator::ExecutionPlan,
     linked: Option<&orchestrator::PlanTask>,
+    observed: Option<&orchestrator::TaskVersion>,
 ) -> Result<(), orchestrator::OrchestrationError> {
     if let Some(task) = linked {
-        orchestrator::save_task(project, task)?;
+        let Some(observed) = observed else {
+            return Err(orchestrator::OrchestrationError(format!(
+                "task {} was not part of the plan this submission observed, so its link cannot be recorded",
+                task.task_id
+            )));
+        };
+        if !orchestrator::save_task_versioned(project, task, observed)? {
+            return Err(orchestrator::OrchestrationError(format!(
+                "task {} changed concurrently (state, job, attempts or provider moved) after the plan was persisted; the submission link was not recorded",
+                task.task_id
+            )));
+        }
     }
     orchestrator::save_plan(project, plan)
 }
@@ -6756,24 +6783,30 @@ fn submission_link_error(
 
 /// Record a failed submission on the plan's first executable task. Best effort:
 /// the caller still returns the original error, which is the truth the user sees.
-fn fail_first_task(
+///
+/// The write is fenced on the row the plan snapshot held: a concurrent
+/// cancellation, claim or approval release owns the task now, and must not be
+/// overwritten with this failure — nor lose its approver to the unconditional
+/// column set — so a stale failure is logged instead of written.
+pub(crate) fn fail_first_task(
     project: &ProjectState,
     plan: &mut orchestrator::ExecutionPlan,
     kind: orchestrator::FailureKind,
     detail: &str,
 ) {
     let now = orchestrator::now_ms();
-    let mut failed: Option<orchestrator::PlanTask> = None;
+    let mut failed: Option<(orchestrator::PlanTask, orchestrator::TaskVersion)> = None;
     if let Some(task) = plan
         .tasks
         .iter_mut()
         .find(|task| task.has_job_path() && !task.state.is_terminal())
     {
+        let observed = orchestrator::TaskVersion::of(task);
         task.state = orchestrator::TaskState::Failed;
         task.error_kind = Some(kind);
         task.error_detail = Some(detail.to_string());
         task.finished_at_ms = Some(now);
-        failed = Some(task.clone());
+        failed = Some((task.clone(), observed));
     }
     plan.updated_at_ms = now;
     plan.recompute_state();
@@ -6781,13 +6814,19 @@ fn fail_first_task(
     // Both writes stay best effort because the caller already returns the
     // submission's own error, which is the truth the user sees; a failure here
     // is logged rather than discarded, so a lost failure record is observable.
-    if let Some(task) = failed.as_ref() {
-        if let Err(error) = orchestrator::save_task(project, task) {
-            tracing::warn!(
+    if let Some((task, observed)) = failed.as_ref() {
+        match orchestrator::save_task_versioned(project, task, observed) {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(
+                event = "orchestration_failure_task_save_stale",
+                task_id = %task.task_id,
+                "a concurrent transition owns this task; the submission failure was not written over it"
+            ),
+            Err(error) => tracing::warn!(
                 event = "orchestration_failure_task_save_failed",
                 task_id = %task.task_id,
                 %error
-            );
+            ),
         }
     }
     if let Err(error) = orchestrator::save_plan(project, plan) {
@@ -7826,7 +7865,14 @@ async fn start_task(
     };
     // Link the real job to its planned task. A job that was only submitted is
     // `queued`; completion is observed from the job record by
-    // `sync_execution_plan`, never asserted here.
+    // `sync_execution_plan`, never asserted here. The row this submission
+    // observed is captured first: creation awaited, so a cancellation or a
+    // driver claim may own the task by now and must not be overwritten.
+    let observed = plan
+        .tasks
+        .iter()
+        .find(|task| task.capability == capability)
+        .map(orchestrator::TaskVersion::of);
     if let Some(task) = plan
         .tasks
         .iter_mut()
@@ -7844,7 +7890,7 @@ async fn start_task(
         .tasks
         .iter()
         .find(|task| task.capability == capability);
-    persist_submitted_task(&project, &plan, linked)
+    persist_submitted_task(&project, &plan, linked, observed.as_ref())
         .map_err(|error| submission_link_error(&state, &job_id, error))?;
     Ok(smart_brain::StartedTask {
         job_id,

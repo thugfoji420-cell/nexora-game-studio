@@ -42,7 +42,7 @@
 
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use crate::creation_factory::{self, FactoryRoute};
@@ -1991,29 +1991,115 @@ pub fn save_plan(
     outcome.map_err(OrchestrationError)
 }
 
-/// Persist the runtime columns of the tasks a transition just changed.
-///
-/// A plan snapshot must not rewrite rows it did not observe, so every state,
-/// failure or recovery move is written through the single-row writer before
-/// the structural save runs.
-fn persist_tasks(
+/// The runtime fields a concurrent writer can move while another caller holds a
+/// task snapshot. Every production runtime transition — dispatch claim, job
+/// link, linkage reset, cancellation, approval release, recorded failure,
+/// recovery, retry — changes at least one of them, so a row that still matches
+/// is still the row the snapshot observed. The approval fields are covered
+/// through `state`: they move only in the release transaction that also moves
+/// the task to `completed`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskVersion {
+    pub state: TaskState,
+    pub job_id: Option<String>,
+    pub attempts: i64,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+}
+
+impl TaskVersion {
+    pub fn of(task: &PlanTask) -> Self {
+        Self {
+            state: task.state,
+            job_id: task.job_id.clone(),
+            attempts: task.attempts as i64,
+            provider_id: task.provider_id.clone(),
+            model: task.model.clone(),
+        }
+    }
+}
+
+/// Persist the tasks a snapshot changed, refusing any row whose runtime version
+/// moved since the snapshot was read. Returns `false` at the first refusal:
+/// writes before it are truthful partial progress, and the caller must reload
+/// instead of treating the snapshot as applied.
+fn persist_tasks_versioned(
     project: &ProjectState,
     plan: &ExecutionPlan,
     task_ids: &[String],
-) -> Result<(), OrchestrationError> {
+    versions: &HashMap<String, TaskVersion>,
+) -> Result<bool, OrchestrationError> {
+    let mut written: HashSet<&str> = HashSet::new();
     for task_id in task_ids {
-        if let Some(task) = plan.task(task_id) {
-            save_task(project, task)?;
+        // A task can appear twice (observed transition + recovery cascade);
+        // the second write would compare against the first write's own result.
+        if !written.insert(task_id.as_str()) {
+            continue;
+        }
+        let (Some(task), Some(version)) = (plan.task(task_id), versions.get(task_id)) else {
+            continue;
+        };
+        if !save_task_versioned(project, task, version)? {
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+/// The runtime version of every task in `plan`, as observed at one point in
+/// time.
+fn task_versions(plan: &ExecutionPlan) -> HashMap<String, TaskVersion> {
+    plan.tasks
+        .iter()
+        .map(|task| (task.task_id.clone(), TaskVersion::of(task)))
+        .collect()
+}
+
+/// Record a failure (and the cascade it triggers) only while every row the
+/// cascade touches still matches `versions`.
+///
+/// The reconciliation writers below — the exhausted-budget refusal, the two
+/// compensation paths, and both triage refusals — each decide from a plan they
+/// read a moment earlier, with no transaction covering the decision. This is
+/// that decision's write: the cascade is built in memory, persisted through the
+/// same per-row version fence `synchronize_plan` uses, and the structural plan
+/// save is skipped when a row moved. Rows written before a refusal are truthful
+/// partial progress (settled dependants), exactly like
+/// [`persist_tasks_versioned`].
+///
+/// Returns `false` when a concurrent transition owns one of the rows: nothing
+/// stale is written, and the caller must reconcile instead of reporting the
+/// failure as recorded.
+pub(crate) fn record_failure_fenced(
+    project: &ProjectState,
+    plan: &mut ExecutionPlan,
+    task_id: &str,
+    kind: FailureKind,
+    detail: &str,
+    versions: &HashMap<String, TaskVersion>,
+) -> Result<bool, OrchestrationError> {
+    let cancelled = plan.record_failure(task_id, kind, detail);
+    // The causing task is written first: when its fence refuses, no dependant is
+    // cancelled for a failure that was never recorded.
+    let mut changed = vec![task_id.to_string()];
+    changed.extend(cancelled);
+    if !persist_tasks_versioned(project, plan, &changed, versions)? {
+        return Ok(false);
+    }
+    plan.recompute_state();
+    plan.updated_at_ms = now_ms();
+    save_plan(project, &*plan)?;
+    Ok(true)
 }
 
 /// Persist one task's current state without rewriting the whole plan.
+///
+/// Only fixtures write through this now. Every production transition is either
+/// the per-row version fence ([`save_task_versioned`] /
+/// [`record_failure_fenced`]) or a guarded single-row writer, so the
+/// unconditional write is no longer reachable from the app.
+#[cfg(test)]
 pub fn save_task(project: &ProjectState, task: &PlanTask) -> Result<(), OrchestrationError> {
-    // Unconditional write preserved for existing callers (linking, sync):
-    // they own the row by construction. Concurrent-claim paths must use
-    // `save_task_expected` so a lost race surfaces instead of overwriting.
     save_task_guarded(project, task, None).map(|_| ())
 }
 
@@ -2027,13 +2113,35 @@ pub fn save_task_expected(
     task: &PlanTask,
     expected: TaskState,
 ) -> Result<bool, OrchestrationError> {
-    save_task_guarded(project, task, Some(expected))
+    save_task_guarded(project, task, Some(TaskGuard::ExpectedState(expected)))
+}
+
+/// Persist one task only while its runtime fields still match `version`.
+///
+/// A state-only fence would let a snapshot overwrite a newer job link or
+/// attempt count that moved without changing the state. Returns `true` when
+/// exactly one row moved; `false` means a concurrent runtime transition won,
+/// and the caller must reconcile instead of writing its snapshot.
+pub fn save_task_versioned(
+    project: &ProjectState,
+    task: &PlanTask,
+    version: &TaskVersion,
+) -> Result<bool, OrchestrationError> {
+    save_task_guarded(project, task, Some(TaskGuard::Version(version)))
+}
+
+enum TaskGuard<'a> {
+    // Reached through `save_task_expected`, whose callers are the crate's test
+    // suites; the lib build still compiles the guard for them.
+    #[allow(dead_code)]
+    ExpectedState(TaskState),
+    Version(&'a TaskVersion),
 }
 
 fn save_task_guarded(
     project: &ProjectState,
     task: &PlanTask,
-    expected: Option<TaskState>,
+    guard: Option<TaskGuard<'_>>,
 ) -> Result<bool, OrchestrationError> {
     let task_id = task.task_id.clone();
     let state = task.state.as_str();
@@ -2049,8 +2157,8 @@ fn save_task_guarded(
     let approved_at = task.approved_at_ms;
     let now = now_ms();
     let changed = project.with_db(|db| {
-        let changed = if let Some(expected) = expected {
-            db.execute(
+        let changed = match guard {
+            Some(TaskGuard::ExpectedState(expected)) => db.execute(
                 "UPDATE orchestration_tasks SET state=?2, attempts=?3, job_id=?4, provider_id=?5,
                         model=?6, error_kind=?7, error_detail=?8, started_at_ms=?9,
                         finished_at_ms=?10, updated_at_ms=?11, approved_by=?12, approved_at_ms=?13
@@ -2071,9 +2179,35 @@ fn save_task_guarded(
                     approved_at,
                     expected.as_str()
                 ],
-            )?
-        } else {
-            db.execute(
+            )?,
+            Some(TaskGuard::Version(version)) => db.execute(
+                "UPDATE orchestration_tasks SET state=?2, attempts=?3, job_id=?4, provider_id=?5,
+                        model=?6, error_kind=?7, error_detail=?8, started_at_ms=?9,
+                        finished_at_ms=?10, updated_at_ms=?11, approved_by=?12, approved_at_ms=?13
+                 WHERE task_id=?1 AND state=?14 AND attempts=?15 AND job_id IS ?16
+                   AND provider_id IS ?17 AND model IS ?18",
+                rusqlite::params![
+                    task_id,
+                    state,
+                    attempts,
+                    job_id,
+                    provider,
+                    model,
+                    error_kind,
+                    error_detail,
+                    started,
+                    finished,
+                    now,
+                    approved_by,
+                    approved_at,
+                    version.state.as_str(),
+                    version.attempts,
+                    version.job_id.as_deref(),
+                    version.provider_id.as_deref(),
+                    version.model.as_deref()
+                ],
+            )?,
+            None => db.execute(
                 "UPDATE orchestration_tasks SET state=?2, attempts=?3, job_id=?4, provider_id=?5,
                         model=?6, error_kind=?7, error_detail=?8, started_at_ms=?9,
                         finished_at_ms=?10, updated_at_ms=?11, approved_by=?12, approved_at_ms=?13
@@ -2093,7 +2227,7 @@ fn save_task_guarded(
                     approved_by,
                     approved_at
                 ],
-            )?
+            )?,
         };
         Ok(changed)
     })?;
@@ -2652,9 +2786,28 @@ pub fn synchronize_plan(
     project: &ProjectState,
     plan_id: &str,
 ) -> Result<ExecutionPlan, OrchestrationError> {
-    let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
+    let plan = load_plan(project, plan_id)?.ok_or_else(|| {
         OrchestrationError(format!("no execution plan {plan_id}"))
     })?;
+    synchronize_snapshot(project, plan)
+}
+
+/// Synchronize one snapshot, remembering the runtime version of every task it
+/// was read from.
+///
+/// The snapshot is a parameter so the version fence is explicit: a snapshot
+/// read before a concurrent cancellation, approval release, claim or relink
+/// cannot overwrite that newer runtime state. When a fence refuses, this skips
+/// the plan write derived from the stale snapshot and returns the persisted
+/// plan, so the caller reconciles against truth instead of a lost update.
+/// Writes that already succeeded before the refusal are truthful partial
+/// progress; the next pass converges.
+pub(crate) fn synchronize_snapshot(
+    project: &ProjectState,
+    mut plan: ExecutionPlan,
+) -> Result<ExecutionPlan, OrchestrationError> {
+    let plan_id = plan.plan_id.clone();
+    let versions = task_versions(&plan);
     if project.manifest.project_id != plan.project_id {
         return Err(OrchestrationError(format!(
             "plan {plan_id} does not belong to this project"
@@ -2666,7 +2819,7 @@ pub fn synchronize_plan(
     // again — sync refuses cancelled tasks, triage skips them and the driver
     // stops on a cancelled plan. Sync runs on every plan read and on every
     // driver pass, so this is where that state converges after a restart.
-    reap_cancelled_plan_jobs(project, plan_id)?;
+    reap_cancelled_plan_jobs(project, &plan_id)?;
     let observed: Vec<(String, String, Option<String>, Option<String>)> = project.with_db(|db| {
         let mut observed = Vec::new();
         for task in &plan.tasks {
@@ -2758,9 +2911,20 @@ pub fn synchronize_plan(
     if changed {
         plan.recompute_state();
         plan.updated_at_ms = now_ms();
-        persist_tasks(project, &plan, &changed_tasks)?;
-        save_plan(project, &plan)?;
-        plan = load_plan(project, plan_id)?.ok_or_else(|| {
+        if persist_tasks_versioned(project, &plan, &changed_tasks, &versions)? {
+            save_plan(project, &plan)?;
+        } else {
+            // A newer runtime transition landed after this snapshot was read.
+            // Keep it: do not write the stale plan structure either, and let
+            // the caller see the persisted plan rather than report a success
+            // the database does not hold.
+            tracing::warn!(
+                event = "orchestration_sync_snapshot_stale",
+                plan_id = %plan_id,
+                "a task changed after this synchronization snapshot; newer runtime state kept"
+            );
+        }
+        plan = load_plan(project, &plan_id)?.ok_or_else(|| {
             OrchestrationError(format!("no execution plan {plan_id}"))
         })?;
     }
@@ -3006,17 +3170,27 @@ fn ineligible_task(
         let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
             OrchestrationError(format!("no execution plan {plan_id}"))
         })?;
+        let versions = task_versions(&plan);
         let detail = plan
             .task(task_id)
             .and_then(|task| task.error_detail.clone())
             .unwrap_or_else(|| "dispatch budget exhausted".to_string());
-        let cancelled = plan.record_failure(task_id, classify_failure(&detail), &detail);
-        let mut changed = cancelled;
-        changed.push(task_id.to_string());
-        persist_tasks(project, &plan, &changed)?;
-        plan.recompute_state();
-        plan.updated_at_ms = now_ms();
-        save_plan(project, &plan)?;
+        // A concurrent transition may own the row now: the failure is recorded
+        // only over the state this decision was made from.
+        if !record_failure_fenced(
+            project,
+            &mut plan,
+            task_id,
+            classify_failure(&detail),
+            &detail,
+            &versions,
+        )? {
+            return Ok(DispatchResult::Deferred {
+                reason: format!(
+                    "task {task_id} changed concurrently before its exhausted budget was recorded; the next pass re-evaluates it"
+                ),
+            });
+        }
         return Ok(DispatchResult::Failed {
             reason: detail,
         });
@@ -3497,16 +3671,24 @@ fn compensate_claim(
         let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
             OrchestrationError(format!("no execution plan {plan_id}"))
         })?;
+        let versions = task_versions(&plan);
         let detail = format!(
             "job identity {job_id} is already owned by an unverifiable row (type {row_type}, status {row_status}): {reason}"
         );
-        let cancelled = plan.record_failure(task_id, FailureKind::Permanent, &detail);
-        let mut changed = cancelled;
-        changed.push(task_id.to_string());
-        persist_tasks(project, &plan, &changed)?;
-        plan.recompute_state();
-        plan.updated_at_ms = now_ms();
-        save_plan(project, &plan)?;
+        if !record_failure_fenced(
+            project,
+            &mut plan,
+            task_id,
+            FailureKind::Permanent,
+            &detail,
+            &versions,
+        )? {
+            return Ok(DispatchResult::Deferred {
+                reason: format!(
+                    "task {task_id} changed concurrently while a foreign job identity was being recorded; the next pass re-evaluates it"
+                ),
+            });
+        }
         return Ok(DispatchResult::Failed { reason: detail });
     }
     let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
@@ -3532,13 +3714,21 @@ fn compensate_claim(
         .map(|task| (task.attempts, task.max_attempts))
     {
         if attempts >= max_attempts {
-            let cancelled = plan.record_failure(task_id, classify_failure(&reason), &reason);
-            let mut changed = cancelled;
-            changed.push(task_id.to_string());
-            persist_tasks(project, &plan, &changed)?;
-            plan.recompute_state();
-            plan.updated_at_ms = now_ms();
-            save_plan(project, &plan)?;
+            let versions = task_versions(&plan);
+            if !record_failure_fenced(
+                project,
+                &mut plan,
+                task_id,
+                classify_failure(&reason),
+                &reason,
+                &versions,
+            )? {
+                return Ok(DispatchResult::Deferred {
+                    reason: format!(
+                        "task {task_id} changed concurrently before its exhausted budget was recorded; the next pass re-evaluates it"
+                    ),
+                });
+            }
             return Ok(DispatchResult::Failed { reason });
         }
     }
@@ -3558,6 +3748,10 @@ enum Triage {
     Reset,
     /// Ambiguous or incompatible linkage: the task was failed closed.
     Failed,
+    /// The failure could not be recorded because a concurrent transition owns
+    /// the row now: nothing was written, and the next pass re-derives the
+    /// outcome from persisted state.
+    Concurrent,
 }
 
 /// Inspect one task/job linkage against the rows. Shared by the claim-race
@@ -3613,17 +3807,19 @@ fn triage_linkage(
         let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
             OrchestrationError(format!("no execution plan {plan_id}"))
         })?;
-        let cancelled = plan.record_failure(
+        let versions = task_versions(&plan);
+        let detail =
+            format!("task links job {job_id} which has no row; manual reconciliation required");
+        if !record_failure_fenced(
+            project,
+            &mut plan,
             task_id,
             FailureKind::Permanent,
-            &format!("task links job {job_id} which has no row; manual reconciliation required"),
-        );
-        let mut changed = cancelled;
-        changed.push(task_id.to_string());
-        persist_tasks(project, &plan, &changed)?;
-        plan.recompute_state();
-        plan.updated_at_ms = now_ms();
-        save_plan(project, &plan)?;
+            &detail,
+            &versions,
+        )? {
+            return Ok(Triage::Concurrent);
+        }
         return Ok(Triage::Failed);
     };
     // The linked row must name work this task could have created. A strict
@@ -3634,17 +3830,18 @@ fn triage_linkage(
         let mut plan = load_plan(project, plan_id)?.ok_or_else(|| {
             OrchestrationError(format!("no execution plan {plan_id}"))
         })?;
-        let cancelled = plan.record_failure(
+        let versions = task_versions(&plan);
+        let detail = format!("task links job {job_id} of incompatible type {job_type}");
+        if !record_failure_fenced(
+            project,
+            &mut plan,
             task_id,
             FailureKind::InvalidInput,
-            &format!("task links job {job_id} of incompatible type {job_type}"),
-        );
-        let mut changed = cancelled;
-        changed.push(task_id.to_string());
-        persist_tasks(project, &plan, &changed)?;
-        plan.recompute_state();
-        plan.updated_at_ms = now_ms();
-        save_plan(project, &plan)?;
+            &detail,
+            &versions,
+        )? {
+            return Ok(Triage::Concurrent);
+        }
         return Ok(Triage::Failed);
     }
     Ok(Triage::Adopted)
@@ -3731,6 +3928,11 @@ fn reconcile_linked_job(
         }),
         Triage::Failed => Ok(DispatchResult::Failed {
             reason: format!("task {task_id} linkage to {job_id} failed closed"),
+        }),
+        Triage::Concurrent => Ok(DispatchResult::Deferred {
+            reason: format!(
+                "task {task_id} changed concurrently while its linkage was being reconciled; the next pass re-evaluates it"
+            ),
         }),
     }
 }

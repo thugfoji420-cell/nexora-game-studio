@@ -1758,10 +1758,15 @@ fn a_structural_save_refreshes_the_definition_and_drops_removed_tasks() {
 // --- F3-FOLLOW-UP-A: a submission's linkage failure must reach its caller ----
 
 /// Queue the plan's first task the way the submit commands do, and return the
-/// pair they hand to `crate::persist_submitted_task`.
-fn submitted_fixture(project: &ProjectState) -> (ExecutionPlan, PlanTask) {
+/// triple they hand to `crate::persist_submitted_task`: the plan, the claimed
+/// task, and the version of the row the submission observed (the state the
+/// plan save above wrote).
+fn submitted_fixture(
+    project: &ProjectState,
+) -> (ExecutionPlan, PlanTask, orchestrator::TaskVersion) {
     let mut plan = sample_plan(project, "generate an image of a crate", TaskCapability::Image);
     orchestrator::save_plan(project, &plan).unwrap();
+    let observed = orchestrator::TaskVersion::of(&plan.tasks[0]);
     let mut task = plan.tasks[0].clone();
     task.state = TaskState::Queued;
     task.job_id = Some("job-submit-1".into());
@@ -1769,16 +1774,16 @@ fn submitted_fixture(project: &ProjectState) -> (ExecutionPlan, PlanTask) {
     plan.tasks[0] = task.clone();
     plan.recompute_state();
     plan.updated_at_ms = orchestrator::now_ms();
-    (plan, task)
+    (plan, task, observed)
 }
 
 #[test]
 fn a_submitted_link_persists_the_task_row_and_the_plan() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("Submit"), "Submit").unwrap();
-    let (plan, task) = submitted_fixture(&project);
+    let (plan, task, observed) = submitted_fixture(&project);
 
-    crate::persist_submitted_task(&project, &plan, Some(&task))
+    crate::persist_submitted_task(&project, &plan, Some(&task), Some(&observed))
         .expect("a valid submission link must persist");
 
     let row = runtime_task_row(&project, &task.task_id);
@@ -1795,11 +1800,11 @@ fn a_failed_plan_save_is_returned_to_the_submission_caller() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("SubmitPlanFail"), "SubmitPlanFail")
         .unwrap();
-    let (mut plan, task) = submitted_fixture(&project);
+    let (mut plan, task, observed) = submitted_fixture(&project);
     // A definition that does not own the stored plan is refused by `save_plan`.
     plan.project_id = "another-project".into();
 
-    let error = crate::persist_submitted_task(&project, &plan, Some(&task))
+    let error = crate::persist_submitted_task(&project, &plan, Some(&task), Some(&observed))
         .expect_err("a refused plan save must not be reported as a stored submission");
     assert!(
         error
@@ -1827,7 +1832,7 @@ fn a_failed_task_save_is_returned_before_the_plan_is_written() {
     let directory = tempfile::tempdir().unwrap();
     let project = ProjectState::create(&directory.path().join("SubmitTaskFail"), "SubmitTaskFail")
         .unwrap();
-    let (plan, task) = submitted_fixture(&project);
+    let (plan, task, observed) = submitted_fixture(&project);
     let before = plan_snapshot(&project, &plan.plan_id);
     // A persistence layer that cannot accept the row: the required write fails.
     project
@@ -1837,7 +1842,7 @@ fn a_failed_task_save_is_returned_before_the_plan_is_written() {
         })
         .unwrap();
 
-    let error = crate::persist_submitted_task(&project, &plan, Some(&task))
+    let error = crate::persist_submitted_task(&project, &plan, Some(&task), Some(&observed))
         .expect_err("a failed task save must reach the caller");
     assert!(!error.to_string().is_empty());
     assert_eq!(
@@ -1853,4 +1858,602 @@ fn a_submission_link_failure_names_the_job_and_the_cause() {
     assert!(message.contains("job-submit-1"), "{message}");
     assert!(message.contains("database is locked"), "{message}");
     assert!(message.contains("could not be recorded"), "{message}");
+}
+// --- F3-FOLLOW-UP-B: a synchronization snapshot must not rewrite newer state ---
+//
+// The race is a stale window, not timing: `synchronize_plan` reads a plan,
+// then observes job rows, then writes. Another writer can commit a runtime
+// transition in that window, so every task write is now fenced on the version
+// the snapshot was read from. These tests drive the real persistence path with
+// the concurrent transition performed by its own production function.
+
+/// Give an inserted fixture job the status the job engine would have written.
+fn set_job_status(project: &ProjectState, job_id: &str, status: &str) {
+    let changed = project
+        .with_db(|db| {
+            db.execute(
+                "UPDATE jobs SET status=?2, updated_at_ms=?3 WHERE job_id=?1",
+                rusqlite::params![job_id, status, orchestrator::now_ms()],
+            )
+        })
+        .unwrap();
+    assert_eq!(changed, 1, "the fixture job row must exist");
+}
+
+#[test]
+fn a_synchronization_snapshot_persists_an_observed_completion() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("SyncNormal"), "SyncNormal").unwrap();
+    let plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
+    orchestrator::save_plan(&project, &plan).unwrap();
+    let task_id = plan.tasks[0].task_id.clone();
+    let job_id = claim_only_task(&project, &plan);
+    insert_claimed_job(&project, &job_id);
+    set_job_status(&project, &job_id, "completed");
+
+    let synced = orchestrator::synchronize_plan(&project, &plan.plan_id).unwrap();
+
+    assert_eq!(synced.task(&task_id).unwrap().state, TaskState::Completed);
+    assert_eq!(synced.state, TaskState::Completed);
+    let row = runtime_task_row(&project, &task_id);
+    assert_eq!(row.state, "completed");
+    assert_eq!(row.job_id.as_deref(), Some(job_id.as_str()));
+}
+
+#[test]
+fn a_stale_snapshot_cannot_overwrite_a_persisted_cancellation() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("SyncCancel"), "SyncCancel").unwrap();
+    let plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
+    orchestrator::save_plan(&project, &plan).unwrap();
+    let task_id = plan.tasks[0].task_id.clone();
+    let job_id = claim_only_task(&project, &plan);
+    insert_claimed_job(&project, &job_id);
+
+    // (A) The synchronization reads an older task snapshot.
+    let snapshot = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.task(&task_id).unwrap().state, TaskState::Queued);
+
+    // (B) A newer runtime transition commits: the job finishes, then the user
+    // cancels the plan through its production cancellation path.
+    set_job_status(&project, &job_id, "completed");
+    let (cancelled, _) = orchestrator::cancel_plan(&project, &plan.plan_id).unwrap();
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+    let after_cancel = plan_snapshot(&project, &plan.plan_id);
+
+    // (C)+(D) The stale snapshot tries to persist its observed completion.
+    let synced = orchestrator::synchronize_snapshot(&project, snapshot).unwrap();
+
+    let row = runtime_task_row(&project, &task_id);
+    assert_eq!(row.state, "cancelled", "cancellation must not be overwritten");
+    assert_eq!(
+        row.error_detail.as_deref(),
+        Some("cancelled with the plan"),
+        "the cancellation evidence must survive"
+    );
+    assert_eq!(
+        plan_snapshot(&project, &plan.plan_id),
+        after_cancel,
+        "a refused snapshot must not rewrite the plan row either"
+    );
+    assert_eq!(synced.task(&task_id).unwrap().state, TaskState::Cancelled);
+    assert_eq!(
+        synced.state,
+        TaskState::Cancelled,
+        "the caller sees persisted truth, not the stale snapshot's success"
+    );
+}
+
+#[test]
+fn a_stale_snapshot_cannot_overwrite_a_newer_job_link_or_attempt() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("SyncRelink"), "SyncRelink").unwrap();
+    let plan = sample_plan(&project, "generate an image of a crate", TaskCapability::Image);
+    orchestrator::save_plan(&project, &plan).unwrap();
+    let task_id = plan.tasks[0].task_id.clone();
+    let first_job = claim_only_task(&project, &plan);
+    insert_claimed_job(&project, &first_job);
+
+    let snapshot = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    set_job_status(&project, &first_job, "completed");
+
+    // A newer link: the single-row writer another submission uses replaces the
+    // job, the attempt count and the provider without touching anything else.
+    let mut newer = snapshot.task(&task_id).unwrap().clone();
+    newer.job_id = Some("job-newer".into());
+    newer.attempts = 2;
+    newer.provider_id = Some("local.other".into());
+    orchestrator::save_task(&project, &newer).unwrap();
+
+    let synced = orchestrator::synchronize_snapshot(&project, snapshot).unwrap();
+
+    let row = runtime_task_row(&project, &task_id);
+    assert_eq!(row.job_id.as_deref(), Some("job-newer"));
+    assert_eq!(row.attempts, 2);
+    assert_eq!(row.provider_id.as_deref(), Some("local.other"));
+    assert_eq!(
+        row.state, "queued",
+        "a completed status observed for the old job must not settle the new link"
+    );
+    assert_eq!(synced.task(&task_id).unwrap().state, TaskState::Queued);
+}
+
+#[test]
+fn a_synchronization_snapshot_never_releases_an_approval_gate() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("SyncGate"), "SyncGate").unwrap();
+    let plan = approval_plan(&project, "review the exported model");
+    let task_id = plan.tasks[0].task_id.clone();
+    assert_eq!(
+        orchestrator::load_plan(&project, &plan.plan_id)
+            .unwrap()
+            .unwrap()
+            .task(&task_id)
+            .unwrap()
+            .state,
+        TaskState::WaitingForApproval
+    );
+
+    // Even with a completed job row linked to the gated task, the gate is
+    // released only by the approval path; synchronization must not complete it.
+    let job_id = "00000000-0000-0000-0000-0000000000a1";
+    insert_claimed_job(&project, job_id);
+    set_job_status(&project, job_id, "completed");
+    let mut linked = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap()
+        .task(&task_id)
+        .unwrap()
+        .clone();
+    linked.job_id = Some(job_id.into());
+    orchestrator::save_task(&project, &linked).unwrap();
+    let snapshot = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+
+    let synced = orchestrator::synchronize_snapshot(&project, snapshot).unwrap();
+
+    assert_eq!(
+        synced.task(&task_id).unwrap().state,
+        TaskState::WaitingForApproval
+    );
+    let row = runtime_task_row(&project, &task_id);
+    assert_eq!(row.state, "waiting_for_approval");
+    assert_eq!(row.approved_by, None, "no approver may be invented");
+    assert_eq!(row.job_id.as_deref(), Some(job_id));
+}
+
+#[test]
+fn a_refused_snapshot_leaves_other_tasks_and_plans_untouched() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("SyncScope"), "SyncScope").unwrap();
+    let plan = sample_plan(&project, "create a 3d model of a crate", TaskCapability::Model3d);
+    assert!(plan.tasks.len() > 1, "the fixture needs more than one task");
+    orchestrator::save_plan(&project, &plan).unwrap();
+    let other = sample_plan(
+        &project,
+        "generate an image of a different crate",
+        TaskCapability::Image,
+    );
+    orchestrator::save_plan(&project, &other).unwrap();
+    let other_plan_before = plan_snapshot(&project, &other.plan_id);
+    let other_task_before = runtime_task_row(&project, &other.tasks[0].task_id);
+
+    let task_id = plan.tasks[0].task_id.clone();
+    let job_id = claim_only_task(&project, &plan);
+    insert_claimed_job(&project, &job_id);
+    let snapshot = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    set_job_status(&project, &job_id, "completed");
+    orchestrator::cancel_plan(&project, &plan.plan_id).unwrap();
+
+    let sibling_ids: Vec<String> = plan
+        .tasks
+        .iter()
+        .skip(1)
+        .map(|task| task.task_id.clone())
+        .collect();
+    let sibling_rows: Vec<RuntimeTaskRow> = sibling_ids
+        .iter()
+        .map(|id| runtime_task_row(&project, id))
+        .collect();
+
+    let synced = orchestrator::synchronize_snapshot(&project, snapshot).unwrap();
+
+    assert_eq!(synced.task(&task_id).unwrap().state, TaskState::Cancelled);
+    for (id, before) in sibling_ids.iter().zip(sibling_rows.iter()) {
+        assert_eq!(
+            &runtime_task_row(&project, id),
+            before,
+            "a refused snapshot must not touch tasks it did not move"
+        );
+    }
+    assert_eq!(
+        plan_snapshot(&project, &other.plan_id),
+        other_plan_before,
+        "another plan is never part of this snapshot"
+    );
+    assert_eq!(
+        runtime_task_row(&project, &other.tasks[0].task_id),
+        other_task_before
+    );
+}
+
+fn job_count(project: &ProjectState) -> i64 {
+    project
+        .with_db(|db| db.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0)))
+        .unwrap()
+}
+
+// --- F3-B FOLLOW-UP: the reconciliation writers are fenced too ---
+//
+// `record_failure_fenced` is the one write behind the five previously unfenced
+// `persist_tasks` sites: the exhausted-budget refusal, compensation for a
+// foreign job identity, the post-reset budget rail, and both triage refusals.
+// Each decides from a plan read a moment earlier, with no transaction covering
+// the decision. These tests drive the real function with a plan observed before
+// a real production transition, so an unfenced write would overwrite it and be
+// caught here. No hook, no sleep, no test-only production behaviour.
+
+fn versions_of(
+    plan: &ExecutionPlan,
+) -> std::collections::HashMap<String, orchestrator::TaskVersion> {
+    plan.tasks
+        .iter()
+        .map(|task| (task.task_id.clone(), orchestrator::TaskVersion::of(task)))
+        .collect()
+}
+
+/// The control that reproduces the defect: the same stale snapshot written
+/// through the unconditional single-row writer does overwrite the newer
+/// cancellation. This is what the fence replaces, not an endorsement of it.
+#[test]
+fn an_unfenced_failure_write_would_overwrite_a_cancellation() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("UnfencedControl"), "UnfencedControl").unwrap();
+    let plan = saved_image_plan(&project);
+    let task_id = plan.tasks[0].task_id.clone();
+    let stale = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+
+    orchestrator::cancel_plan(&project, &plan.plan_id).unwrap();
+    assert_eq!(runtime_task_row(&project, &task_id).state, "cancelled");
+
+    // What the old code did: fail the task from the stale snapshot and write
+    // the row with no version predicate.
+    let mut old_plan = stale.clone();
+    old_plan.record_failure(&task_id, FailureKind::Recoverable, "provider stalled");
+    orchestrator::save_task(&project, old_plan.task(&task_id).unwrap()).unwrap();
+
+    assert_eq!(
+        runtime_task_row(&project, &task_id).state,
+        "failed",
+        "the unconditional writer is what could resurrect a retired task"
+    );
+}
+
+#[test]
+fn a_fenced_failure_never_overwrites_a_cancelled_task() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("FenceCancel"), "FenceCancel").unwrap();
+    let plan = saved_image_plan(&project);
+    let task_id = plan.tasks[0].task_id.clone();
+    let mut stale = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    let versions = versions_of(&stale);
+
+    orchestrator::cancel_plan(&project, &plan.plan_id).unwrap();
+    let cancelled_row = runtime_task_row(&project, &task_id);
+    let cancelled_plan = plan_snapshot(&project, &plan.plan_id);
+
+    let applied = orchestrator::record_failure_fenced(
+        &project,
+        &mut stale,
+        &task_id,
+        FailureKind::Recoverable,
+        "provider stalled",
+        &versions,
+    )
+    .unwrap();
+
+    assert!(!applied, "a stale failure must be refused, not applied");
+    assert_eq!(
+        runtime_task_row(&project, &task_id),
+        cancelled_row,
+        "no runtime column may move on a refused failure"
+    );
+    assert_eq!(
+        runtime_task_row(&project, &task_id).state,
+        "cancelled",
+        "the cancellation survives"
+    );
+    assert_eq!(
+        plan_snapshot(&project, &plan.plan_id),
+        cancelled_plan,
+        "a refused failure must not rewrite the plan row either"
+    );
+    assert_eq!(job_count(&project), 0);
+}
+
+#[test]
+fn a_fenced_failure_records_the_failure_and_its_cascade_when_nothing_moved() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("FenceCascade"), "FenceCascade").unwrap();
+    let plan = sample_plan(
+        &project,
+        "create a 3d model of a crate",
+        TaskCapability::Model3d,
+    );
+    orchestrator::save_plan(&project, &plan).unwrap();
+    let failed_id = plan
+        .tasks
+        .iter()
+        .find(|task| task.capability == TaskCapability::Model3d)
+        .unwrap()
+        .task_id
+        .clone();
+    let mesh_id = plan
+        .tasks
+        .iter()
+        .find(|task| task.capability == TaskCapability::Mesh)
+        .unwrap()
+        .task_id
+        .clone();
+    let mut snapshot = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    let versions = versions_of(&snapshot);
+
+    let applied = orchestrator::record_failure_fenced(
+        &project,
+        &mut snapshot,
+        &failed_id,
+        FailureKind::Permanent,
+        "provider refused the model",
+        &versions,
+    )
+    .unwrap();
+
+    assert!(applied, "a legitimate failure still lands");
+    let failed = runtime_task_row(&project, &failed_id);
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.error_kind.as_deref(), Some("permanent"));
+    assert_eq!(
+        failed.error_detail.as_deref(),
+        Some("provider refused the model")
+    );
+    let mesh = runtime_task_row(&project, &mesh_id);
+    assert_eq!(
+        mesh.state, "cancelled",
+        "a dependant is cancelled by the same fenced write"
+    );
+    assert_eq!(mesh.error_kind.as_deref(), Some("upstream_failed"));
+    assert_eq!(
+        plan_snapshot(&project, &plan.plan_id).0,
+        "failed",
+        "the plan row reflects the recorded failure"
+    );
+}
+
+#[test]
+fn a_fenced_failure_never_overwrites_a_newer_job_link_or_attempt() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = ProjectState::create(&directory.path().join("FenceClaim"), "FenceClaim").unwrap();
+    let plan = saved_image_plan(&project);
+    let task_id = plan.tasks[0].task_id.clone();
+    let mut stale = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    let versions = versions_of(&stale);
+
+    // A real production claim: state queued, the deterministic job id, and the
+    // attempt number the claim minted.
+    let job_id = claim_only_task(&project, &plan);
+    let claimed = runtime_task_row(&project, &task_id);
+    assert_eq!(claimed.state, "queued");
+    assert_eq!(claimed.attempts, 1);
+
+    let applied = orchestrator::record_failure_fenced(
+        &project,
+        &mut stale,
+        &task_id,
+        FailureKind::Recoverable,
+        "provider stalled",
+        &versions,
+    )
+    .unwrap();
+
+    assert!(!applied, "a newer claim owns the row");
+    let row = runtime_task_row(&project, &task_id);
+    assert_eq!(row, claimed, "no column of the claimed row may move");
+    assert_eq!(row.job_id.as_deref(), Some(job_id.as_str()));
+    assert_eq!(row.attempts, 1, "the attempt number is not rewound");
+}
+
+#[test]
+fn a_fenced_failure_never_clears_a_recorded_approval() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("FenceApproval"), "FenceApproval").unwrap();
+    let plan = sample_plan(&project, "review the final 3d asset", TaskCapability::Quality);
+    orchestrator::save_plan(&project, &plan).unwrap();
+    let task_id = plan.tasks[0].task_id.clone();
+    assert_eq!(
+        runtime_task_row(&project, &task_id).state,
+        "waiting_for_approval"
+    );
+    let mut stale = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    let versions = versions_of(&stale);
+
+    orchestrator::approve_plan_task(&project, &plan.plan_id, &task_id, "reviewer").unwrap();
+    let approved = runtime_task_row(&project, &task_id);
+    assert_eq!(approved.state, "completed");
+    assert_eq!(approved.approved_by.as_deref(), Some("reviewer"));
+
+    let applied = orchestrator::record_failure_fenced(
+        &project,
+        &mut stale,
+        &task_id,
+        FailureKind::Permanent,
+        "late failure",
+        &versions,
+    )
+    .unwrap();
+
+    assert!(!applied, "the release owns the row now");
+    let row = runtime_task_row(&project, &task_id);
+    assert_eq!(
+        row, approved,
+        "an approval, its timestamp and its approver are never erased"
+    );
+    assert_eq!(row.approved_by.as_deref(), Some("reviewer"));
+}
+
+#[test]
+fn a_submission_link_never_overwrites_a_task_a_cancellation_owns() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("FenceSubmit"), "FenceSubmit").unwrap();
+    let plan = saved_image_plan(&project);
+    let task_id = plan.tasks[0].task_id.clone();
+    let mut claimed = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    let observed = orchestrator::TaskVersion::of(claimed.task(&task_id).unwrap());
+    let job_id = uuid::Uuid::now_v7().to_string();
+    {
+        let task = claimed.task_mut(&task_id).unwrap();
+        task.state = TaskState::Queued;
+        task.job_id = Some(job_id.clone());
+        task.started_at_ms = Some(orchestrator::now_ms());
+    }
+    claimed.recompute_state();
+    claimed.updated_at_ms = orchestrator::now_ms();
+
+    // The cancellation commits while the job was being created.
+    orchestrator::cancel_plan(&project, &plan.plan_id).unwrap();
+    let cancelled_row = runtime_task_row(&project, &task_id);
+    let cancelled_plan = plan_snapshot(&project, &plan.plan_id);
+
+    let error =
+        crate::persist_submitted_task(&project, &claimed, claimed.task(&task_id), Some(&observed))
+            .unwrap_err();
+
+    assert!(
+        error.to_string().contains("changed concurrently"),
+        "the refusal names the concurrent transition: {error}"
+    );
+    assert_eq!(
+        runtime_task_row(&project, &task_id),
+        cancelled_row,
+        "the cancelled row is not rewritten with the submission's claim"
+    );
+    assert_eq!(
+        plan_snapshot(&project, &plan.plan_id),
+        cancelled_plan,
+        "a refused link does not touch the plan row"
+    );
+}
+
+#[test]
+fn a_submission_link_records_the_claim_when_the_row_did_not_move() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("FenceSubmitOk"), "FenceSubmitOk").unwrap();
+    let plan = saved_image_plan(&project);
+    let task_id = plan.tasks[0].task_id.clone();
+    let mut claimed = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+    let observed = orchestrator::TaskVersion::of(claimed.task(&task_id).unwrap());
+    let job_id = uuid::Uuid::now_v7().to_string();
+    {
+        let task = claimed.task_mut(&task_id).unwrap();
+        task.state = TaskState::Queued;
+        task.job_id = Some(job_id.clone());
+        task.started_at_ms = Some(orchestrator::now_ms());
+    }
+    claimed.recompute_state();
+    claimed.updated_at_ms = orchestrator::now_ms();
+
+    crate::persist_submitted_task(&project, &claimed, claimed.task(&task_id), Some(&observed))
+        .unwrap();
+
+    let row = runtime_task_row(&project, &task_id);
+    assert_eq!(row.state, "queued");
+    assert_eq!(row.job_id.as_deref(), Some(job_id.as_str()));
+    assert_eq!(
+        plan_snapshot(&project, &plan.plan_id).0,
+        "queued",
+        "the plan row follows the linked task"
+    );
+}
+
+#[test]
+fn a_stale_submission_failure_never_overwrites_a_cancelled_task() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("FenceFailFirst"), "FenceFailFirst").unwrap();
+    let plan = saved_image_plan(&project);
+    let task_id = plan.tasks[0].task_id.clone();
+    let mut stale = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+
+    orchestrator::cancel_plan(&project, &plan.plan_id).unwrap();
+    let cancelled_row = runtime_task_row(&project, &task_id);
+
+    crate::fail_first_task(
+        &project,
+        &mut stale,
+        FailureKind::ProviderUnavailable,
+        "no provider is configured",
+    );
+
+    let row = runtime_task_row(&project, &task_id);
+    assert_eq!(
+        row, cancelled_row,
+        "a stale failure record is logged, never written over the owner"
+    );
+    assert_eq!(row.state, "cancelled");
+}
+
+#[test]
+fn a_submission_failure_is_recorded_when_the_row_did_not_move() {
+    let directory = tempfile::tempdir().unwrap();
+    let project =
+        ProjectState::create(&directory.path().join("FenceFailOk"), "FenceFailOk").unwrap();
+    let plan = saved_image_plan(&project);
+    let task_id = plan.tasks[0].task_id.clone();
+    let mut snapshot = orchestrator::load_plan(&project, &plan.plan_id)
+        .unwrap()
+        .unwrap();
+
+    crate::fail_first_task(
+        &project,
+        &mut snapshot,
+        FailureKind::ProviderUnavailable,
+        "no provider is configured",
+    );
+
+    let row = runtime_task_row(&project, &task_id);
+    assert_eq!(row.state, "failed");
+    assert_eq!(row.error_kind.as_deref(), Some("provider_unavailable"));
+    assert_eq!(
+        row.error_detail.as_deref(),
+        Some("no provider is configured")
+    );
+    assert_eq!(plan_snapshot(&project, &plan.plan_id).0, "failed");
 }
