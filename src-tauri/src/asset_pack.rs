@@ -3708,8 +3708,10 @@ mod ownership_process_tests {
                          child stderr:\n{}",
                         self.stderr_tail()
                     ),
+                    // `timed_out` already opens with this child's identity, so the
+                    // prefix only names it once.
                     Err(timed_out) => panic!(
-                        "{identity} could not be released ({error}); then {timed_out}"
+                        "the release command failed ({error}), and {timed_out}"
                     ),
                 }
             }
@@ -4214,6 +4216,324 @@ mod ownership_process_tests {
 
         rival.expect_clean_exit();
         owner.finish();
+    }
+
+    /// The persisted fence epoch, read straight from the test's own database file —
+    /// the only way to observe it while no `ProjectState` holds the project.
+    fn epoch_on_disk(root: &Path) -> i64 {
+        let db = rusqlite::Connection::open_with_flags(
+            root.join(crate::project::DATABASE_FILENAME),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("the project database can be read while a session owns it");
+        db.query_row("SELECT epoch FROM project_fence WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .expect("the fence row exists")
+    }
+
+    /// The corrupt-lock path, end to end. An unreadable record must refuse an
+    /// ordinary open, must not advance the generation, and may only be displaced by
+    /// the documented recovery flow: `diagnose` (read-only) hands out the
+    /// confirmation, and `open_scoped_with` takes it in `OpenOptions`. The displaced
+    /// session stays alive, so the same test proves the retired owner's entry check,
+    /// its SQL fence and its job guard, and that the successor survives its release.
+    #[test]
+    fn a_corrupt_lock_needs_a_confirmed_forced_takeover() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, _created_epoch) = prepared_project(&directory);
+        // One pack the retired owner can try to claim from, created before it holds
+        // the lock so the claim reaches the fence instead of a revision mismatch.
+        let setup = ProjectState::open(&root).unwrap();
+        let setup_epoch = setup.fence_epoch();
+        let pack = plan_pack(&setup, &pack_spec("pack-corrupt")).unwrap();
+        let member = format!("{}-img", pack.pack_id);
+        setup.release_lock().unwrap();
+        drop(setup);
+        let _ = std::fs::remove_file(root.join(".nexora.lock"));
+
+        let mut retired = ChildProcess::spawn(&root, "hold");
+        let retired_epoch = retired.expect_opened();
+        assert_next_generation(retired_epoch, setup_epoch, "the owner opens the next generation");
+
+        // A truncated record: valid JSON prefix, unparseable as a whole. The owner
+        // still holds the file, which is exactly the state a crashed writer leaves.
+        std::fs::write(root.join(".nexora.lock"), b"{\"pid\":12,\"host\":")
+            .expect("the owner's record can be truncated while it holds the file");
+
+        // A: an ordinary open refuses, and refuses as a lock it cannot verify — not
+        // as a live owner and not as a generic error.
+        let refusal = ProjectState::open(&root)
+            .err()
+            .expect("a corrupt lock must refuse an ordinary open");
+        assert!(
+            matches!(&refusal, crate::project::ProjectError::Lock(_)),
+            "a corrupt lock is a blocking lock error, got {refusal}"
+        );
+        let text = refusal.to_string();
+        assert!(
+            text.contains("cannot be verified"),
+            "the refusal must name the unverifiable lock, got {text}"
+        );
+        assert!(
+            !text.contains(LIVE_OWNER_PHRASE),
+            "a corrupt lock must not be reported as a live owner, got {text}"
+        );
+        assert_eq!(
+            epoch_on_disk(&root),
+            retired_epoch,
+            "a refused open publishes nothing"
+        );
+
+        // V1: a forced open with the wrong confirmation fails closed, proving the
+        // digest is load-bearing: force alone is never enough.
+        let corrupt_bytes = std::fs::read(root.join(".nexora.lock"))
+            .expect("the corrupt record is readable");
+        let refused_force = ProjectState::open_scoped_with(
+            &root,
+            None,
+            crate::project::OpenOptions {
+                force_unlock: true,
+                force_unlock_confirmation: Some("wrong confirmation".to_string()),
+                create_missing_database: false,
+            },
+        )
+        .err()
+        .expect("a forced open with the wrong confirmation must fail");
+        let force_text = refused_force.to_string();
+        assert!(
+            force_text.contains("was not confirmed for this lock"),
+            "a mismatched confirmation must be named, got {force_text}"
+        );
+        assert_eq!(
+            std::fs::read(root.join(".nexora.lock")).expect("the record is still readable"),
+            corrupt_bytes,
+            "a rejected forced takeover changes nothing on disk"
+        );
+        assert_eq!(
+            epoch_on_disk(&root),
+            retired_epoch,
+            "a rejected forced takeover publishes nothing"
+        );
+
+        // B: the documented recovery flow — read-only diagnosis, then a forced open
+        // that echoes the confirmation it handed out.
+        let diagnosed_bytes = std::fs::read(root.join(".nexora.lock"))
+            .expect("the corrupt record is readable before diagnosis");
+        let diagnosis = crate::project::diagnose(&root);
+        let lock = diagnosis.lock.expect("the corrupt lock is diagnosed");
+        assert_eq!(lock.state, "corrupt", "the diagnosis names the state");
+        assert!(lock.corrupt && lock.blocking, "a corrupt lock is blocking corruption");
+        assert!(
+            !lock.confirmation.is_empty(),
+            "a takeover confirmation is offered for a corrupt lock"
+        );
+        assert_eq!(
+            std::fs::read(root.join(".nexora.lock")).expect("the record is still readable"),
+            diagnosed_bytes,
+            "diagnosis is read-only: it must not mutate the record it diagnoses"
+        );
+
+        let forced = ProjectState::open_scoped_with(
+            &root,
+            None,
+            crate::project::OpenOptions {
+                force_unlock: true,
+                force_unlock_confirmation: Some(lock.confirmation.clone()),
+                create_missing_database: false,
+            },
+        )
+        .expect("the confirmed forced takeover succeeds");
+        let successor_epoch = forced.fence_epoch();
+        assert_next_generation(
+            successor_epoch,
+            retired_epoch,
+            "the forced takeover publishes the next generation",
+        );
+        assert_eq!(epoch_on_disk(&root), successor_epoch);
+
+        // The successor's exact record, captured while it holds the lock.
+        let successor_record = std::fs::read(root.join(".nexora.lock"))
+            .expect("the successor's record is readable while it holds the lock");
+        let successor_pid = serde_json::from_slice::<serde_json::Value>(&successor_record)
+            .expect("the successor wrote valid JSON")
+            .get("pid")
+            .and_then(|pid| pid.as_u64())
+            .expect("the successor's record names its pid");
+
+        let member_row = || {
+            forced
+                .with_db(|db| {
+                    db.query_row(
+                        "SELECT member_state, job_id FROM pack_members WHERE member_id=?1 AND pack_id=?2",
+                        rusqlite::params![member, pack.pack_id],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                    )
+                })
+                .unwrap()
+        };
+        let member_before = member_row();
+        let jobs_before: i64 = forced
+            .with_db(|db| {
+                db.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
+            })
+            .unwrap();
+
+        // C: the retired session is alive with its cached epoch, and every public
+        // write path refuses it.
+        retired.send("mutate:pack-corrupt");
+        let line = retired.next_line();
+        assert!(
+            line.contains("plan_pack: this session no longer owns the project"),
+            "the retired process must be refused by the entry ownership check, got {line}"
+        );
+
+        retired.send(&format!("claim:{}:{}:{}", pack.pack_id, member, pack.revision));
+        let line = retired.next_line();
+        assert!(
+            line.starts_with("claim:err:") && line.contains("ownership was taken over"),
+            "the SQL fence must refuse a retired claim, got {line}"
+        );
+
+        let job = uuid::Uuid::now_v7();
+        // The job carries the retired session's *cached* fence epoch rather than a
+        // fresh read: only the SQL epoch predicate can refuse it, so this refusal
+        // proves the session's cached epoch is stale.
+        retired.send(&format!("job:{job}"));
+        let line = retired.next_line();
+        assert!(
+            line.starts_with("job:err:") && line.contains("ownership was taken over"),
+            "a retired process must not queue a job, got {line}"
+        );
+        let queued: i64 = forced
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE job_id=?1",
+                    rusqlite::params![job.to_string()],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(queued, 0, "the refused insert left no queued job behind");
+        let jobs_after: i64 = forced
+            .with_db(|db| {
+                db.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
+            })
+            .unwrap();
+        assert_eq!(
+            jobs_after, jobs_before,
+            "the refused insert left no job rows of any kind behind"
+        );
+        assert_eq!(
+            member_row(),
+            member_before,
+            "the refused claim left the member row and its job linkage untouched"
+        );
+
+        // D: the retired release must not disturb the successor.
+        retired.finish();
+        let after_release = std::fs::read(root.join(".nexora.lock"))
+            .expect("the successor's lock record still exists after the retired release");
+        assert_eq!(
+            after_release, successor_record,
+            "the retired process's release must not alter the successor's record"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&after_release)
+                .expect("the survivor's record is still valid JSON")
+                .get("pid")
+                .and_then(|pid| pid.as_u64()),
+            Some(successor_pid),
+            "the surviving record still names the successor"
+        );
+        assert_eq!(forced.fence_epoch(), successor_epoch);
+        assert_eq!(epoch_on_disk(&root), successor_epoch);
+
+        let third = ProjectState::open(&root)
+            .err()
+            .expect("the survivor's lock must still exclude a third open");
+        assert!(
+            third.to_string().contains(LIVE_OWNER_PHRASE),
+            "the surviving lock classifies as a live owner, got {third}"
+        );
+
+        let after = plan_pack(&forced, &pack_spec("pack-after-force"))
+            .expect("the successor performs an authorized plan after the forced takeover");
+        assert_eq!(after.pack_id, "pack-after-force");
+    }
+
+    /// An unreadable lock classifies `Unavailable` through the real diagnosis and
+    /// refuses an ordinary open without changing anything. Here the "unreadable"
+    /// state is a directory sitting where the lock file belongs: `fs::read` really
+    /// fails on it, so `observe_lock` really sees an IO error — nothing is mocked.
+    /// (Permission-based unreadability would need Windows ACL changes outside what
+    /// this test is allowed to touch, so this deterministic fixture covers the same
+    /// production branch instead.)
+    #[test]
+    fn an_unreadable_lock_is_classified_unavailable_and_refuses() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, created_epoch) = prepared_project(&directory);
+        // A directory where the lock file belongs: bytes cannot be read, so the
+        // classifier sees an IO error rather than a record.
+        std::fs::create_dir(root.join(".nexora.lock"))
+            .expect("the lock path can hold a directory");
+
+        let diagnosis = crate::project::diagnose(&root);
+        let lock = diagnosis.lock.expect("the unreadable lock is diagnosed");
+        assert_eq!(lock.state, "unavailable", "the diagnosis names the state");
+        assert!(
+            lock.corrupt,
+            "an unreadable lock is marked corrupt (its holder cannot be verified)"
+        );
+        assert!(lock.blocking, "an unavailable lock blocks an ordinary open");
+        assert!(
+            lock.confirmation.is_empty(),
+            "nothing readable means nothing to confirm"
+        );
+
+        let refusal = ProjectState::open(&root)
+            .err()
+            .expect("an unreadable lock must refuse an ordinary open");
+        assert!(
+            matches!(&refusal, crate::project::ProjectError::Lock(_)),
+            "an unreadable lock is a blocking lock error, got {refusal}"
+        );
+        let text = refusal.to_string();
+        assert!(
+            text.contains("cannot be read"),
+            "the refusal must name the unreadable lock, got {text}"
+        );
+        assert!(
+            text.contains("refusing to open or overwrite"),
+            "the refusal must state that it changes nothing, got {text}"
+        );
+        assert!(
+            !text.contains(LIVE_OWNER_PHRASE),
+            "an unreadable lock must not be reported as a live owner, got {text}"
+        );
+        assert_eq!(
+            epoch_on_disk(&root),
+            created_epoch,
+            "a refused open publishes nothing"
+        );
+        assert!(
+            root.join(".nexora.lock").is_dir(),
+            "the failed open left the lock path alone"
+        );
+
+        // The same refusal through a second OS process: it must be an invalid
+        // lock state, never an ownership exclusion.
+        let mut other = ChildProcess::spawn(&root, "hold");
+        let line = other.next_line();
+        assert!(
+            line.starts_with("refused:"),
+            "a second process must also be refused, got {line}"
+        );
+        assert!(
+            classify_loser_refusal(&line).is_err(),
+            "an unavailable lock must not count as an ownership exclusion, got {line}"
+        );
+        other.expect_clean_exit();
     }
 }
 
