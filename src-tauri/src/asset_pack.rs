@@ -3328,6 +3328,895 @@ pub fn validate_pack(
     })
 }
 
+// ── Tests: cross-process ownership ────────────────────────────────────────
+//
+// These run real, separate OS processes. Each child re-executes this test
+// binary with `--exact <this module's helper>` and talks a tiny line protocol on
+// stdin/stdout, so the child opens the project through the production
+// `ProjectState::open` path and nothing in the harness stands in for the lock,
+// the classifier or the epoch publication.
+//
+// Windows-only: the claim path is platform-specific — `open_released_lock_exclusively`
+// and its `FILE_SHARE_*` handling are `#[cfg(windows)]` (`project.rs:655-670`), Unix
+// takes `clear_released_lock` instead (`:906-907`), and the harness strands a live
+// record by rewriting it in place, which relies on those sharing modes. None of that
+// has been validated on Unix, so the module is compiled only where it has been run.
+#[cfg(all(test, windows))]
+mod ownership_process_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+    use std::time::{Duration, Instant};
+
+    const MARKER: &str = "#CHILD#";
+    /// Only a deadlock guard: no assertion depends on how long a child takes.
+    const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
+    /// Completion polling interval. Chosen to avoid busy-spinning; it is never an
+    /// input to an assertion.
+    const CHILD_POLL: Duration = Duration::from_millis(25);
+    /// Names each child's stderr file; two children can share a mode.
+    static CHILD_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+    /// A pid no process can have, so the real classifier calls the record `Stale`.
+    const STRANDED_PID: u32 = 4_000_000_000;
+
+    /// The production refusal wordings this harness asserts against, quoted by
+    /// value because the harness depends on no production API beyond the message
+    /// text:
+    /// - `LockObservation::live_refusal` (`project.rs:314-328`) renders
+    ///   [`LIVE_OWNER_PHRASE`] and is its only producer in the tree;
+    /// - `LockClaim::claim` and `open_released_lock_exclusively` (`project.rs:668`,
+    ///   `:901`, `:964`, `:980`) render [`SAME_TIME_PHRASES`] when two opens collide
+    ///   inside the claim itself;
+    /// - `LockObservation::refusal` and the `Unavailable` arm (`project.rs:281-312`,
+    ///   `:944-950`) render the invalid-state markers.
+    ///
+    /// The coupling to prose is an accepted limitation: it cannot be removed
+    /// without a production API that classifies refusals, and adding one for the
+    /// tests' sake is out of scope. Centralising it here confines the duplication
+    /// to one place, pinned by `loser_refusal_classifier_accepts_only_ownership_exclusions`.
+    const LIVE_OWNER_PHRASE: &str = "A live owner cannot be taken over";
+    const SAME_TIME_PHRASES: [&str; 2] = [
+        "another session acquired the project lock at the same time",
+        "another session claimed the project lock at the same time",
+    ];
+    const INVALID_STATE_MARKERS: [&str; 10] = [
+        "cannot be verified",
+        "on another host",
+        "cannot be parsed",
+        "cannot be read",
+        "not a project directory",
+        "refusing to open or overwrite",
+        "corrupt",
+        "unverifiable",
+        "unavailable",
+        "malformed",
+    ];
+
+    fn pack_spec(pack_id: &str) -> PackSpec {
+        PackSpec {
+            pack_id: pack_id.into(),
+            goal: format!("process pack {pack_id}"),
+            style: StyleSpec::default(),
+            reference_ids: vec![],
+            pack_approval_required: false,
+            members: vec![MemberSpec {
+                member_id: format!("{pack_id}-img"),
+                capability: "image".into(),
+                prompt: "a process-test asset".into(),
+                required: true,
+                depends_on: vec![],
+                optional_depends_on: vec![],
+                style_override: BTreeMap::new(),
+                approval_required: false,
+                max_attempts: None,
+            }],
+        }
+    }
+
+    /// The child side. Runs only when the parent asks for it; otherwise it is an
+    /// ordinary no-op test so a normal `cargo test` stays green.
+    #[test]
+    fn child_helper() {
+        let Ok(mode) = std::env::var("NEXORA_PROCESS_MODE") else {
+            return;
+        };
+        let root = PathBuf::from(std::env::var("NEXORA_PROCESS_ROOT").expect("a project root"));
+        let stdin = std::io::stdin();
+        let mut lines = stdin.lock().lines();
+
+        let say = |line: String| {
+            println!("{MARKER}{line}");
+            let _ = std::io::stdout().flush();
+        };
+
+        // `race` children wait for the shared start line so both attempt the open
+        // in the same generation instead of one finishing first.
+        if mode == "race" {
+            let _ = lines.next();
+        }
+
+        let project = match ProjectState::open(&root) {
+            Ok(project) => project,
+            Err(error) => {
+                say(format!("refused:{error}"));
+                return;
+            }
+        };
+        say(format!("opened:{}", project.fence_epoch()));
+
+        // `idle` answers once and then stays alive on purpose, so the parent's
+        // deadline has to be what ends it.
+        if mode == "idle" {
+            loop {
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        }
+
+        for line in lines.map(|line| line.unwrap_or_default()) {
+            let command = line.trim();
+            match command {
+                "" => {}
+                "release" => return,
+                "fence" => {
+                    let epoch: i64 = project
+                        .with_db(|db| {
+                            db.query_row(
+                                "SELECT epoch FROM project_fence WHERE id = 1",
+                                [],
+                                |row| row.get(0),
+                            )
+                        })
+                        .unwrap();
+                    say(format!("fence:{epoch}"));
+                }
+                _ if command.starts_with("mutate:") => {
+                    let pack_id = command.trim_start_matches("mutate:").to_string();
+                    match plan_pack(&project, &pack_spec(&format!("{pack_id}-child"))) {
+                        Ok(pack) => say(format!("mutate:ok:{}", pack.pack_id)),
+                        Err(error) => say(format!("mutate:err:{}", error.0)),
+                    }
+                }
+                _ if command.starts_with("claim:") => {
+                    let rest = command.trim_start_matches("claim:");
+                    let mut parts = rest.split(':');
+                    let pack_id = parts.next().unwrap_or_default();
+                    let member_id = parts.next().unwrap_or_default();
+                    let revision: i64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                    match claim_member_for_dispatch(&project, pack_id, member_id, None, revision) {
+                        Ok(_) => say("claim:ok".to_string()),
+                        Err(error) => say(format!("claim:err:{}", error.0)),
+                    }
+                }
+                _ if command.starts_with("job:") => {
+                    let raw = command.trim_start_matches("job:");
+                    let job = uuid::Uuid::parse_str(raw).expect("a job id");
+                    match crate::jobs::insert_job_with_id_at_epoch(
+                        &project,
+                        &job,
+                        "diagnostic.delay",
+                        "{}".into(),
+                        1,
+                        project.fence_epoch(),
+                    ) {
+                        Ok(_) => say(format!("job:ok:{raw}")),
+                        Err(error) => say(format!("job:err:{error}")),
+                    }
+                }
+                other => say(format!("unknown:{other}")),
+            }
+        }
+    }
+
+    struct ChildProcess {
+        child: Child,
+        stdin: ChildStdin,
+        lines: Receiver<String>,
+        stderr_path: PathBuf,
+        mode: String,
+    }
+
+    impl Drop for ChildProcess {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl ChildProcess {
+        fn spawn(root: &Path, mode: &str) -> Self {
+            // Diagnostics go to a file beside the project, never to a pipe the
+            // parent would have to drain: a full pipe buffer would stop the child
+            // mid-protocol and turn a panic into a hang.
+            let stderr_path = root.with_file_name(format!(
+                "child-{mode}-{}.stderr.log",
+                CHILD_LOG_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let stderr = std::fs::File::create(&stderr_path).expect("a child stderr file");
+            let mut child = Command::new(std::env::current_exe().expect("the test binary"))
+                .args([
+                    "--exact",
+                    "asset_pack::ownership_process_tests::child_helper",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("NEXORA_PROCESS_MODE", mode)
+                .env("NEXORA_PROCESS_ROOT", root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(stderr))
+                .spawn()
+                .expect("the helper test binary starts");
+            let mode = mode.to_string();
+            let stdin = child.stdin.take().expect("a stdin pipe");
+            let stdout = child.stdout.take().expect("a stdout pipe");
+            let (sender, lines) = mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    // libtest prints its own banner on the same line as the first
+                    // captured write, so the marker is searched, not anchored.
+                    if let Some(index) = line.find(MARKER) {
+                        let payload = &line[index + MARKER.len()..];
+                        if sender.send(payload.trim_end().to_string()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            Self {
+                child,
+                stdin,
+                lines,
+                stderr_path,
+                mode,
+            }
+        }
+
+        /// Writes one command line, reporting a dead child instead of panicking on
+        /// the pipe so the caller can add its own diagnostics.
+        fn try_send(&mut self, command: &str) -> std::io::Result<()> {
+            writeln!(self.stdin, "{command}")?;
+            self.stdin.flush()
+        }
+
+        fn send(&mut self, command: &str) {
+            self.try_send(command)
+                .unwrap_or_else(|error| panic!("{} cannot take a command: {error}", self.identity()));
+        }
+
+        fn next_line(&self) -> String {
+            match self.lines.recv_timeout(CHILD_TIMEOUT) {
+                Ok(line) => line,
+                // The deadline is a deadlock guard, never evidence: it fires only
+                // when the protocol itself is stuck.
+                Err(RecvTimeoutError::Timeout) => panic!(
+                    "the child blocked past the {CHILD_TIMEOUT:?} deadlock guard; child stderr:\n{}",
+                    self.stderr_tail()
+                ),
+                Err(RecvTimeoutError::Disconnected) => panic!(
+                    "the child exited without answering; child stderr:\n{}",
+                    self.stderr_tail()
+                ),
+            }
+        }
+
+        fn expect_opened(&self) -> i64 {
+            let line = self.next_line();
+            line.strip_prefix("opened:")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected an opened epoch, got {line}; child stderr:\n{}",
+                        self.stderr_tail()
+                    )
+                })
+                .parse()
+                .expect("an epoch number")
+        }
+
+        /// The last lines the child wrote to stderr, for failure messages only.
+        fn stderr_tail(&self) -> String {
+            let text = std::fs::read_to_string(&self.stderr_path).unwrap_or_default();
+            let text = text.trim();
+            if text.is_empty() {
+                return "<the child wrote nothing to stderr>".to_string();
+            }
+            let all: Vec<&str> = text.lines().collect();
+            all[all.len().saturating_sub(40)..].join("\n")
+        }
+
+        /// A child's identity, for diagnostics.
+        fn identity(&self) -> String {
+            format!("the {} child (pid {})", self.mode, self.child.id())
+        }
+
+        /// Waits for the child under a deadline, killing and reaping it on expiry.
+        /// The poll interval only avoids busy-spinning: nothing here measures how
+        /// fast a child runs, and a child that answers then wedges is exactly the
+        /// hang the deadline exists to end.
+        ///
+        /// Returns the diagnostic instead of panicking, so a caller that already has
+        /// context to add (a failed `release` write, say) can compose one message
+        /// rather than nesting or replacing panics.
+        fn try_wait_within(
+            &mut self,
+            deadline: Duration,
+        ) -> Result<std::process::ExitStatus, String> {
+            let until = Instant::now() + deadline;
+            let identity = self.identity();
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(status)) => return Ok(status),
+                    Ok(None) => {}
+                    Err(error) => {
+                        return Err(format!("{identity}'s status cannot be read: {error}"))
+                    }
+                }
+                if Instant::now() >= until {
+                    // `kill` then `wait` is definitive, and stays safe when the child
+                    // exited between the last `try_wait` and the kill.
+                    let _ = self.child.kill();
+                    let status = self.child.wait().expect("the killed child is reaped");
+                    return Err(format!(
+                        "{identity} did not finish within {deadline:?}; it was killed and reaped \
+                         ({status}); child stderr:\n{}",
+                        self.stderr_tail()
+                    ));
+                }
+                std::thread::sleep(CHILD_POLL);
+            }
+        }
+
+        /// `try_wait_within` when the caller has nothing to add: one panic, no nesting.
+        fn wait_within(&mut self, deadline: Duration) -> std::process::ExitStatus {
+            match self.try_wait_within(deadline) {
+                Ok(status) => status,
+                Err(diagnostic) => panic!("{diagnostic}"),
+            }
+        }
+
+        /// Waits for the child and checks how it exited, never discarding it.
+        fn expect_clean_exit(&mut self) {
+            let identity = self.identity();
+            let status = self.wait_within(CHILD_TIMEOUT);
+            assert!(
+                status.success(),
+                "{identity} exited with {status}; child stderr:\n{}",
+                self.stderr_tail()
+            );
+        }
+
+        fn finish(mut self) {
+            // A child that already exited must be reported as such: letting the
+            // write fail would raise a pipe error that hides the original failure.
+            if let Ok(Some(status)) = self.child.try_wait() {
+                panic!(
+                    "{} exited before it could be released ({status}); child stderr:\n{}",
+                    self.identity(),
+                    self.stderr_tail()
+                );
+            }
+            let identity = self.identity();
+            if let Err(error) = self.try_send("release") {
+                // Compose one message: the send error is the original symptom, so it
+                // must survive whatever the child did next.
+                match self.try_wait_within(CHILD_TIMEOUT) {
+                    Ok(status) => panic!(
+                        "{identity} could not be released ({error}); it exited with {status}; \
+                         child stderr:\n{}",
+                        self.stderr_tail()
+                    ),
+                    Err(timed_out) => panic!(
+                        "{identity} could not be released ({error}); then {timed_out}"
+                    ),
+                }
+            }
+            self.expect_clean_exit();
+        }
+    }
+
+    /// How a competing open may legitimately lose.
+    #[derive(Debug, PartialEq, Eq)]
+    enum LoserRefusal {
+        /// The winner's record was already complete and classifies live
+        /// (`LockObservation::live_refusal`).
+        LiveOwner,
+        /// The loser collided with the winner inside the claim itself, before any
+        /// record existed to classify: `observe_lock` found no file or an empty
+        /// one, `open_released_lock_exclusively` hit a sharing violation, or
+        /// `create_new`/verify-after-write found the winner's record already in
+        /// place. All of those surface as "another session … at the same time".
+        SameTimeClaim,
+    }
+
+    /// Classifies a competing open's refusal from the production wording, so only
+    /// an ownership exclusion can satisfy the race test. Invalid lock states are
+    /// rejected *before* the accepted forms, because their messages quote the lock
+    /// content and could otherwise smuggle in an accepted sentence.
+    fn classify_loser_refusal(line: &str) -> Result<LoserRefusal, String> {
+        let Some(body) = line.strip_prefix("refused:") else {
+            return Err(format!("not a refusal at all: {line}"));
+        };
+        let lowered = body.to_ascii_lowercase();
+        for invalid in INVALID_STATE_MARKERS {
+            if lowered.contains(invalid) {
+                return Err(format!(
+                    "refused for an invalid lock state ({invalid}), not for ownership: {body}"
+                ));
+            }
+        }
+        if body.contains(LIVE_OWNER_PHRASE) {
+            return Ok(LoserRefusal::LiveOwner);
+        }
+        if SAME_TIME_PHRASES.iter().any(|phrase| body.contains(phrase)) {
+            return Ok(LoserRefusal::SameTimeClaim);
+        }
+        Err(format!(
+            "refused for a reason that proves no ownership exclusion: {body}"
+        ))
+    }
+
+    fn require_loser_refusal(line: &str, stderr: &str) {
+        if let Err(reason) = classify_loser_refusal(line) {
+            panic!("the losing open was not excluded for ownership: {reason}; child stderr:\n{stderr}");
+        }
+    }
+
+    /// Asserts `actual` is exactly one generation past `previous`.
+    ///
+    /// `ProjectState::open` publishes the fence epoch exactly once per successful
+    /// open (`project.rs:1383`, and `:1453` for create) with a single
+    /// `UPDATE project_fence SET epoch = epoch + 1` (`:2203-2225`). It publishes
+    /// *before* `model3d_import::recover` and `jobs::recover`, so a failed open can
+    /// leave an increment behind — which is why every call site is an open that
+    /// returned `Ok` with no other open possible in between. If either premise ever
+    /// fails, that site must assert `>` instead; none does today.
+    fn assert_next_generation(actual: i64, previous: i64, what: &str) {
+        assert!(
+            actual == previous + 1,
+            "{what}: expected exactly one generation past {previous}, got {actual}"
+        );
+    }
+
+    fn project_root(directory: &tempfile::TempDir) -> PathBuf {
+        directory.path().join("ProcessProject")
+    }
+
+    /// Create the project and release it, so a child can claim the lock cleanly.
+    fn prepared_project(directory: &tempfile::TempDir) -> (PathBuf, i64) {
+        let root = project_root(directory);
+        let project = ProjectState::create(&root, "Process Project").unwrap();
+        let epoch = project.fence_epoch();
+        project.release_lock().unwrap();
+        drop(project);
+        // Remove the released record so the child claims with `create_new` (the
+        // handle shape a fresh project gives, which shares read/write/delete).
+        // Leaving the empty record would make the child take the exclusive
+        // released-file path, and the parent could no longer strand it.
+        let _ = std::fs::remove_file(root.join(".nexora.lock"));
+        (root, epoch)
+    }
+
+    /// Leave the lock exactly as a crashed process would: a valid record naming a
+    /// PID no process can have, so the production classifier calls it `Stale`.
+    fn strand_lock(root: &Path) {
+        let path = root.join(".nexora.lock");
+        let raw = std::fs::read(&path).expect("a child holds a lock record");
+        let mut record: serde_json::Value = serde_json::from_slice(&raw).expect("valid JSON");
+        record["pid"] = serde_json::json!(STRANDED_PID);
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    }
+
+    fn persisted_epoch(project: &ProjectState) -> i64 {
+        project
+            .with_db(|db| {
+                db.query_row("SELECT epoch FROM project_fence WHERE id = 1", [], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap()
+    }
+
+    /// A: a live owner in another process is never displaced, publishes nothing
+    /// new, and keeps working.
+    #[test]
+    fn a_live_owner_in_another_process_excludes_a_second_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, created_epoch) = prepared_project(&directory);
+        let mut owner = ChildProcess::spawn(&root, "hold");
+        let owner_epoch = owner.expect_opened();
+        assert_next_generation(owner_epoch, created_epoch, "the child's open publishes the next generation");
+
+        let refusal = ProjectState::open(&root)
+            .err()
+            .expect("a live owner in another process must not be displaced");
+        let text = refusal.to_string();
+        assert!(
+            text.contains(LIVE_OWNER_PHRASE),
+            "the parent must be refused by the live-owner classification, got {text}"
+        );
+
+        owner.send("fence");
+        let line = owner.next_line();
+        let persisted: i64 = line
+            .strip_prefix("fence:")
+            .unwrap_or_else(|| panic!("expected a fence epoch, got {line}"))
+            .parse()
+            .unwrap();
+        assert_eq!(persisted, owner_epoch, "a refused open publishes nothing");
+
+        owner.send("mutate:pack-live");
+        let line = owner.next_line();
+        assert!(
+            line.starts_with("mutate:ok:"),
+            "the live owner must still mutate, got {line}"
+        );
+        owner.finish();
+    }
+
+    /// B: a genuinely dead owner process is classified `Stale` by the real
+    /// classifier, taken over by a normal open, and the new epoch is newer.
+    #[test]
+    fn a_dead_owner_process_is_taken_over() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, created_epoch) = prepared_project(&directory);
+        let mut owner = ChildProcess::spawn(&root, "hold");
+        let owner_epoch = owner.expect_opened();
+        assert_next_generation(owner_epoch, created_epoch, "the child's open publishes the next generation");
+
+        owner.child.kill().expect("the owner process is terminated");
+        owner.child.wait().expect("the owner process is reaped");
+
+        let successor = ProjectState::open(&root)
+            .expect("a dead owner's lock is taken over by the normal open path");
+        let successor_epoch = successor.fence_epoch();
+        assert_next_generation(successor_epoch, owner_epoch, "the takeover publishes the next generation");
+        assert_eq!(persisted_epoch(&successor), successor_epoch);
+
+        let pack = plan_pack(&successor, &pack_spec("pack-after-death"))
+            .expect("the new owner performs an authorized mutation");
+        assert_eq!(pack.pack_id, "pack-after-death");
+    }
+
+    /// C: the displaced owner is still alive. Its cached epoch cannot change pack
+    /// rows or queue a job, even though it keeps a working database handle.
+    #[test]
+    fn a_retired_owner_process_cannot_write_after_takeover() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, _created_epoch) = prepared_project(&directory);
+        // One pack the retired owner can try to claim from, created before it holds
+        // the lock so the claim reaches the fence instead of a revision mismatch.
+        let setup = ProjectState::open(&root).unwrap();
+        let pack = plan_pack(&setup, &pack_spec("pack-retired")).unwrap();
+        let member = format!("{}-img", pack.pack_id);
+        setup.release_lock().unwrap();
+        drop(setup);
+        let _ = std::fs::remove_file(root.join(".nexora.lock"));
+
+        let mut retired = ChildProcess::spawn(&root, "hold");
+        let retired_epoch = retired.expect_opened();
+
+        // Controlled test-only displacement: the live owner is still running, its
+        // record now names a provably dead owner, so the production classifier
+        // reports Stale and a normal open takes it over.
+        strand_lock(&root);
+        let successor = ProjectState::open(&root).expect("the stranded lock is taken over");
+        let successor_epoch = successor.fence_epoch();
+        assert_next_generation(successor_epoch, retired_epoch, "the takeover publishes the next generation");
+
+        // The successor's exact record, captured while it holds the lock: the
+        // retired process's drop must leave these bytes untouched.
+        let successor_record = std::fs::read(root.join(".nexora.lock"))
+            .expect("the successor's record is readable while it holds the lock");
+        let successor_owner: serde_json::Value =
+            serde_json::from_slice(&successor_record).expect("the successor wrote valid JSON");
+        let successor_pid = successor_owner
+            .get("pid")
+            .and_then(|pid| pid.as_u64())
+            .expect("the successor's record names its pid");
+        assert_ne!(
+            successor_pid,
+            u64::from(STRANDED_PID),
+            "the takeover replaced the stranded record with the successor's own"
+        );
+
+        // The entry ownership check refuses first (non-atomic, by design), and the
+        // SQL fence is proven independently by the claim below, so this assertion
+        // pins the entry check specifically.
+        retired.send("mutate:pack-retired");
+        let line = retired.next_line();
+        assert!(
+            line.contains("plan_pack: this session no longer owns the project"),
+            "the retired process must be refused by the entry ownership check, got {line}"
+        );
+
+        // `claim_member_for_dispatch` has no entry check, so this is the SQL epoch
+        // predicate itself refusing a retired session's write.
+        retired.send(&format!("claim:{}:{}:{}", pack.pack_id, member, pack.revision));
+        let line = retired.next_line();
+        assert!(
+            line.starts_with("claim:err:") && line.contains("ownership was taken over"),
+            "the SQL fence must refuse a retired claim, got {line}"
+        );
+
+        let job = uuid::Uuid::now_v7();
+        retired.send(&format!("job:{job}"));
+        let line = retired.next_line();
+        assert!(
+            line.starts_with("job:err:") && line.contains("ownership was taken over"),
+            "a retired process must not queue a job, got {line}"
+        );
+        let queued: i64 = successor
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE job_id=?1",
+                    rusqlite::params![job.to_string()],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(queued, 0, "the refused insert left no queued job behind");
+        retired.finish();
+
+        // The retired process's drop ran its release path against a lock file name
+        // that now belongs to the successor. Production re-reads and compares the
+        // record before truncating, so the successor's claim must survive intact:
+        // byte-for-byte, exactly as the successor wrote it.
+        let after_release = std::fs::read(root.join(".nexora.lock"))
+            .expect("the successor's lock record still exists after the retired release");
+        assert_eq!(
+            after_release, successor_record,
+            "the retired process's release must not alter the successor's record"
+        );
+        let survivor: serde_json::Value = serde_json::from_slice(&after_release)
+            .expect("the survivor's record is still valid JSON");
+        assert_eq!(
+            survivor.get("pid").and_then(|pid| pid.as_u64()),
+            Some(successor_pid),
+            "the surviving record still names the successor"
+        );
+        assert_eq!(
+            successor.fence_epoch(),
+            successor_epoch,
+            "the successor still holds the same generation after the retired release"
+        );
+        assert_eq!(
+            persisted_epoch(&successor),
+            successor_epoch,
+            "the persisted generation did not move either"
+        );
+
+        // A fresh open is refused as a live owner only while the successor's record
+        // is intact and its process is alive.
+        let third = ProjectState::open(&root)
+            .err()
+            .expect("the survivor's lock must still exclude a third open");
+        assert!(
+            third.to_string().contains(LIVE_OWNER_PHRASE),
+            "the surviving lock still classifies as a live owner, got {third}"
+        );
+
+        let after = plan_pack(&successor, &pack_spec("pack-successor-after-release"))
+            .expect("the survivor performs an authorized plan after the retired release");
+        assert_eq!(after.pack_id, "pack-successor-after-release");
+    }
+
+    /// D: two processes released by the same barrier race for one generation.
+    /// Exactly one is admitted; epochs stay strictly monotonic across generations.
+    #[test]
+    fn two_processes_racing_publish_one_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, created_epoch) = prepared_project(&directory);
+        let mut first = ChildProcess::spawn(&root, "race");
+        let mut second = ChildProcess::spawn(&root, "race");
+
+        // Barrier: both children are blocked on their stdin line, so the release
+        // is what starts the race — no sleeps, no ordering assumption.
+        first.send("go");
+        second.send("go");
+
+        let first_line = first.next_line();
+        let second_line = second.next_line();
+        let opened = [&first_line, &second_line]
+            .iter()
+            .filter(|line| line.starts_with("opened:"))
+            .count();
+        assert_eq!(
+            opened, 1,
+            "exactly one process may acquire the generation, got {first_line} / {second_line}"
+        );
+
+        let first_won = first_line.starts_with("opened:");
+        let (winner_line, loser_line) = if first_won {
+            (&first_line, &second_line)
+        } else {
+            (&second_line, &first_line)
+        };
+        // Accepted: the live-owner refusal, or the claim's own "another session …
+        // at the same time" collision. Rejected: any invalid lock state. Test A
+        // pins the live-owner path deterministically; this test only has to prove
+        // the loser was excluded for ownership, never for a broken lock.
+        require_loser_refusal(
+            loser_line,
+            &if first_won {
+                second.stderr_tail()
+            } else {
+                first.stderr_tail()
+            },
+        );
+        let winner_epoch: i64 = winner_line
+            .trim_start_matches("opened:")
+            .parse()
+            .expect("an epoch number");
+        assert_next_generation(
+            winner_epoch,
+            created_epoch,
+            "the winner publishes the next generation",
+        );
+
+        let (winner, mut loser) = if first_won {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        winner.finish();
+        // The loser is expected to have exited after reporting; check that rather
+        // than discarding its status.
+        loser.expect_clean_exit();
+
+        let next = ProjectState::open(&root).expect("the project reopens after the race");
+        assert_next_generation(
+            next.fence_epoch(),
+            winner_epoch,
+            "the open after the race publishes the next generation",
+        );
+    }
+
+    /// The refusal classifier accepts only the two production ownership
+    /// exclusions and rejects every invalid lock state, including messages that
+    /// quote lock content and happen to contain an accepted sentence.
+    #[test]
+    fn loser_refusal_classifier_accepts_only_ownership_exclusions() {
+        let live = "refused:project locked by pid 4242 on mak since 1 (the process is still running) \
+                    (C:\\work\\.nexora.lock). A live owner cannot be taken over, with or without a \
+                    confirmation: close that Nexora session (or quit it) so it releases the lock, \
+                    then open the project here.";
+        assert_eq!(classify_loser_refusal(live), Ok(LoserRefusal::LiveOwner));
+
+        for message in SAME_TIME_PHRASES {
+            assert_eq!(
+                classify_loser_refusal(&format!("refused:{message}")),
+                Ok(LoserRefusal::SameTimeClaim),
+                "{message}"
+            );
+        }
+        // The whitelist is exact, not a "another session … same time" shape test.
+        assert!(
+            classify_loser_refusal(
+                "refused:another session is reading the lock at the same time"
+            )
+            .is_err(),
+            "an unrelated same-time message must not pass"
+        );
+
+        let corrupt = "refused:the project lock content cannot be verified (the lock content cannot \
+                       be parsed: expected value at line 1 column 1) (C:\\work\\.nexora.lock). It is \
+                       not taken over automatically; taking it over requires the recovery \
+                       confirmation abc";
+        let unverifiable = "refused:the project lock was written by other pid 7 on another host, so \
+                            this instance cannot verify whether its owner is still running \
+                            (C:\\work\\.nexora.lock). It is not taken over automatically";
+        let unavailable = "refused:C:\\work\\.nexora.lock cannot be read (os error 5); refusing to \
+                           open or overwrite it";
+        // An invalid state wins over any accepted sentence the message also quotes.
+        let smuggle = "refused:the project lock content cannot be verified (corrupt) (C:\\work\\.nexora.lock). \
+                       A live owner cannot be taken over";
+        for rejected in [
+            corrupt,
+            unverifiable,
+            unavailable,
+            smuggle,
+            "refused:",
+            "refused:something else entirely",
+            "opened:2",
+            "ok",
+        ] {
+            assert!(
+                classify_loser_refusal(rejected).is_err(),
+                "must reject {rejected}"
+            );
+        }
+    }
+
+    /// The completion deadline is real: a child that reports and then stays alive
+    /// is killed and reaped, and the diagnostic names it. No timing assumption is
+    /// involved — the child provably never exits by itself.
+    #[test]
+    fn a_child_that_never_exits_is_killed_at_the_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, _created_epoch) = prepared_project(&directory);
+        let mut child = ChildProcess::spawn(&root, "idle");
+        let epoch = child.expect_opened();
+        assert!(epoch > 0);
+
+        let identity = child.identity();
+        // The deadline reports rather than panics, so the test reads the diagnostic
+        // directly: no caught panic, no panic hook noise, no partial unwind.
+        let text = child
+            .try_wait_within(Duration::from_millis(300))
+            .expect_err("a child that never exits must not complete");
+        assert!(
+            text.contains("did not finish within"),
+            "the deadline must be reported, got {text}"
+        );
+        assert!(
+            text.contains(&identity),
+            "the diagnostic must name the child ({identity}), got {text}"
+        );
+        assert!(
+            text.contains("child stderr:"),
+            "the diagnostic must carry the stderr tail, got {text}"
+        );
+
+        let status = child
+            .child
+            .try_wait()
+            .expect("the child's status is readable")
+            .expect("the deadline path reaped the child");
+        assert!(
+            !status.success(),
+            "a child killed at the deadline cannot report success, got {status}"
+        );
+    }
+
+    /// R2: a real process reaches the released-record reuse branch. A live owner
+    /// holds the file while its record is empty — exactly the state a release leaves
+    /// behind — so the second open classifies the lock `Free` and it is the sharing
+    /// guard in `open_released_lock_exclusively` (`project.rs:653-670`), not the
+    /// classifier, that refuses it: the producer of `SAME_TIME_PHRASES[0]`. The
+    /// state is arranged before the second process starts, so nothing here depends
+    /// on timing.
+    #[test]
+    fn a_released_record_held_by_a_live_process_is_refused_by_the_sharing_guard() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, _created_epoch) = prepared_project(&directory);
+        let mut owner = ChildProcess::spawn(&root, "hold");
+        let owner_epoch = owner.expect_opened();
+
+        // Empty the record while the owner still holds the file. `observe_lock` reports
+        // this as released; the owner's live handle has to stop the second claimant.
+        std::fs::write(root.join(".nexora.lock"), b"")
+            .expect("the owner's record can be emptied while it holds the file");
+
+        let mut rival = ChildProcess::spawn(&root, "hold");
+        let line = rival.next_line();
+        assert_eq!(
+            classify_loser_refusal(&line),
+            Ok(LoserRefusal::SameTimeClaim),
+            "the released-record path must refuse through the sharing guard, got {line}"
+        );
+        assert!(
+            line.contains(SAME_TIME_PHRASES[0]),
+            "the refusal must be the sharing-violation wording, got {line}"
+        );
+
+        // The refused open published nothing: the owner still holds its generation.
+        owner.send("fence");
+        let line = owner.next_line();
+        let persisted: i64 = line
+            .strip_prefix("fence:")
+            .unwrap_or_else(|| panic!("expected a fence epoch, got {line}"))
+            .parse()
+            .unwrap();
+        assert_eq!(persisted, owner_epoch, "a sharing refusal publishes nothing");
+
+        rival.expect_clean_exit();
+        owner.finish();
+    }
+}
+
 // ── Tests: the recovery gate ─────────────────────────────────────────────
 //
 // `recover_expired` is the pack driver's only ownership proof: no pack write
