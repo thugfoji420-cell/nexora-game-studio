@@ -2982,7 +2982,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (assets, jobs, events, version, source.as_str()),
-            (1, 0, 0, 43, "imported")
+            (1, 0, 0, 44, "imported")
         );
     }
 
