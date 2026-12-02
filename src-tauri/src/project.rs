@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -1260,6 +1260,9 @@ pub struct ProjectState {
     /// The takeover this open performed, if any (for the durable app log).
     recovery: Mutex<Option<RecoveryEvent>>,
     execution_enabled: AtomicBool,
+    /// The ownership epoch this session published when it took the lock. `0`
+    /// means nothing was published, and the fence treats it as never owning.
+    fence_epoch: AtomicI64,
     /// Live mirror of the manifest's self-edit opt-out: the toggle updates
     /// this at once; [`Self::info`] reports it over the persisted snapshot.
     auto_self_edit: AtomicBool,
@@ -1271,7 +1274,18 @@ pub struct ProjectState {
 /// one. Recovery APIs take it by reference: a caller cannot recover, expire or
 /// claim project work without having established that the project session it
 /// is acting for still owns the project.
-pub struct LockOwnership(());
+pub struct LockOwnership {
+    epoch: i64,
+}
+
+impl LockOwnership {
+    /// The project epoch this proof was minted for: the generation this session
+    /// published when it took the lock. A write fenced by this value can only
+    /// commit while that generation is still the project's.
+    pub fn epoch(&self) -> i64 {
+        self.epoch
+    }
+}
 
 impl ProjectState {
     /// Open the project database with a bounded busy timeout. Two writers
@@ -1363,8 +1377,13 @@ impl ProjectState {
             lock_data: Mutex::new(lock_data),
             recovery: Mutex::new(recovery),
             execution_enabled: AtomicBool::new(true),
+            fence_epoch: AtomicI64::new(0),
         };
 
+        if let Err(error) = state.publish_fence_epoch() {
+            let _ = state.release_lock();
+            return Err(error);
+        }
         if let Err(error) = crate::model3d_import::recover(&state) {
             let _ = state.release_lock();
             return Err(ProjectError::Manifest(format!(
@@ -1427,9 +1446,14 @@ impl ProjectState {
             lock_data: Mutex::new(None),
             recovery: Mutex::new(None),
             execution_enabled: AtomicBool::new(true),
+            fence_epoch: AtomicI64::new(0),
         };
 
         state.acquire_lock(false, None)?;
+        if let Err(error) = state.publish_fence_epoch() {
+            let _ = state.release_lock();
+            return Err(error);
+        }
         crate::model3d_import::recover(&state)
             .map_err(|error| ProjectError::Manifest(format!("model import recovery: {error}")))?;
         crate::jobs::recover(&state).map_err(|error| ProjectError::Manifest(error.to_string()))?;
@@ -2094,6 +2118,15 @@ impl ProjectState {
             }
         }
 
+        // 044: one project-wide ownership epoch. A successful open advances it in
+        // its own write transaction; pack writes name the epoch their session
+        // published, so a superseded session writes nothing. Additive: one table,
+        // one row, and the file is idempotent (`CREATE IF NOT EXISTS` +
+        // `INSERT OR IGNORE`).
+        if version < 44 {
+            db.execute_batch(include_str!("../migrations/044_project_fence.sql"))?;
+        }
+
         // The high-water mark only moves forward. Opening a project is an
         // observation of "now", so it is folded in here; consent writes advance
         // it too (approval::note_trusted_now). Guarded because a database from
@@ -2142,6 +2175,12 @@ impl ProjectState {
     /// [`Self::owns_project_lock`] as a value the recovery API requires, so a
     /// caller cannot forget to ask the question.
     pub fn lock_ownership(&self) -> Option<LockOwnership> {
+        let epoch = self.fence_epoch();
+        if epoch == 0 {
+            // No ownership generation was published, so this session cannot prove
+            // which generation it is: fail closed rather than mint a proof.
+            return None;
+        }
         let file_held = self._lock_file.lock().ok()?.is_some();
         if !file_held {
             return None;
@@ -2149,7 +2188,44 @@ impl ProjectState {
         let ours = self.lock_data.lock().ok()?.clone()?;
         let raw = fs::read(&self.lock_path).ok()?;
         let on_disk: LockData = serde_json::from_slice(&raw).ok()?;
-        (on_disk == ours).then_some(LockOwnership(()))
+        (on_disk == ours).then_some(LockOwnership { epoch })
+    }
+
+    /// Publish this session's ownership generation: advance the project fence
+    /// epoch and remember it.
+    ///
+    /// Called only after a successful lock claim, so exactly one session can
+    /// advance the epoch for one ownership generation — the claim is the
+    /// serialization point (`create_new` plus verify-after-write, and a live
+    /// owner is never displaced), so two sessions can never publish the same
+    /// generation. A missing or duplicated fence row fails the open instead of
+    /// inventing an epoch.
+    fn publish_fence_epoch(&self) -> Result<i64, ProjectError> {
+        let mut db = self
+            .db
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let advanced = tx.execute("UPDATE project_fence SET epoch = epoch + 1 WHERE id = 1", [])?;
+        if advanced != 1 {
+            return Err(ProjectError::Lock(
+                "the project fence row is missing or duplicated; refusing to publish ownership"
+                    .into(),
+            ));
+        }
+        let epoch: i64 = tx.query_row(
+            "SELECT epoch FROM project_fence WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        self.fence_epoch.store(epoch, Ordering::Release);
+        Ok(epoch)
+    }
+
+    /// The ownership epoch this session published, for fencing SQL writes.
+    pub fn fence_epoch(&self) -> i64 {
+        self.fence_epoch.load(Ordering::Acquire)
     }
 
     /// The takeover this open performed, if any (for the durable app log).
@@ -2939,7 +3015,7 @@ mod tests {
             db.query_row("SELECT COUNT(*) FROM job_events WHERE job_id='job-1'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved,             (1, 1, 1, 43));
+        assert_eq!(preserved,             (1, 1, 1, 44));
         project.with_db(|db| {
             db.execute("INSERT INTO jobs (job_id, job_type, status, payload_json, created_at_ms, updated_at_ms, max_attempts) VALUES ('job-2', 'provider.diagnostic', 'queued', '{}', 3, 3, 1)", [])?;
             Ok(())
@@ -2978,7 +3054,7 @@ mod tests {
             db.query_row("SELECT media_width FROM assets WHERE asset_id='image-asset'", [], |row| row.get(0))?,
             db.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))?,
         ))).unwrap();
-        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 43));
+        assert_eq!(preserved, (1, 1, 1, "image".into(), Some(64), 44));
     }
 
     #[test]
@@ -4606,7 +4682,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path().join("FreshMigration");
         let project = ProjectState::create(&root, "Fresh").unwrap();
-        assert_eq!(schema_version_on_disk(&root), 43);
+        assert_eq!(schema_version_on_disk(&root), 44);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
         assert!(table_on_disk(&root, "routing_decisions"));
@@ -4649,7 +4725,7 @@ mod tests {
         assert!(!table_on_disk(&root, "job_configurations"));
 
         let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 43);
+        assert_eq!(schema_version_on_disk(&root), 44);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
         // Populated history survives the upgrade untouched.
@@ -4717,7 +4793,7 @@ mod tests {
             db.execute_batch("DROP TABLE job_configurations;").unwrap();
         }
         let recovered = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 43);
+        assert_eq!(schema_version_on_disk(&root), 44);
         assert!(table_on_disk(&root, "job_configurations"));
         assert!(table_on_disk(&root, "job_resource_admissions"));
         let jobs: i64 = recovered
@@ -4749,7 +4825,7 @@ mod tests {
         assert!(!table_on_disk(&root, "routing_decisions"));
 
         let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 43);
+        assert_eq!(schema_version_on_disk(&root), 44);
         assert!(table_on_disk(&root, "routing_decisions"));
         let (jobs, decisions, admissions): (i64, i64, i64) = reopened
             .with_db(|db| {
@@ -4797,7 +4873,7 @@ mod tests {
         assert!(!table_on_disk(&root, "job_resource_admissions"));
 
         let reopened = ProjectState::open(&root).unwrap();
-        assert_eq!(schema_version_on_disk(&root), 43);
+        assert_eq!(schema_version_on_disk(&root), 44);
         assert!(table_on_disk(&root, "job_resource_admissions"));
         let (jobs, admissions): (i64, i64) = reopened
             .with_db(|db| {

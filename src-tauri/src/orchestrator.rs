@@ -3438,6 +3438,7 @@ fn create_task_job(
                 &evidence,
                 ctx.image_config,
                 job_uuid,
+                None,
             )
             .map(|result| result.job)
             .map_err(|error| OrchestrationError(error.to_string()))?
@@ -3477,6 +3478,7 @@ fn create_task_job(
                     request,
                 },
                 job_uuid,
+                None,
             )
             .map(|result| result.job)
             .map_err(|error| OrchestrationError(error.to_string()))?
@@ -3500,6 +3502,7 @@ fn create_task_job(
                 },
                 ctx.blender_manual_executable.as_deref(),
                 job_uuid,
+                None,
             )
             .map(|result| result.job)
             .map_err(|error| OrchestrationError(error.to_string()))?

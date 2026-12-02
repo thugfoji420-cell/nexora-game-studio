@@ -70,6 +70,10 @@ pub enum JobError {
         "this session does not own the project lock, so it cannot recover, claim or expire another session's work"
     )]
     NotProjectOwner,
+    #[error(
+        "project ownership was taken over before the job could be queued; nothing was created"
+    )]
+    StaleProjectOwner,
     #[error("database error: {0}")]
     Database(#[from] rusqlite::Error),
     #[error("io error: {0}")]
@@ -602,6 +606,7 @@ pub fn create_image_generation(
         evidence,
         image_config,
         Uuid::now_v7(),
+        None,
     )
 }
 
@@ -673,15 +678,17 @@ pub fn create_image_generation_with_id(
     evidence: &crate::provider_readiness::VerifiedA1111,
     image_config: &image_generation::ImageProviderConfig,
     job_id: Uuid,
+    expected_epoch: Option<i64>,
 ) -> Result<CreateImageGenerationJobResult, JobError> {
     let (payload, compatibility) =
         image_payload_checked(registry, snapshot, input, evidence, image_config)?;
-    let job = insert_job_with_id(
+    let job = insert_job_with_id_owned(
         project,
         &job_id,
         IMAGE_GENERATION_JOB_TYPE,
         serde_json::to_string(&payload)?,
         IMAGE_AUTOMATIC_ATTEMPTS,
+        expected_epoch,
     )?;
     Ok(CreateImageGenerationJobResult { job, compatibility })
 }
@@ -1751,6 +1758,7 @@ pub fn create_hunyuan_generation_with_id(
     snapshot: &HardwareSnapshot,
     input: CreateHunyuanGenerationJobInput,
     job_id: Uuid,
+    expected_epoch: Option<i64>,
 ) -> Result<CreateHunyuanGenerationJobResult, JobError> {
     let capability = match input.request.mode {
         HunyuanMode::TextTo3d => Capability::HunyuanTextTo3d,
@@ -1780,6 +1788,7 @@ pub fn create_hunyuan_generation_with_id(
         timeout_seconds,
         model_identifier,
         job_id,
+        expected_epoch,
     )
 }
 
@@ -1812,6 +1821,7 @@ pub(crate) fn create_hunyuan_generation_with_endpoint(
         timeout_seconds,
         model_identifier,
         Uuid::now_v7(),
+        None,
     )
 }
 
@@ -1945,6 +1955,7 @@ fn create_hunyuan_generation_with_endpoint_and_id(
     timeout_seconds: u64,
     model_identifier: &str,
     job_id: Uuid,
+    expected_epoch: Option<i64>,
 ) -> Result<CreateHunyuanGenerationJobResult, JobError> {
     let admission = hunyuan_admission(
         project,
@@ -1977,12 +1988,13 @@ fn create_hunyuan_generation_with_endpoint_and_id(
             "resource_blocked: {provider_id} cannot execute {capability_str}: another Hunyuan generation (job {active}) is already queued or running; wait for it to finish before starting a new one"
         )));
     }
-    let job = insert_job_with_id(
+    let job = insert_job_with_id_owned(
         project,
         &job_id,
         HUNYUAN_JOB_TYPE,
         serde_json::to_string(&admission.payload)?,
         1,
+        expected_epoch,
     )?;
     Ok(CreateHunyuanGenerationJobResult {
         job,
@@ -2004,6 +2016,7 @@ pub fn create_model3d_processing(
         input,
         manual_executable,
         Uuid::now_v7(),
+        None,
     )
 }
 
@@ -2016,6 +2029,7 @@ pub fn create_model3d_processing_with_id(
     input: CreateModel3dProcessingJobInput,
     manual_executable: Option<&Path>,
     job_id: Uuid,
+    expected_epoch: Option<i64>,
 ) -> Result<CreateModel3dProcessingJobResult, JobError> {
     if input.schema_version != 1 {
         return Err(JobError::InvalidInput(
@@ -2116,12 +2130,13 @@ pub fn create_model3d_processing_with_id(
     };
 
     let compatibility = provider.fit;
-    let job = insert_job_with_id(
+    let job = insert_job_with_id_owned(
         project,
         &job_id,
         MODEL3D_PROCESSING_JOB_TYPE,
         serde_json::to_string(&payload)?,
         1,
+        expected_epoch,
     )?;
 
     // Seed the result row so get_result/retry can find the job from the moment it exists.
@@ -2601,6 +2616,69 @@ pub(crate) fn insert_job_with_id(
     max_attempts: u32,
 ) -> Result<JobInfo, JobError> {
     insert_job_guarded_with_id(project, job_id, job_type, payload, max_attempts, |_| Ok(()))
+}
+
+/// Queue a job only while the project's ownership epoch still names the session
+/// that asked for it.
+///
+/// The comparison runs inside the inserting transaction (the existing guard
+/// hook), so a takeover can neither slip between the check and the insert nor
+/// leave a queued row behind: a failed guard rolls the whole transaction back.
+/// The fence row is missing or the epoch differs → the insert is refused; a
+/// missing `project_fence` table surfaces as a query error and is refused too.
+/// This is the atomic check — a lock-file read is not and is never used here.
+pub(crate) fn insert_job_with_id_at_epoch(
+    project: &ProjectState,
+    job_id: &Uuid,
+    job_type: &str,
+    payload: String,
+    max_attempts: u32,
+    expected_epoch: i64,
+) -> Result<JobInfo, JobError> {
+    insert_job_guarded_with_id(
+        project,
+        job_id,
+        job_type,
+        payload,
+        max_attempts,
+        move |tx| {
+            let live: bool = tx.query_row(
+                "SELECT COALESCE((SELECT epoch FROM project_fence WHERE id = 1), -1) = ?1",
+                params![expected_epoch],
+                |row| row.get(0),
+            )?;
+            if !live {
+                return Err(JobError::StaleProjectOwner);
+            }
+            Ok(())
+        },
+    )
+}
+
+/// [`insert_job_with_id`] when the caller has an ownership epoch to enforce.
+///
+/// `None` keeps every non-pack caller exactly as it was: those creations are
+/// gated by their own admission paths and must not be required to know about
+/// the pack fence.
+fn insert_job_with_id_owned(
+    project: &ProjectState,
+    job_id: &Uuid,
+    job_type: &str,
+    payload: String,
+    max_attempts: u32,
+    expected_epoch: Option<i64>,
+) -> Result<JobInfo, JobError> {
+    match expected_epoch {
+        Some(epoch) => insert_job_with_id_at_epoch(
+            project,
+            job_id,
+            job_type,
+            payload,
+            max_attempts,
+            epoch,
+        ),
+        None => insert_job_with_id(project, job_id, job_type, payload, max_attempts),
+    }
 }
 
 fn insert_job_guarded_with_id<G>(

@@ -70,6 +70,91 @@ pub fn pack_attempt_job_id(pack_id: &str, member_id: &str, attempt: u32) -> Stri
     uuid::Uuid::from_bytes(bytes).to_string()
 }
 
+/// Appended to every pack write: the statement only affects rows while the
+/// project's fence row still names this session's ownership epoch.
+///
+/// The subquery is evaluated inside the same statement (and transaction), and a
+/// takeover advances the epoch with a write to the same database, so SQLite
+/// orders the two: a superseded session's write either committed before the
+/// advance or now affects no rows. This is the authoritative fence — a lock-file
+/// read is not, because it cannot be part of the same atomic step.
+///
+/// The bare `?` binds the epoch as the statement's last parameter.
+const FENCE: &str = " AND (SELECT epoch FROM project_fence WHERE id = 1) = ?";
+
+/// The ownership epoch this session published, for the fence above.
+fn fence_epoch(project: &ProjectState) -> i64 {
+    project.fence_epoch()
+}
+
+/// Fail closed when a write returned zero rows because this session's epoch is
+/// no longer the project's: the caller then reports a stale-owner refusal rather
+/// than "already handled".
+fn stale_owner(project: &ProjectState) -> Result<bool, PackError> {
+    let epoch = fence_epoch(project);
+    project
+        .with_db(|db| {
+            db.query_row(
+                "SELECT COALESCE((SELECT epoch FROM project_fence WHERE id = 1), -1) <> ?1",
+                rusqlite::params![epoch],
+                |row| row.get::<_, bool>(0),
+            )
+        })
+        .map_err(PackError::from)
+}
+
+/// Refuse to start a pack mutation without an ownership proof.
+///
+/// This is a non-atomic early refusal (it reads the lock file): a session whose
+/// lock is gone reports it instead of discovering it through zero affected rows.
+/// The SQL fence is the guarantee; this only makes the common case legible.
+fn require_owner(project: &ProjectState, what: &str) -> Result<i64, PackError> {
+    project
+        .lock_ownership()
+        .map(|proof| proof.epoch())
+        .ok_or_else(|| PackError(format!("{what}: this session no longer owns the project")))
+}
+
+/// The refusal a fenced write reports when this session's epoch is gone.
+fn stale_owner_error(what: &str) -> PackError {
+    PackError(format!(
+        "project ownership was taken over before {what}; nothing was written"
+    ))
+}
+
+/// Classify a write that affected no rows.
+///
+/// `Ok(())` means the zero rows came from the statement's own revision/state
+/// predicates while this session still holds the project, so the caller keeps
+/// its ordinary interpretation (lost race, already handled, nothing to do).
+/// An explicit stale-owner refusal is raised only when the project's epoch has
+/// moved past this session's.
+///
+/// This read is NOT the guarantee: the statement's epoch predicate is. A
+/// takeover that lands between the refused write and this read is still refused
+/// (conservatively reported as stale-owner); a takeover after it is caught by
+/// the next fenced write. Callers must never run this inside an open `with_db`
+/// closure (it takes the database lock itself); inside a transaction, query the
+/// fence row through that transaction instead.
+fn reject_stale_write(
+    project: &ProjectState,
+    changed: usize,
+    what: &str,
+) -> Result<(), PackError> {
+    if changed == 0 && stale_owner(project)? {
+        return Err(stale_owner_error(what));
+    }
+    Ok(())
+}
+
+/// Stale-ownership refusal, distinguishable from an ordinary state race.
+fn stale_refusal(project: &ProjectState, what: &str) -> Result<(), PackError> {
+    if stale_owner(project)? {
+        return Err(stale_owner_error(what));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct PackError(pub String);
 
@@ -566,6 +651,7 @@ pub fn effective_input(pack: &PackPlan, member: &PackMember) -> Result<String, P
 /// the pack starts `Planned` (or `AwaitingApproval` when pack approval is
 /// required).
 pub fn plan_pack(project: &ProjectState, spec: &PackSpec) -> Result<PackPlan, PackError> {
+    require_owner(project, "plan_pack")?;
     validate_specs(spec)?;
     if project.with_db(|db| {
         db.query_row(
@@ -589,10 +675,10 @@ pub fn plan_pack(project: &ProjectState, spec: &PackSpec) -> Result<PackPlan, Pa
     let style_json = serde_json::to_string(&spec.style.values).unwrap_or_else(|_| "{}".into());
     let hard_json = serde_json::to_string(&spec.style.hard.iter().collect::<Vec<_>>())
         .unwrap_or_else(|_| "[]".into());
-    project.with_db(|db| {
+    let inserted = project.with_db(|db| {
         let tx = db.transaction()?;
-        tx.execute(
-            "INSERT INTO pack_plans (pack_id, project_id, goal, state, revision, style_json, hard_constraints_json, reference_ids_json, pack_approval_required, cancelled, created_at_ms, updated_at_ms) VALUES (?1,?2,?3,?4,1,?5,?6,?7,?8,0,?9,?9)",
+        let inserted = tx.execute(
+            &format!("INSERT INTO pack_plans (pack_id, project_id, goal, state, revision, style_json, hard_constraints_json, reference_ids_json, pack_approval_required, cancelled, created_at_ms, updated_at_ms) SELECT ?1,?2,?3,?4,1,?5,?6,?7,?8,0,?9,?9 WHERE (SELECT epoch FROM project_fence WHERE id = 1) = ?"),
             rusqlite::params![
                 spec.pack_id,
                 project.manifest.project_id,
@@ -603,6 +689,7 @@ pub fn plan_pack(project: &ProjectState, spec: &PackSpec) -> Result<PackPlan, Pa
                 json_list(&spec.reference_ids),
                 if spec.pack_approval_required { 1 } else { 0 },
                 now,
+                fence_epoch(project),
             ],
         )?;
         for (position, member) in spec.members.iter().enumerate() {
@@ -612,7 +699,7 @@ pub fn plan_pack(project: &ProjectState, spec: &PackSpec) -> Result<PackPlan, Pa
                 MemberState::Planned
             };
             tx.execute(
-                "INSERT INTO pack_members (member_id, pack_id, position, capability, prompt, required, depends_on_json, optional_depends_on_json, style_override_json, member_state, attempts, max_attempts, approval_required, created_at_ms, updated_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11,?12,?13,?13)",
+                &format!("INSERT INTO pack_members (member_id, pack_id, position, capability, prompt, required, depends_on_json, optional_depends_on_json, style_override_json, member_state, attempts, max_attempts, approval_required, created_at_ms, updated_at_ms) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11,?12,?13,?13 WHERE (SELECT epoch FROM project_fence WHERE id = 1) = ?"),
                 rusqlite::params![
                     member.member_id,
                     spec.pack_id,
@@ -627,12 +714,19 @@ pub fn plan_pack(project: &ProjectState, spec: &PackSpec) -> Result<PackPlan, Pa
                     member.max_attempts.unwrap_or(2) as i64,
                     if member.approval_required { 1 } else { 0 },
                     now,
+                    fence_epoch(project),
                 ],
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(inserted)
     })?;
+    if inserted != 1 {
+        return Err(PackError(
+            "project ownership was taken over before the pack plan was written; nothing was created"
+                .into(),
+        ));
+    }
     load_pack(project, &spec.pack_id)?
         .ok_or_else(|| PackError(format!("pack '{}' vanished after planning", spec.pack_id)))
 }
@@ -744,10 +838,14 @@ fn persist_derived_pack_state(
 ) -> Result<bool, PackError> {
     let changed = project.with_db(|db| {
         db.execute(
-            "UPDATE pack_plans SET state=?1, updated_at_ms=?2 WHERE pack_id=?3 AND state=?4 AND revision=?5",
-            rusqlite::params![next.as_str(), now_ms(), pack_id, from_state.as_str(), from_revision],
+            &format!("UPDATE pack_plans SET state=?1, updated_at_ms=?2 WHERE pack_id=?3 AND state=?4 AND revision=?5{FENCE}"),
+            rusqlite::params![next.as_str(), now_ms(), pack_id, from_state.as_str(), from_revision, fence_epoch(project)],
         )
     })?;
+    // A zero-row derived-state write is normally a lost CAS the caller converges
+    // on by reloading. Under a superseded epoch it must not converge: nothing
+    // this session derives can be written again.
+    reject_stale_write(project, changed, "the pack state refresh")?;
     Ok(changed == 1)
 }
 
@@ -890,6 +988,7 @@ pub fn approve_pack(
     pack_id: &str,
     approver: &str,
 ) -> Result<PackPlan, PackError> {
+    require_owner(project, "approve_pack")?;
     let approver = approver.trim();
     if approver.is_empty() {
         return Err(PackError("approver is required".into()));
@@ -916,11 +1015,12 @@ pub fn approve_pack(
     // inputs. Terminal settlement is guarded the same way.
     let changed = project.with_db(|db| {
         db.execute(
-            "UPDATE pack_plans SET approved_by=?1, approved_at_ms=?2, approved_revision=?3, state=CASE WHEN state='awaiting_approval' THEN 'ready' ELSE state END, updated_at_ms=?2 WHERE pack_id=?4 AND revision=?3 AND state NOT IN ('completed','failed','cancelled')",
-            rusqlite::params![approver, now_ms(), pack.revision, pack_id],
+            &format!("UPDATE pack_plans SET approved_by=?1, approved_at_ms=?2, approved_revision=?3, state=CASE WHEN state='awaiting_approval' THEN 'ready' ELSE state END, updated_at_ms=?2 WHERE pack_id=?4 AND revision=?3 AND state NOT IN ('completed','failed','cancelled'){FENCE}"),
+            rusqlite::params![approver, now_ms(), pack.revision, pack_id, fence_epoch(project)],
         )
     })?;
     if changed != 1 {
+        reject_stale_write(project, changed, "the pack approval")?;
         // Lost a race: reload and report the truth. An approval that landed
         // at the live revision is convergent idempotence, not a failure.
         let pack =
@@ -937,12 +1037,15 @@ pub fn approve_pack(
     // members sit `Planned`, so move them to `Ready` only when the pack no
     // longer requires approval (pack approval covers the plan, not
     // member-level gates — members with their own approval_required stay).
-    project.with_db(|db| {
+    let released = project.with_db(|db| {
         db.execute(
-            "UPDATE pack_members SET member_state='ready', updated_at_ms=?1 WHERE pack_id=?2 AND member_state='planned' AND approval_required=0",
-            rusqlite::params![now_ms(), pack_id],
+            &format!("UPDATE pack_members SET member_state='ready', updated_at_ms=?1 WHERE pack_id=?2 AND member_state='planned' AND approval_required=0{FENCE}"),
+            rusqlite::params![now_ms(), pack_id, fence_epoch(project)],
         )
     })?;
+    // Zero released members is an ordinary no-op (nothing was gated); a released
+    // write refused by the fence is not.
+    reject_stale_write(project, released, "the pack approval")?;
     refresh_pack_state(project, pack_id)
 }
 
@@ -953,6 +1056,7 @@ pub fn approve_member(
     member_id: &str,
     approver: &str,
 ) -> Result<PackPlan, PackError> {
+    require_owner(project, "approve_member")?;
     let approver = approver.trim();
     if approver.is_empty() {
         return Err(PackError("approver is required".into()));
@@ -988,11 +1092,12 @@ pub fn approve_member(
     // saw. Terminal members are guarded the same way.
     let changed = project.with_db(|db| {
         db.execute(
-            "UPDATE pack_members SET approved_by=?1, approved_at_ms=?2, approved_revision=?3, member_state=CASE WHEN member_state='awaiting_approval' THEN 'ready' ELSE member_state END, updated_at_ms=?2 WHERE member_id=?4 AND pack_id=?5 AND member_state NOT IN ('completed','cancelled') AND (SELECT revision FROM pack_plans WHERE pack_id=?5) = ?3",
-            rusqlite::params![approver, now_ms(), pack.revision, member_id, pack_id],
+            &format!("UPDATE pack_members SET approved_by=?1, approved_at_ms=?2, approved_revision=?3, member_state=CASE WHEN member_state='awaiting_approval' THEN 'ready' ELSE member_state END, updated_at_ms=?2 WHERE member_id=?4 AND pack_id=?5 AND member_state NOT IN ('completed','cancelled') AND (SELECT revision FROM pack_plans WHERE pack_id=?5) = ?3{FENCE}"),
+            rusqlite::params![approver, now_ms(), pack.revision, member_id, pack_id, fence_epoch(project)],
         )
     })?;
     if changed != 1 {
+        reject_stale_write(project, changed, "the member approval")?;
         let pack =
             load_pack(project, pack_id)?.ok_or_else(|| PackError(format!("no pack {pack_id}")))?;
         if let Some(member) = pack.members.iter().find(|m| m.member_id == member_id)
@@ -1020,6 +1125,7 @@ pub fn revise_member(
     style_override: Option<BTreeMap<String, String>>,
     depends_on: Option<Vec<String>>,
 ) -> Result<PackPlan, PackError> {
+    require_owner(project, "revise_member")?;
     let mut pack =
         load_pack(project, pack_id)?.ok_or_else(|| PackError(format!("no pack {pack_id}")))?;
     if pack.state.is_terminal() {
@@ -1082,10 +1188,21 @@ pub fn revise_member(
     let revised: Result<(), PackError> = project.with_db(|db| {
         let tx = db.transaction()?;
         let bumped = tx.execute(
-            "UPDATE pack_plans SET revision=?1, approved_by=NULL, approved_at_ms=NULL, approved_revision=NULL, updated_at_ms=?2 WHERE pack_id=?3 AND revision=?4",
-            rusqlite::params![new_revision, now, pack_id, expected_revision],
+            &format!("UPDATE pack_plans SET revision=?1, approved_by=NULL, approved_at_ms=NULL, approved_revision=NULL, updated_at_ms=?2 WHERE pack_id=?3 AND revision=?4{FENCE}"),
+            rusqlite::params![new_revision, now, pack_id, expected_revision, fence_epoch(project)],
         )?;
         if bumped != 1 {
+            // Classify through this transaction: the fence row cannot move while
+            // the transaction holds the write lock, so a moved epoch is a real
+            // takeover, not a timing artifact.
+            let live: bool = tx.query_row(
+                "SELECT COALESCE((SELECT epoch FROM project_fence WHERE id = 1), -1) = ?1",
+                rusqlite::params![fence_epoch(project)],
+                |row| row.get(0),
+            )?;
+            if !live {
+                return Ok(Err(stale_owner_error("the member revision")));
+            }
             return Ok(Err(PackError(format!(
                 "pack {pack_id} was revised concurrently; reload and retry the revision"
             ))));
@@ -1095,7 +1212,7 @@ pub fn revise_member(
         // transaction must fail loudly instead of having its inputs swapped
         // under a live job. The transaction rolls back on this path.
         let member_rows = tx.execute(
-            "UPDATE pack_members SET prompt=?1, style_override_json=?2, depends_on_json=?3, approved_by=NULL, approved_at_ms=NULL, approved_revision=NULL, member_state=CASE WHEN member_state='ready' THEN 'planned' ELSE member_state END, updated_at_ms=?4 WHERE member_id=?5 AND pack_id=?6 AND member_state NOT IN ('completed','running','cancelled')",
+            &format!("UPDATE pack_members SET prompt=?1, style_override_json=?2, depends_on_json=?3, approved_by=NULL, approved_at_ms=NULL, approved_revision=NULL, member_state=CASE WHEN member_state='ready' THEN 'planned' ELSE member_state END, updated_at_ms=?4 WHERE member_id=?5 AND pack_id=?6 AND member_state NOT IN ('completed','running','cancelled'){FENCE}"),
             rusqlite::params![
                 member.prompt,
                 serde_json::to_string(&member.style_override).unwrap_or_else(|_| "{}".into()),
@@ -1103,9 +1220,18 @@ pub fn revise_member(
                 now,
                 member_id,
                 pack_id,
+                fence_epoch(project),
             ],
         )?;
         if member_rows != 1 {
+            let live: bool = tx.query_row(
+                "SELECT COALESCE((SELECT epoch FROM project_fence WHERE id = 1), -1) = ?1",
+                rusqlite::params![fence_epoch(project)],
+                |row| row.get(0),
+            )?;
+            if !live {
+                return Ok(Err(stale_owner_error("the member revision")));
+            }
             return Ok(Err(PackError(format!(
                 "{member_id} left the revisable state concurrently; reload and retry the revision"
             ))));
@@ -1179,6 +1305,7 @@ pub fn invalidate_downstream(
     from_member_id: &str,
     include_completed: bool,
 ) -> Result<Vec<String>, PackError> {
+    require_owner(project, "invalidate_downstream")?;
     let pack =
         load_pack(project, pack_id)?.ok_or_else(|| PackError(format!("no pack {pack_id}")))?;
     if !pack.members.iter().any(|m| m.member_id == from_member_id) {
@@ -1219,12 +1346,14 @@ pub fn invalidate_downstream(
         if member.member_state.is_terminal() && member.member_state != MemberState::Completed {
             continue;
         }
-        project.with_db(|db| {
+        let reset = project.with_db(|db| {
             db.execute(
-                "UPDATE pack_members SET member_state='planned', job_id=NULL, output_asset_id=NULL, error_kind=NULL, error_detail=NULL, approved_by=NULL, approved_at_ms=NULL, approved_revision=NULL, updated_at_ms=?1 WHERE member_id=?2 AND pack_id=?3",
-                rusqlite::params![now_ms(), member_id, pack_id],
+                &format!("UPDATE pack_members SET member_state='planned', job_id=NULL, output_asset_id=NULL, error_kind=NULL, error_detail=NULL, approved_by=NULL, approved_at_ms=NULL, approved_revision=NULL, updated_at_ms=?1 WHERE member_id=?2 AND pack_id=?3{FENCE}"),
+                rusqlite::params![now_ms(), member_id, pack_id, fence_epoch(project)],
             )
         })?;
+        // Never report an invalidated member list this session could not write.
+        reject_stale_write(project, reset, "the downstream invalidation")?;
         invalidated.push(member_id);
     }
     refresh_pack_state(project, pack_id)?;
@@ -1369,10 +1498,11 @@ fn block_required_dependents(
             }
             let changed = project.with_db(|db| {
                 db.execute(
-                    "UPDATE pack_members SET member_state='blocked', error_kind='upstream_failed', error_detail=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4 AND member_state NOT IN ('completed','failed','cancelled','blocked')",
-                    rusqlite::params![format!("blocked by {} ({}): {}", member_id, kind.as_str(), detail), now_ms(), member.member_id, pack_id],
+                    &format!("UPDATE pack_members SET member_state='blocked', error_kind='upstream_failed', error_detail=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4 AND member_state NOT IN ('completed','failed','cancelled','blocked'){FENCE}"),
+                    rusqlite::params![format!("blocked by {} ({}): {}", member_id, kind.as_str(), detail), now_ms(), member.member_id, pack_id, fence_epoch(project)],
                 )
             })?;
+            reject_stale_write(project, changed, "the dependent blocking")?;
             if changed == 1 {
                 blocked_any = true;
             }
@@ -1431,12 +1561,20 @@ fn claim_member_for_dispatch(
             let attempt = attempts.max(0) + 1;
             let job_id = pack_attempt_job_id(pack_id, member_id, attempt as u32);
             let changed = tx.execute(
-                "UPDATE pack_members SET member_state='running', job_id=?1, attempts=?2, updated_at_ms=?3 WHERE member_id=?4 AND pack_id=?5 AND job_id IS NULL AND attempts < max_attempts AND member_state IN ('planned','ready')",
-                rusqlite::params![job_id, attempt, now, member_id, pack_id],
+                &format!("UPDATE pack_members SET member_state='running', job_id=?1, attempts=?2, updated_at_ms=?3 WHERE member_id=?4 AND pack_id=?5 AND job_id IS NULL AND attempts < max_attempts AND member_state IN ('planned','ready'){FENCE}"),
+                rusqlite::params![job_id, attempt, now, member_id, pack_id, fence_epoch(project)],
+            )?;
+            let live: bool = tx.query_row(
+                "SELECT COALESCE((SELECT epoch FROM project_fence WHERE id = 1), -1) = ?1",
+                rusqlite::params![fence_epoch(project)],
+                |row| row.get(0),
             )?;
             tx.commit()?;
             if changed == 1 {
                 return Ok(MemberClaim::Won { job_id, attempt: attempt as u32 });
+            }
+            if !live {
+                return Ok(MemberClaim::Ineligible { state: "stale-owner".to_string() });
             }
             return Ok(MemberClaim::Ineligible { state: "contended".to_string() });
         }
@@ -1470,12 +1608,20 @@ fn claim_member_for_dispatch(
             let attempt = attempts.max(0) + 1;
             let job_id = pack_attempt_job_id(pack_id, member_id, attempt as u32);
             let changed = tx.execute(
-                "UPDATE pack_members SET member_state='running', job_id=?1, attempts=?2, error_kind=NULL, error_detail=NULL, updated_at_ms=?3 WHERE member_id=?4 AND pack_id=?5 AND member_state='ready' AND (job_id IS NULL OR job_id=?6)",
-                rusqlite::params![job_id, attempt, now, member_id, pack_id, expected_old],
+                &format!("UPDATE pack_members SET member_state='running', job_id=?1, attempts=?2, error_kind=NULL, error_detail=NULL, updated_at_ms=?3 WHERE member_id=?4 AND pack_id=?5 AND member_state='ready' AND (job_id IS NULL OR job_id=?6){FENCE}"),
+                rusqlite::params![job_id, attempt, now, member_id, pack_id, expected_old, fence_epoch(project)],
+            )?;
+            let live: bool = tx.query_row(
+                "SELECT COALESCE((SELECT epoch FROM project_fence WHERE id = 1), -1) = ?1",
+                rusqlite::params![fence_epoch(project)],
+                |row| row.get(0),
             )?;
             tx.commit()?;
             if changed == 1 {
                 return Ok(MemberClaim::Won { job_id, attempt: attempt as u32 });
+            }
+            if !live {
+                return Ok(MemberClaim::Ineligible { state: "stale-owner".to_string() });
             }
             return Ok(MemberClaim::Ineligible { state: "contended".to_string() });
         }
@@ -1486,6 +1632,11 @@ fn claim_member_for_dispatch(
         }
         Ok(MemberClaim::Ineligible { state: state.to_string() })
     })?;
+    if matches!(&claim, MemberClaim::Ineligible { state } if state == "stale-owner") {
+        return Err(PackError(
+            "project ownership was taken over before the member claim; nothing was written".into(),
+        ));
+    }
     Ok(claim)
 }
 
@@ -1551,16 +1702,18 @@ fn synchronize_members(project: &ProjectState, pack_id: &str) -> Result<usize, P
         let changed = project.with_db(|db| {
             if next == MemberState::Completed {
                 db.execute(
-                    "UPDATE pack_members SET member_state='completed', error_kind=NULL, error_detail=NULL, updated_at_ms=?1 WHERE member_id=?2 AND pack_id=?3 AND member_state='running'",
-                    rusqlite::params![now_ms(), member_id, pack_id],
+                    &format!("UPDATE pack_members SET member_state='completed', error_kind=NULL, error_detail=NULL, updated_at_ms=?1 WHERE member_id=?2 AND pack_id=?3 AND member_state='running'{FENCE}"),
+                    rusqlite::params![now_ms(), member_id, pack_id, fence_epoch(project)],
                 )
             } else {
                 db.execute(
-                    "UPDATE pack_members SET member_state=?1, error_kind=?2, error_detail=?3, updated_at_ms=?4 WHERE member_id=?5 AND pack_id=?6 AND member_state='running'",
-                    rusqlite::params![next.as_str(), kind.as_str(), detail, now_ms(), member_id, pack_id],
+                    &format!("UPDATE pack_members SET member_state=?1, error_kind=?2, error_detail=?3, updated_at_ms=?4 WHERE member_id=?5 AND pack_id=?6 AND member_state='running'{FENCE}"),
+                    rusqlite::params![next.as_str(), kind.as_str(), detail, now_ms(), member_id, pack_id, fence_epoch(project)],
                 )
             }
         })?;
+        // A refused synchronization write is reported, never counted as "nothing to do".
+        reject_stale_write(project, changed, "the member synchronization")?;
         if changed == 1 {
             synced += 1;
             if next == MemberState::Failed {
@@ -1573,12 +1726,13 @@ fn synchronize_members(project: &ProjectState, pack_id: &str) -> Result<usize, P
     // Record validated output linkage for newly completed members.
     for member_id in newly_completed {
         if let Some(asset_id) = member_output_asset(project, pack_id, &member_id)? {
-            project.with_db(|db| {
+            let linked = project.with_db(|db| {
                 db.execute(
-                    "UPDATE pack_members SET output_asset_id=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4",
-                    rusqlite::params![asset_id, now_ms(), member_id, pack_id],
+                    &format!("UPDATE pack_members SET output_asset_id=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4{FENCE}"),
+                    rusqlite::params![asset_id, now_ms(), member_id, pack_id, fence_epoch(project)],
                 )
             })?;
+            reject_stale_write(project, linked, "the output linkage")?;
         }
     }
     // Failure propagation: a terminal required failure blocks required
@@ -1620,10 +1774,11 @@ fn synchronize_members(project: &ProjectState, pack_id: &str) -> Result<usize, P
             if ready {
                 let changed = project.with_db(|db| {
                     db.execute(
-                        "UPDATE pack_members SET member_state='planned', error_kind=NULL, error_detail=NULL, updated_at_ms=?1 WHERE member_id=?2 AND pack_id=?3 AND member_state='blocked'",
-                        rusqlite::params![now_ms(), member.member_id, pack_id],
+                        &format!("UPDATE pack_members SET member_state='planned', error_kind=NULL, error_detail=NULL, updated_at_ms=?1 WHERE member_id=?2 AND pack_id=?3 AND member_state='blocked'{FENCE}"),
+                        rusqlite::params![now_ms(), member.member_id, pack_id, fence_epoch(project)],
                     )
                 })?;
+                reject_stale_write(project, changed, "the blocked-member revival")?;
                 if changed == 1 {
                     revived = true;
                 }
@@ -1669,18 +1824,20 @@ fn triage_member_linkage(
     })?;
     let Some((_, job_type)) = row else {
         if member_state == MemberState::Running.as_str() {
-            project.with_db(|db| {
+            let reset = project.with_db(|db| {
                 db.execute(
-                    "UPDATE pack_members SET member_state='planned', job_id=NULL, attempts=CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, error_detail=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4 AND member_state='running' AND job_id=?5",
+                    &format!("UPDATE pack_members SET member_state='planned', job_id=NULL, attempts=CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, error_detail=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4 AND member_state='running' AND job_id=?5{FENCE}"),
                     rusqlite::params![
                         format!("linked job {job_id} has no row; linkage reset for re-dispatch"),
                         now_ms(),
                         member_id,
                         pack_id,
-                        job_id
+                        job_id,
+                        fence_epoch(project)
                     ],
                 )
             })?;
+            reject_stale_write(project, reset, "the linkage reset")?;
             return Ok(MemberTriage::Reset);
         }
         let mut pack =
@@ -1691,23 +1848,25 @@ fn triage_member_linkage(
             member.error_detail = Some(format!(
                 "member links job {job_id} which has no row; manual reconciliation required"
             ));
-            project.with_db(|db| {
+            let failed = project.with_db(|db| {
                 db.execute(
-                    "UPDATE pack_members SET member_state='failed', error_kind='permanent', error_detail=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4",
-                    rusqlite::params![member.error_detail.clone().unwrap_or_default(), now_ms(), member_id, pack_id],
+                    &format!("UPDATE pack_members SET member_state='failed', error_kind='permanent', error_detail=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4{FENCE}"),
+                    rusqlite::params![member.error_detail.clone().unwrap_or_default(), now_ms(), member_id, pack_id, fence_epoch(project)],
                 )
             })?;
+            reject_stale_write(project, failed, "the linkage failure")?;
         }
         refresh_pack_state(project, pack_id)?;
         return Ok(MemberTriage::Failed);
     };
     if !pack_job_type_compatible(capability, &job_type) {
-        project.with_db(|db| {
+        let failed = project.with_db(|db| {
             db.execute(
-                "UPDATE pack_members SET member_state='failed', error_kind='invalid_input', error_detail=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4",
-                rusqlite::params![format!("member links job {job_id} of incompatible type {job_type}"), now_ms(), member_id, pack_id],
+                &format!("UPDATE pack_members SET member_state='failed', error_kind='invalid_input', error_detail=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4{FENCE}"),
+                rusqlite::params![format!("member links job {job_id} of incompatible type {job_type}"), now_ms(), member_id, pack_id, fence_epoch(project)],
             )
         })?;
+        reject_stale_write(project, failed, "the linkage failure")?;
         refresh_pack_state(project, pack_id)?;
         return Ok(MemberTriage::Failed);
     }
@@ -1993,6 +2152,7 @@ fn create_member_job(
                 &evidence,
                 ctx.image_config,
                 job_uuid,
+                Some(fence_epoch(project)),
             )
             .map(|result| result.job)
             .map_err(|error| PackError(error.to_string()))
@@ -2032,6 +2192,7 @@ fn create_member_job(
                     request,
                 },
                 job_uuid,
+                Some(fence_epoch(project)),
             )
             .map(|result| result.job)
             .map_err(|error| PackError(error.to_string()))
@@ -2055,6 +2216,7 @@ fn create_member_job(
                 },
                 ctx.blender_manual_executable.as_deref(),
                 job_uuid,
+                Some(fence_epoch(project)),
             )
             .map(|result| result.job)
             .map_err(|error| PackError(error.to_string()))
@@ -2153,12 +2315,15 @@ fn ineligible_member(
         // Mark the member failed FIRST so the dependent-blocking cascade
         // observes it as terminal; blocking before the failure is recorded
         // would find nothing to propagate from.
-        project.with_db(|db| {
+        let failed = project.with_db(|db| {
             db.execute(
-                "UPDATE pack_members SET member_state='failed', error_kind='permanent', error_detail=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4",
-                rusqlite::params![detail, now_ms(), member_id, pack_id],
+                &format!("UPDATE pack_members SET member_state='failed', error_kind='permanent', error_detail=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4{FENCE}"),
+                rusqlite::params![detail, now_ms(), member_id, pack_id, fence_epoch(project)],
             )
         })?;
+        if failed == 0 {
+            stale_refusal(project, "the budget-exhausted member failure")?;
+        }
         block_required_dependents(
             project,
             pack_id,
@@ -2275,23 +2440,26 @@ fn compensate_member_claim(
         if verified {
             return reconcile_linked_member(project, pack_id, member_id, job_id);
         }
-        project.with_db(|db| {
+        let failed = project.with_db(|db| {
             db.execute(
-                "UPDATE pack_members SET member_state='failed', error_kind='permanent', error_detail=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4",
-                rusqlite::params![format!("job identity {job_id} is already owned by an unverifiable row (type {row_type}): {reason}"), now_ms(), member_id, pack_id],
+                &format!("UPDATE pack_members SET member_state='failed', error_kind='permanent', error_detail=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4{FENCE}"),
+                rusqlite::params![format!("job identity {job_id} is already owned by an unverifiable row (type {row_type}): {reason}"), now_ms(), member_id, pack_id, fence_epoch(project)],
             )
         })?;
+        reject_stale_write(project, failed, "the unverifiable-linkage failure")?;
         refresh_pack_state(project, pack_id)?;
         return Ok(MemberDispatch::Failed { reason });
     }
     // No row: rewind the consumed attempt and return to the dispatchable
     // state the member held before the claim.
-    project.with_db(|db| {
+    let rewound = project.with_db(|db| {
         db.execute(
-            "UPDATE pack_members SET member_state='planned', job_id=NULL, attempts=CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, error_detail=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4 AND member_state='running' AND job_id=?5",
-            rusqlite::params![reason, now_ms(), member_id, pack_id, job_id],
+            &format!("UPDATE pack_members SET member_state='planned', job_id=NULL, attempts=CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, error_detail=?1, updated_at_ms=?2 WHERE member_id=?3 AND pack_id=?4 AND member_state='running' AND job_id=?5{FENCE}"),
+            rusqlite::params![reason, now_ms(), member_id, pack_id, job_id, fence_epoch(project)],
         )
     })?;
+    // A refused rewind must not be reported as a deferral this session can act on.
+    reject_stale_write(project, rewound, "the claim compensation")?;
     refresh_pack_state(project, pack_id)?;
     Ok(MemberDispatch::Deferred { reason })
 }
@@ -2333,6 +2501,7 @@ pub fn advance_pack(
             "job recovery failed before advancing pack {pack_id}: {error}"
         ))
     })?;
+    require_owner(project, "advance_pack")?;
     // Pack-level approval gate: while the pack requires approval at a
     // revision that was never approved, nothing dispatches — members
     // cannot bypass the plan gate through the driver.
@@ -2347,11 +2516,11 @@ pub fn advance_pack(
         if pack.pack_approval_required && pack.approved_revision != Some(pack.revision) {
             let changed = project.with_db(|db| {
                 db.execute(
-                    "UPDATE pack_plans SET state='awaiting_approval', updated_at_ms=?1 WHERE pack_id=?2 AND state NOT IN ('cancelled','completed','failed','partially_complete','awaiting_approval')",
-                    rusqlite::params![now_ms(), pack_id],
+                    &format!("UPDATE pack_plans SET state='awaiting_approval', updated_at_ms=?1 WHERE pack_id=?2 AND state NOT IN ('cancelled','completed','failed','partially_complete','awaiting_approval'){FENCE}"),
+                    rusqlite::params![now_ms(), pack_id, fence_epoch(project)],
                 )
             })?;
-            let _ = changed;
+            reject_stale_write(project, changed, "the approval gate")?;
             outcome.pack_state = PackState::AwaitingApproval.as_str().to_string();
             return Ok(outcome);
         }
@@ -2501,6 +2670,7 @@ pub fn authorize_pack_retries(
     project: &ProjectState,
     pack_id: &str,
 ) -> Result<Vec<String>, PackError> {
+    require_owner(project, "authorize_pack_retries")?;
     let pack =
         load_pack(project, pack_id)?.ok_or_else(|| PackError(format!("no pack {pack_id}")))?;
     if project.manifest.project_id != pack.project_id {
@@ -2548,10 +2718,11 @@ pub fn authorize_pack_retries(
         }
         let changed: usize = project.with_db(|db| {
             db.execute(
-                "UPDATE pack_members SET member_state='ready', updated_at_ms=?1 WHERE member_id=?2 AND pack_id=?3 AND member_state='failed' AND attempts<?4 AND error_kind IN ('provider_unavailable','timeout','recoverable')",
-                rusqlite::params![now_ms(), member.member_id, pack_id, member.max_attempts],
+                &format!("UPDATE pack_members SET member_state='ready', updated_at_ms=?1 WHERE member_id=?2 AND pack_id=?3 AND member_state='failed' AND attempts<?4 AND error_kind IN ('provider_unavailable','timeout','recoverable'){FENCE}"),
+                rusqlite::params![now_ms(), member.member_id, pack_id, member.max_attempts, fence_epoch(project)],
             )
         })?;
+        reject_stale_write(project, changed, "the retry authorization")?;
         if changed == 1 {
             authorized.push(member.member_id.clone());
         }
@@ -2572,6 +2743,7 @@ pub fn retry_member(
     pack_id: &str,
     member_id: &str,
 ) -> Result<(), PackError> {
+    require_owner(project, "retry_member")?;
     let pack =
         load_pack(project, pack_id)?.ok_or_else(|| PackError(format!("no pack {pack_id}")))?;
     if project.manifest.project_id != pack.project_id {
@@ -2651,11 +2823,12 @@ pub fn retry_member(
     }
     let changed = project.with_db(|db| {
         db.execute(
-            "UPDATE pack_members SET member_state='ready', updated_at_ms=?1 WHERE member_id=?2 AND pack_id=?3 AND member_state='failed' AND attempts<?4 AND error_kind IN ('provider_unavailable','timeout','recoverable')",
-            rusqlite::params![now_ms(), member_id, pack_id, member.max_attempts],
+            &format!("UPDATE pack_members SET member_state='ready', updated_at_ms=?1 WHERE member_id=?2 AND pack_id=?3 AND member_state='failed' AND attempts<?4 AND error_kind IN ('provider_unavailable','timeout','recoverable'){FENCE}"),
+            rusqlite::params![now_ms(), member_id, pack_id, member.max_attempts, fence_epoch(project)],
         )
     })?;
     if changed != 1 {
+        reject_stale_write(project, changed, "the retry authorization")?;
         return Err(PackError(format!(
             "{member_id} could not be authorized (lost a race or left the failed state)"
         )));
@@ -2674,6 +2847,7 @@ pub fn cancel_pack(
     project: &ProjectState,
     pack_id: &str,
 ) -> Result<(PackPlan, Vec<String>), PackError> {
+    require_owner(project, "cancel_pack")?;
     let pack =
         load_pack(project, pack_id)?.ok_or_else(|| PackError(format!("no pack {pack_id}")))?;
     if project.manifest.project_id != pack.project_id {
@@ -2685,7 +2859,7 @@ pub fn cancel_pack(
         return Ok((pack, Vec::new()));
     }
     let now = now_ms();
-    let live_opt: Option<Vec<String>> = project.with_db(|db| {
+    let (live_opt, stale): (Option<Vec<String>>, bool) = project.with_db(|db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut live = Vec::new();
         {
@@ -2703,19 +2877,30 @@ pub fn cancel_pack(
         // cancellation — and when the guard refuses, the transaction rolls
         // back, so no member is half-cancelled under a settled pack either.
         let settled = tx.execute(
-            "UPDATE pack_plans SET state='cancelled', updated_at_ms=?1 WHERE pack_id=?2 AND state NOT IN ('completed','failed','cancelled')",
-            rusqlite::params![now, pack_id],
+            &format!("UPDATE pack_plans SET state='cancelled', updated_at_ms=?1 WHERE pack_id=?2 AND state NOT IN ('completed','failed','cancelled'){FENCE}"),
+            rusqlite::params![now, pack_id, fence_epoch(project)],
         )?;
         if settled != 1 {
-            return Ok(None);
+            // Classify through this transaction: the fence row cannot move while
+            // this write transaction holds the database write lock, so a moved
+            // epoch is a real takeover, not a timing artifact.
+            let live: bool = tx.query_row(
+                "SELECT COALESCE((SELECT epoch FROM project_fence WHERE id = 1), -1) = ?1",
+                rusqlite::params![fence_epoch(project)],
+                |row| row.get(0),
+            )?;
+            return Ok((None, !live));
         }
         tx.execute(
-            "UPDATE pack_members SET member_state='cancelled', error_detail='cancelled with the pack', updated_at_ms=?1 WHERE pack_id=?2 AND member_state NOT IN ('completed','failed','cancelled')",
-            rusqlite::params![now, pack_id],
+            &format!("UPDATE pack_members SET member_state='cancelled', error_detail='cancelled with the pack', updated_at_ms=?1 WHERE pack_id=?2 AND member_state NOT IN ('completed','failed','cancelled'){FENCE}"),
+            rusqlite::params![now, pack_id, fence_epoch(project)],
         )?;
         tx.commit()?;
-        Ok(Some(live))
+        Ok((Some(live), false))
     })?;
+    if stale {
+        return Err(stale_owner_error("the pack cancellation"));
+    }
     let Some(live_jobs) = live_opt else {
         // Lost the race with terminal settlement: report the truth as it
         // stands instead of claiming a cancellation that did not happen.
@@ -2736,6 +2921,7 @@ pub fn cancel_member(
     pack_id: &str,
     member_id: &str,
 ) -> Result<(PackPlan, Vec<String>), PackError> {
+    require_owner(project, "cancel_member")?;
     let pack =
         load_pack(project, pack_id)?.ok_or_else(|| PackError(format!("no pack {pack_id}")))?;
     if project.manifest.project_id != pack.project_id {
@@ -2756,7 +2942,7 @@ pub fn cancel_member(
     if member.member_state == MemberState::Cancelled {
         return Ok((pack, Vec::new()));
     }
-    let live_jobs: Vec<String> = project.with_db(|db| {
+    let (live_jobs, cancelled): (Vec<String>, usize) = project.with_db(|db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut live = Vec::new();
         if let Some(job_id) = member.job_id.as_deref() {
@@ -2767,13 +2953,14 @@ pub fn cancel_member(
                 live.push(job_id.to_string());
             }
         }
-        tx.execute(
-            "UPDATE pack_members SET member_state='cancelled', error_detail='cancelled individually', updated_at_ms=?1 WHERE member_id=?2 AND pack_id=?3 AND member_state NOT IN ('completed','cancelled')",
-            rusqlite::params![now_ms(), member_id, pack_id],
+        let cancelled = tx.execute(
+            &format!("UPDATE pack_members SET member_state='cancelled', error_detail='cancelled individually', updated_at_ms=?1 WHERE member_id=?2 AND pack_id=?3 AND member_state NOT IN ('completed','cancelled'){FENCE}"),
+            rusqlite::params![now_ms(), member_id, pack_id, fence_epoch(project)],
         )?;
         tx.commit()?;
-        Ok(live)
+        Ok((live, cancelled))
     })?;
+    reject_stale_write(project, cancelled, "the member cancellation")?;
     block_required_dependents(
         project,
         pack_id,
@@ -2791,6 +2978,7 @@ pub fn cancel_member(
 /// dispatching: reload, sync linked jobs, triage linkages, re-derive
 /// pack state. Never creates jobs; resume with [`advance_pack`].
 pub fn recover_pack(project: &ProjectState, pack_id: &str) -> Result<PackPlan, PackError> {
+    require_owner(project, "recover_pack")?;
     synchronize_members(project, pack_id)?;
     triage_linked_members(project, pack_id)?;
     refresh_pack_state(project, pack_id)
@@ -3242,6 +3430,35 @@ mod advance_pack_recovery_tests {
             "the displacement must be observable as lost ownership"
         );
         original
+    }
+
+    /// Leave the project lock exactly as a crashed process would: a valid record
+    /// whose owner is provably gone (a PID that cannot be running). This is the
+    /// state `LockState::Stale` classifies, so the next `ProjectState::open`
+    /// takes it over through the production claim — no force flag, no
+    /// confirmation string, no direct fence write.
+    fn strand_lock_with_a_dead_owner(project: &ProjectState) {
+        let path = lock_path(project);
+        let raw = std::fs::read(&path).expect("an open session holds a lock record");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&raw).expect("the lock record is valid JSON");
+        record["pid"] = serde_json::json!(4_000_000_000u32);
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(
+            !project.owns_project_lock(),
+            "the stranded record must read as lost ownership"
+        );
+    }
+
+    /// Read the persisted fence epoch (not the session's cached value).
+    fn persisted_epoch(project: &ProjectState) -> i64 {
+        project
+            .with_db(|db| {
+                db.query_row("SELECT epoch FROM project_fence WHERE id = 1", [], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap()
     }
 
     /// Render one identifier as a quoted SQLite identifier: surrounded by `"`,
@@ -4059,6 +4276,547 @@ mod advance_pack_recovery_tests {
         assert!(
             mutated >= 30,
             "the proof must have walked the whole schema, not a handful of columns (saw {mutated})"
+        );
+    }
+
+    /// Simulate a takeover's effect: a newer ownership generation publishes a
+    /// strictly newer epoch. The real takeover advances it through the same
+    /// statement when the new session opens the project.
+    fn bump_fence(project: &ProjectState) {
+        project
+            .with_db(|db| db.execute("UPDATE project_fence SET epoch = epoch + 1 WHERE id = 1", []))
+            .unwrap();
+    }
+
+    #[test]
+    fn ownership_publishes_an_epoch_and_each_reopen_advances_it() {
+        let (directory, project) = project();
+        assert_eq!(project.fence_epoch(), 1, "the first owner starts at epoch 1");
+        assert!(project.lock_ownership().is_some());
+        project.release_lock().unwrap();
+        drop(project);
+
+        let reopened = ProjectState::open(&directory.path().join("AdvancePackRecovery")).unwrap();
+        assert_eq!(
+            reopened.fence_epoch(),
+            2,
+            "a later ownership generation is strictly newer"
+        );
+    }
+
+    #[test]
+    fn a_stale_epoch_cannot_claim_a_member() {
+        let (_directory, project) = project();
+        let pack = planned(&project, "pack-epoch-claim");
+        let member = member_id(&pack.pack_id);
+        bump_fence(&project);
+
+        let refusal = claim_member_for_dispatch(
+            &project,
+            &pack.pack_id,
+            &member,
+            None,
+            pack.revision,
+        )
+        .expect_err("a superseded epoch must not claim");
+        assert!(
+            refusal.0.contains("ownership was taken over"),
+            "unexpected refusal: {}",
+            refusal.0
+        );
+        let reloaded = load_pack(&project, &pack.pack_id).unwrap().unwrap();
+        assert_eq!(
+            reloaded.members[0].member_state,
+            MemberState::Planned,
+            "the stale claim wrote nothing"
+        );
+        assert!(reloaded.members[0].job_id.is_none());
+    }
+
+    #[test]
+    fn a_stale_epoch_cannot_persist_a_member_failure() {
+        let (_directory, project) = project();
+        let pack = planned(&project, "pack-epoch-fail");
+        let member = member_id(&pack.pack_id);
+        bump_fence(&project);
+
+        let refusal = ineligible_member(&project, &pack.pack_id, &member, "budget-exhausted")
+            .expect_err("a superseded epoch must not fail a member");
+        assert!(
+            refusal.0.contains("ownership was taken over"),
+            "unexpected refusal: {}",
+            refusal.0
+        );
+        let reloaded = load_pack(&project, &pack.pack_id).unwrap().unwrap();
+        assert_eq!(reloaded.members[0].member_state, MemberState::Planned);
+        assert!(reloaded.members[0].error_kind.is_none());
+    }
+
+    #[test]
+    fn a_missing_fence_row_fails_closed() {
+        let (_directory, project) = project();
+        let pack = planned(&project, "pack-epoch-missing");
+        let member = member_id(&pack.pack_id);
+        project
+            .with_db(|db| db.execute("DELETE FROM project_fence WHERE id = 1", []))
+            .unwrap();
+
+        let refusal = claim_member_for_dispatch(
+            &project,
+            &pack.pack_id,
+            &member,
+            None,
+            pack.revision,
+        )
+        .expect_err("a missing fence row must refuse, not authorize");
+        assert!(
+            refusal.0.contains("ownership was taken over"),
+            "unexpected refusal: {}",
+            refusal.0
+        );
+    }
+
+    #[test]
+    fn a_current_epoch_still_claims_and_fails_members() {
+        let (_directory, project) = project();
+        let pack = planned(&project, "pack-epoch-current");
+        let member = member_id(&pack.pack_id);
+        let claim = claim_member_for_dispatch(
+            &project,
+            &pack.pack_id,
+            &member,
+            None,
+            pack.revision,
+        )
+        .unwrap();
+        assert!(matches!(claim, MemberClaim::Won { .. }));
+
+        let other = planned(&project, "pack-epoch-current-b");
+        let other_member = member_id(&other.pack_id);
+        let failed = ineligible_member(&project, &other.pack_id, &other_member, "budget-exhausted")
+            .unwrap();
+        assert!(matches!(failed, MemberDispatch::Failed { .. }));
+    }
+
+    /// Two members, the second required-dependent on the first, so the
+    /// dependency/cascade paths have something to write.
+    fn chained_spec(pack_id: &str) -> PackSpec {
+        let first = format!("{pack_id}-a");
+        PackSpec {
+            pack_id: pack_id.into(),
+            goal: format!("chained pack {pack_id}"),
+            style: StyleSpec::default(),
+            reference_ids: vec![],
+            pack_approval_required: false,
+            members: vec![
+                MemberSpec {
+                    member_id: first.clone(),
+                    capability: "image".into(),
+                    prompt: "upstream asset".into(),
+                    required: true,
+                    depends_on: vec![],
+                    optional_depends_on: vec![],
+                    style_override: BTreeMap::new(),
+                    approval_required: false,
+                    max_attempts: None,
+                },
+                MemberSpec {
+                    member_id: format!("{pack_id}-b"),
+                    capability: "image".into(),
+                    prompt: "downstream asset".into(),
+                    required: true,
+                    depends_on: vec![first],
+                    optional_depends_on: vec![],
+                    style_override: BTreeMap::new(),
+                    approval_required: false,
+                    max_attempts: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn every_public_mutator_refuses_a_superseded_epoch() {
+        let (_directory, project) = project();
+        let pack = plan_pack(&project, &chained_spec("pack-stale-all")).unwrap();
+        let upstream = "pack-stale-all-a".to_string();
+        bump_fence(&project);
+
+        let refusals: Vec<(&str, Result<(), PackError>)> = vec![
+            (
+                "plan_pack",
+                plan_pack(&project, &chained_spec("pack-stale-new")).map(|_| ()),
+            ),
+            (
+                "approve_pack",
+                approve_pack(&project, &pack.pack_id, "ops").map(|_| ()),
+            ),
+            (
+                "approve_member",
+                approve_member(&project, &pack.pack_id, &upstream, "ops").map(|_| ()),
+            ),
+            (
+                "invalidate_downstream",
+                invalidate_downstream(&project, &pack.pack_id, &upstream, true).map(|_| ()),
+            ),
+            ("cancel_pack", cancel_pack(&project, &pack.pack_id).map(|_| ())),
+            (
+                "cancel_member",
+                cancel_member(&project, &pack.pack_id, &upstream).map(|_| ()),
+            ),
+        ];
+        for (label, result) in refusals {
+            let error = result.expect_err(label);
+            assert!(
+                error.0.contains("ownership was taken over"),
+                "{label}: unexpected refusal: {}",
+                error.0
+            );
+        }
+
+        let unchanged = load_pack(&project, &pack.pack_id).unwrap().unwrap();
+        assert_eq!(unchanged.revision, pack.revision);
+        assert_eq!(unchanged.state, pack.state, "no refused write moved the pack");
+        assert_eq!(unchanged.members.len(), 2);
+        assert!(unchanged.approved_by.is_none());
+        assert!(unchanged.members.iter().all(|m| !m.member_state.is_terminal()));
+    }
+
+    #[test]
+    fn repeated_stale_refusals_do_not_corrupt_or_deadlock() {
+        let (_directory, project) = project();
+        let pack = plan_pack(&project, &spec("pack-stale-repeat")).unwrap();
+        let member = member_id(&pack.pack_id);
+        bump_fence(&project);
+
+        for _ in 0..3 {
+            assert!(cancel_pack(&project, &pack.pack_id).is_err());
+            assert!(approve_pack(&project, &pack.pack_id, "ops").is_err());
+            assert!(plan_pack(&project, &spec("pack-stale-repeat-2")).is_err());
+            assert!(
+                claim_member_for_dispatch(&project, &pack.pack_id, &member, None, pack.revision)
+                    .is_err()
+            );
+        }
+
+        let reloaded = load_pack(&project, &pack.pack_id).unwrap().unwrap();
+        assert_eq!(reloaded.state, pack.state);
+        assert!(
+            reloaded
+                .members
+                .iter()
+                .all(|m| m.member_state == MemberState::Planned && m.job_id.is_none()),
+            "repeated refusals left every member untouched"
+        );
+    }
+
+    /// The pack-owned insert boundary: a queued row is created only while the
+    /// project's fence row still names this session's epoch, and the comparison
+    /// runs inside the same transaction as the insert.
+    #[test]
+    fn a_superseded_epoch_cannot_queue_a_job() {
+        let (_directory, project) = project();
+        let job = uuid::Uuid::now_v7();
+        let epoch = project.fence_epoch();
+        bump_fence(&project);
+
+        let error = crate::jobs::insert_job_with_id_at_epoch(
+            &project,
+            &job,
+            "diagnostic.delay",
+            "{}".into(),
+            1,
+            epoch,
+        )
+        .expect_err("a superseded epoch must not queue a job");
+        assert!(
+            matches!(error, crate::jobs::JobError::StaleProjectOwner),
+            "unexpected refusal: {error}"
+        );
+        assert_eq!(job_count(&project), 0, "a refused insert leaves no job row");
+    }
+
+    #[test]
+    fn the_current_epoch_can_still_queue_a_job() {
+        let (_directory, project) = project();
+        let job = uuid::Uuid::now_v7();
+        crate::jobs::insert_job_with_id_at_epoch(
+            &project,
+            &job,
+            "diagnostic.delay",
+            "{}".into(),
+            1,
+            project.fence_epoch(),
+        )
+        .expect("the live epoch permits the insert");
+        assert_eq!(job_count(&project), 1);
+    }
+
+    #[test]
+    fn a_missing_fence_row_refuses_the_job_insert() {
+        let (_directory, project) = project();
+        let job = uuid::Uuid::now_v7();
+        let epoch = project.fence_epoch();
+        project
+            .with_db(|db| db.execute("DELETE FROM project_fence WHERE id = 1", []))
+            .unwrap();
+
+        let error = crate::jobs::insert_job_with_id_at_epoch(
+            &project,
+            &job,
+            "diagnostic.delay",
+            "{}".into(),
+            1,
+            epoch,
+        )
+        .expect_err("a missing fence row must fail closed");
+        assert!(
+            matches!(error, crate::jobs::JobError::StaleProjectOwner),
+            "unexpected refusal: {error}"
+        );
+        assert_eq!(job_count(&project), 0);
+    }
+
+    #[test]
+    fn repeated_stale_job_refusals_leave_no_rows_behind() {
+        let (_directory, project) = project();
+        let epoch = project.fence_epoch();
+        bump_fence(&project);
+        for _ in 0..3 {
+            let job = uuid::Uuid::now_v7();
+            assert!(
+                crate::jobs::insert_job_with_id_at_epoch(
+                    &project,
+                    &job,
+                    "diagnostic.delay",
+                    "{}".into(),
+                    1,
+                    epoch,
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(job_count(&project), 0);
+        // The database is still usable after repeated refusals.
+        crate::jobs::insert_job_with_id(
+            &project,
+            &uuid::Uuid::now_v7(),
+            "diagnostic.delay",
+            "{}".into(),
+            1,
+        )
+        .expect("an unguarded insert still works");
+        assert_eq!(job_count(&project), 1);
+    }
+
+    /// The pack path itself: `create_member_job` must not queue anything once
+    /// the session's epoch is superseded, so no member can be reported
+    /// `Dispatched` on the strength of a refused insert.
+    #[test]
+    fn a_superseded_epoch_cannot_create_a_member_job() {
+        let (_directory, project) = project();
+        let pack = planned(&project, "pack-job-create");
+        let member = member_id(&pack.pack_id);
+        let job_id = pack_attempt_job_id(&pack.pack_id, &member, 1);
+        let input = BuiltPackInput {
+            capability: TaskCapability::Image,
+            provider_id: "local.a1111".into(),
+            prompt: "a game asset for the pack".into(),
+            checkpoint: None,
+            source_asset_id: None,
+            mode_is_image_to_3d: false,
+        };
+        let parts = parts();
+        bump_fence(&project);
+
+        let error = create_member_job(&project, &input, &job_id, &ctx(&parts))
+            .expect_err("a superseded epoch must not create the member job");
+        assert!(
+            error.0.contains("before the job could be queued"),
+            "the refusal must be the stale-owner one, not a provider gate: {}",
+            error.0
+        );
+        assert_eq!(job_count(&project), 0, "no queued row was left behind");
+        let reloaded = load_pack(&project, &pack.pack_id).unwrap().unwrap();
+        assert!(reloaded.members[0].job_id.is_none());
+    }
+
+    /// A real takeover, through the production lock claim: a stranded (provably
+    /// dead) lock record is taken over by `ProjectState::open`, which publishes a
+    /// strictly newer epoch. The superseded session keeps working on the same
+    /// database and is refused by every fenced write.
+    #[test]
+    fn a_real_takeover_publishes_a_newer_epoch_and_the_old_session_is_refused() {
+        let (directory, a) = project();
+        let root = directory.path().join("AdvancePackRecovery");
+        let epoch_a = a.fence_epoch();
+        assert_eq!(epoch_a, 1, "the first owner publishes epoch 1");
+        assert_eq!(persisted_epoch(&a), epoch_a);
+        let pack = planned(&a, "pack-takeover");
+        let member = member_id(&pack.pack_id);
+        let refused_job = uuid::Uuid::now_v7();
+
+        strand_lock_with_a_dead_owner(&a);
+        let b = ProjectState::open(&root)
+            .expect("the production open path takes over a provably dead owner's lock");
+        let epoch_b = b.fence_epoch();
+        assert!(
+            epoch_b > epoch_a,
+            "takeover must publish a strictly newer epoch ({epoch_b} vs {epoch_a})"
+        );
+        assert_eq!(
+            persisted_epoch(&b),
+            epoch_b,
+            "the published epoch is the persisted one"
+        );
+
+        // A still holds its old cached epoch and has lost the ownership proof.
+        assert_eq!(a.fence_epoch(), epoch_a, "the old session keeps its own epoch");
+        assert!(
+            a.lock_ownership().is_none(),
+            "the displaced session can no longer prove ownership"
+        );
+
+        // Every fenced pack write refuses, through the public entry points.
+        assert!(plan_pack(&a, &spec("pack-takeover-new")).is_err());
+        assert!(
+            claim_member_for_dispatch(&a, &pack.pack_id, &member, None, pack.revision).is_err()
+        );
+        assert!(cancel_pack(&a, &pack.pack_id).is_err());
+
+        // The guarded job insert refuses A's epoch and queues nothing.
+        let refusal = crate::jobs::insert_job_with_id_at_epoch(
+            &a,
+            &refused_job,
+            "diagnostic.delay",
+            "{}".into(),
+            1,
+            epoch_a,
+        )
+        .expect_err("the superseded session cannot queue a job");
+        assert!(
+            matches!(refusal, crate::jobs::JobError::StaleProjectOwner),
+            "unexpected refusal: {refusal}"
+        );
+        let queued: i64 = a
+            .with_db(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE job_id=?1",
+                    rusqlite::params![refused_job.to_string()],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(queued, 0, "no queued row was left behind");
+
+        // The new generation mutates and queues through the same paths.
+        let pack_b = plan_pack(&b, &spec("pack-takeover-b")).expect("the new owner mutates");
+        let job_b = uuid::Uuid::now_v7();
+        crate::jobs::insert_job_with_id_at_epoch(
+            &b,
+            &job_b,
+            "diagnostic.delay",
+            "{}".into(),
+            1,
+            epoch_b,
+        )
+        .expect("the new owner queues under its own epoch");
+        assert_eq!(job_count(&b), 1, "exactly the new owner's job exists");
+        assert!(
+            load_pack(&a, &pack_b.pack_id).unwrap().is_some(),
+            "both sessions share the database; only the fenced writes differ"
+        );
+    }
+
+    #[test]
+    fn a_refused_open_publishes_nothing_and_repeated_takeovers_stay_consistent() {
+        let (directory, a) = project();
+        let root = directory.path().join("AdvancePackRecovery");
+        let epoch_a = a.fence_epoch();
+
+        // A live owner is never displaced: the second open is refused and publishes
+        // nothing, and the owner keeps its proof.
+        let refused = ProjectState::open(&root);
+        assert!(refused.is_err(), "a live owner's lock is not taken over");
+        assert_eq!(persisted_epoch(&a), epoch_a, "a refused open publishes nothing");
+        assert_eq!(a.fence_epoch(), epoch_a);
+        assert!(a.owns_project_lock(), "the live owner keeps its lock");
+
+        // Repeated real takeovers: each publishes a strictly newer epoch and retires
+        // the previous session without deadlocking or corrupting the fence.
+        let mut retired: Vec<ProjectState> = Vec::new();
+        let mut current = a;
+        let mut last = epoch_a;
+        for cycle in 0..2 {
+            strand_lock_with_a_dead_owner(&current);
+            let next = ProjectState::open(&root)
+                .unwrap_or_else(|error| panic!("cycle {cycle}: takeover failed: {error}"));
+            let epoch = next.fence_epoch();
+            assert!(epoch > last, "cycle {cycle}: {epoch} must exceed {last}");
+            assert_eq!(persisted_epoch(&next), epoch);
+            last = epoch;
+
+            assert!(
+                plan_pack(&current, &spec(&format!("pack-cycle-{cycle}"))).is_err(),
+                "cycle {cycle}: the retired session cannot plan"
+            );
+            assert!(
+                crate::jobs::insert_job_with_id_at_epoch(
+                    &current,
+                    &uuid::Uuid::now_v7(),
+                    "diagnostic.delay",
+                    "{}".into(),
+                    1,
+                    current.fence_epoch(),
+                )
+                .is_err(),
+                "cycle {cycle}: the retired session cannot queue"
+            );
+            assert_eq!(job_count(&next), 0, "cycle {cycle}: nothing was queued");
+
+            retired.push(current);
+            current = next;
+        }
+        assert!(
+            current.lock_ownership().is_some(),
+            "the final generation still owns the project"
+        );
+        assert_eq!(persisted_epoch(&current), last);
+    }
+
+    #[test]
+    fn a_current_epoch_still_approves_and_cancels() {
+        let (_directory, project) = project();
+        let pack = plan_pack(&project, &spec("pack-current-ok")).unwrap();
+
+        let approved = approve_pack(&project, &pack.pack_id, "ops").unwrap();
+        assert_eq!(approved.approved_by.as_deref(), Some("ops"));
+
+        let (cancelled, live) = cancel_pack(&project, &pack.pack_id).unwrap();
+        assert_eq!(cancelled.state, PackState::Cancelled);
+        assert!(live.is_empty(), "no job was dispatched by this test");
+        let member = &cancelled.members[0];
+        assert_eq!(member.member_state, MemberState::Cancelled);
+    }
+
+    #[test]
+    fn a_stale_revision_refuses_even_with_a_current_epoch() {
+        let (_directory, project) = project();
+        let pack = planned(&project, "pack-epoch-revision");
+        let member = member_id(&pack.pack_id);
+        let claim = claim_member_for_dispatch(
+            &project,
+            &pack.pack_id,
+            &member,
+            None,
+            pack.revision + 1,
+        )
+        .unwrap();
+        assert_eq!(
+            claim,
+            MemberClaim::Ineligible {
+                state: "revised-concurrently".into()
+            }
         );
     }
 }
