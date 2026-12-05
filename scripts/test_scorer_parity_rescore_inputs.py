@@ -354,7 +354,7 @@ def main():
         # refusal (exit 2), not a divergence report.
         precedent = root / "result_incomplete_and_diverged.py"
         precedent.write_text(
-            contract + 
+            contract +
             'def score_report(report, stats):\n'
             '    return {"total": 1, "rating": "AAA_GAME_READY",\n'
             '            "breakdown": {"topology": 0},\n'
