@@ -28,6 +28,7 @@ ordinary user input, so both are now refused:
 import copy as copy_module
 import hashlib
 import importlib.util
+import inspect
 import pathlib
 import shutil
 import subprocess
@@ -162,8 +163,28 @@ def main():
             path.write_text(contract + "def score_report(report, stats):\n    " + body,
                             encoding="utf-8")
             bad_paths[name] = path
+        # A callable whose signature deliberately cannot be read. `print` used
+        # to stand in here, but builtins gained text signatures in Python 3.12:
+        # the loader then accepted it and this check failed on the runner while
+        # still passing on Python 3.10. A `__signature__` property that raises
+        # ValueError is rejected the same way by every supported interpreter,
+        # because it does not depend on a builtin's inspectability. The fixture
+        # is callable and its `__call__` accepts score_report(report, stats), so
+        # failing to read the signature is the only reason to refuse it.
         uninspectable = root / "uninspectable.py"
-        uninspectable.write_text("score_report = print\n", encoding="utf-8")
+        uninspectable.write_text(
+            "class _Uninspectable:\n"
+            "\n"
+            "    @property\n"
+            "    def __signature__(self):\n"
+            "        raise ValueError('signature is deliberately unavailable')\n"
+            "\n"
+            "    def __call__(self, report, stats):\n"
+            "        return {}\n"
+            "\n"
+            "\n"
+            "score_report = _Uninspectable()\n",
+            encoding="utf-8")
         # A .txt holding a byte-identical copy of the approved scorer: the digest
         # matches, so any refusal below is the loader's and not the digest's.
         copy = root / "rescore_copy.txt"
@@ -184,6 +205,28 @@ def main():
         check("a one-argument score_report is refused at load time", ok, detail)
         ok, detail = refusal(keyword_only, "cannot accept")
         check("a keyword-only score_report is refused at load time", ok, detail)
+        # Prove the fixture is the condition under test on this interpreter: it
+        # must be callable, and reading its signature must raise ValueError. A
+        # fixture that quietly became inspectable again would otherwise turn the
+        # refusal check below into a version-specific failure, or make it pass
+        # for a reason other than the one it claims.
+        fixture_spec = importlib.util.spec_from_file_location(
+            "uninspectable_fixture", uninspectable)
+        fixture_module = importlib.util.module_from_spec(fixture_spec)
+        fixture_spec.loader.exec_module(fixture_module)
+        fixture = fixture_module.score_report
+        try:
+            inspect.signature(fixture)
+        except ValueError:
+            fixture_error = "ValueError"
+        except BaseException as error:  # any other type is the defect
+            fixture_error = type(error).__name__
+        else:
+            fixture_error = ""
+        check("the uninspectable fixture is callable and unreadable by inspect",
+              callable(fixture) and fixture_error == "ValueError",
+              "callable=%s, inspect raised %s"
+              % (callable(fixture), fixture_error or "nothing"))
         ok, detail = refusal(uninspectable, "cannot be inspected")
         check("an uninspectable score_report fails closed at load time", ok, detail)
         loaded = {}
