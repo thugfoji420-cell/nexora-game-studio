@@ -43,14 +43,11 @@ jobs:
             src-tauri/target
           key: ${{ runner.os }}-ci-${{ hashFiles('src-tauri/Cargo.lock') }}
 
-      - name: Every Rust target compiles
-        run: cargo check --all-targets --manifest-path src-tauri/Cargo.toml
-
-      # Shared corpus, both verifiers, one command. The corpus is repository
-      # files and the command fails when it is missing or short, so a skip
-      # cannot be reported as a pass.
-      - name: Shared contract parity (Python + Rust)
-        run: python scripts/check_parity.py
+      # Scoring runs before the Rust compilation gate on purpose: these suites are
+      # pure Python and must still report their own verdict when the compile step
+      # below fails for an unrelated reason (a clean checkout has no
+      # `src-tauri/binaries/llama-server-*.exe`, which the Tauri build script
+      # requires), so a scoring regression cannot hide behind that failure.
 
       # The scoring contract is implemented twice as well: production scoring and
       # the standalone re-scorer. `--check` inspects the approved fingerprints and
@@ -81,6 +78,15 @@ jobs:
       # tampering, or worse, mask real tampering.
       - name: Scoring digest portability (LF and CRLF checkouts)
         run: python scripts/test_scorer_parity_digest_portability.py
+
+      - name: Every Rust target compiles
+        run: cargo check --all-targets --manifest-path src-tauri/Cargo.toml
+
+      # Shared corpus, both verifiers, one command. The corpus is repository
+      # files and the command fails when it is missing or short, so a skip
+      # cannot be reported as a pass.
+      - name: Shared contract parity (Python + Rust)
+        run: python scripts/check_parity.py
 
       # Tier A/B LOD0 evidence is a claim about artifact *bytes*, and JSON can be
       # written by hand. `verify_lod0_evidence.py` re-hashes the artifact and
