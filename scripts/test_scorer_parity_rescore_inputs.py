@@ -16,10 +16,16 @@ ordinary user input, so both are now refused:
 * `run` turns that into a `(None, [reason])` refusal, so the harness CLI prints
   `FAIL` and exits 2, the guard's `--check` reports "could not run" and exits 1,
   and `--approve` refuses without writing a baseline;
-* a valid scorer still loads, and parity refusal (exit 1) is untouched.
+* a valid scorer still loads, and parity refusal (exit 1) is untouched;
+* a scorer that loads but returns something the differential cannot read
+  (empty dict, missing keys, wrong types, non-finite numbers, malformed
+  categories) is refused the same way instead of raising KeyError earlier.
 
     python scripts/test_scorer_parity_rescore_inputs.py
 """
+# `copy` below is a local path to a byte-identical .txt copy of the approved
+# scorer, so the module is imported under another name.
+import copy as copy_module
 import hashlib
 import importlib.util
 import pathlib
@@ -110,6 +116,52 @@ def main():
         varargs.write_text(
             "def score_report(*args, **kwargs):\n    return {}\n",
             encoding="utf-8")
+        # Each of these loads cleanly but returns a value the differential
+        # cannot read; the contract line gets it past run()'s target check.
+        contract = 'CONTRACT = "nexora-score-evidence/2.1"\n'
+        bad_results = {
+            "empty": "return {}\n",
+            "missing_total": (
+                'return {"rating": "AAA_GAME_READY", "breakdown": {},\n'
+                '            "categories": {}}\n'),
+            "non_dict": "return []\n",
+            "wrong_total": (
+                'return {"total": "100", "rating": "AAA_GAME_READY",\n'
+                '            "breakdown": {}, "categories": {}}\n'),
+            "bool_total": (
+                'return {"total": True, "rating": "AAA_GAME_READY",\n'
+                '            "breakdown": {}, "categories": {}}\n'),
+            "non_finite": (
+                'return {"total": float("inf"), "rating": "AAA_GAME_READY",\n'
+                '            "breakdown": {}, "categories": {}}\n'),
+            "bad_nested": (
+                'return {"total": 100, "rating": "AAA_GAME_READY",\n'
+                '            "breakdown": {"topology": 15},\n'
+                '            "categories": {"topology": "nope"}}\n'),
+            # Keys of mixed, mutually unorderable types: the mismatch
+            # diagnostic must not sort them directly.
+            "mixed_keys": (
+                'return {"total": 100, "rating": "AAA_GAME_READY",\n'
+                '            "breakdown": {1: 0, "topology": 15},\n'
+                '            "categories": {"topology": {"awarded": 15,\n'
+                '                                        "maximum": 15,\n'
+                '                                        "reason": "ok"}}}\n'),
+            # Self-consistent, but only one of the categories production
+            # scores: the differential cannot read it, and used to raise
+            # KeyError for the first absent category instead of refusing.
+            "missing_category": (
+                'return {"total": 100, "rating": "AAA_GAME_READY",\n'
+                '            "breakdown": {"topology": 15},\n'
+                '            "categories": {"topology": {"awarded": 15,\n'
+                '                                        "maximum": 15,\n'
+                '                                        "reason": "ok"}}}\n'),
+        }
+        bad_paths = {}
+        for name, body in bad_results.items():
+            path = root / ("result_" + name + ".py")
+            path.write_text(contract + "def score_report(report, stats):\n    " + body,
+                            encoding="utf-8")
+            bad_paths[name] = path
         uninspectable = root / "uninspectable.py"
         uninspectable.write_text("score_report = print\n", encoding="utf-8")
         # A .txt holding a byte-identical copy of the approved scorer: the digest
@@ -147,11 +199,246 @@ def main():
         check("a *args score_report is accepted", loaded["*args"] is True,
               loaded["*args"])
 
+        def result_refusal(path, needle):
+            """Load a fixture, call it once, and validate what it returned."""
+            loaded_module = harness.load_rescore(path)
+            try:
+                payload = loaded_module.score_report({}, {})
+            except BaseException as error:
+                return False, "the fixture call raised %s" % type(error).__name__
+            try:
+                harness.validate_scorer_result(payload)
+            except harness.ScorerResultError as error:
+                return needle.lower() in str(error).lower(), str(error)
+            except BaseException as error:
+                return False, "%s escaped validation" % type(error).__name__
+            return False, "the result was accepted"
+
+        for name, needle in (("empty", "missing"),
+                             ("missing_total", "missing"),
+                             ("wrong_total", "must be an int"),
+                             ("bool_total", "must be an int"),
+                             ("non_finite", "not finite"),
+                             ("bad_nested", "must be a dict"),
+                             ("mixed_keys", "different categories")):
+            ok, detail = result_refusal(bad_paths[name], needle)
+            check("a scorer returning %s is refused by result validation"
+                  % name.replace("_", " "), ok, detail)
+        ok, detail = result_refusal(bad_paths["non_dict"], "expected a dict")
+        check("a non-dict scorer result is refused", ok, detail)
+
+        # The category-mismatch diagnostic is the one place the harness sorts
+        # keys a scorer supplied, so its exact text is pinned here: the whole
+        # message, including the order, not just a substring. Wording is part
+        # of what `run` reports, and key order must be the sorted one rather
+        # than dict insertion order.
+        def mismatch_diagnostic(breakdown, categories):
+            """(the exact refusal message, or why no refusal was produced)."""
+            result = {"total": 100, "rating": "AAA_GAME_READY",
+                      "breakdown": breakdown, "categories": categories}
+            try:
+                harness.validate_scorer_result(result)
+            except harness.ScorerResultError as error:
+                return str(error), ""
+            except BaseException as error:
+                return None, "%s escaped validation" % type(error).__name__
+            return None, "the result was accepted"
+
+        row = {"awarded": 15, "maximum": 15, "reason": "ok"}
+        message, why = mismatch_diagnostic({"z": 0, "a": 0, "m": 0},
+                                           {"a": row})
+        check("a string-key mismatch keeps its exact sorted diagnostic",
+              message == ("breakdown and categories name different "
+                          "categories: ['a', 'm', 'z'] vs ['a']"),
+              message or why)
+        message, why = mismatch_diagnostic({1: 0, "topology": 15},
+                                           {"topology": row})
+        check("the mixed-key diagnostic keeps its exact repr ordering",
+              message == ("breakdown and categories name different "
+                          "categories: ['topology', 1] vs ['topology']"),
+              message or why)
+
+        # A result can agree with itself and still not cover what production
+        # scores, which used to raise KeyError from inside _compare. The
+        # required category set is taken from production here exactly as the
+        # harness takes it (report["score_evidence"]), so this suite invents
+        # no category names of its own.
+        prod = harness.load_production(REPO)
+        case = harness.fixtures()[0]
+        scored = copy_module.deepcopy(case[1])
+        prod.calculate_quality_score(scored, dict(case[2]))
+        required = sorted(scored["score_evidence"])
+
+        receipt, reasons = harness.run(str(REPO),
+                                       str(bad_paths["missing_category"]))
+        expected_missing = [name for name in required if name != "topology"]
+        check("a self-consistent result missing required categories is refused",
+              receipt is None and len(reasons) == 1
+              and reasons[0].endswith("is missing categories production scores: "
+                                      "%r" % (expected_missing,)),
+              "%r %r" % (receipt, reasons))
+
+        complete = harness.load_rescore(REPO / "scripts" / "rescore_nexora_2_1.py")
+        problems = harness._compare(prod, complete, case[1], case[2])
+        check("a result naming every required category passes completeness",
+              problems == [], problems)
+
+        receipts_before = sorted(p.name for p in RECEIPT.parent.iterdir())
+        refused_out = root / "refused-receipt.json"
+        code, out, err = cli("scorer_parity_check.py", "--rescore",
+                             bad_paths["missing_category"],
+                             "--out", refused_out)
+        check("the harness CLI refuses missing categories with exit 2",
+              code == 2 and "missing categories production scores" in out
+              and "Traceback" not in err,
+              "exit %s stdout %r stderr %r" % (code, out[-200:], err[-200:]))
+        check("the refused missing-category run wrote no receipt or output",
+              not refused_out.exists()
+              and sorted(p.name for p in RECEIPT.parent.iterdir()) == receipts_before,
+              "output exists: %s" % refused_out.exists())
+        code, out, err = cli("test_scorer_parity_guard.py", "--check",
+                             "--rescore", bad_paths["missing_category"])
+        check("the guard refuses missing categories with exit 1",
+              code == 1 and "missing categories production scores" in out
+              and "Traceback" not in err,
+              "exit %s stdout %r stderr %r" % (code, out[-200:], err[-200:]))
+        check("missing-category refusals left baseline and receipt unchanged",
+              digest(BASELINE) == baseline_before
+              and digest(RECEIPT) == receipt_before)
+
+        # A superset result names every category production scores, plus one.
+        # Completeness is about coverage only, so it must tolerate the extra
+        # key -- and the ordinary breakdown comparison must then report it,
+        # otherwise an unknown category would be silently accepted.
+        theirs = copy_module.deepcopy(case[1])
+        total0, rating0, breakdown0 = prod.calculate_quality_score(
+            theirs, dict(case[2]))
+        superset = {"total": total0, "rating": rating0,
+                    "breakdown": dict(breakdown0),
+                    "categories": copy_module.deepcopy(theirs["score_evidence"])}
+        superset["breakdown"]["bonus"] = 0
+        superset["categories"]["bonus"] = {"awarded": 0, "maximum": 0,
+                                            "reason": "bonus"}
+        try:
+            harness.require_scorer_categories(superset, theirs["score_evidence"])
+            tolerated, why = True, ""
+        except BaseException as error:
+            tolerated, why = False, "%s: %s" % (type(error).__name__, error)
+        check("a result naming every required category plus an extra is tolerated",
+              tolerated, why)
+
+        class _Constant:
+            def score_report(self, report, stats):
+                return copy_module.deepcopy(superset)
+
+        superset_problems = harness._compare(prod, _Constant(), case[1], case[2])
+        check("the extra category is reported as a parity divergence",
+              bool(superset_problems)
+              and any("breakdown" in problem for problem in superset_problems)
+              and not any("missing categories" in problem
+                          for problem in superset_problems),
+              superset_problems)
+        superset_path = root / "result_superset.py"
+        superset_path.write_text(
+            contract + ("def score_report(report, stats):\n    return %r\n"
+                        % (superset,)),
+            encoding="utf-8")
+        code, out, err = cli("scorer_parity_check.py", "--rescore", superset_path)
+        check("a superset result is a parity divergence, not a refusal",
+              code == 1 and "parity:" in out and "invalid result" not in out
+              and "Traceback" not in err,
+              "exit %s stdout %r" % (code, out[-160:]))
+
+        # A result can be incomplete *and* disagree with production. The
+        # completeness refusal comes first, deterministically, and it is a
+        # refusal (exit 2), not a divergence report.
+        precedent = root / "result_incomplete_and_diverged.py"
+        precedent.write_text(
+            contract + 
+            'def score_report(report, stats):\n'
+            '    return {"total": 1, "rating": "AAA_GAME_READY",\n'
+            '            "breakdown": {"topology": 0},\n'
+            '            "categories": {"topology": {"awarded": 0,\n'
+            '                                        "maximum": 15,\n'
+            '                                        "reason": "ok"}}}\n',
+            encoding="utf-8")
+        precedent_receipt, precedent_reasons = harness.run(str(REPO), str(precedent))
+        check("an incomplete result is refused before its parity divergences",
+              precedent_receipt is None and len(precedent_reasons) == 1
+              and "missing categories production scores" in precedent_reasons[0]
+              and "!=" not in precedent_reasons[0],
+              "%r %r" % (precedent_receipt, precedent_reasons))
+        code, out, err = cli("scorer_parity_check.py", "--rescore", precedent)
+        check("the incomplete-and-diverged refusal exits 2 without traceback",
+              code == 2 and "missing categories production scores" in out
+              and "Traceback" not in err,
+              "exit %s stdout %r" % (code, out[-200:]))
+
+        # The production scorer legitimately awards category_readiness -5, so
+        # no lower bound may exist on awarded; only awarded > maximum is wrong.
+        penalty = {"total": 95, "rating": "AAA_GAME_READY",
+                   "breakdown": {"category_readiness": -5},
+                   "categories": {"category_readiness": {"awarded": -5,
+                                                         "maximum": 5,
+                                                         "reason": "penalty"}}}
+        try:
+            harness.validate_scorer_result(penalty)
+            harness.require_scorer_categories(penalty, ["category_readiness"])
+            penalty_ok, penalty_why = True, ""
+        except BaseException as error:
+            penalty_ok, penalty_why = False, "%s: %s" % (type(error).__name__, error)
+        check("a category_readiness award of -5 is accepted, not clamped",
+              penalty_ok, penalty_why)
+
+        # The first valid result says nothing about later ones: a scorer that
+        # starts returning junk mid-run must be refused on that call, through
+        # the same validation and refusal path, with no partial receipt.
+        late = root / "result_late_invalid.py"
+        late.write_text(
+            contract +
+            "import importlib.util\n"
+            "_spec = importlib.util.spec_from_file_location(\n"
+            "    '_late_inner', %r)\n"
+            "_inner = importlib.util.module_from_spec(_spec)\n"
+            "_spec.loader.exec_module(_inner)\n"
+            "_calls = [0]\n"
+            "\n"
+            "def score_report(report, stats):\n"
+            "    _calls[0] += 1\n"
+            "    if _calls[0] > 2:\n"
+            "        return {}\n"
+            "    return _inner.score_report(report, stats)\n"
+            % (str(REPO / "scripts" / "rescore_nexora_2_1.py"),),
+            encoding="utf-8")
+        late_receipt, late_reasons = harness.run(str(REPO), str(late))
+        check("a result that turns invalid on a later call is still refused",
+              late_receipt is None and len(late_reasons) == 1
+              and "invalid result" in late_reasons[0],
+              "%r %r" % (late_receipt, late_reasons))
+        late_out = root / "late-receipt.json"
+        late_receipts = sorted(p.name for p in RECEIPT.parent.iterdir())
+        code, out, err = cli("scorer_parity_check.py", "--rescore", late,
+                             "--out", late_out)
+        check("the late-invalid refusal exits 2 and writes no output or receipt",
+              code == 2 and "invalid result" in out and "Traceback" not in err
+              and not late_out.exists()
+              and sorted(p.name for p in RECEIPT.parent.iterdir()) == late_receipts,
+              "exit %s output %s stdout %r" % (code, late_out.exists(), out[-200:]))
+
         module = harness.load_rescore(valid)
         contract = getattr(module, "CONTRACT", None)
         check("a valid scorer still loads and exposes score_report",
               callable(getattr(module, "score_report", None))
               and contract == "nexora-score-evidence/2.1", contract)
+        case = harness.fixtures()[0]
+        try:
+            harness.validate_scorer_result(
+                module.score_report(case[1], case[2]))
+            real_ok, real_detail = True, ""
+        except BaseException as error:
+            real_ok, real_detail = False, "%s: %s" % (type(error).__name__, error)
+        check("real production scorer output passes result validation",
+              real_ok, real_detail)
 
         code, out, err = cli("scorer_parity_check.py", "--rescore", ini)
         check("the harness CLI refuses a non-.py scorer with exit 2",
@@ -187,6 +474,33 @@ def main():
               "exit %s stdout %r" % (code, out[-160:]))
         check("incompatible refusals left baseline and receipt unchanged",
               digest(BASELINE) == baseline_before and digest(RECEIPT) == receipt_before)
+        check("invalid-result refusals left baseline and receipt unchanged",
+              digest(BASELINE) == baseline_before and digest(RECEIPT) == receipt_before)
+        code, out, err = cli("scorer_parity_check.py", "--rescore", bad_paths["empty"])
+        check("the harness CLI refuses an empty scorer result with exit 2",
+              code == 2 and "invalid result" in out and "Traceback" not in err,
+              "exit %s stdout %r stderr %r" % (code, out[-160:], err[-160:]))
+        code, out, err = cli("scorer_parity_check.py", "--rescore", bad_paths["bad_nested"])
+        check("the harness CLI refuses malformed categories with exit 2",
+              code == 2 and "invalid result" in out and "Traceback" not in err,
+              "exit %s stdout %r" % (code, out[-160:]))
+        code, out, err = cli("scorer_parity_check.py", "--rescore",
+                             bad_paths["mixed_keys"])
+        check("the harness CLI refuses mixed-type category keys with exit 2",
+              code == 2 and "different categories" in out
+              and "Traceback" not in err,
+              "exit %s stdout %r stderr %r" % (code, out[-160:], err[-160:]))
+        code, out, err = cli("test_scorer_parity_guard.py", "--check",
+                             "--rescore", bad_paths["mixed_keys"])
+        check("the guard refuses mixed-type category keys with exit 1",
+              code == 1 and "different categories" in out
+              and "Traceback" not in err,
+              "exit %s stdout %r stderr %r" % (code, out[-160:], err[-160:]))
+        code, out, err = cli("test_scorer_parity_guard.py", "--check",
+                             "--rescore", bad_paths["empty"])
+        check("the guard refuses an invalid scorer result with exit 1",
+              code == 1 and "invalid result" in out and "Traceback" not in err,
+              "exit %s stdout %r stderr %r" % (code, out[-160:], err[-160:]))
         code, out, err = cli("test_scorer_parity_guard.py", "--check", "--rescore", copy)
         check("the guard refuses an unloadable scorer with exit 1 and no traceback",
               code == 1 and "Traceback" not in err and "could not run" in out,

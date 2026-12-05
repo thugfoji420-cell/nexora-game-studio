@@ -20,8 +20,9 @@ evidence that the comparison ran on this exact contract and this exact scorer.
 A path the harness cannot import -- an unsupported file type, an unreadable
 file, malformed source, a module without `score_report`, or a `score_report`
 whose signature cannot accept `score_report(report, stats)` -- is refused
-with a diagnostic and exit status 2. Exit status 1 means the differential
-ran and the two implementations disagree.
+with a diagnostic and exit status 2, as is a scorer whose first result does
+not carry the dict the differential reads. Exit status 1 means the
+differential ran and the two implementations disagree.
 """
 
 import argparse
@@ -29,6 +30,7 @@ import copy
 import importlib.util
 import inspect
 import json
+import math
 import pathlib
 import random
 import sys
@@ -136,6 +138,119 @@ def load_rescore(path):
             "call score_report(report, stats): %s"
             % (path, signature, error))
     return module
+
+
+class ScorerResultError(Exception):
+    """A loaded scorer returned a value the differential cannot compare.
+
+    Raised by `validate_scorer_result` when the returned object does not
+    carry the mapping the comparison reads, so `run` can refuse the scorer
+    through its existing `(None, [reason])` path instead of raising
+    KeyError/TypeError from inside `_compare`.
+    """
+
+
+def _non_finite(value):
+    return isinstance(value, float) and not math.isfinite(value)
+
+
+def _require_int(value, field):
+    """Return value as an int, or raise ScorerResultError naming the field."""
+    if _non_finite(value):
+        raise ScorerResultError("%s is not finite: %r" % (field, value))
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ScorerResultError("%s must be an int, got %s %r"
+                                % (field, type(value).__name__, value))
+    return value
+
+
+def validate_scorer_result(result):
+    """Check a score_report return value against the contract `_compare` reads.
+
+    The differential reads `total`, `rating`, `breakdown` and
+    `categories[category]["reason"]`, so a result missing any of them -- or
+    carrying the wrong type at those positions -- is refused here rather
+    than raising mid-comparison. Only the returned object is inspected: no
+    scorer call is added, and nothing is executed at load time.
+    """
+    if not isinstance(result, dict):
+        raise ScorerResultError("score_report returned %s, expected a dict"
+                                % type(result).__name__)
+    missing = [key for key in ("total", "rating", "breakdown", "categories")
+               if key not in result]
+    if missing:
+        raise ScorerResultError("score_report result is missing %s"
+                                % ", ".join(repr(key) for key in missing))
+    total = _require_int(result["total"], "total")
+    if not 0 <= total <= 100:
+        raise ScorerResultError("total must be 0..100, got %r" % (total,))
+    rating = result["rating"]
+    if not isinstance(rating, str) or not rating:
+        raise ScorerResultError("rating must be a non-empty string, got %s %r"
+                                % (type(rating).__name__, rating))
+    breakdown = result["breakdown"]
+    categories = result["categories"]
+    if not isinstance(breakdown, dict):
+        raise ScorerResultError("breakdown must be a dict, got %s"
+                                % type(breakdown).__name__)
+    if not isinstance(categories, dict):
+        raise ScorerResultError("categories must be a dict, got %s"
+                                % type(categories).__name__)
+    if not categories:
+        raise ScorerResultError("categories must name at least one category, "
+                                "so nothing can be compared")
+    if set(breakdown) != set(categories):
+        raise ScorerResultError("breakdown and categories name different "
+                                "categories: %r vs %r"
+                                % (sorted(breakdown, key=repr),
+                                   sorted(categories, key=repr)))
+    for name, points in breakdown.items():
+        _require_int(points, "breakdown[%r]" % (name,))
+    for name, row in categories.items():
+        field = "categories[%r]" % (name,)
+        if not isinstance(row, dict):
+            raise ScorerResultError("%s must be a dict, got %s"
+                                    % (field, type(row).__name__))
+        for key in ("awarded", "maximum", "reason"):
+            if key not in row:
+                raise ScorerResultError("%s is missing %r" % (field, key))
+        awarded = _require_int(row["awarded"], field + ".awarded")
+        maximum = _require_int(row["maximum"], field + ".maximum")
+        if maximum < 0:
+            raise ScorerResultError("%s.maximum must not be negative, got %r"
+                                    % (field, maximum))
+        if awarded > maximum:
+            raise ScorerResultError("%s.awarded exceeds its maximum: %r > %r"
+                                    % (field, awarded, maximum))
+        if not isinstance(row["reason"], str):
+            raise ScorerResultError("%s.reason must be a string, got %s"
+                                    % (field, type(row["reason"]).__name__))
+        if "policy" in row and not isinstance(row["policy"], str):
+            raise ScorerResultError("%s.policy must be a string, got %s"
+                                    % (field, type(row["policy"]).__name__))
+        if "status" in row and not isinstance(row["status"], str):
+            raise ScorerResultError("%s.status must be a string, got %s"
+                                    % (field, type(row["status"]).__name__))
+        if "observed" in row and not isinstance(row["observed"], list):
+            raise ScorerResultError("%s.observed must be a list, got %s"
+                                    % (field, type(row["observed"]).__name__))
+
+
+def require_scorer_categories(result, required):
+    """Refuse a result that omits a category production scores.
+
+    `validate_scorer_result` only proves `breakdown` and `categories` agree
+    with each other; a result can be self-consistent and still not cover what
+    production reports. `_compare` reads one row per category in production's
+    `score_evidence`, so such a result is refused here instead of raising
+    KeyError mid-comparison. `required` is production's own category set, never
+    a list of names maintained in this file.
+    """
+    missing = sorted(category for category in required
+                     if category not in result["categories"])
+    if missing:
+        raise ScorerResultError("score_report is missing categories production "
+                                "scores: %r" % (missing,))
 
 
 # ---------------------------------------------------------------------------
@@ -511,10 +626,21 @@ def _put(node, path, value):
     node[path[-1]] = value
 
 
+def _score(rescore, report, stats):
+    """Call the scorer, refusing a result the differential cannot read."""
+    result = rescore.score_report(copy.deepcopy(report), dict(stats))
+    validate_scorer_result(result)
+    return result
+
+
 def _compare(prod, rescore, report, stats):
-    mine = rescore.score_report(copy.deepcopy(report), dict(stats))
+    mine = _score(rescore, report, stats)
     theirs_report = copy.deepcopy(report)
     total, rating, breakdown = prod.calculate_quality_score(theirs_report, dict(stats))
+    # Production has now said which categories it scores for this report; the
+    # loop below reads one row per category from that set, so an incomplete
+    # result is refused here rather than raising KeyError from inside it.
+    require_scorer_categories(mine, theirs_report["score_evidence"])
     problems = []
     if mine["total"] != total:
         problems.append("total %s != %s" % (mine["total"], total))
@@ -544,50 +670,56 @@ def run(repo_root, rescore_path, seed=20261130):
             getattr(prod, "SCORING_POLICY_VERSION", None))]
 
     failures = []
-    cases = fixtures()
-    for case in cases:
-        label, report, stats = case[0], case[1], case[2]
-        expected = case[3] if len(case) > 3 else None
-        expected_breakdown = case[4] if len(case) > 4 else None
-        problems = _compare(prod, rescore, report, stats)
-        if expected is not None or expected_breakdown is not None:
-            mine = rescore.score_report(copy.deepcopy(report), dict(stats))
-            if expected is not None and mine["total"] != expected:
-                problems.append("fixture %r expected %s, got %s"
-                                % (label, expected, mine["total"]))
-            for category, points in (expected_breakdown or {}).items():
-                got = mine["breakdown"].get(category)
-                if got != points:
-                    problems.append("fixture %r expected %s=%s, got %r"
-                                    % (label, category, points, got))
-        if problems:
-            failures.append("%s: %s" % (label, "; ".join(problems)))
-
     mutations = 0
-    template = full_fixture()
-    leaves = list(_leaves(template))
-    for path in leaves:
-        for token in TOKENS:
-            report = full_fixture()
-            _put(report, path, token)
-            mutations += 1
-            problems = _compare(prod, rescore, report, FINAL_STATS)
+    cases = fixtures()
+    try:
+        for case in cases:
+            label, report, stats = case[0], case[1], case[2]
+            expected = case[3] if len(case) > 3 else None
+            expected_breakdown = case[4] if len(case) > 4 else None
+            problems = _compare(prod, rescore, report, stats)
+            if expected is not None or expected_breakdown is not None:
+                mine = _score(rescore, report, stats)
+                if expected is not None and mine["total"] != expected:
+                    problems.append("fixture %r expected %s, got %s"
+                                    % (label, expected, mine["total"]))
+                for category, points in (expected_breakdown or {}).items():
+                    got = mine["breakdown"].get(category)
+                    if got != points:
+                        problems.append("fixture %r expected %s=%s, got %r"
+                                        % (label, category, points, got))
             if problems:
-                failures.append("mutation %s=%r: %s"
-                                % (".".join(str(p) for p in path), token,
-                                   "; ".join(problems[:2])))
+                failures.append("%s: %s" % (label, "; ".join(problems)))
 
-    rng = random.Random(seed)
-    for _ in range(400):
-        report = full_fixture()
-        for _ in range(rng.randint(1, 3)):
-            _put(report, rng.choice(leaves), rng.choice(TOKENS))
-        stats = dict(FINAL_STATS)
-        stats[rng.choice(list(stats))] = rng.choice([None, 0, 1, 5, -1, "5", 3.0])
-        mutations += 1
-        problems = _compare(prod, rescore, report, stats)
-        if problems:
-            failures.append("random mutation: %s" % "; ".join(problems[:2]))
+        template = full_fixture()
+        leaves = list(_leaves(template))
+        for path in leaves:
+            for token in TOKENS:
+                report = full_fixture()
+                _put(report, path, token)
+                mutations += 1
+                problems = _compare(prod, rescore, report, FINAL_STATS)
+                if problems:
+                    failures.append("mutation %s=%r: %s"
+                                    % (".".join(str(p) for p in path), token,
+                                       "; ".join(problems[:2])))
+
+        rng = random.Random(seed)
+        for _ in range(400):
+            report = full_fixture()
+            for _ in range(rng.randint(1, 3)):
+                _put(report, rng.choice(leaves), rng.choice(TOKENS))
+            stats = dict(FINAL_STATS)
+            stats[rng.choice(list(stats))] = rng.choice([None, 0, 1, 5, -1, "5", 3.0])
+            mutations += 1
+            problems = _compare(prod, rescore, report, stats)
+            if problems:
+                failures.append("random mutation: %s" % "; ".join(problems[:2]))
+    except ScorerResultError as error:
+        # The scorer loaded and its signature fits, but what it returned is
+        # not the mapping the differential reads: that is a refusal (it could
+        # not run), not a parity divergence and not an internal fault.
+        return None, ["%s returned an invalid result: %s" % (rescore_path, error)]
 
     receipt = {
         "schema": "nexora-scorer-parity-receipt/1.0",
