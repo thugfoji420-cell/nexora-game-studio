@@ -1,0 +1,422 @@
+{
+  "expect": "reject",
+  "name": "01_unknown_processor",
+  "report": {
+    "degeneracy": {
+      "delivered": {
+        "problems": []
+      }
+    },
+    "deliverables": {
+      "ao_required": true,
+      "required": [
+        "clean_master.glb",
+        "vehicle_lod1.glb",
+        "vehicle_lod2.glb",
+        "clean_collider.glb"
+      ],
+      "state": {
+        "ao.png": {
+          "bytes": 666269,
+          "exists": true,
+          "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        },
+        "clean_collider.glb": {
+          "bytes": 1003,
+          "exists": true,
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        },
+        "clean_master.glb": {
+          "bytes": 1000,
+          "exists": true,
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        },
+        "vehicle_lod1.glb": {
+          "bytes": 1001,
+          "exists": true,
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        },
+        "vehicle_lod2.glb": {
+          "bytes": 1002,
+          "exists": true,
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+      }
+    },
+    "delivered_geometry": {
+      "artifacts": {
+        "clean_collider.glb": {
+          "below": {
+            "below_1e-8": 0
+          },
+          "non_finite_triangles": 0,
+          "triangles": 102
+        },
+        "clean_master.glb": {
+          "below": {
+            "below_1e-8": 0
+          },
+          "non_finite_triangles": 0,
+          "triangles": 1250146
+        },
+        "vehicle_lod1.glb": {
+          "below": {
+            "below_1e-8": 0
+          },
+          "non_finite_triangles": 0,
+          "triangles": 624824
+        },
+        "vehicle_lod2.glb": {
+          "below": {
+            "below_1e-8": 0
+          },
+          "non_finite_triangles": 0,
+          "triangles": 312222
+        }
+      },
+      "problems": []
+    },
+    "exit": {
+      "code": 0,
+      "reasons": []
+    },
+    "final_status": "READY_FOR_REVIEW",
+    "geometry_accounting": {
+      "problems": [],
+      "reconciled": true,
+      "rows": {
+        "collider": {
+          "artifact": "clean_collider.glb",
+          "blender_triangles": 102,
+          "delta": 0,
+          "exported_triangles": 102,
+          "reconciled": true
+        },
+        "lod1": {
+          "artifact": "vehicle_lod1.glb",
+          "blender_triangles": 624824,
+          "delta": 0,
+          "exported_triangles": 624824,
+          "reconciled": true
+        },
+        "lod2": {
+          "artifact": "vehicle_lod2.glb",
+          "blender_triangles": 312222,
+          "delta": 0,
+          "exported_triangles": 312222,
+          "reconciled": true
+        },
+        "master": {
+          "artifact": "clean_master.glb",
+          "blender_triangles": 1250146,
+          "delta": 0,
+          "exported_triangles": 1250146,
+          "reconciled": true
+        }
+      }
+    },
+    "pipeline": {
+      "processor": "mystery/1.0.0"
+    },
+    "schema": {
+      "producer_report": "nexora-producer-report/1.2.0"
+    },
+    "stages": {
+      "ao_bake": {
+        "stats": {
+          "albedo_unchanged": true,
+          "attempted": true,
+          "baked": true,
+          "ordering": {
+            "baked_after_export": true,
+            "gate_state": "UV1_VERIFIED",
+            "topology_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "reload_verified": true,
+          "saved_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "uv_layer_verified": true
+        }
+      },
+      "atlas_gate": {
+        "state": {
+          "checks": {
+            "exported_file_unchanged": true,
+            "gutter_floor_met": true,
+            "measured_from_the_exported_file": true,
+            "overlap_free": true,
+            "shipped_atlas_accepted": true,
+            "shipped_atlas_measured": true,
+            "topology_bound": true
+          },
+          "state": "UV1_VERIFIED",
+          "topology_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "final_topology": {
+        "at_export": {
+          "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "packed": {
+          "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "unchanged": true
+      },
+      "lightmap_uvs": {
+        "stats": {
+          "packing": {
+            "accepted": true,
+            "degenerate_islands": 0,
+            "faces": 1250146,
+            "instances": 49,
+            "island_count": 12151,
+            "loops": 3750438,
+            "min_coverage": 0.2919,
+            "min_coverage_required": 0.25,
+            "min_gap_at_least_texels": 2.0,
+            "object_count": 49,
+            "objects": [
+              {
+                "object": "Mesh_00"
+              },
+              {
+                "object": "Mesh_01"
+              },
+              {
+                "object": "Mesh_02"
+              },
+              {
+                "object": "Mesh_03"
+              },
+              {
+                "object": "Mesh_04"
+              },
+              {
+                "object": "Mesh_05"
+              },
+              {
+                "object": "Mesh_06"
+              },
+              {
+                "object": "Mesh_07"
+              },
+              {
+                "object": "Mesh_08"
+              },
+              {
+                "object": "Mesh_09"
+              },
+              {
+                "object": "Mesh_10"
+              },
+              {
+                "object": "Mesh_11"
+              },
+              {
+                "object": "Mesh_12"
+              },
+              {
+                "object": "Mesh_13"
+              },
+              {
+                "object": "Mesh_14"
+              },
+              {
+                "object": "Mesh_15"
+              },
+              {
+                "object": "Mesh_16"
+              },
+              {
+                "object": "Mesh_17"
+              },
+              {
+                "object": "Mesh_18"
+              },
+              {
+                "object": "Mesh_19"
+              },
+              {
+                "object": "Mesh_20"
+              },
+              {
+                "object": "Mesh_21"
+              },
+              {
+                "object": "Mesh_22"
+              },
+              {
+                "object": "Mesh_23"
+              },
+              {
+                "object": "Mesh_24"
+              },
+              {
+                "object": "Mesh_25"
+              },
+              {
+                "object": "Mesh_26"
+              },
+              {
+                "object": "Mesh_27"
+              },
+              {
+                "object": "Mesh_28"
+              },
+              {
+                "object": "Mesh_29"
+              },
+              {
+                "object": "Mesh_30"
+              },
+              {
+                "object": "Mesh_31"
+              },
+              {
+                "object": "Mesh_32"
+              },
+              {
+                "object": "Mesh_33"
+              },
+              {
+                "object": "Mesh_34"
+              },
+              {
+                "object": "Mesh_35"
+              },
+              {
+                "object": "Mesh_36"
+              },
+              {
+                "object": "Mesh_37"
+              },
+              {
+                "object": "Mesh_38"
+              },
+              {
+                "object": "Mesh_39"
+              },
+              {
+                "object": "Mesh_40"
+              },
+              {
+                "object": "Mesh_41"
+              },
+              {
+                "object": "Mesh_42"
+              },
+              {
+                "object": "Mesh_43"
+              },
+              {
+                "object": "Mesh_44"
+              },
+              {
+                "object": "Mesh_45"
+              },
+              {
+                "object": "Mesh_46"
+              },
+              {
+                "object": "Mesh_47"
+              },
+              {
+                "object": "Mesh_48"
+              }
+            ],
+            "overlap_texels": 0,
+            "padding_texels": 2.0,
+            "reasons": [],
+            "resolution": 1024,
+            "strategy": "global_shelf"
+          }
+        }
+      },
+      "lod_generation": {
+        "stats": {
+          "lod_cleanup": {
+            "accepted": true,
+            "levels": {
+              "lod1": {
+                "area_removed_fraction": 7.2e-07,
+                "artifact": {
+                  "accepted": true,
+                  "below": {
+                    "below_1e-12": 0,
+                    "below_1e-7": 140708,
+                    "below_1e-8": 0,
+                    "below_1e-9": 0
+                  },
+                  "materials": 15,
+                  "non_finite_triangles": 0,
+                  "problems": [],
+                  "ratio_actual": 0.5,
+                  "ratio_requested": 0.5,
+                  "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "triangles": 624824,
+                  "uv_channels": [
+                    "TEXCOORD_0",
+                    "TEXCOORD_1"
+                  ]
+                },
+                "faces_remaining": 0,
+                "faces_removed": 238,
+                "non_manifold_edges_after": 9648,
+                "non_manifold_edges_before": 9668
+              },
+              "lod2": {
+                "area_removed_fraction": 7.2e-07,
+                "artifact": {
+                  "accepted": true,
+                  "below": {
+                    "below_1e-12": 0,
+                    "below_1e-7": 140708,
+                    "below_1e-8": 0,
+                    "below_1e-9": 0
+                  },
+                  "materials": 15,
+                  "non_finite_triangles": 0,
+                  "problems": [],
+                  "ratio_actual": 0.25,
+                  "ratio_requested": 0.25,
+                  "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "triangles": 312222,
+                  "uv_channels": [
+                    "TEXCOORD_0",
+                    "TEXCOORD_1"
+                  ]
+                },
+                "faces_remaining": 0,
+                "faces_removed": 278,
+                "non_manifold_edges_after": 9648,
+                "non_manifold_edges_before": 9668
+              }
+            },
+            "problems": [],
+            "threshold": 1e-08
+          }
+        }
+      },
+      "shipped_lightmap": {
+        "evidence": {
+          "accepted": true,
+          "bytes": 57956440,
+          "channel": "UVMap.001",
+          "measured": true,
+          "min_gap_at_least_texels": 2.0,
+          "overlap_texels": 0,
+          "reasons": [],
+          "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        }
+      },
+      "validate": {
+        "validation": {
+          "master_exists": true
+        }
+      }
+    },
+    "triangle_counts": {
+      "post_clean": 1250146,
+      "pre_clean": 1498828
+    }
+  }
+}

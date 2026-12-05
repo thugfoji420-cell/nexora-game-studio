@@ -1,0 +1,816 @@
+{
+  "expect": "accept",
+  "name": "18_v2_positive",
+  "report": {
+    "degeneracy": {
+      "delivered": {
+        "problems": []
+      }
+    },
+    "deliverables": {
+      "ao_required": true,
+      "required": [
+        "clean_master.glb",
+        "vehicle_lod1.glb",
+        "vehicle_lod2.glb",
+        "clean_collider.glb"
+      ],
+      "state": {
+        "ao.png": {
+          "bytes": 666269,
+          "exists": true,
+          "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        },
+        "clean_collider.glb": {
+          "bytes": 1003,
+          "exists": true,
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        },
+        "clean_master.glb": {
+          "bytes": 1000,
+          "exists": true,
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        },
+        "vehicle_lod1.glb": {
+          "bytes": 1001,
+          "exists": true,
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        },
+        "vehicle_lod2.glb": {
+          "bytes": 1002,
+          "exists": true,
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+      }
+    },
+    "delivered_geometry": {
+      "artifacts": {
+        "clean_collider.glb": {
+          "below": {
+            "below_1e-8": 0
+          },
+          "non_finite_triangles": 0,
+          "triangles": 102
+        },
+        "clean_master.glb": {
+          "below": {
+            "below_1e-8": 0
+          },
+          "non_finite_triangles": 0,
+          "triangles": 1250146
+        },
+        "vehicle_lod1.glb": {
+          "below": {
+            "below_1e-8": 0
+          },
+          "non_finite_triangles": 0,
+          "triangles": 624824
+        },
+        "vehicle_lod2.glb": {
+          "below": {
+            "below_1e-8": 0
+          },
+          "non_finite_triangles": 0,
+          "triangles": 312222
+        }
+      },
+      "problems": []
+    },
+    "exit": {
+      "code": 0,
+      "reasons": []
+    },
+    "final_status": "READY_FOR_REVIEW",
+    "geometry_accounting": {
+      "problems": [],
+      "reconciled": true,
+      "rows": {
+        "collider": {
+          "artifact": "clean_collider.glb",
+          "blender_triangles": 102,
+          "delta": 0,
+          "exported_triangles": 102,
+          "reconciled": true
+        },
+        "lod1": {
+          "artifact": "vehicle_lod1.glb",
+          "blender_triangles": 624824,
+          "delta": 0,
+          "exported_triangles": 624824,
+          "reconciled": true
+        },
+        "lod2": {
+          "artifact": "vehicle_lod2.glb",
+          "blender_triangles": 312222,
+          "delta": 0,
+          "exported_triangles": 312222,
+          "reconciled": true
+        },
+        "master": {
+          "artifact": "clean_master.glb",
+          "blender_triangles": 1250146,
+          "delta": 0,
+          "exported_triangles": 1250146,
+          "reconciled": true
+        }
+      }
+    },
+    "pipeline": {
+      "processor": "nexora-mesh-processor/1.5.0"
+    },
+    "run": {
+      "run_id": "run-1"
+    },
+    "schema": {
+      "producer_report": "nexora-producer-report/1.2.0"
+    },
+    "stages": {
+      "ao_bake": {
+        "stats": {
+          "albedo_unchanged": true,
+          "attempted": true,
+          "baked": true,
+          "configuration": {
+            "ao": {
+              "distance": 10.0,
+              "distance_source": "pipeline",
+              "factor": 1.0,
+              "margin": 8,
+              "margin_type": "EXTEND",
+              "pass_filter": [
+                "COLOR"
+              ],
+              "use_clear": true,
+              "world": "Nexora_AO_World"
+            },
+            "blender": {
+              "build_hash": "fbe6228777e7",
+              "version": "5.2.0 LTS"
+            },
+            "engine": {
+              "bake_type": "AO",
+              "denoiser": "OPENIMAGEDENOISE",
+              "device": "CPU",
+              "render_engine": "CYCLES",
+              "use_denoising": true
+            },
+            "execution": {
+              "finished_at": "2026-01-01T00:00:30Z",
+              "script": "src-tauri/blender/nexora_mesh_processor.py",
+              "seconds": 30.0,
+              "started_at": "2026-01-01T00:00:00Z",
+              "used_exported_glb": true
+            },
+            "geometry": {
+              "coordinate_space": "world",
+              "hidden_from_render": [],
+              "hidden_from_viewport": [],
+              "master_bytes": 1000,
+              "master_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "object_scale_applied": true,
+              "objects_excluded": [],
+              "objects_included": [
+                "Bishop_B1",
+                "Board"
+              ],
+              "objects_included_count": 2,
+              "source": "exported_glb",
+              "topology_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "image": {
+              "alpha": true,
+              "color_space": "sRGB",
+              "depth": "8",
+              "float_buffer": false,
+              "format": "PNG",
+              "height": 1024,
+              "name": "Nexora_AO",
+              "width": 1024
+            },
+            "ordering": {
+              "baked_after_uv1_gate": true,
+              "gate_policy": "nexora-atlas-gate/1.0",
+              "gate_state": "UV1_VERIFIED",
+              "gate_topology_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "output": {
+              "bytes": 666269,
+              "image_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+            },
+            "processor": "nexora-mesh-processor/1.5.0",
+            "run_id": "run-1",
+            "sampling": {
+              "adaptive_sampling": true,
+              "adaptive_threshold": 0.01,
+              "samples": 48,
+              "seed": 0
+            },
+            "schema": "nexora-ao-config/1.0",
+            "uv": {
+              "channel": "lightmap",
+              "coverage": 0.2919,
+              "verified": true
+            }
+          },
+          "configuration_digest": "1ab5720be993c9206e0c51f732bb806c9f7b3a60410201f1d2db7f5c7fd1b164",
+          "ordering": {
+            "baked_after_export": true,
+            "gate_state": "UV1_VERIFIED",
+            "topology_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "reload_verified": true,
+          "saved_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "uv_layer_verified": true
+        }
+      },
+      "atlas_gate": {
+        "state": {
+          "checks": {
+            "exported_file_unchanged": true,
+            "gutter_floor_met": true,
+            "measured_from_the_exported_file": true,
+            "overlap_free": true,
+            "shipped_atlas_accepted": true,
+            "shipped_atlas_measured": true,
+            "topology_bound": true
+          },
+          "state": "UV1_VERIFIED",
+          "topology_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "final_topology": {
+        "at_export": {
+          "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "packed": {
+          "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "unchanged": true
+      },
+      "lightmap_uvs": {
+        "stats": {
+          "packing": {
+            "accepted": true,
+            "degenerate_islands": 0,
+            "faces": 1250146,
+            "instances": 49,
+            "island_count": 12151,
+            "loops": 3750438,
+            "min_coverage": 0.2919,
+            "min_coverage_required": 0.25,
+            "min_gap_at_least_texels": 2.0,
+            "object_count": 49,
+            "objects": [
+              {
+                "object": "Mesh_00"
+              },
+              {
+                "object": "Mesh_01"
+              },
+              {
+                "object": "Mesh_02"
+              },
+              {
+                "object": "Mesh_03"
+              },
+              {
+                "object": "Mesh_04"
+              },
+              {
+                "object": "Mesh_05"
+              },
+              {
+                "object": "Mesh_06"
+              },
+              {
+                "object": "Mesh_07"
+              },
+              {
+                "object": "Mesh_08"
+              },
+              {
+                "object": "Mesh_09"
+              },
+              {
+                "object": "Mesh_10"
+              },
+              {
+                "object": "Mesh_11"
+              },
+              {
+                "object": "Mesh_12"
+              },
+              {
+                "object": "Mesh_13"
+              },
+              {
+                "object": "Mesh_14"
+              },
+              {
+                "object": "Mesh_15"
+              },
+              {
+                "object": "Mesh_16"
+              },
+              {
+                "object": "Mesh_17"
+              },
+              {
+                "object": "Mesh_18"
+              },
+              {
+                "object": "Mesh_19"
+              },
+              {
+                "object": "Mesh_20"
+              },
+              {
+                "object": "Mesh_21"
+              },
+              {
+                "object": "Mesh_22"
+              },
+              {
+                "object": "Mesh_23"
+              },
+              {
+                "object": "Mesh_24"
+              },
+              {
+                "object": "Mesh_25"
+              },
+              {
+                "object": "Mesh_26"
+              },
+              {
+                "object": "Mesh_27"
+              },
+              {
+                "object": "Mesh_28"
+              },
+              {
+                "object": "Mesh_29"
+              },
+              {
+                "object": "Mesh_30"
+              },
+              {
+                "object": "Mesh_31"
+              },
+              {
+                "object": "Mesh_32"
+              },
+              {
+                "object": "Mesh_33"
+              },
+              {
+                "object": "Mesh_34"
+              },
+              {
+                "object": "Mesh_35"
+              },
+              {
+                "object": "Mesh_36"
+              },
+              {
+                "object": "Mesh_37"
+              },
+              {
+                "object": "Mesh_38"
+              },
+              {
+                "object": "Mesh_39"
+              },
+              {
+                "object": "Mesh_40"
+              },
+              {
+                "object": "Mesh_41"
+              },
+              {
+                "object": "Mesh_42"
+              },
+              {
+                "object": "Mesh_43"
+              },
+              {
+                "object": "Mesh_44"
+              },
+              {
+                "object": "Mesh_45"
+              },
+              {
+                "object": "Mesh_46"
+              },
+              {
+                "object": "Mesh_47"
+              },
+              {
+                "object": "Mesh_48"
+              }
+            ],
+            "overlap_texels": 0,
+            "padding_texels": 2.0,
+            "reasons": [],
+            "resolution": 1024,
+            "strategy": "global_shelf"
+          }
+        }
+      },
+      "lod_generation": {
+        "stats": {
+          "lod_cleanup": {
+            "accepted": true,
+            "levels": {
+              "lod1": {
+                "area_removed_fraction": 7.2e-07,
+                "artifact": {
+                  "accepted": true,
+                  "below": {
+                    "below_1e-12": 0,
+                    "below_1e-7": 140708,
+                    "below_1e-8": 0,
+                    "below_1e-9": 0
+                  },
+                  "materials": 15,
+                  "non_finite_triangles": 0,
+                  "problems": [],
+                  "ratio_actual": 0.5,
+                  "ratio_requested": 0.5,
+                  "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "triangles": 624824,
+                  "uv_channels": [
+                    "TEXCOORD_0",
+                    "TEXCOORD_1"
+                  ]
+                },
+                "faces_remaining": 0,
+                "faces_removed": 238,
+                "non_manifold_edges_after": 9648,
+                "non_manifold_edges_before": 9668
+              },
+              "lod2": {
+                "area_removed_fraction": 7.2e-07,
+                "artifact": {
+                  "accepted": true,
+                  "below": {
+                    "below_1e-12": 0,
+                    "below_1e-7": 140708,
+                    "below_1e-8": 0,
+                    "below_1e-9": 0
+                  },
+                  "materials": 15,
+                  "non_finite_triangles": 0,
+                  "problems": [],
+                  "ratio_actual": 0.25,
+                  "ratio_requested": 0.25,
+                  "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "triangles": 312222,
+                  "uv_channels": [
+                    "TEXCOORD_0",
+                    "TEXCOORD_1"
+                  ]
+                },
+                "faces_remaining": 0,
+                "faces_removed": 278,
+                "non_manifold_edges_after": 9648,
+                "non_manifold_edges_before": 9668
+              }
+            },
+            "problems": [],
+            "threshold": 1e-08
+          }
+        }
+      },
+      "lod_visual": {
+        "stats": {
+          "diagnostics": {
+            "directory": "C:/Temp/nexora_lod_visual/out",
+            "images": {
+              "lod1_silhouette_0.png": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "lod1_silhouette_1.png": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "lod1_silhouette_2.png": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "lod1_silhouette_3.png": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "lod1_silhouette_4.png": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "lod1_silhouette_5.png": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "lod1_silhouette_6.png": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "lod1_silhouette_7.png": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "lod1_silhouette_8.png": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "lod1_silhouette_9.png": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "inside_published_run": false
+          },
+          "levels": {
+            "lod1": {
+              "aggregate": {
+                "inspection_min_iou": 0.999,
+                "inspection_views": [
+                  "closeup_front",
+                  "closeup_three_quarter"
+                ],
+                "max_boundary_p95": 0.0,
+                "max_lost_components": 0,
+                "max_lost_fraction": 0.00016,
+                "max_new_holes": 0,
+                "mean_iou": 0.99994,
+                "min_iou": 0.99976,
+                "min_ssim": 0.9992,
+                "scored_views": [
+                  "front",
+                  "rear",
+                  "left",
+                  "right",
+                  "top",
+                  "three_quarter_front",
+                  "three_quarter_rear"
+                ]
+              },
+              "result": "PASS",
+              "views": {
+                "closeup_front": {
+                  "boundary_p95": 0.5,
+                  "image": "closeup_front.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "closeup_three_quarter": {
+                  "boundary_p95": 0.5,
+                  "image": "closeup_three_quarter.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "front": {
+                  "boundary_p95": 0.5,
+                  "image": "front.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "left": {
+                  "boundary_p95": 0.5,
+                  "image": "left.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "rear": {
+                  "boundary_p95": 0.5,
+                  "image": "rear.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "right": {
+                  "boundary_p95": 0.5,
+                  "image": "right.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "three_quarter_front": {
+                  "boundary_p95": 0.5,
+                  "image": "three_quarter_front.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "three_quarter_rear": {
+                  "boundary_p95": 0.5,
+                  "image": "three_quarter_rear.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "top": {
+                  "boundary_p95": 0.5,
+                  "image": "top.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                }
+              }
+            },
+            "lod2": {
+              "aggregate": {
+                "inspection_min_iou": 0.999,
+                "inspection_views": [
+                  "closeup_front",
+                  "closeup_three_quarter"
+                ],
+                "max_boundary_p95": 0.0,
+                "max_lost_components": 0,
+                "max_lost_fraction": 0.00016,
+                "max_new_holes": 0,
+                "mean_iou": 0.99994,
+                "min_iou": 0.99976,
+                "min_ssim": 0.9992,
+                "scored_views": [
+                  "front",
+                  "rear",
+                  "left",
+                  "right",
+                  "top",
+                  "three_quarter_front",
+                  "three_quarter_rear"
+                ]
+              },
+              "result": "PASS",
+              "views": {
+                "closeup_front": {
+                  "boundary_p95": 0.5,
+                  "image": "closeup_front.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "closeup_three_quarter": {
+                  "boundary_p95": 0.5,
+                  "image": "closeup_three_quarter.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "front": {
+                  "boundary_p95": 0.5,
+                  "image": "front.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "left": {
+                  "boundary_p95": 0.5,
+                  "image": "left.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "rear": {
+                  "boundary_p95": 0.5,
+                  "image": "rear.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "right": {
+                  "boundary_p95": 0.5,
+                  "image": "right.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "three_quarter_front": {
+                  "boundary_p95": 0.5,
+                  "image": "three_quarter_front.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "three_quarter_rear": {
+                  "boundary_p95": 0.5,
+                  "image": "three_quarter_rear.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                },
+                "top": {
+                  "boundary_p95": 0.5,
+                  "image": "top.png",
+                  "iou": 0.9999,
+                  "lost_components": 0,
+                  "lost_fraction": 0.00016,
+                  "new_holes": 0,
+                  "ssim": 0.999
+                }
+              }
+            }
+          },
+          "published_dir": "C:/Temp/nexora-run/out",
+          "render": {
+            "antialiasing": "8",
+            "background_shaded": 0.06,
+            "background_silhouette": 0.0,
+            "closeup_height": 0.25,
+            "closeup_scale": 0.35,
+            "color_management": "Standard",
+            "config_digest": "85c3fec682fda09f819fdc6bb02ddfbc6cdd132985c4c0d097420ec54866dc75",
+            "engine": "BLENDER_WORKBENCH",
+            "frame": [
+              [
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0
+              ]
+            ],
+            "ortho_margin": 1.15,
+            "resolution": 512,
+            "views": [
+              "front",
+              "rear",
+              "left",
+              "right",
+              "top",
+              "three_quarter_front",
+              "three_quarter_rear",
+              "closeup_front",
+              "closeup_three_quarter"
+            ]
+          },
+          "result": "PASS",
+          "rig_version": "nexora-lod-visual-rig/1.0",
+          "schema": "nexora-lod-visual/1.0",
+          "sources": {
+            "clean_master.glb": {
+              "bytes": 1000,
+              "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            },
+            "vehicle_lod1.glb": {
+              "bytes": 1001,
+              "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            },
+            "vehicle_lod2.glb": {
+              "bytes": 1002,
+              "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            }
+          },
+          "threshold_basis": "nexora-lod-visual-calibration/1.0",
+          "threshold_profile": "nexora-lod-visual-thresholds/1.0",
+          "thresholds": {
+            "max_boundary_p95_pass": 2.0,
+            "max_lost_components_pass": 0,
+            "max_lost_fraction_pass": 0.002,
+            "max_new_holes_pass": 0,
+            "mean_iou_pass": 0.9995,
+            "mean_iou_review": 0.997,
+            "min_iou_pass": 0.999,
+            "min_iou_review": 0.995,
+            "min_ssim_pass": 0.994,
+            "min_ssim_review": 0.985
+          }
+        },
+        "status": "completed"
+      },
+      "shipped_lightmap": {
+        "evidence": {
+          "accepted": true,
+          "bytes": 57956440,
+          "channel": "UVMap.001",
+          "measured": true,
+          "min_gap_at_least_texels": 2.0,
+          "overlap_texels": 0,
+          "reasons": [],
+          "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        }
+      },
+      "validate": {
+        "validation": {
+          "master_exists": true
+        }
+      }
+    },
+    "triangle_counts": {
+      "post_clean": 1250146,
+      "pre_clean": 1498828
+    }
+  }
+}
