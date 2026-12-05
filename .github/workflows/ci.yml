@@ -59,6 +59,29 @@ jobs:
       - name: Scoring contract drift guard (static + behavioural parity)
         run: python scripts/test_scorer_parity_guard.py --check --rescore scripts/rescore_nexora_2_1.py
 
+      # A guard is only worth running if it can still fail: its self-test applies
+      # real drift mutations to a scratch copy of the tree and checks the verdict
+      # and exit status, so a guard that quietly stopped detecting scoring drift
+      # turns red here instead of passing forever.
+      - name: Scoring guard self-test (the guard still detects drift)
+        run: python scripts/test_scorer_parity_guard.py --self-test
+
+      # A scorer that loads but returns a result the differential cannot read --
+      # wrong types, an empty result, mixed key types, a category production
+      # scores that it omitted -- must be refused with a diagnostic and the
+      # documented exit status, never a traceback, and must not write a receipt.
+      # This drives the real loader, the validator and both CLIs.
+      - name: Scoring rescore-result refusal suite
+        run: python scripts/test_scorer_parity_rescore_inputs.py
+
+      # Approval digests are content digests, so they must not depend on the
+      # checkout's line endings: the approved scorer hashes identically from an
+      # LF and a CRLF tree, and each tree still passes the drift guard. A
+      # Windows checkout that failed to normalise would otherwise look like
+      # tampering, or worse, mask real tampering.
+      - name: Scoring digest portability (LF and CRLF checkouts)
+        run: python scripts/test_scorer_parity_digest_portability.py
+
       # Tier A/B LOD0 evidence is a claim about artifact *bytes*, and JSON can be
       # written by hand. `verify_lod0_evidence.py` re-hashes the artifact and
       # recounts its geometry, so a self-consistent report cannot outlive a
