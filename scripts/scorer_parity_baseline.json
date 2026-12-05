@@ -264,9 +264,9 @@
   },
   "rescore": {
     "sha256": "a156c0f0d4f5fcc44855bc641d603e7efb663194efe7e8bb3426c044b039e29f",
-    "path_at_approval": "scripts\\rescore_nexora_2_1.py"
+    "path_at_approval": "scripts/rescore_nexora_2_1.py"
   },
   "parity_receipt": "a156c0f0d4f5-88d47e971759.json",
-  "approved_at": "2026-12-05T13:07:18Z",
+  "approved_at": "2026-12-05T13:49:07Z",
   "note": "Update only through `python scripts/test_scorer_parity_guard.py --approve --receipt <receipt>` after `scorer_parity_check.py` has proven parity against the changed contract. Editing the fingerprints by hand is refused by the guard."
 }

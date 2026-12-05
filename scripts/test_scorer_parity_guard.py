@@ -270,6 +270,15 @@ def approve(receipt_path, rescore_path, repo_root=REPO, baseline_path=BASELINE,
     if int(fresh.get("checks_failed") or 0) != 0:
         print("FAIL  approval refused: the fresh differential run recorded failures")
         return 1
+    # Parity holds, so the only thing left that can refuse an approval is the
+    # path it would record: an approval must describe the repository, not the
+    # machine, so a scorer outside the repository cannot be approved.
+    try:
+        approved_rescore = contract.approved_rescore_path(rescore_file, repo_root)
+    except ValueError as error:
+        print("FAIL  approval refused: an approval records a repository-relative path, "
+              "so the standalone scorer must live inside the repository: %s" % error)
+        return 2
     # The receipt file name carries both digests, so an approval for one
     # contract can never overwrite the evidence for another.
     receipts_dir = pathlib.Path(receipts_dir)
@@ -277,7 +286,7 @@ def approve(receipt_path, rescore_path, repo_root=REPO, baseline_path=BASELINE,
     target = receipts_dir / ("%s-%s.json" % (
         receipt.get("rescore_sha256", "")[:12], current["contract_digest"][:12]))
     shutil.copyfile(str(receipt_file), str(target))
-    document = contract.approved_shape(current, rescore_sha, str(rescore_file),
+    document = contract.approved_shape(current, rescore_sha, approved_rescore,
                                        target.name, time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                                                   time.gmtime()))
     pathlib.Path(baseline_path).write_text(json.dumps(document, indent=2) + "\n",
@@ -475,7 +484,11 @@ def self_test():
         mutated = _mutate(base_text, "if non_man > 50:", "if non_man > 60:")
         (broken / contract.PROCESSOR_REL).write_text(mutated, encoding="utf-8")
         broken_contract = contract.build_contract(broken)
-        rescore_path = (baseline.get("rescore") or {}).get("path_at_approval")
+        stored_rescore_path = (baseline.get("rescore") or {}).get("path_at_approval")
+        approved_file = contract.resolve_approved_rescore(stored_rescore_path, REPO)
+        check("the approved rescore path in the baseline resolves to a file",
+              approved_file is not None, stored_rescore_path)
+        rescore_path = str(approved_file) if approved_file else stored_rescore_path
         forged = root / "forged-receipt.json"
         forged.write_text(json.dumps({
             "result": "exact",
@@ -515,9 +528,120 @@ def self_test():
 
         code = check_parity(rescore_path=None)
         check("--check refuses to run without --rescore", code == 2, code)
-        approved_scorer = (baseline.get("rescore") or {}).get("path_at_approval")
-        code = check_parity(rescore_path=approved_scorer)
+        approved_scorer = contract.resolve_approved_rescore(stored_rescore_path, REPO)
+        code = check_parity(rescore_path=str(approved_scorer) if approved_scorer else None)
         check("--check passes on the clean tree", code == 0, code)
+
+        # The approval record must carry a path that means the same thing on
+        # Windows and POSIX. The cases below pin the stored form and both reading
+        # styles by string, so they hold on whichever platform CI happens to run.
+        portable_form = contract.approved_rescore_path(
+            REPO / "scripts" / "rescore_nexora_2_1.py", REPO)
+        check("the approved rescore path is repository-relative and POSIX-style",
+              stored_rescore_path == portable_form
+              and "\\" not in (stored_rescore_path or "")
+              and not pathlib.Path(stored_rescore_path or "").is_absolute(),
+              stored_rescore_path)
+        check("a POSIX-style approval path resolves",
+              contract.resolve_approved_rescore(portable_form, REPO) is not None)
+        check("a legacy Windows-style approval path still resolves",
+              contract.resolve_approved_rescore(
+                  portable_form.replace("/", "\\"), REPO) is not None)
+        check("a missing approval path fails closed",
+              contract.resolve_approved_rescore("scripts/not_the_scorer.py", REPO) is None)
+        check("an absolute approval path is refused",
+              contract.resolve_approved_rescore("/usr/local/rescore.py", REPO) is None
+              and contract.resolve_approved_rescore("C:\\tmp\\rescore.py", REPO) is None)
+        check("--check fails closed on a missing scorer path",
+              check_parity(rescore_path="scripts/not_the_scorer.py") == 2)
+
+        # The stored path is provenance, not part of the contract digest: the
+        # portable form must satisfy the static check exactly like the record
+        # that approved this tree.
+        portable_baseline = json.loads(json.dumps(baseline))
+        portable_baseline["rescore"]["path_at_approval"] = portable_form
+        portable_path = root / "portable-baseline.json"
+        portable_path.write_text(json.dumps(portable_baseline), encoding="utf-8")
+        ok, findings, _b = inspect(REPO, baseline_path=portable_path)
+        check("a baseline recording the POSIX path passes the static check", ok, findings)
+
+        # Containment. The stored value is joined to the repository root, so the
+        # reader must prove the *resolved* target is still inside it: `..`
+        # segments and symlinks both let an outside file look like a valid
+        # scorer when only is_file() is checked.
+        resolved_ok = contract.resolve_approved_rescore(portable_form, REPO)
+        check("a repository-relative path resolves to a canonical file inside the repository",
+              resolved_ok is not None and resolved_ok == resolved_ok.resolve()
+              and resolved_ok.relative_to(REPO.resolve()) is not None, resolved_ok)
+
+        contain = root / "containment"
+        fake_repo = contain / "repo"
+        (fake_repo / "sub").mkdir(parents=True, exist_ok=True)
+        (contain / "outside").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "sub" / "target.py").write_text("# inside\n", encoding="utf-8")
+        (contain / "outside" / "evil.py").write_text("# outside\n", encoding="utf-8")
+        check("a traversal path that leaves the repository is refused",
+              contract.resolve_approved_rescore("../outside/evil.py", fake_repo) is None)
+        check("a real file outside the repository is refused",
+              contract.resolve_approved_rescore(
+                  "/".join([".."] * 8 + ["Windows", "win.ini"]), REPO) is None)
+        check("a directory is not accepted as the scorer",
+              contract.resolve_approved_rescore("sub", fake_repo) is None)
+
+        # Windows only creates symlinks with Developer Mode or elevation. When
+        # the host refuses, say so out loud instead of failing the whole guard
+        # for a privilege the code under test does not need; the `..` traversal
+        # case above already exercises the same containment rule.
+        symlink_problem = None
+        try:
+            (fake_repo / "link_in.py").symlink_to(fake_repo / "sub" / "target.py")
+            (fake_repo / "link_out.py").symlink_to(contain / "outside" / "evil.py")
+            (fake_repo / "link_broken.py").symlink_to(fake_repo / "sub" / "gone.py")
+        except OSError as error:
+            symlink_problem = error
+        if symlink_problem is None:
+            inside_link = contract.resolve_approved_rescore("link_in.py", fake_repo)
+            check("a symlink to a file inside the repository resolves to its target",
+                  inside_link == (fake_repo / "sub" / "target.py").resolve(), inside_link)
+            check("a symlink escaping the repository is refused",
+                  contract.resolve_approved_rescore("link_out.py", fake_repo) is None)
+            check("a broken symlink is refused",
+                  contract.resolve_approved_rescore("link_broken.py", fake_repo) is None)
+        else:
+            print("SKIP  symlink cases: this host cannot create symlinks (%s)" % symlink_problem)
+
+        # A scorer with the approved *name* but different content must be refused
+        # by digest, and it must be refused before containment runs, so the exit
+        # code stays the receipt-level 1 rather than becoming 2.
+        wrong_scorer = root / "renamed"
+        wrong_scorer.mkdir(exist_ok=True)
+        impostor = wrong_scorer / "rescore_nexora_2_1.py"
+        impostor.write_bytes((REPO / "scripts" / "rescore_nexora_2_1.py").read_bytes() + b"\n# drift\n")
+        code = approve(str(REPO / "scripts" / "scorer_parity_receipts" /
+                           (baseline.get("parity_receipt") or "")),
+                       str(impostor), baseline_path=root / "never-impostor.json",
+                       receipts_dir=root / "impostor-receipts")
+        check("a mismatched scorer digest is refused before containment (exit 1)",
+              code == 1, code)
+
+        # The positive path must still work end to end and record the portable
+        # form: approval re-runs the differential, so this also proves the
+        # containment change did not blunt a valid approval.
+        code = approve(str(REPO / "scripts" / "scorer_parity_receipts" /
+                           (baseline.get("parity_receipt") or "")),
+                       "scripts/rescore_nexora_2_1.py",
+                       baseline_path=root / "valid-approval.json",
+                       receipts_dir=root / "valid-receipts")
+        recorded = {}
+        if (root / "valid-approval.json").is_file():
+            recorded = json.loads((root / "valid-approval.json").read_text(encoding="utf-8"))
+        check("a valid approval still succeeds and records the portable path",
+              code == 0
+              and (recorded.get("rescore") or {}).get("path_at_approval") == portable_form
+              and (recorded.get("rescore") or {}).get("sha256")
+              == (baseline.get("rescore") or {}).get("sha256")
+              and recorded.get("contract_digest") == baseline.get("contract_digest"),
+              code)
     finally:
         shutil.rmtree(str(root), ignore_errors=True)
 

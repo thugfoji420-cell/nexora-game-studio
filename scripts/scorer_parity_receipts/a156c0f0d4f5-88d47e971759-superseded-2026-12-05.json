@@ -1,0 +1,12 @@
+{
+  "schema": "nexora-scorer-parity-receipt/1.0",
+  "result": "exact",
+  "production_contract_digest": "88d47e97175998b612412c96c7b79af58ef9580ea7eb97f790c8a6943f0689ca",
+  "production_file_sha256": "8105ffe5f1883965384401bfd5e309ad5b48610813af3d9981f96d4e81769a76",
+  "rescore_sha256": "a156c0f0d4f5fcc44855bc641d603e7efb663194efe7e8bb3426c044b039e29f",
+  "fixtures": 108,
+  "mutations": 1778,
+  "checks_failed": 0,
+  "failures": [],
+  "recorded_at": "2026-12-05T13:07:10Z"
+}

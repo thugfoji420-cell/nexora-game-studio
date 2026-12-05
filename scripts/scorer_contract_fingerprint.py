@@ -313,8 +313,67 @@ def compare(baseline, current):
     return findings
 
 
+def approved_rescore_path(rescore_path, repo_root):
+    """The repository-relative, POSIX-style path an approval records.
+
+    An approval is a document about a commit, not about the machine that ran it,
+    so `rescore.path_at_approval` must read the same everywhere. `str(path)` on
+    Windows yields backslashes, which resolve as a single odd filename on POSIX
+    and made the guard's own self-test fail there.
+
+    Raises ValueError when the scorer is outside the repository: an absolute
+    machine-specific path is exactly what this representation exists to avoid.
+    """
+    root = pathlib.Path(repo_root).resolve()
+    try:
+        relative = pathlib.Path(rescore_path).resolve().relative_to(root)
+    except ValueError:
+        raise ValueError("%s is not inside %s" % (pathlib.Path(rescore_path), root))
+    except OSError as error:
+        raise ValueError("cannot resolve %s: %s" % (rescore_path, error))
+    return relative.as_posix()
+
+
+def resolve_approved_rescore(stored_path, repo_root):
+    """Canonical absolute path for a stored approval path, or None.
+
+    Both separator styles are accepted, so a baseline written on Windows before
+    this became portable still resolves, and so does the portable form on either
+    platform. Every failure is fail-closed and returns None: empty values,
+    absolute paths, `..` traversal that leaves the repository, symlinks that
+    point outside it, missing files, broken links and directories.
+
+    Containment is enforced on the *resolved* path, because that is the only
+    form in which `..` segments and symlinks are already collapsed: a candidate
+    is accepted only when its canonical location still lies under the canonical
+    repository root. Checking `is_file()` on the joined path, as this used to do,
+    let `../../outside` resolve to a real file elsewhere on the machine.
+    """
+    if not stored_path:
+        return None
+    root = pathlib.Path(repo_root).resolve()
+    text = str(stored_path).replace("\\", "/")
+    candidate = pathlib.Path(text)
+    if candidate.is_absolute():
+        return None
+    try:
+        resolved = (root / candidate).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        return None
+    return resolved if resolved.is_file() else None
+
+
 def approved_shape(contract, rescore_sha256, rescore_path, receipt_name, approved_at):
-    """The baseline document written by an explicit, reviewable approval."""
+    """The baseline document written by an explicit, reviewable approval.
+
+    `rescore_path` is expected in the portable form `approved_rescore_path`
+    produces (repository-relative, forward slashes); the guard resolves it with
+    `resolve_approved_rescore`, which also accepts older Windows-style records.
+    """
     return {
         "contract": "nexora-score-evidence/2.0",
         "source": contract["path"],
