@@ -79,6 +79,62 @@ jobs:
       - name: Scoring digest portability (LF and CRLF checkouts)
         run: python scripts/test_scorer_parity_digest_portability.py
 
+      # The Tauri build script resolves `bundle.externalBin` to
+      # `src-tauri/binaries/llama-server-x86_64-pc-windows-msvc.exe` and refuses
+      # to build when that file, or any `bundle.resources` entry under
+      # `binaries/`, is absent. `src-tauri/binaries` is gitignored (see
+      # .gitignore and docs/offline-self-coding.md), so a clean checkout has
+      # none of them and the compile below fails before it starts. Provision the
+      # same pinned llama.cpp prebuilt the release workflow ships: the tag,
+      # asset and SHA256 must stay in step with .github/workflows/release.yml.
+      # The checksum is verified, so a corrupted or substituted download fails
+      # here instead of being compiled into anything.
+      - name: Provision llama.cpp sidecar binaries
+        shell: pwsh
+        env:
+          LLAMA_CPP_TAG: b11696
+          LLAMA_CPP_ASSET: llama-b11696-bin-win-cpu-x64.zip
+          LLAMA_CPP_SHA256: 1e7c47dff58467540d53e6cf302d83951bcb165afb252c2952ed3872190fc60d
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $temp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
+          $zip = Join-Path $temp "llama-cpp.zip"
+          $url = "https://github.com/ggml-org/llama.cpp/releases/download/${env:LLAMA_CPP_TAG}/${env:LLAMA_CPP_ASSET}"
+          Write-Host "Downloading $url"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:LLAMA_CPP_SHA256) {
+            throw "SHA256 mismatch for ${env:LLAMA_CPP_ASSET}: got ${hash}, expected $env:LLAMA_CPP_SHA256"
+          }
+          New-Item -ItemType Directory -Force src-tauri/binaries | Out-Null
+          Expand-Archive -Path $zip -DestinationPath src-tauri/binaries -Force
+          Copy-Item src-tauri/binaries/llama-server.exe src-tauri/binaries/llama-server-x86_64-pc-windows-msvc.exe
+
+      # Provisioning is only useful if it produced exactly what the bundle
+      # expects, so assert the layout against tauri.conf.json itself instead of
+      # trusting the archive's contents: a renamed or dropped upstream file
+      # fails here, not inside a release build.
+      - name: Assert sidecar layout matches tauri.conf.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $missing = @()
+          foreach ($key in $conf.bundle.resources.PSObject.Properties.Name) {
+            if (-not $key.StartsWith("binaries/")) { continue }  # blender/*.py ship from the repo
+            $rel = $key.Substring("binaries/".Length)
+            if (-not (Test-Path (Join-Path src-tauri/binaries $rel))) { $missing += $rel }
+          }
+          foreach ($bin in $conf.bundle.externalBin) {
+            $sidecar = [IO.Path]::GetFileName($bin) + "-x86_64-pc-windows-msvc.exe"
+            if (-not (Test-Path (Join-Path src-tauri/binaries $sidecar))) { $missing += $sidecar }
+          }
+          if ($missing.Count -gt 0) {
+            throw "Sidecar provisioning incomplete - missing: $($missing -join ', ')"
+          }
+          $count = (Get-ChildItem src-tauri/binaries).Count
+          Write-Host "Sidecar layout OK ($count files)"
+
       - name: Every Rust target compiles
         run: cargo check --all-targets --manifest-path src-tauri/Cargo.toml
 
