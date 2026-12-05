@@ -16,11 +16,18 @@ evidence that the comparison ran on this exact contract and this exact scorer.
 
     python scripts/scorer_parity_check.py --rescore <path/to/rescore.py> \
         --out scripts/scorer_parity_receipts/<name>.json
+
+A path the harness cannot import -- an unsupported file type, an unreadable
+file, malformed source, a module without `score_report`, or a `score_report`
+whose signature cannot accept `score_report(report, stats)` -- is refused
+with a diagnostic and exit status 2. Exit status 1 means the differential
+ran and the two implementations disagree.
 """
 
 import argparse
 import copy
 import importlib.util
+import inspect
 import json
 import pathlib
 import random
@@ -63,13 +70,71 @@ def load_production(repo_root=REPO):
     return module
 
 
+class ScorerLoadError(Exception):
+    """A --rescore path the harness cannot import or execute.
+
+    Raised for a value that is not importable Python source, cannot be read,
+    fails while executing, or does not expose `score_report`. Callers turn it
+    into a diagnostic: the harness CLI exits 2 (it could not run the scorer)
+    instead of letting AttributeError/SyntaxError escape as a traceback.
+    """
+
+
 def load_rescore(path):
+    """Import the standalone scorer, or raise ScorerLoadError.
+
+    The check is the loader's own contract, not the file extension: importlib
+    must build a spec and a loader, the source must compile and execute, and
+    the module must define a `score_report` that accepts the call the
+    differential makes, `score_report(report, stats)`. A `.py` name is
+    necessary for `spec_from_file_location` but not sufficient -- a
+    `.py` file with invalid source, a failing import or no scorer function is
+    refused just as clearly as a `.ini` file.
+    """
     path = pathlib.Path(path)
     if not path.is_file():
-        raise SystemExit("FAIL  standalone scorer not found: %s" % path)
+        raise ScorerLoadError("standalone scorer not found: %s" % path)
     spec = importlib.util.spec_from_file_location("rescore_parity_check", str(path))
+    if spec is None or spec.loader is None:
+        raise ScorerLoadError(
+            "%s is not importable Python source: importlib only builds a "
+            "loader for a .py file, so the harness cannot execute it" % path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except SyntaxError as error:
+        raise ScorerLoadError("%s is not valid Python: %s (line %s)"
+                              % (path, error.msg, error.lineno))
+    except OSError as error:
+        raise ScorerLoadError("cannot read %s: %s" % (path, error))
+    except Exception as error:
+        raise ScorerLoadError("%s failed while loading: %s: %s"
+                              % (path, type(error).__name__, error))
+    scorer = getattr(module, "score_report", None)
+    if not callable(scorer):
+        raise ScorerLoadError(
+            "%s does not define a callable score_report(report, stats), so "
+            "it cannot be compared with production" % path)
+    # The differential always calls score_report(report, stats) with both
+    # values positional (see _compare). Binding that call against the real
+    # signature refuses an incompatible scorer here, so a TypeError cannot
+    # surface later from inside the comparison.
+    try:
+        signature = inspect.signature(scorer)
+    except (TypeError, ValueError) as error:
+        raise ScorerLoadError(
+            "%s exposes a score_report whose signature cannot be inspected "
+            "(%s), so the harness cannot prove it accepts "
+            "score_report(report, stats)" % (path, error))
+    try:
+        signature.bind(None, None)
+    except TypeError as error:
+        raise ScorerLoadError(
+            "%s exposes score_report%s, which cannot accept the harness "
+            "call score_report(report, stats): %s"
+            % (path, signature, error))
     return module
 
 
@@ -465,7 +530,14 @@ def _compare(prod, rescore, report, stats):
 
 def run(repo_root, rescore_path, seed=20261130):
     prod = load_production(repo_root)
-    rescore = load_rescore(rescore_path)
+    try:
+        rescore = load_rescore(rescore_path)
+    except ScorerLoadError as error:
+        # A bad --rescore path is user input, not an internal fault: report it
+        # as a refusal so the CLI prints FAIL and exits 2, and the guard
+        # returns 1 (it could not prove parity), instead of dying with an
+        # AttributeError or SyntaxError traceback.
+        return None, [str(error)]
     if getattr(rescore, "CONTRACT", None) != getattr(prod, "SCORING_POLICY_VERSION", None):
         return None, ["the standalone scorer targets %r, production is %r" % (
             getattr(rescore, "CONTRACT", None),
