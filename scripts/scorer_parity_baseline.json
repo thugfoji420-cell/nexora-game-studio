@@ -1,0 +1,272 @@
+{
+  "contract": "nexora-score-evidence/2.0",
+  "source": "src-tauri/blender/nexora_mesh_processor.py",
+  "source_sha256_at_approval": "8105ffe5f1883965384401bfd5e309ad5b48610813af3d9981f96d4e81769a76",
+  "contract_digest": "88d47e97175998b612412c96c7b79af58ef9580ea7eb97f790c8a6943f0689ca",
+  "functions": {
+    "calculate_quality_score": {
+      "lineno": 5568,
+      "fingerprint": "1c27defef9af9293a8dd7b726e75acd189bbabdbbb04469cd4083b26b6e95725",
+      "dependencies": [
+        "LIGHTMAP_MIN_UV_COVERAGE",
+        "SCORING_POLICY_VERSION",
+        "_ao_credit",
+        "_as_dict",
+        "_as_float",
+        "_as_int",
+        "_as_text",
+        "_detail_map_credit",
+        "_lightmap_atlas_veto",
+        "_resolve_lod0_reference"
+      ],
+      "arguments": [
+        "report",
+        "final_stats"
+      ]
+    },
+    "_resolve_lod0_reference": {
+      "lineno": 5451,
+      "fingerprint": "6b3e27c73addce0da189f7a3330e3680b80703f305ccb407dbde877b3a2dcadd",
+      "dependencies": [
+        "LOD0_CONTRADICTED",
+        "LOD0_INVALID",
+        "LOD0_MISSING",
+        "LOD0_TIER_DELIVERED_MASTER",
+        "LOD0_TIER_REPORT_INTERNAL",
+        "LOD0_UNVERIFIED",
+        "LOD0_VERIFIED",
+        "MASTER_ARTIFACT_NAME",
+        "_as_dict",
+        "_as_int",
+        "_as_text",
+        "_delivered_master",
+        "_is_sha256",
+        "_lod0_identity",
+        "_verify_artifact_bound",
+        "_verify_derivation_record"
+      ],
+      "arguments": [
+        "report",
+        "lod_paths",
+        "lod_triangles",
+        "lod_stats",
+        "final_stats"
+      ]
+    },
+    "_verify_artifact_bound": {
+      "lineno": 5342,
+      "fingerprint": "be642cb38a92e64d8b6443790d5866f9a6315f6d95253cd2aba07ce8f989202a",
+      "dependencies": [
+        "LOD0_CONTRADICTED",
+        "LOD0_INVALID",
+        "LOD0_TIER_ARTIFACT_BOUND",
+        "LOD0_TIER_REPORT_INTERNAL",
+        "LOD0_UNVERIFIED",
+        "LOD0_VERIFIED",
+        "MASTER_ARTIFACT_NAME",
+        "_as_int",
+        "_as_text",
+        "_is_sha256",
+        "_lod0_identity"
+      ],
+      "arguments": [
+        "lod0",
+        "artifact",
+        "master",
+        "master_count",
+        "master_sha",
+        "post_clean"
+      ]
+    },
+    "_verify_derivation_record": {
+      "lineno": 5416,
+      "fingerprint": "60eb39e8673d2c2fa4585460fbb9ec8ea7d0998f10a598e1452f5bab276c011f",
+      "dependencies": [
+        "LOD0_CONTRADICTED",
+        "LOD0_INVALID",
+        "LOD0_TIER_DELIVERED_MASTER",
+        "LOD0_VERIFIED",
+        "MASTER_ARTIFACT_NAME",
+        "_as_int",
+        "_as_text",
+        "_is_sha256",
+        "_lod0_identity"
+      ],
+      "arguments": [
+        "lod0",
+        "level"
+      ]
+    },
+    "_delivered_master": {
+      "lineno": 5336,
+      "fingerprint": "89c11ea3f7e6a65d14c18f2abb3bc82372ca812f99a6e26acc03d55ddc4750af",
+      "dependencies": [
+        "MASTER_ARTIFACT_NAME",
+        "_as_dict"
+      ],
+      "arguments": [
+        "report"
+      ]
+    },
+    "_lod0_identity": {
+      "lineno": 5324,
+      "fingerprint": "84e65a08b6bb5ed1718f68f35af1b1c96df25ad8753786885d26e14c079877ba",
+      "dependencies": [
+        "LOD0_IDENTITY_POLICY"
+      ],
+      "arguments": [
+        "verdict",
+        "tier",
+        "reason"
+      ]
+    },
+    "_is_sha256": {
+      "lineno": 5318,
+      "fingerprint": "688f6263a41bac32ebf750d9513dea15f41d6eb44b9c504fb315a800f67a148f",
+      "dependencies": [
+        "_HEX_DIGITS"
+      ],
+      "arguments": [
+        "value"
+      ]
+    },
+    "_ao_credit": {
+      "lineno": 5134,
+      "fingerprint": "844c29bce1fd00614cae3270bbd488c477ff1616f70971c9b540ef352e6133b0",
+      "dependencies": [
+        "_ao_pixel_rejection_reasons",
+        "_as_dict",
+        "_as_float",
+        "_as_sha256",
+        "_as_text"
+      ],
+      "arguments": [
+        "stats"
+      ]
+    },
+    "_detail_map_credit": {
+      "lineno": 5191,
+      "fingerprint": "c3e55925a353309caf18def8397dd0d2ffe3c54d7f16c3f49fae2eae43e3eabb",
+      "dependencies": [
+        "_as_dict",
+        "_as_float",
+        "_as_int",
+        "_as_text"
+      ],
+      "arguments": [
+        "evidence",
+        "maximum",
+        "derived_credit",
+        "kind"
+      ]
+    },
+    "_lightmap_atlas_veto": {
+      "lineno": 5223,
+      "fingerprint": "87c440d231261d92bee25244e926474e1720ac7c5b68af075700a119133f194f",
+      "dependencies": [
+        "LIGHTMAP_MIN_ATLAS_COVERAGE",
+        "LIGHTMAP_MIN_PADDING_TEXELS",
+        "_as_dict",
+        "_as_float",
+        "_as_int"
+      ],
+      "arguments": [
+        "packing"
+      ]
+    },
+    "_ao_pixel_rejection_reasons": {
+      "lineno": 1981,
+      "fingerprint": "da319b47c6f713a6f3ee492d8b77e11e4401518c0be69b9959a8806d19cf6129",
+      "dependencies": [
+        "_as_dict",
+        "_as_float",
+        "_as_int"
+      ],
+      "arguments": [
+        "stats",
+        "uv_coverage"
+      ]
+    },
+    "_as_int": {
+      "lineno": 1931,
+      "fingerprint": "717ebdd8b5ebd0f29557177d1330888fafeba0fc75bcee894f441a33f2cc572f",
+      "dependencies": [],
+      "arguments": [
+        "value",
+        "minimum"
+      ]
+    },
+    "_as_float": {
+      "lineno": 1948,
+      "fingerprint": "3d30051ec43dc62ca69b700c16f851cd09af0a48f21d11e0760e19bd9294633c",
+      "dependencies": [],
+      "arguments": [
+        "value",
+        "minimum",
+        "maximum"
+      ]
+    },
+    "_as_dict": {
+      "lineno": 1962,
+      "fingerprint": "88360ca9df675e988bf25aafb5b5e222276b6fc7e2940efd4ca88db3df45204b",
+      "dependencies": [],
+      "arguments": [
+        "value"
+      ]
+    },
+    "_as_text": {
+      "lineno": 1966,
+      "fingerprint": "b3ef7f0e32c5d84136ab7c772a666485b530cf342b5f87208ab00710ba93e90b",
+      "dependencies": [],
+      "arguments": [
+        "value"
+      ]
+    },
+    "_as_sha256": {
+      "lineno": 1973,
+      "fingerprint": "9ccc01042565ee8265e4a46e63b2dd45791565dfcf2b59d8298c6cce64c52b5a",
+      "dependencies": [
+        "_HEX_DIGITS",
+        "_as_text"
+      ],
+      "arguments": [
+        "value"
+      ]
+    }
+  },
+  "constants": {
+    "SCORING_POLICY_VERSION": {
+      "literal": "nexora-score-evidence/2.1"
+    },
+    "LIGHTMAP_MIN_UV_COVERAGE": {
+      "literal": 0.02
+    },
+    "LIGHTMAP_MIN_PADDING_TEXELS": {
+      "literal": 2.0
+    },
+    "LIGHTMAP_MIN_ATLAS_COVERAGE": {
+      "expression": "Attribute(Name('nexora_uv_packing', Load()), 'LIGHTMAP_MIN_ATLAS_COVERAGE', Load())"
+    },
+    "LOD0_IDENTITY_POLICY": {
+      "literal": "nexora-lod0-identity/1.0"
+    },
+    "MASTER_ARTIFACT_NAME": {
+      "literal": "clean_master.glb"
+    },
+    "_HEX_DIGITS": {
+      "expression": "Call(Name('frozenset', Load()), [Constant('0123456789abcdefABCDEF')], [])"
+    }
+  },
+  "external": {
+    "nexora_uv_packing.LIGHTMAP_MIN_ATLAS_COVERAGE": {
+      "literal": 0.1
+    }
+  },
+  "rescore": {
+    "sha256": "60c471c039461fec9e6572f3b25799bf6e044fb3ad5cee146bb2428275bf9d8a",
+    "path_at_approval": "scripts\\rescore_nexora_2_1.py"
+  },
+  "parity_receipt": "60c471c03946-88d47e971759.json",
+  "approved_at": "2026-12-03T12:44:42Z",
+  "note": "Update only through `python scripts/test_scorer_parity_guard.py --approve --receipt <receipt>` after `scorer_parity_check.py` has proven parity against the changed contract. Editing the fingerprints by hand is refused by the guard."
+}
