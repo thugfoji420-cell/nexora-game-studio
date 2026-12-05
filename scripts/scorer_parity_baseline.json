@@ -263,10 +263,10 @@
     }
   },
   "rescore": {
-    "sha256": "60c471c039461fec9e6572f3b25799bf6e044fb3ad5cee146bb2428275bf9d8a",
+    "sha256": "a156c0f0d4f5fcc44855bc641d603e7efb663194efe7e8bb3426c044b039e29f",
     "path_at_approval": "scripts\\rescore_nexora_2_1.py"
   },
-  "parity_receipt": "60c471c03946-88d47e971759.json",
-  "approved_at": "2026-12-03T12:44:42Z",
+  "parity_receipt": "a156c0f0d4f5-88d47e971759.json",
+  "approved_at": "2026-12-05T13:07:18Z",
   "note": "Update only through `python scripts/test_scorer_parity_guard.py --approve --receipt <receipt>` after `scorer_parity_check.py` has proven parity against the changed contract. Editing the fingerprints by hand is refused by the guard."
 }

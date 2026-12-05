@@ -229,6 +229,24 @@ def digest_of(functions, constants, external):
     })
 
 
+def source_sha256(path):
+    """Canonical SHA-256 of a source file, independent of checkout line endings.
+
+    The repository stores and checks out LF (`.gitattributes: * text=auto eol=lf`),
+    but a working copy may legitimately hold CRLF — a Windows checkout before the
+    pin was added, or an editor that rewrote endings. Hashing the raw bytes then
+    makes the same commit hash differently on different machines, which pinned an
+    approval to whichever worktree produced it.
+
+    Folding CRLF to LF first makes the digest describe the content rather than the
+    checkout. This is the same rule `build_contract` already applies to the
+    processor by reading it as text, so the whole approval record uses one
+    normalisation policy.
+    """
+    data = pathlib.Path(path).read_bytes()
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
 def build_contract(repo_root):
     """The complete fingerprint set the guard compares."""
     repo_root = pathlib.Path(repo_root)

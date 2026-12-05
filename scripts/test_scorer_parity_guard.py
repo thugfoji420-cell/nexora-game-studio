@@ -239,8 +239,7 @@ def approve(receipt_path, rescore_path, repo_root=REPO, baseline_path=BASELINE,
         return 2
     receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
     current = contract.build_contract(repo_root)
-    import hashlib
-    rescore_sha = hashlib.sha256(rescore_file.read_bytes()).hexdigest()
+    rescore_sha = contract.source_sha256(rescore_file)
     if receipt.get("result") != "exact":
         print("FAIL  the receipt does not record exact parity (%r); refusing to approve"
               % receipt.get("result"))
@@ -477,12 +476,11 @@ def self_test():
         (broken / contract.PROCESSOR_REL).write_text(mutated, encoding="utf-8")
         broken_contract = contract.build_contract(broken)
         rescore_path = (baseline.get("rescore") or {}).get("path_at_approval")
-        import hashlib
         forged = root / "forged-receipt.json"
         forged.write_text(json.dumps({
             "result": "exact",
             "production_contract_digest": broken_contract["contract_digest"],
-            "rescore_sha256": hashlib.sha256(pathlib.Path(rescore_path).read_bytes()).hexdigest(),
+            "rescore_sha256": contract.source_sha256(rescore_path),
             "fixtures": 99, "mutations": 999, "checks_failed": 0}), encoding="utf-8")
         code = approve(str(forged), rescore_path, repo_root=broken,
                        baseline_path=root / "never2.json",
@@ -497,16 +495,15 @@ def self_test():
         forged_receipts = root / "forged-receipts"
         forged_receipts.mkdir(exist_ok=True)
         forged_name = "%s-%s.json" % (
-            hashlib.sha256(pathlib.Path(rescore_path).read_bytes()).hexdigest()[:12],
+            contract.source_sha256(rescore_path)[:12],
             broken_contract["contract_digest"][:12])
         (forged_receipts / forged_name).write_text(json.dumps({
             "result": "exact", "production_contract_digest": broken_contract["contract_digest"],
-            "rescore_sha256": hashlib.sha256(
-                pathlib.Path(rescore_path).read_bytes()).hexdigest(),
+            "rescore_sha256": contract.source_sha256(rescore_path),
             "fixtures": 999, "mutations": 9999, "checks_failed": 0}), encoding="utf-8")
         forged_baseline = root / "forged-baseline.json"
         forged_baseline.write_text(json.dumps(contract.approved_shape(
-            broken_contract, hashlib.sha256(pathlib.Path(rescore_path).read_bytes()).hexdigest(),
+            broken_contract, contract.source_sha256(rescore_path),
             rescore_path, forged_name, "2026-11-30T00:00:00Z"), indent=2), encoding="utf-8")
 
         static_ok, static_findings, _sb = inspect(broken, baseline_path=forged_baseline,

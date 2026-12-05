@@ -20,7 +20,6 @@ evidence that the comparison ran on this exact contract and this exact scorer.
 
 import argparse
 import copy
-import hashlib
 import importlib.util
 import json
 import pathlib
@@ -523,7 +522,7 @@ def run(repo_root, rescore_path, seed=20261130):
         "result": "exact" if not failures else "diverged",
         "production_contract_digest": contract.build_contract(repo_root)["contract_digest"],
         "production_file_sha256": contract.build_contract(repo_root)["file_sha256"],
-        "rescore_sha256": hashlib.sha256(pathlib.Path(rescore_path).read_bytes()).hexdigest(),
+        "rescore_sha256": contract.source_sha256(rescore_path),
         "fixtures": len(cases),
         "mutations": mutations,
         "checks_failed": len(failures),
