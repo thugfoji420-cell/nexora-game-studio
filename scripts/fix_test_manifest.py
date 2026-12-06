@@ -20,11 +20,25 @@ build drive is too full for a test build (override the floor with
 NEXORA_TEST_MIN_FREE_MB=<MB>), and a compile that dies of disk exhaustion is
 reported as disk exhaustion instead of a wall of rustc errors.
 
+Argument separation uses cargo's two-separator shape:
+
+    wrapper flags | `--` | Cargo arguments | optional `--` | harness arguments
+
+The first `--` ends the wrapper's own flags (so `--run` before it is the
+wrapper's flag). The optional second `--` ends the Cargo arguments, and
+everything after it reaches the test harness unchanged and in its original
+order; further `--` tokens stay in the harness section. A later `--run` is
+therefore a harness argument and is never consumed (repeating the wrapper flag
+before the first separator is the same as passing it once). With no separator
+the arguments are Cargo arguments, and a separator with nothing after it leaves
+the harness empty - the pre-existing behaviour.
+
 Usage:
     python scripts/fix_test_manifest.py                # compile + embed only
     python scripts/fix_test_manifest.py --run -- --lib # compile + embed + run
                                                        #   `cargo test --lib`
     python scripts/fix_test_manifest.py -- --test code_agent -- --run whatever
+        # Cargo args `--test code_agent`; the harness receives `--run whatever`
 """
 from __future__ import annotations
 
@@ -123,15 +137,62 @@ def find_mt_exe() -> Path:
     return Path(candidates[0])
 
 
-def compile_test_targets(extra_args: list[str], harness_args: list[str]) -> list[Path]:
+def split_args(argv: list[str]) -> tuple[bool, list[str], list[str]]:
+    """(run, cargo_args, harness_args) for this script's own argv.
+
+    wrapper flags | `--` | Cargo arguments | optional `--` | harness arguments
+
+    The first `--` ends the wrapper's own flags, the second ends the Cargo
+    arguments. Only those two boundaries exist, so any further `--` is kept in
+    `harness_args` in order and no argument is discarded or reinterpreted.
+    `--run` is the wrapper flag and is stripped only from the wrapper section; a
+    `--run` after the second separator is a harness argument.
+    """
+    args = argv[1:]
+    if "--" in args:
+        cut = args.index("--")
+        wrapper, rest = args[:cut], args[cut + 1:]
+    else:
+        wrapper, rest = args, []
+    if "--" in rest:
+        cut = rest.index("--")
+        cargo_args, harness_args = rest[:cut], rest[cut + 1:]
+    else:
+        cargo_args, harness_args = rest, []
+    run = "--run" in wrapper
+    return run, [a for a in wrapper if a != "--run"] + cargo_args, harness_args
+
+
+def cargo_compile_command(extra_args: list[str],
+                          harness_args: list[str]) -> list[str]:
+    """The `cargo test --no-run` vector: Cargo args, `--`, harness args."""
+    return (["cargo", "test", "--no-run", "--message-format=json"]
+            + extra_args + ["--"] + harness_args)
+
+
+def cargo_run_command(extra_args: list[str],
+                      harness_args: list[str]) -> list[str]:
+    """The `cargo test` vector: Cargo args, `--`, harness args."""
+    return ["cargo", "test"] + extra_args + ["--"] + harness_args
+
+
+def compile_test_targets(extra_args: list[str], harness_args: list[str],
+                         timeout: int = 1800) -> list[Path]:
     """Run `cargo test --no-run --message-format=json` and return every
     executable path belonging to a test target (unit + integration).
 
     When everything is already built (fresh), cargo emits no
     compiler-artifact messages, so we fall back to locating the harness exes
     on disk from `cargo metadata` target names."""
-    cmd = ["cargo", "test", "--no-run", "--message-format=json"] + extra_args + ["--"] + harness_args
-    proc = subprocess.run(cmd, cwd=SRC_TAURI, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    cmd = cargo_compile_command(extra_args, harness_args)
+    try:
+        proc = subprocess.run(cmd, cwd=SRC_TAURI, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        sys.exit(f"cargo compile did not finish within {timeout} s; refusing to "
+                 f"continue with an unpatched or partial test build")
+    except OSError as exc:
+        sys.exit(f"could not run cargo to compile the test targets: {exc}")
     if proc.returncode != 0:
         sys.stdout.write("\n".join(proc.stdout.splitlines()[-40:]) + "\n")
         sys.stderr.write(proc.stderr)
@@ -178,10 +239,14 @@ def discover_from_metadata(extra_args: list[str]) -> list[Path]:
     package: unit-test harness = `<lib_crate_name>-<hash>.exe`, integration
     tests = `<target_name>-<hash>.exe`. Extra args like --lib scope patterns
     so we never touch unrelated build artifacts."""
-    meta = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1"],
-        cwd=SRC_TAURI, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
-    )
+    try:
+        meta = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1"],
+            cwd=SRC_TAURI, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", check=True, timeout=300,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        sys.exit(f"cargo metadata could not locate the test targets: {exc}")
     data = json.loads(meta.stdout)
     ours = [p for p in data.get("packages", []) if p["name"] == "nexora-game-studio"]
     patterns: list[str] = []
@@ -202,47 +267,73 @@ def discover_from_metadata(extra_args: list[str]) -> list[Path]:
     return [p for p in found if p.is_file()]
 
 
-def embed_manifest(mt: Path, exe: Path) -> str:
-    result = subprocess.run(
-        [str(mt), "-nologo", "-manifest", str(MANIFEST),
-         f"-outputresource:{exe};1"],
-        capture_output=True, text=True,
-    )
-    return (result.stdout + result.stderr).strip()
+def embed_manifest(mt: Path, exe: Path) -> tuple[bool, str]:
+    """(ok, message); a failed mt run means the harness is still unpatched."""
+    try:
+        result = subprocess.run(
+            [str(mt), "-nologo", "-manifest", str(MANIFEST),
+             f"-outputresource:{exe};1"],
+            capture_output=True, text=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+    text = (result.stdout + result.stderr).strip()
+    if result.returncode != 0:
+        return False, text or "mt.exe exited %d without a diagnostic" % result.returncode
+    return True, text
 
 
 def main(argv: list[str]) -> int:
     preflight_disk_space()
-    run = "--run" in argv
-    rest = [a for a in argv[1:] if a != "--run" and a != "--"]
-    # Args split like cargo does: sab kuch pehla `--` tak compile step me jata
-    # hai (filters/subcommands), uske baad ka har cheez test-runner ke paas.
-    if "--" in rest:
-        cut = rest.index("--")
-        extra, harness_args = rest[:cut], rest[cut + 1:]
-    else:
-        extra, harness_args = rest, []
+    # wrapper flags | `--` | Cargo args | optional `--` | harness args; see
+    # split_args().
+    run, extra, harness_args = split_args(argv)
     mt = find_mt_exe()
     print(f"mt.exe: {mt}")
 
     print("compiling test targets (cargo test --no-run) ...")
     exes = compile_test_targets(extra, harness_args)
     if not exes:
+        if run:
+            # --run promises tests. With no harness to patch, cargo would either
+            # run an unpatched exe (0xc0000139) or nothing at all; both are
+            # failures, not a silent success.
+            print("no test-harness executables found, so --run has nothing to run "
+                  "- refusing to report a pass")
+            return 1
         print("no test-harness executables found — nothing to patch.")
         return 0
 
     patched = 0
+    failures: list[str] = []
     for exe in exes:
-        msg = embed_manifest(mt, exe)
+        ok, msg = embed_manifest(mt, exe)
+        if not ok:
+            failures.append(f"{exe.name}: {msg}")
+            print(f"  {exe.name}: mt FAILED: {msg}")
+            continue
         status = "embedded" if not msg else f"mt said: {msg}"
         print(f"  {exe.name}: {status}")
         patched += 1
     print(f"patched {patched} test-harness exe(s).")
+    if failures:
+        print("manifest embedding failed for:")
+        for failure in failures:
+            print("  " + failure)
+        return 1
 
     if run:
         print("running tests: cargo test", " ".join(extra + harness_args) or "(default all)")
-        cmd = ["cargo", "test"] + extra + ["--"] + harness_args
-        return subprocess.run(cmd, cwd=SRC_TAURI).returncode
+        cmd = cargo_run_command(extra, harness_args)
+        try:
+            return subprocess.run(cmd, cwd=SRC_TAURI, timeout=3600).returncode
+        except subprocess.TimeoutExpired:
+            print("cargo test did not finish within 3600 s")
+            return 3
+        except OSError as exc:
+            print(f"could not run cargo test: {exc}")
+            return 2
     return 0
 
 
