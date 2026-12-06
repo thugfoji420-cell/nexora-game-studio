@@ -164,6 +164,174 @@ jobs:
       - name: CI typecheck gate contract
         run: python scripts/test_ci_typecheck_gate.py
 
+      # The suite runners must fail closed: a crashed, timed-out, skipped or
+      # truncated run must never look like a pass. These tests drive the real
+      # runner scripts with controlled subprocess fixtures (no Rust, no Blender,
+      # no network) and check both the verdict and the exit code.
+      # The hardening suite's console output is the diagnostic evidence when it
+      # fails, so the step also writes it to ci-logs/. Encoding is pinned on both
+      # sides — Python emits UTF-8, PowerShell decodes native output as UTF-8, and
+      # the file is written as UTF-8 without a BOM — because otherwise a non-ASCII
+      # check name or path is re-decoded through the console code page and lands
+      # in the artifact as mojibake. The exit status is read immediately after the
+      # suite and re-emitted explicitly, so log writing can never turn a red suite
+      # green, and a launch failure is recorded as such rather than as a pass.
+      - name: Suite runner hardening contract
+        id: suite-hardening
+        shell: pwsh
+        run: |
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [Console]::OutputEncoding = $utf8
+          $env:PYTHONIOENCODING = "utf-8"
+          # One explicit path base for everything this step writes: its working
+          # directory, which is the repository root under Actions. .NET file APIs
+          # resolve relative paths against [Environment]::CurrentDirectory, which
+          # PowerShell does not keep in sync with $PWD, so the directory and the
+          # log are derived from $PWD once and handed to the .NET calls as absolute
+          # paths. The upload step's `path:` is workspace-relative and names the
+          # same file.
+          $logDir = Join-Path (Get-Location).ProviderPath 'ci-logs'
+          $log = Join-Path $logDir 'suite-runner-hardening.log'
+          # The hosted `shell: pwsh` wrapper sets $ErrorActionPreference = 'stop',
+          # so an unusable log directory is caught here instead of terminating
+          # the step before the suite has run. No log file is claimed when this
+          # fails; the diagnostic is printed and execution continues.
+          $logDirError = $null
+          try { [System.IO.Directory]::CreateDirectory($logDir) | Out-Null }
+          catch { $logDirError = "the failure log directory could not be created: " + ($_.Exception.Message -split "`n")[0] }
+
+          # Streams are captured separately and archived in a fixed order:
+          # stdout section, then stderr, then the optional status diagnostics.
+          # That is deterministic presentation, not a reconstruction of the
+          # child's write order — the two pipes are independent and carry no
+          # timestamps, so no archive can claim chronology. stderr goes to a temp
+          # file so it never has to sit in memory; if that file cannot be made,
+          # the suite still runs and the archive labels the merged stream.
+          $status = @()
+          $stdout = @()
+          $stderr = @()
+          $captureNote = $null
+          $merged = $false
+          $errFile = $null
+          $code = $null
+
+          # A missing interpreter is a launch failure, not a suite result. Record
+          # it plainly and fail, instead of relying on an unset $LASTEXITCODE.
+          if ($null -eq (Get-Command python -ErrorAction SilentlyContinue)) {
+            $status = @("suite runner hardening: the suite did not run",
+                        "FAIL  launch: no python executable was found on PATH")
+            $code = 1
+          } else {
+            try { $errFile = [System.IO.Path]::GetTempFileName() }
+            catch {
+              $errFile = $null
+              $merged = $true
+              $captureNote = "stderr capture was unavailable (" + (($_.Exception.Message -split "`n")[0]) + "); stderr was merged into the combined stdout+stderr section as received, order not guaranteed"
+            }
+            try {
+              if ($null -eq $errFile) {
+                $stdout = @(& python scripts/test_suite_runner_hardening.py 2>&1)
+              } else {
+                $stdout = @(& python scripts/test_suite_runner_hardening.py 2>$errFile)
+              }
+              $code = $LASTEXITCODE
+            } catch {
+              # The interpreter exists but could not be started: keep this
+              # invocation's own exception, so the reason is never borrowed from
+              # an unrelated error such as a failed log-directory creation.
+              $reason = (($_.Exception.Message -split "`n")[0] -split 'At [A-Za-z]:')[0].Trim()
+              $status = @("suite runner hardening: the suite did not run",
+                          "FAIL  launch: python could not be started: $reason")
+              $code = 1
+            }
+            if ($null -eq $code) {
+              # The interpreter resolved but PowerShell recorded no exit status.
+              # That is its own condition, not a launch failure, and it reads no
+              # global $Error state.
+              $status = @("suite runner hardening: the suite did not run",
+                          "FAIL  status: PowerShell recorded no exit status for the python invocation; the suite result is unknown")
+              $code = 1
+            }
+            if ($null -ne $errFile) {
+              try { $stderr = @(Get-Content -LiteralPath $errFile -Encoding utf8) }
+              catch { $captureNote = "stderr capture could not be read back (" + (($_.Exception.Message -split "`n")[0]) + "); the stderr section is empty" }
+              finally { try { Remove-Item -LiteralPath $errFile -Force -ErrorAction Stop } catch { } }
+            }
+          }
+
+          # One writer, one verdict: the branches above only fill the three
+          # buffers and $code, so logging cannot add a second exit path or mask
+          # the suite's status. Diagnostics go to stderr through the console API
+          # rather than Write-Error, which the hosted wrapper's
+          # $ErrorActionPreference = 'stop' would turn into a terminating error.
+          $archive = @()
+          if ($null -eq $captureNote) {
+            $archive += "--- stdout ($($stdout.Count) lines) ---"
+            $archive += $stdout
+            $archive += "--- stderr ($($stderr.Count) lines) ---"
+            $archive += $stderr
+          } else {
+            if ($merged) {
+              # The two streams were not separated, so this section is not stdout
+              # alone and must not claim to be: the label names both streams.
+              $archive += "--- combined stdout+stderr (ordering unavailable) ($($stdout.Count) lines) ---"
+              $archive += $stdout
+            } else {
+              $archive += "--- stdout ($($stdout.Count) lines) ---"
+              $archive += $stdout
+            }
+            $archive += "--- stderr (capture unavailable) ---"
+            $archive += $captureNote
+          }
+          # Status diagnostics come last, after both stream sections.
+          if ($status.Count -gt 0) {
+            $archive += "--- status ($($status.Count) lines) ---"
+            $archive += $status
+          }
+          $text = [string[]]$archive
+          $text | ForEach-Object { Write-Host $_ }
+          if ($null -ne $logDirError) {
+            [Console]::Error.WriteLine($logDirError)
+          } else {
+            try { [System.IO.File]::WriteAllLines($log, $text, $utf8) }
+            catch { [Console]::Error.WriteLine("the failure log could not be written: " + $_) }
+          }
+          if ($null -ne $captureNote) { [Console]::Error.WriteLine("the failure log archive is degraded: " + $captureNote) }
+          exit $code
+
+      # The archive layout is a contract: stdout and stderr are archived in two
+      # labelled sections in a fixed order, so the same failure produces the same
+      # bytes instead of a merge whose order depends on pipe scheduling. These
+      # checks drive the real step block above with controlled fixtures, so a
+      # change to the capture or composition logic has to keep them passing.
+      - name: CI failure-log archive contract
+        run: python scripts/test_ci_log_archive.py
+
+      # Failure evidence only: the log above is written on every run, but it is
+      # uploaded only when that step failed, so a green job publishes no artifact
+      # and an unrelated earlier failure does not attach this log. `failure()` is
+      # required beside the outcome test because a step `if` without a status
+      # check function inherits the implicit success() condition and would be
+      # skipped exactly when the log is needed.
+      - name: Upload suite runner hardening failure log
+        if: failure() && steps.suite-hardening.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: suite-runner-hardening-failure-log
+          path: ci-logs/suite-runner-hardening.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      # The Rust gate's failure diagnosis and the hardening step's path base are
+      # contract surface, not presentation: a non-zero cargo exit must never be
+      # reported as a test count, and the failure log must land where the upload
+      # step's `path:` looks for it. This suite drives the real
+      # `scripts/ci_rust_verify.py` with a fake cargo and the real hardening block
+      # from this file, so a regression in either fails the job here.
+      - name: CI Rust gate contract
+        id: rust-gate-contract
+        run: python scripts/test_ci_rust_verify_gate.py
+
       # The delivery evidence gate. `publication_gate` proves the staging copy is
       # what gets verified and delivered; `r4q_adversarial_tests` attacks it with
       # hand-built hostile publications (hard links, self-expanding manifests,
@@ -235,8 +403,89 @@ jobs:
             src-tauri/target
           key: ${{ runner.os }}-suite-${{ hashFiles('src-tauri/Cargo.lock') }}
 
-      - name: Rust library test suite
-        run: python scripts/ci_rust_verify.py
+      # The Tauri build script resolves `bundle.externalBin` to
+      # `src-tauri/binaries/llama-server-x86_64-pc-windows-msvc.exe` and refuses
+      # to build when that file, or any `bundle.resources` entry under
+      # `binaries/`, is absent. `src-tauri/binaries` is gitignored, so a clean
+      # checkout has none of them and the test build below fails before it runs.
+      # This reuses the same pinned prebuilt and the same checksum-verified
+      # download as the `evidence-contract` job and release.yml: the tag, asset
+      # and SHA256 must stay in step with both.
+      - name: Provision llama.cpp sidecar binaries
+        shell: pwsh
+        env:
+          LLAMA_CPP_TAG: b11696
+          LLAMA_CPP_ASSET: llama-b11696-bin-win-cpu-x64.zip
+          LLAMA_CPP_SHA256: 1e7c47dff58467540d53e6cf302d83951bcb165afb252c2952ed3872190fc60d
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $temp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
+          $zip = Join-Path $temp "llama-cpp.zip"
+          $url = "https://github.com/ggml-org/llama.cpp/releases/download/${env:LLAMA_CPP_TAG}/${env:LLAMA_CPP_ASSET}"
+          Write-Host "Downloading $url"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:LLAMA_CPP_SHA256) {
+            throw "SHA256 mismatch for ${env:LLAMA_CPP_ASSET}: got ${hash}, expected $env:LLAMA_CPP_SHA256"
+          }
+          New-Item -ItemType Directory -Force src-tauri/binaries | Out-Null
+          Expand-Archive -Path $zip -DestinationPath src-tauri/binaries -Force
+          Copy-Item src-tauri/binaries/llama-server.exe src-tauri/binaries/llama-server-x86_64-pc-windows-msvc.exe
+
+      # Provisioning is only useful if it produced exactly what the bundle
+      # expects, so assert the layout against tauri.conf.json itself instead of
+      # trusting the archive's contents: a renamed or dropped upstream file
+      # fails here, not inside the test run.
+      - name: Assert sidecar layout matches tauri.conf.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $missing = @()
+          foreach ($key in $conf.bundle.resources.PSObject.Properties.Name) {
+            if (-not $key.StartsWith("binaries/")) { continue }  # blender/*.py ship from the repo
+            $rel = $key.Substring("binaries/".Length)
+            if (-not (Test-Path (Join-Path src-tauri/binaries $rel))) { $missing += $rel }
+          }
+          foreach ($bin in $conf.bundle.externalBin) {
+            $sidecar = [IO.Path]::GetFileName($bin) + "-x86_64-pc-windows-msvc.exe"
+            if (-not (Test-Path (Join-Path src-tauri/binaries $sidecar))) { $missing += $sidecar }
+          }
+          if ($missing.Count -gt 0) {
+            throw "Sidecar provisioning incomplete - missing: $($missing -join ', ')"
+          }
+          $count = (Get-ChildItem src-tauri/binaries).Count
+          Write-Host "Sidecar layout OK ($count files)"
+
+      # Bare `cargo test` is not run on Windows: test-harness exes are linked
+      # without the app manifest, so the loader resolves comctl32 v5, `tao`'s
+      # TaskDialogIndirect import fails and the process dies with
+      # 0xc0000139 before main. `--through-manifest` runs the suite through
+      # `scripts/fix_test_manifest.py`, the documented wrapper, and still
+      # requires a real libtest summary with zero failures and >= 2400 passes,
+      # so a patch that runs nothing cannot pass. The floor is the measured
+      # suite (2426) minus a small margin: a truncated or filtered run, or a
+      # Windows-gated module disappearing, drops below it.
+      - name: Rust library test suite (manifest-patched)
+        run: python scripts/ci_rust_verify.py --through-manifest --min-passed 2400 --log-file ci-logs/lib-suite.log
+
+      # Doc tests spawn no cargo test harness, so they need no manifest patch.
+      # They still go through the summary gate (doc-tests.log is uploaded with
+      # the others): a compile error, a failing doc test or a missing summary
+      # fails. This crate currently has no Rust doc tests (every doc fence is a
+      # plain-text block), so zero executed doc tests is the one documented exception and
+      # it is explicit here via --allow-zero rather than implied by silence.
+      - name: Rust documentation tests (summary-gated)
+        run: python scripts/ci_rust_verify.py --doc --min-passed 0 --allow-zero --log-file ci-logs/doc-tests.log
+
+      # Integration harness exes link the same tauri stack, so they take the same
+      # manifest patch. The verifier enforces the summary for them too. The floor
+      # of 13 is the measured coverage — 1 test in `respan_export` plus the 12 that
+      # `workspace_boundary` pulls in through `#[path]` — so it has zero margin:
+      # removing or renaming one of those tests fails this gate, and adding a test
+      # means raising the floor deliberately.
+      - name: Rust integration tests (manifest-patched)
+        run: python scripts/ci_rust_verify.py --through-manifest --test-target respan_export --test-target workspace_boundary --min-passed 13 --log-file ci-logs/integration.log
 
       # Blender-dependent suites need Blender, which the runner does not have.
       # They stay a documented local requirement rather than a silent skip: this
@@ -248,3 +497,27 @@ jobs:
           echo "evaluator, scoring, adversarial) run locally via" >> $env:GITHUB_STEP_SUMMARY
           echo "python scripts/run_blender_suite.py scripts/<suite>.py" >> $env:GITHUB_STEP_SUMMARY
           echo "because the runner has no Blender installation." >> $env:GITHUB_STEP_SUMMARY
+
+      # Evidence: every gate above wrote its exact command, exit status and full
+      # output into ci-logs/, and the console log carries the same. The upload is
+      # unconditional so a failure keeps its own evidence.
+      - name: Record the Rust gate results
+        if: always()
+        # pwsh 7 writes `>>` redirection as UTF-8; Windows PowerShell 5.1 writes
+        # UTF-16, which GitHub cannot read as a step summary.
+        shell: pwsh
+        run: |
+          foreach ($log in @("ci-logs/lib-suite.log", "ci-logs/integration.log", "ci-logs/doc-tests.log")) {
+            if (Test-Path $log) {
+              echo "--- $log" >> $env:GITHUB_STEP_SUMMARY
+              Get-Content $log | Select-String -Pattern '^(command|cwd|exit|rust gate):' | ForEach-Object { echo "$_" >> $env:GITHUB_STEP_SUMMARY }
+            }
+          }
+
+      - name: Upload Rust gate logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-gate-logs
+          path: ci-logs/**
+          if-no-files-found: ignore
