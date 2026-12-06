@@ -1327,6 +1327,10 @@ fn companion_destination(
     )
 }
 
+/// The refusal a missing converter produces. Named so the delivery and its
+/// tests assert the same string instead of two copies of the literal.
+pub(crate) const FBX_CONVERTER_MISSING: &str = "Unreal delivery needs an FBX derived from the verified master, and no Blender is installed to derive it; nothing was delivered";
+
 /// Converts a GLB into an FBX with embedded textures using bundled Blender,
 /// so Unity's native FBX importer brings the model in with colors/graphics
 /// even without a glTF importer package. Returns None (deployment continues
@@ -1352,9 +1356,7 @@ pub(crate) fn convert_glb_to_fbx_fresh(master_path: &Path) -> Result<PathBuf, St
     let blender_exe = crate::blender::discover_blender()
         .into_iter()
         .next()
-        .ok_or_else(|| {
-            "Unreal delivery needs an FBX derived from the verified master, and no Blender is installed to derive it; nothing was delivered".to_string()
-        })?;
+        .ok_or_else(|| FBX_CONVERTER_MISSING.to_string())?;
     let script_path = resolve_fbx_script_path(&blender_exe).ok_or_else(|| {
         "Unreal delivery needs the FBX conversion script, and it was not found; nothing was delivered"
             .to_string()

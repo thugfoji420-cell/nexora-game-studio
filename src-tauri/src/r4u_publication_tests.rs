@@ -554,6 +554,77 @@ fn unreal_delivers_a_freshly_derived_fbx_or_refuses_with_a_reason() {
     }
 }
 
+/// A conversion refusal must be reachable on a machine that *has* Blender. The
+/// converter is injected, so the exact pre-publication `Err` path runs offline —
+/// and the destination folder must not appear, which is the point of the
+/// production ordering.
+#[test]
+fn a_refused_unreal_conversion_leaves_no_destination_folder() {
+    let publication = publication();
+    let project = unreal_project();
+    let master = publication.path().join("clean_master.glb");
+    let checksum = sha(&fs::read(&master).unwrap());
+    let calls = std::cell::Cell::new(0usize);
+    let refuse = |staged_master: &Path| -> Result<PathBuf, String> {
+        calls.set(calls.get() + 1);
+        assert!(
+            staged_master.exists(),
+            "the conversion must receive the staged master"
+        );
+        Err(crate::asset_delivery::FBX_CONVERTER_MISSING.to_string())
+    };
+    let error = engine_delivery::deliver_with_converter(
+        &unreal_request(project.path(), &master, &checksum, publication.path()),
+        &refuse,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        crate::asset_delivery::FBX_CONVERTER_MISSING,
+        "the refusal message must be surfaced unchanged"
+    );
+    assert_eq!(
+        calls.get(),
+        1,
+        "without reaching the conversion stage the absence assertion below would prove nothing"
+    );
+    assert!(
+        !project.path().join("Content").join("Nexora").exists(),
+        "a refused conversion must not create Content/Nexora"
+    );
+    assert!(
+        project.path().join("Content").is_dir(),
+        "a refusal must not remove the project's own Content folder"
+    );
+}
+
+/// Control: the seam is inert for engines that need no conversion. A GLB
+/// delivery still publishes the verified bytes and never asks for an FBX.
+#[test]
+fn the_injected_converter_is_inert_for_a_glb_delivery() {
+    let publication = publication();
+    let project = godot_project();
+    let master = publication.path().join("clean_master.glb");
+    let expected = fs::read(&master).unwrap();
+    let checksum = sha(&expected);
+    let calls = std::cell::Cell::new(0usize);
+    let never = |_staged: &Path| -> Result<PathBuf, String> {
+        calls.set(calls.get() + 1);
+        Err("the FBX converter must not run for a GLB delivery".to_string())
+    };
+    let outcome = engine_delivery::deliver_with_converter(
+        &request(project.path(), &master, &checksum, publication.path()),
+        &never,
+    )
+    .unwrap();
+    assert_eq!(
+        calls.get(),
+        0,
+        "a GLB delivery must not consult the FBX converter"
+    );
+    assert_eq!(fs::read(&outcome.target_path).unwrap(), expected);
+}
+
 #[test]
 fn a_same_size_fbx_substitution_is_refused() {
     if crate::blender::discover_blender()

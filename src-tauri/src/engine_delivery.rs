@@ -437,7 +437,11 @@ impl Hooks<'_> {
 
 /// Copy the approved master (or its engine-specific twin) into a detected project.
 pub fn deliver(request: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, String> {
-    deliver_inner(request, &mut Hooks::none())
+    deliver_inner(
+        request,
+        &mut Hooks::none(),
+        &|path: &Path| crate::asset_delivery::convert_glb_to_fbx_fresh(path),
+    )
 }
 
 /// The delivery path with a hook after staging (R-4t's seam, kept for those tests).
@@ -448,7 +452,11 @@ pub(crate) fn deliver_with_tamper(
 ) -> Result<DeliveryOutcome, String> {
     let mut hooks = Hooks::none();
     hooks.after_staging = Some(after_staging);
-    deliver_inner(request, &mut hooks)
+    deliver_inner(
+        request,
+        &mut hooks,
+        &|path: &Path| crate::asset_delivery::convert_glb_to_fbx_fresh(path),
+    )
 }
 
 /// The delivery path with arbitrary hooks (R-4u: every publication boundary).
@@ -457,13 +465,33 @@ pub(crate) fn deliver_with_hooks(
     request: &DeliveryRequest<'_>,
     hooks: &mut Hooks<'_>,
 ) -> Result<DeliveryOutcome, String> {
-    deliver_inner(request, hooks)
+    deliver_inner(
+        request,
+        hooks,
+        &|path: &Path| crate::asset_delivery::convert_glb_to_fbx_fresh(path),
+    )
+}
+
+/// The delivery path with an injected FBX converter (R-4u: a conversion refusal
+/// has to be reachable on a machine that *has* Blender, without pretending the
+/// conversion succeeded). Test-only; production always uses the real converter.
+#[cfg(test)]
+pub(crate) fn deliver_with_converter(
+    request: &DeliveryRequest<'_>,
+    convert_fbx: &dyn Fn(&Path) -> Result<PathBuf, String>,
+) -> Result<DeliveryOutcome, String> {
+    deliver_inner(request, &mut Hooks::none(), convert_fbx)
 }
 
 /// The delivery body. `hooks` is empty in production; see [`Hooks`].
+///
+/// `convert_fbx` is the Unreal FBX derivation step: production passes the real
+/// converter, tests inject one so a conversion refusal is exercised offline. No
+/// other branch of the delivery consults it.
 fn deliver_inner(
     request: &DeliveryRequest<'_>,
     hooks: &mut Hooks<'_>,
+    convert_fbx: &dyn Fn(&Path) -> Result<PathBuf, String>,
 ) -> Result<DeliveryOutcome, String> {
     if !request.master.is_file() {
         return Err(format!(
@@ -584,7 +612,7 @@ fn deliver_inner(
             let before = staged
                 .master_digest()
                 .ok_or_else(|| "the staged manifest records no master digest".to_string())?;
-            let fbx = crate::asset_delivery::convert_glb_to_fbx_fresh(&staged.master())?;
+            let fbx = convert_fbx(&staged.master())?;
             let after = sha256_of(&staged.master()).ok_or_else(|| {
                 "the staged master could not be re-read after conversion".to_string()
             })?;
