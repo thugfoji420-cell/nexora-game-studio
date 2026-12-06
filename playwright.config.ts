@@ -8,6 +8,11 @@ import { defineConfig } from "@playwright/test";
  */
 export default defineConfig({
   testDir: "tests/visual",
+  // Playwright empties `outputDir` before every run. The default (`test-results/`)
+  // also holds the tracked evidence screenshots under `test-results/fresh-install/`,
+  // so a visual run deleted committed files. Keep generated output in a dedicated
+  // subdirectory; the CI artifact upload still globs `test-results/**`.
+  outputDir: "test-results/visual",
   // `*.visual.ts` keeps these out of vitest's `*.test.ts`/`*.spec.ts` globs.
   testMatch: "**/*.visual.ts",
   fullyParallel: true,

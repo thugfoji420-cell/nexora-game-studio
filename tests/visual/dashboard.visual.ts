@@ -1,4 +1,11 @@
+import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
+
+// Same source the app reads, without a JSON import: Playwright's ESM loader
+// requires an import attribute for package.json.
+const APP_VERSION = (
+  JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }
+).version;
 
 /**
  * Visual regression: the dashboard at a classic laptop viewport (1366x768).
@@ -26,6 +33,12 @@ test.describe("dashboard at laptop viewport (1366x768)", () => {
     // Below 1500px the sidebar starts collapsed so the chat gets the width.
     await expect(page.locator(".app--sidebar-collapsed")).toHaveCount(1);
 
+    // The badge stays visible in the app and must track package.json; only its
+    // pixels are masked below, so a legitimate version bump keeps the gate green
+    // while a wrong or hidden badge still fails here.
+    await expect(page.getByTestId("app-version")).toBeVisible();
+    await expect(page.getByTestId("app-version")).toHaveText(`v${APP_VERSION}`);
+
     // Stable fonts before measuring pixels.
     await page.evaluate(() => document.fonts.ready);
 
@@ -35,6 +48,10 @@ test.describe("dashboard at laptop viewport (1366x768)", () => {
       contentType: "image/png",
     });
 
-    await expect(page).toHaveScreenshot("dashboard-laptop-1366x768.png");
+    // Only the version badge is masked: its text changes with every release, so
+    // it is compared semantically above and excluded from the pixel comparison.
+    await expect(page).toHaveScreenshot("dashboard-laptop-1366x768.png", {
+      mask: [page.getByTestId("app-version")],
+    });
   });
 });

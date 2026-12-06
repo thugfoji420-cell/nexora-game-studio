@@ -1,4 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+// The browser preview (and the visual-regression run) has no Tauri backend to
+// report the app version, so the fallback reads the one true source instead of
+// a copy that drifts on every release.
+import { version as APP_VERSION } from "../package.json";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDirectoryDialog } from "@tauri-apps/plugin-dialog";
 import { Sidebar } from "./components/Sidebar";
@@ -70,7 +74,7 @@ function createDefaultInitialState(): InitialState {
   return {
     info: {
       name: "Nexora Game Studio",
-      version: "0.2.12",
+      version: APP_VERSION,
       foundationStatus: "Operational",
       localFirst: true,
       telemetryEnabled: false,
@@ -561,7 +565,7 @@ export function App() {
                 ← Back
               </button>
             )}
-            <span className="badge badge--success">
+            <span className="badge badge--success" data-testid="app-version">
               <span className="status-indicator__dot" style={{ width: 6, height: 6 }} />
               v{initial.info.version}
             </span>
