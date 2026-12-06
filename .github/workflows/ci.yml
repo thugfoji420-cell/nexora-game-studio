@@ -90,6 +90,7 @@ jobs:
       # The checksum is verified, so a corrupted or substituted download fails
       # here instead of being compiled into anything.
       - name: Provision llama.cpp sidecar binaries
+        id: provision-sidecars
         shell: pwsh
         env:
           LLAMA_CPP_TAG: b11696
@@ -115,6 +116,7 @@ jobs:
       # trusting the archive's contents: a renamed or dropped upstream file
       # fails here, not inside a release build.
       - name: Assert sidecar layout matches tauri.conf.json
+        id: assert-sidecar-layout
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -305,6 +307,7 @@ jobs:
       # checks drive the real step block above with controlled fixtures, so a
       # change to the capture or composition logic has to keep them passing.
       - name: CI failure-log archive contract
+        id: ci-archive-contract
         run: python scripts/test_ci_log_archive.py
 
       # Failure evidence only: the log above is written on every run, but it is
@@ -366,6 +369,7 @@ jobs:
       # publications, so stopping at the first would hide the rest. The step fails
       # if any of them failed, names the first failure and lists them all.
       - name: Delivery evidence gate
+        id: delivery-gate
         run: |
           $ErrorActionPreference = 'Continue'
           $ran = 0
@@ -453,19 +457,17 @@ jobs:
       # One summary for the whole job, written even when an earlier step failed
       # or the job was cancelled (`if: always()`). It names the failing gate from
       # the exit status each captured step recorded, links the log artifact below,
-      # and reports a skipped step as skipped rather than failed. The five steps
-      # listed as console-only are the ones whose exact command lines are pinned
-      # by other gates here, so they cannot carry the capture wrapper: their
-      # diagnostics stay in the job console, and the summary says so instead of
-      # guessing which one failed. The step exits 0 on its own errors, because a
-      # reporting step must never add a second failure to a job.
+      # and reports a skipped step as skipped rather than failed. Every gate here
+      # now has either a status record or a stable step id, so a failure is named
+      # from evidence: the provisioning and layout steps carry ids, and their
+      # diagnostics stay in the job console. The step exits 0 on its own errors,
+      # because a reporting step must never add a second failure to a job.
       - name: CI gate summary
         if: always()
         env:
           GATE_JOB_STATUS: ${{ job.status }}
           GATE_STEPS_JSON: ${{ toJSON(steps) }}
           GATE_ARTIFACTS: evidence-contract-failure-logs
-          GATE_CONSOLE_GATES: Provision llama.cpp sidecar binaries; Assert sidecar layout matches tauri.conf.json; Suite runner hardening contract; CI failure-log archive contract; CI Rust gate contract
         run: python scripts/ci_gate_summary.py --job "Evidence contract"
 
       # Failure evidence for every captured gate in this job: the exact command,
@@ -578,6 +580,7 @@ jobs:
       # download as the `evidence-contract` job and release.yml: the tag, asset
       # and SHA256 must stay in step with both.
       - name: Provision llama.cpp sidecar binaries
+        id: rust-provision-sidecars
         shell: pwsh
         env:
           LLAMA_CPP_TAG: b11696
@@ -603,6 +606,7 @@ jobs:
       # trusting the archive's contents: a renamed or dropped upstream file
       # fails here, not inside the test run.
       - name: Assert sidecar layout matches tauri.conf.json
+        id: rust-assert-sidecar-layout
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -634,7 +638,12 @@ jobs:
       # executed 2187 tests (6 ignored, 0 filtered out), so at most 2181 can
       # pass. An earlier 2400 floor came from a local worktree whose untracked
       # test modules no checkout contains; it was unreachable, not a margin.
+      # Each verifier carries a stable id, so the job summary can name the one
+      # that failed from `toJSON(steps)` instead of saying it cannot be
+      # identified. These gates already write their own `--log-file`; the id is
+      # attribution only and changes neither the command nor its log path.
       - name: Rust library test suite (manifest-patched)
+        id: rust-lib-suite
         run: python scripts/ci_rust_verify.py --through-manifest --min-passed 2181 --log-file ci-logs/lib-suite.log
 
       # Doc tests spawn no cargo test harness, so they need no manifest patch.
@@ -644,6 +653,7 @@ jobs:
       # plain-text block), so zero executed doc tests is the one documented exception and
       # it is explicit here via --allow-zero rather than implied by silence.
       - name: Rust documentation tests (summary-gated)
+        id: rust-doc-tests
         run: python scripts/ci_rust_verify.py --doc --min-passed 0 --allow-zero --log-file ci-logs/doc-tests.log
 
       # Integration harness exes link the same tauri stack, so they take the same
@@ -653,6 +663,7 @@ jobs:
       # removing or renaming one of those tests fails this gate, and adding a test
       # means raising the floor deliberately.
       - name: Rust integration tests (manifest-patched)
+        id: rust-integration-tests
         run: python scripts/ci_rust_verify.py --through-manifest --test-target respan_export --test-target workspace_boundary --min-passed 13 --log-file ci-logs/integration.log
 
       # Blender-dependent suites need Blender, which the runner does not have.
@@ -677,13 +688,14 @@ jobs:
           GATE_JOB_STATUS: ${{ job.status }}
           GATE_STEPS_JSON: ${{ toJSON(steps) }}
           GATE_ARTIFACTS: rust-gate-logs
-          GATE_CONSOLE_GATES: Provision llama.cpp sidecar binaries; Assert sidecar layout matches tauri.conf.json; Record the Blender suites as a local requirement
+          GATE_CONSOLE_GATES: Record the Blender suites as a local requirement
         run: python scripts/ci_gate_summary.py --job "Rust library suite"
 
       # Evidence: every gate above wrote its exact command, exit status and full
       # output into ci-logs/, and the console log carries the same. The upload is
       # unconditional so a failure keeps its own evidence.
       - name: Record the Rust gate results
+        id: record-rust-gate-results
         if: always()
         # pwsh 7 writes `>>` redirection as UTF-8; Windows PowerShell 5.1 writes
         # UTF-16, which GitHub cannot read as a step summary.

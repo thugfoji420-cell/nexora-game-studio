@@ -23,9 +23,11 @@ jobs:
           cache: npm
 
       - name: Install frontend dependencies
+        id: visual-install-deps
         run: npm ci
 
       - name: Install Playwright Chromium
+        id: visual-install-browser
         run: npx playwright install chromium
 
       # The capture wrapper needs a predictable interpreter, so the runner's own

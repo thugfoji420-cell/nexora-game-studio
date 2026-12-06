@@ -61,6 +61,9 @@ FAILURE_CONDITION = "failure() && steps.suite-hardening.outcome == 'failure'"
 CLEANUP_LINE = "finally { try { Remove-Item -LiteralPath $errFile -Force -ErrorAction Stop } catch { } }"
 ARCHIVE_STEP_NAME = "CI failure-log archive contract"
 ARCHIVE_COMMAND = "python scripts/test_ci_log_archive.py"
+# The step's stable attribution id: the job summary names a failure of this step
+# from `toJSON(steps)`, so the id is part of the step's identity here too.
+ARCHIVE_STEP_ID = "ci-archive-contract"
 RUST_GATE_STEP_ID = "rust-gate-contract"
 RUST_GATE_STEP_NAME = "CI Rust gate contract"
 RUST_GATE_COMMAND = "python scripts/test_ci_rust_verify_gate.py"
@@ -606,7 +609,14 @@ def main() -> int:
         f"        id: {RUST_GATE_STEP_ID}\n"
         f"        run: {RUST_GATE_COMMAND}\n"
     )
-    archive_block = f"      - name: {ARCHIVE_STEP_NAME}\n        run: {ARCHIVE_COMMAND}\n"
+    # The archive step is placed by identity too: it now carries a stable id for
+    # failure attribution, so the block has to name that id or a position mutation
+    # silently stops applying.
+    archive_block = (
+        f"      - name: {ARCHIVE_STEP_NAME}\n"
+        f"        id: {ARCHIVE_STEP_ID}\n"
+        f"        run: {ARCHIVE_COMMAND}\n"
+    )
     delivery_tail = f"          {DELIVERY_LAST_COMMAND}\n"
     upload_tail = f"          {UPLOAD_TAIL}\n"
 

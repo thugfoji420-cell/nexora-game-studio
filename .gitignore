@@ -12,6 +12,16 @@ npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
 
+# CI gate evidence written locally by `scripts/ci_gate_capture.py` and
+# `scripts/ci_gate_summary.py`: per-gate logs (`ci-logs/<gate>.log`, already
+# covered by `*.log` above), their status records and the rendered summary.
+# These are runtime output, never source, and a local gate run should not dirty
+# the tree. The directory itself is not ignored - anything else a run writes
+# there stays visible - and no script, test or fixture lives under it.
+ci-logs/*.log
+ci-logs/gates/*.status
+ci-logs/gate-summary.md
+
 # Environment / secrets
 .env
 .env.*

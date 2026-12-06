@@ -31,6 +31,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Verify tag matches project versions
+        id: verify-tag-versions
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
@@ -63,6 +64,7 @@ jobs:
           python-version: "3.12"
 
       - name: Provision llama.cpp sidecar binaries
+        id: release-provision-sidecars
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -80,6 +82,7 @@ jobs:
           Copy-Item src-tauri/binaries/llama-server.exe src-tauri/binaries/llama-server-x86_64-pc-windows-msvc.exe
 
       - name: Assert sidecar layout matches tauri.conf.json
+        id: release-assert-sidecar-layout
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -101,6 +104,7 @@ jobs:
           Write-Host "Sidecar layout OK ($count files)"
 
       - name: Install frontend dependencies
+        id: release-install-deps
         run: npm ci
 
       - name: Secret scan
@@ -116,6 +120,7 @@ jobs:
         run: python scripts/ci_gate_capture.py --gate "Build installer" -- npm run tauri build
 
       - name: Upload installer artifact
+        id: upload-installer-artifact
         uses: actions/upload-artifact@v4
         with:
           name: nexora-windows-installer-${{ github.ref_name }}
@@ -123,6 +128,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
+        id: publish-release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
@@ -138,7 +144,6 @@ jobs:
           GATE_JOB_STATUS: ${{ job.status }}
           GATE_STEPS_JSON: ${{ toJSON(steps) }}
           GATE_ARTIFACTS: nexora-windows-installer-${{ github.ref_name }}; release-failure-log
-          GATE_CONSOLE_GATES: Verify tag matches project versions; Provision llama.cpp sidecar binaries; Assert sidecar layout matches tauri.conf.json; Upload installer artifact; Publish GitHub Release
         run: python scripts/ci_gate_summary.py --job "Windows installer"
 
       # Failure evidence for this job: the captured gate logs and the summary. A

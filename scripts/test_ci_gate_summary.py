@@ -15,6 +15,8 @@ Two things are checked, and neither is checked against a copy of the code:
    a reporting error must never add a second failure or redden a green job.
 2. The three workflows are parsed with the same reader `scripts/test_ci_log_archive.py`
    uses and checked structurally: every job has exactly one summary step that
+   passes `toJSON(steps)` to the renderer, whose step-outcome bullets must follow
+   that context's own order (workflow order) and never the alphabetical id order;
    runs on `always()`, every job that can lose a log publishes one whose name
    the summary links, the summary runs before that upload, no step may swallow a
    failure with `continue-on-error`, and every gate command in `ci.yml` either
@@ -29,6 +31,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -404,6 +407,318 @@ def summary_cases(base: pathlib.Path) -> None:
 # ----------------------------------------------------------------- workflow ---
 
 
+# ------------------------------------------------------------- rust suite ---
+
+# The three Rust verifiers, by the id each step now carries and the command line
+# that identifies its selection. Spelled out here so a renamed id, a dropped
+# step or a changed selection fails this contract.
+RUST_VERIFIERS = {
+    "rust-lib-suite": "--through-manifest --min-passed 2181 --log-file ci-logs/lib-suite.log",
+    "rust-doc-tests": "--doc --min-passed 0 --allow-zero --log-file ci-logs/doc-tests.log",
+    "rust-integration-tests": (
+        "--test-target respan_export --test-target workspace_boundary "
+        "--min-passed 13 --log-file ci-logs/integration.log"
+    ),
+}
+
+
+def summary_for(base: pathlib.Path, name: str, *, job_status: str, steps: dict,
+                records: dict[str, int] | None = None) -> tuple[int, str]:
+    # Absolute both ways round: the summary runs with this directory as its cwd,
+    # so a relative --output would be resolved *inside* it.
+    root = (base / name).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    write_statuses(root, records or {})
+    env = summary_env(root, job_status=job_status, steps=steps)
+    env["GATE_ARTIFACTS"] = "rust-gate-logs"  # what the rust-suite job passes
+    result = run([sys.executable, str(SUMMARY), "--job", "Rust library suite",
+                  "--output", str(root / "report.md")], root, env)
+    report = root / "report.md"
+    return result.returncode, (report.read_text(encoding="utf-8") if report.is_file() else "")
+
+
+def rust_naming_cases(base: pathlib.Path) -> None:
+    parsed = archive.parse_jobs(WORKFLOWS["ci"].read_text(encoding="utf-8"))
+    rust = parsed["rust-suite"]
+
+    def command(step: dict) -> str:
+        return step["run"] or step["fields"].get("run", "")
+
+    verifiers = {step["fields"].get("id"): step for step in rust
+                 if "ci_rust_verify.py" in command(step)}
+    check("the three Rust verifiers carry exactly these stable step ids",
+          sorted(ident for ident in verifiers if ident) == sorted(RUST_VERIFIERS),
+          str(sorted(ident for ident in verifiers if ident)))
+    check("each verifier id appears exactly once in the workflow",
+          all(WORKFLOWS["ci"].read_text(encoding="utf-8").count("id: %s\n" % ident) == 1
+              for ident in RUST_VERIFIERS), "duplicate or missing id")
+    check("each id still names its own selection, floor and log path",
+          all(ident in verifiers and RUST_VERIFIERS[ident] in command(verifiers[ident])
+              for ident in RUST_VERIFIERS),
+          str({ident: command(step) for ident, step in verifiers.items() if ident}))
+
+    uploads = [step for step in rust if step["with"].get("name") == "rust-gate-logs"]
+    check("the Rust log artifact still uploads every verifier's log",
+          len(uploads) == 1 and uploads[0]["with"].get("path") == "ci-logs/**"
+          and uploads[0]["fields"].get("if") == "always()",
+          str(uploads[0]["with"]) if uploads else "missing")
+    check("the summary step receives the step context for these ids",
+          "GATE_STEPS_JSON: ${{ toJSON(steps) }}" in step_span(job_text("ci"), SUMMARY_STEP),
+          "step context not passed")
+
+    for ident in RUST_VERIFIERS:
+        code, body = summary_for(base, "rust-%s" % ident, job_status="failure",
+                                 steps={ident: {"outcome": "failure"}})
+        check(f"a failure in {ident} is named by its step id",
+              code == 0 and ("- `%s` = failure" % ident) in body
+              and "cannot be named" not in body, body[:500])
+
+    code, body = summary_for(base, "rust-all-failed", job_status="failure",
+                             steps={ident: {"outcome": "failure"} for ident in RUST_VERIFIERS})
+    check("several failed verifiers are all reported, not just the first",
+          code == 0 and all(("- `%s` = failure" % ident) in body for ident in RUST_VERIFIERS),
+          body[:600])
+    check("the Rust failure summary still points at its log artifact",
+          "rust-gate-logs" in body, body[:600])
+
+    code, body = summary_for(base, "rust-mixed", job_status="failure",
+                             steps={"rust-lib-suite": {"outcome": "success"},
+                                    "rust-doc-tests": {"outcome": "skipped"},
+                                    "rust-integration-tests": {"outcome": "failure"}})
+    check("a skipped verifier is never reported as a failure",
+          code == 0
+          and "- `rust-doc-tests` = failure" not in body
+          and "Skipped (not failures): `rust-doc-tests`" in body, body[:700])
+    check("only the failing verifier is reported as failed",
+          "- `rust-integration-tests` = failure" in body
+          and "- `rust-lib-suite` =" not in body, body[:700])
+
+    code, body = summary_for(base, "rust-cancelled", job_status="cancelled",
+                             steps={"rust-lib-suite": {"outcome": "success"},
+                                    "rust-doc-tests": {"outcome": "cancelled"}})
+    check("a cancelled verifier is reported as cancelled, not failed",
+          code == 0 and "CANCELLED" in body
+          and "- `rust-doc-tests` = cancelled" in body
+          and "= failure" not in body, body[:700])
+
+
+# ----------------------------------------------------------- console ids ---
+
+# Steps that used to report only to the job console and now carry an id, so a
+# failure is named instead of being described as unidentifiable. Spelled out here
+# so a renamed step, a dropped id or a duplicated id fails this contract rather
+# than drifting.
+CONSOLE_NAMED = {
+    ("ci", "evidence-contract", "Provision llama.cpp sidecar binaries"): "provision-sidecars",
+    ("ci", "evidence-contract", "Assert sidecar layout matches tauri.conf.json"): "assert-sidecar-layout",
+    ("ci", "evidence-contract", "CI failure-log archive contract"): "ci-archive-contract",
+    ("ci", "evidence-contract", "Delivery evidence gate"): "delivery-gate",
+    ("ci", "rust-suite", "Provision llama.cpp sidecar binaries"): "rust-provision-sidecars",
+    ("ci", "rust-suite", "Assert sidecar layout matches tauri.conf.json"): "rust-assert-sidecar-layout",
+    ("ci", "rust-suite", "Record the Rust gate results"): "record-rust-gate-results",
+    ("visual", "dashboard-screenshot", "Install frontend dependencies"): "visual-install-deps",
+    ("visual", "dashboard-screenshot", "Install Playwright Chromium"): "visual-install-browser",
+    ("release", "windows-installer", "Verify tag matches project versions"): "verify-tag-versions",
+    ("release", "windows-installer", "Provision llama.cpp sidecar binaries"): "release-provision-sidecars",
+    ("release", "windows-installer", "Assert sidecar layout matches tauri.conf.json"): "release-assert-sidecar-layout",
+    ("release", "windows-installer", "Install frontend dependencies"): "release-install-deps",
+    ("release", "windows-installer", "Upload installer artifact"): "upload-installer-artifact",
+    ("release", "windows-installer", "Publish GitHub Release"): "publish-release",
+}
+
+BULLET = re.compile(r"^- `([^`]+)` = (\w+)$")
+ORDINARY_FAILURES = "Steps that did not succeed (their own step outcome):"
+
+
+def bullets(body: str) -> list[tuple[str, str]]:
+    """The step-outcome bullets, in the order the summary printed them."""
+    if ORDINARY_FAILURES not in body:
+        return []
+    found = []
+    for line in body.split(ORDINARY_FAILURES, 1)[1].splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):  # the next section starts here
+            break
+        match = BULLET.match(stripped)
+        if match:
+            found.append((match.group(1), match.group(2)))
+    return found
+
+
+def console_naming_cases(base: pathlib.Path) -> None:
+    parsed = {name: archive.parse_jobs(path.read_text(encoding="utf-8"))
+              for name, path in WORKFLOWS.items()}
+
+    for (workflow, job, name), ident in CONSOLE_NAMED.items():
+        found = [step for step in parsed[workflow][job] if step["name"] == name]
+        check(f"{workflow}/{job}: `{name}` carries the stable id `{ident}`",
+              len(found) == 1 and found[0]["fields"].get("id") == ident,
+              str(found[0]["fields"].get("id")) if found else "missing step")
+
+    for workflow, jobs in parsed.items():
+        ids = [step["fields"]["id"] for steps in jobs.values() for step in steps
+               if "id" in step["fields"]]
+        duplicates = sorted({ident for ident in ids if ids.count(ident) > 1})
+        check(f"{workflow}: every step id in the file is unique", not duplicates, str(duplicates))
+        expected = {ident for (name, _, _), ident in CONSOLE_NAMED.items() if name == workflow}
+        check(f"{workflow}: the newly named steps all kept an id",
+              expected <= set(ids), str(sorted(expected - set(ids))))
+
+        # A console-only list is only honest while it names steps that cannot be
+        # attributed by id. Once a step has one, the summary names it from the
+        # step context and the list would be stale.
+        for job, steps in jobs.items():
+            span = step_span(job_text(workflow), SUMMARY_STEP)
+            line = next((item for item in span.splitlines()
+                         if "GATE_CONSOLE_GATES:" in item), "")
+            names = ([part.strip() for part in
+                      line.split("GATE_CONSOLE_GATES:", 1)[1].split(";")] if line else [])
+            names = [part for part in names if part]
+            unknown = [part for part in names if not any(step["name"] == part for step in steps)]
+            stale = [part for part in names
+                     if any(step["name"] == part and step["fields"].get("id") for step in steps)]
+            check(f"{workflow}/{job}: the console-only list names real steps",
+                  not unknown, str(unknown))
+            check(f"{workflow}/{job}: the console-only list names no step that has an id",
+                  not stale, str(stale))
+
+    # The renderer attributes a failure of each newly named step to that id, and
+    # never falls back to the unattributable wording while doing it.
+    for ident in ("provision-sidecars", "ci-archive-contract", "delivery-gate",
+                  "release-assert-sidecar-layout", "publish-release"):
+        code, body = summary_for(base, "console-%s" % ident, job_status="failure",
+                                 steps={ident: {"outcome": "failure"}})
+        check(f"a failure in the newly named `{ident}` is attributed to that id",
+              code == 0 and bullets(body) == [(ident, "failure")]
+              and "cannot be named" not in body, body[:500])
+
+    code, body = summary_for(base, "console-multiple", job_status="failure",
+                             steps={"provision-sidecars": {"outcome": "failure"},
+                                    "assert-sidecar-layout": {"outcome": "failure"},
+                                    "ci-archive-contract": {"outcome": "failure"}})
+    check("several newly named steps are all reported in workflow order",
+          code == 0 and bullets(body) == [("provision-sidecars", "failure"),
+                                          ("assert-sidecar-layout", "failure"),
+                                          ("ci-archive-contract", "failure")], str(bullets(body)))
+
+    code, body = summary_for(base, "console-skipped", job_status="failure",
+                             steps={"delivery-gate": {"outcome": "skipped"},
+                                    "record-rust-gate-results": {"outcome": "failure"}})
+    check("a newly named step that was skipped is not reported as a failure",
+          code == 0 and bullets(body) == [("record-rust-gate-results", "failure")]
+          and "Skipped (not failures): `delivery-gate`" in body, body[:600])
+
+    code, body = summary_for(base, "console-cancelled", job_status="cancelled",
+                             steps={"verify-tag-versions": {"outcome": "cancelled"}})
+    check("a newly named step that was cancelled is reported as cancelled",
+          code == 0 and bullets(body) == [("verify-tag-versions", "cancelled")]
+          and "= failure" not in body, body[:600])
+
+    code, body = summary_for(base, "console-none", job_status="failure", steps={})
+    check("with no step outcomes the renderer names no step at all",
+          code == 0 and "cannot be named" in body and bullets(body) == [], body[:600])
+
+
+# ---------------------------------------------------------------- ordering ---
+
+
+def order_cases(base: pathlib.Path) -> None:
+    # Deliberately not alphabetical and not grouped by outcome: the order below is
+    # the workflow order the step context serialises, and must be preserved.
+    steps = {"zeta-gate": "failure", "alpha-gate": "cancelled", "mike-gate": "failure"}
+    code, body = summary_for(base, "order", job_status="failure",
+                             steps={ident: {"outcome": outcome}
+                                    for ident, outcome in steps.items()})
+    found = bullets(body)
+    check("step outcomes follow the context's own order, not the id order",
+          code == 0 and [ident for ident, _ in found] == list(steps), str(found))
+    check("the ordered list keeps each step's own outcome", dict(found) == steps, str(found))
+    check("ordering is not alphabetical (sanity: `alpha-gate` is second)",
+          found[1][0] == "alpha-gate" and found[0][0] == "zeta-gate", str(found))
+
+    code, body = summary_for(base, "order-mixed", job_status="failure",
+                             steps={"zeta-gate": {"outcome": "success"},
+                                    "alpha-gate": {"outcome": "failure"},
+                                    "mike-gate": {"outcome": "skipped"},
+                                    "echo-gate": {"outcome": "failure"}})
+    check("dropping a passing or skipped step does not reorder the rest",
+          code == 0 and bullets(body) == [("alpha-gate", "failure"),
+                                          ("echo-gate", "failure")], str(bullets(body)))
+
+    code, body = summary_for(base, "order-missing", job_status="failure",
+                             steps={"zeta-gate": {"outcome": "failure"},
+                                    "no-outcome": {},
+                                    "null-outcome": {"outcome": None}})
+    check("a step with no usable outcome is left out, never guessed",
+          code == 0 and bullets(body) == [("zeta-gate", "failure")], body[:600])
+
+    # A truncated context must degrade, never crash and never invent a bullet.
+    root = (base / "order-truncated").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    write_statuses(root, {})
+    env = summary_env(root, job_status="failure", steps=None)
+    env["GATE_STEPS_JSON"] = '{"zeta-gate": {"outcome": "failure"}, "alpha-ga'
+    result = run([sys.executable, str(SUMMARY), "--job", "Evidence contract",
+                  "--output", str(root / "report.md")], root, env)
+    report = root / "report.md"
+    body = report.read_text(encoding="utf-8") if report.is_file() else ""
+    check("a truncated step context degrades without naming any step",
+          result.returncode == 0 and "Degraded summary" in body and bullets(body) == [],
+          f"exit={result.returncode} {body[:300]}")
+
+
+# --------------------------------------------------------------- gitignore ---
+
+
+def ignored(path: str) -> bool:
+    return subprocess.run(["git", "check-ignore", "-q", path],
+                          cwd=str(ROOT)).returncode == 0
+
+
+def gitignore_cases() -> None:
+    generated = [
+        "ci-logs/lib-suite.log",
+        "ci-logs/gates/publication-gate.status",
+        "ci-logs/gate-summary.md",
+    ]
+    for path in generated:
+        check(f"generated gate output is ignored: {path}", ignored(path))
+    check("the ci-logs directory itself is not ignored",
+          not ignored("ci-logs") and not ignored("ci-logs/gates"))
+    source = [
+        "scripts/ci_gate_summary.py",
+        "scripts/ci_gate_capture.py",
+        "scripts/test_ci_gate_summary.py",
+        "playwright.config.ts",
+        "tests/visual/dashboard.visual.ts",
+        "tests/versionConsistency.test.ts",
+        ".github/workflows/ci.yml",
+    ]
+    for path in source:
+        check(f"source and configuration stay visible: {path}", not ignored(path))
+    tracked_ignored = subprocess.run(
+        ["git", "ls-files", "-ci", "--exclude-standard"], cwd=str(ROOT),
+        capture_output=True, text=True).stdout.splitlines()
+    surprises = [line for line in tracked_ignored if not line.startswith("test-results/")]
+    check("the rules hide no tracked file outside the known test-results entries",
+          not surprises, str(surprises[:5]))
+
+    patterns = sorted(line.strip() for line in
+                      (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+                      if line.strip().startswith("ci-logs/"))
+    check("the ci-logs ignore rules cover only the three generated shapes",
+          patterns == ["ci-logs/*.log", "ci-logs/gate-summary.md", "ci-logs/gates/*.status"],
+          str(patterns))
+    # Uploads read the runner's filesystem and never consult .gitignore, so the
+    # artifact keeps every ignored file. Pinned here because it is the reason the
+    # ignore rules are safe.
+    uploads_ok = all("ci-logs/**" in WORKFLOWS[name].read_text(encoding="utf-8")
+                     for name in WORKFLOWS)
+    check("every workflow still uploads ci-logs/** despite the ignore rules", uploads_ok,
+          str([name for name in WORKFLOWS
+               if "ci-logs/**" not in WORKFLOWS[name].read_text(encoding="utf-8")]))
+
+
 def job_text(name: str) -> str:
     return WORKFLOWS[name].read_text(encoding="utf-8")
 
@@ -558,7 +873,11 @@ def main() -> int:
         base = pathlib.Path(temporary)
         capture_cases(base)
         summary_cases(base)
+        rust_naming_cases(base)
+        console_naming_cases(base)
+        order_cases(base)
     workflow_cases()
+    gitignore_cases()
     failed = [name for name, ok, _ in CHECKS if not ok]
     print(f"\nci gate summary: {len(CHECKS) - len(failed)} checks, {len(failed)} failed")
     return 1 if failed else 0

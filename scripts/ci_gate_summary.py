@@ -18,7 +18,9 @@ be downloaded. Every fact comes from evidence the job already produced:
 * `GATE_STEPS_JSON` is `${{ toJSON(steps) }}`, which carries the outcome of
   every step that has an `id`. A step that was **skipped** is reported as
   skipped, never as a failure, and a step that was **cancelled** is reported as
-  cancelled;
+  cancelled. Steps are listed in the order the context serialises them -- the
+  job's own declaration order -- never sorted by id, so a failure appears where
+  the workflow puts it;
 * `GATE_ARTIFACTS` lists the artifact names this job uploads. They are linked to
   the run's artifacts page, so a developer can download the log the summary
   names.
@@ -108,7 +110,11 @@ def read_steps(raw: str | None) -> tuple[list[dict], str]:
     if not isinstance(parsed, dict):
         return [], "the step context was not an object"
     steps = []
-    for identifier, value in sorted(parsed.items()):
+    # Insertion order, deliberately: `toJSON(steps)` serialises the step context in
+    # the job's own declaration order, so a failure is listed where the workflow
+    # puts it. Sorting by id here would reorder a job's steps by their names and
+    # misreport the order a run actually fails in.
+    for identifier, value in parsed.items():
         outcome = value.get("outcome") if isinstance(value, dict) else None
         if isinstance(outcome, str):
             steps.append({"id": identifier, "outcome": outcome})
@@ -163,10 +169,15 @@ def render(info: dict, label: str, records: list[dict], steps: list[dict],
             out.append("| --- | --- | --- |")
             for record in failing:
                 out.append("| %s | %d | `%s` |" % (record["gate"], record["exit"], record["log"]))
+        elif broken:
+            out.append("No captured gate recorded a non-zero exit status. The "
+                       "failing step is one of those listed below by its own step "
+                       "outcome.")
         else:
-            out.append("No captured gate recorded a non-zero exit status, so the "
-                       "failing step cannot be named from inside this job. It is "
-                       "one of the steps that report only to the job console"
+            out.append("No captured gate recorded a non-zero exit status and no "
+                       "step reported a non-success outcome, so the failing step "
+                       "cannot be named from inside this job. It is one of the "
+                       "steps that report only to the job console"
                        + (" (%s)" % ", ".join(console_gates) if console_gates else "")
                        + ". Open the job's console log on the run page for its "
                        "diagnostic; the run link above points to it.")
@@ -192,13 +203,14 @@ def render(info: dict, label: str, records: list[dict], steps: list[dict],
                    if records else "No gate recorded a status.")
         out.append("")
 
-    # Reported for a failure and for a cancellation, never for a pass: it lists
-    # steps the step context says did not succeed, including the cancelled ones a
-    # cancelled job leaves behind.
+    # The workflow's own step outcomes, one bullet each, in workflow order. This is
+    # how a job whose gates write logs but no status records - the Rust suite's
+    # three verifiers - names the step that failed without inventing a gate name:
+    # the id is stable, declared in the workflow, and appears in the run page.
     if broken:
-        out.append("Steps reporting a non-success outcome: "
-                   + ", ".join("`%s` = %s" % (step["id"], step["outcome"])
-                               for step in broken) + ".")
+        out.append("Steps that did not succeed (their own step outcome):")
+        out.append("")
+        out.extend("- `%s` = %s" % (step["id"], step["outcome"]) for step in broken)
         out.append("")
 
     if records:
