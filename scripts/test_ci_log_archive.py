@@ -65,7 +65,15 @@ RUST_GATE_STEP_ID = "rust-gate-contract"
 RUST_GATE_STEP_NAME = "CI Rust gate contract"
 RUST_GATE_COMMAND = "python scripts/test_ci_rust_verify_gate.py"
 DELIVERY_STEP_NAME = "Delivery evidence gate"
-DELIVERY_LAST_COMMAND = "python scripts/test_delivery_policy_scan.py"
+# The delivery block's final line. It used to be the bare policy-scan command;
+# every sub-gate now runs through the capture wrapper so its own exit status and
+# log are recorded, so the anchor moved with it. The anchor is only a position
+# marker for the mutation fixtures below - the delivery gate's behaviour is
+# covered by `scripts/test_ci_delivery_gate.py`.
+DELIVERY_LAST_COMMAND = (
+    'python scripts/ci_gate_capture.py --gate "delivery policy scan" -- '
+    "python scripts/test_delivery_policy_scan.py"
+)
 UPLOAD_TAIL = "retention-days: 7"
 EMPTY_STEP: dict = {"job": "", "name": "", "fields": {}, "duplicates": [], "with": {}, "run": None}
 

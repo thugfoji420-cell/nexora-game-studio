@@ -56,6 +56,12 @@ jobs:
         with:
           workspaces: src-tauri
 
+      # The log-capture wrapper needs a predictable interpreter, so the runner's
+      # own Python is not assumed: this pins the same version ci.yml uses.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Provision llama.cpp sidecar binaries
         shell: pwsh
         run: |
@@ -98,16 +104,16 @@ jobs:
         run: npm ci
 
       - name: Secret scan
-        run: npm run secrets:check
+        run: python scripts/ci_gate_capture.py --gate "Secret scan" -- npm run secrets:check
 
       - name: Frontend tests
         # Rust tests are intentionally not run in CI: several unit tests assert
         # that local AI engine installs exist (C:\AI\... discovery probes) and
         # only pass on a configured development machine.
-        run: npm run test:js
+        run: python scripts/ci_gate_capture.py --gate "Frontend tests" -- npm run test:js
 
       - name: Build installer
-        run: npm run tauri build
+        run: python scripts/ci_gate_capture.py --gate "Build installer" -- npm run tauri build
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
@@ -122,3 +128,26 @@ jobs:
         with:
           files: src-tauri/target/release/bundle/nsis/*.exe
           generate_release_notes: true
+
+      # Summary for the release job, written before the failure upload so its own
+      # report is part of `release-failure-log`. `if: always()` is what makes it
+      # run after a failure or a cancellation; it never fails the job itself.
+      - name: CI gate summary
+        if: always()
+        env:
+          GATE_JOB_STATUS: ${{ job.status }}
+          GATE_STEPS_JSON: ${{ toJSON(steps) }}
+          GATE_ARTIFACTS: nexora-windows-installer-${{ github.ref_name }}; release-failure-log
+          GATE_CONSOLE_GATES: Verify tag matches project versions; Provision llama.cpp sidecar binaries; Assert sidecar layout matches tauri.conf.json; Upload installer artifact; Publish GitHub Release
+        run: python scripts/ci_gate_summary.py --job "Windows installer"
+
+      # Failure evidence for this job: the captured gate logs and the summary. A
+      # successful release still publishes only its installer artifact.
+      - name: Upload release failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-failure-log
+          path: ci-logs/**
+          if-no-files-found: ignore
+          retention-days: 7

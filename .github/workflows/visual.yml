@@ -28,8 +28,33 @@ jobs:
       - name: Install Playwright Chromium
         run: npx playwright install chromium
 
+      # The capture wrapper needs a predictable interpreter, so the runner's own
+      # Python is not assumed: this pins the same version ci.yml uses.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The gate's own output comes from Playwright, but a failed assertion is
+      # easier to read in a log file than in a console someone has to scroll, so
+      # it is teed into ci-logs/ for the failure artifact below. The comparison
+      # itself, its threshold and its baseline are untouched: this only records
+      # what the existing command printed and keeps its exit status.
       - name: Visual regression check (dashboard @ 1366x768)
-        run: npm run test:visual
+        id: visual-check
+        run: python scripts/ci_gate_capture.py --gate "Visual regression check (dashboard @ 1366x768)" -- npm run test:visual
+
+      # One summary for the job: names the failing gate from its recorded exit
+      # status, links the screenshot artifact, and reports a skipped step as
+      # skipped. `if: always()` is what makes it run after a failure; it never
+      # fails the job itself. It is placed before the uploads so its own report
+      # lands in the failure artifact.
+      - name: CI gate summary
+        if: always()
+        env:
+          GATE_JOB_STATUS: ${{ job.status }}
+          GATE_STEPS_JSON: ${{ toJSON(steps) }}
+          GATE_ARTIFACTS: dashboard-screenshots; visual-failure-log
+        run: python scripts/ci_gate_summary.py --job "Dashboard screenshot"
 
       - name: Upload screenshots and diffs
         if: always()
@@ -40,3 +65,14 @@ jobs:
             test-results/**
             tests/visual/**-snapshots/**
           if-no-files-found: ignore
+
+      # Failure evidence: the gate log and the summary, kept apart from the
+      # screenshot artifact so an ordinary passing run publishes nothing here.
+      - name: Upload visual failure log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-failure-log
+          path: ci-logs/**
+          if-no-files-found: ignore
+          retention-days: 7

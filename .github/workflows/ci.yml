@@ -54,14 +54,14 @@ jobs:
       # then re-runs the differential, so a forged baseline or receipt cannot pass
       # by describing changed scoring. Static-only invocations are advisory.
       - name: Scoring contract drift guard (static + behavioural parity)
-        run: python scripts/test_scorer_parity_guard.py --check --rescore scripts/rescore_nexora_2_1.py
+        run: python scripts/ci_gate_capture.py --gate "Scoring contract drift guard" -- python scripts/test_scorer_parity_guard.py --check --rescore scripts/rescore_nexora_2_1.py
 
       # A guard is only worth running if it can still fail: its self-test applies
       # real drift mutations to a scratch copy of the tree and checks the verdict
       # and exit status, so a guard that quietly stopped detecting scoring drift
       # turns red here instead of passing forever.
       - name: Scoring guard self-test (the guard still detects drift)
-        run: python scripts/test_scorer_parity_guard.py --self-test
+        run: python scripts/ci_gate_capture.py --gate "Scoring guard self-test" -- python scripts/test_scorer_parity_guard.py --self-test
 
       # A scorer that loads but returns a result the differential cannot read --
       # wrong types, an empty result, mixed key types, a category production
@@ -69,7 +69,7 @@ jobs:
       # documented exit status, never a traceback, and must not write a receipt.
       # This drives the real loader, the validator and both CLIs.
       - name: Scoring rescore-result refusal suite
-        run: python scripts/test_scorer_parity_rescore_inputs.py
+        run: python scripts/ci_gate_capture.py --gate "Scoring rescore-result refusal suite" -- python scripts/test_scorer_parity_rescore_inputs.py
 
       # Approval digests are content digests, so they must not depend on the
       # checkout's line endings: the approved scorer hashes identically from an
@@ -77,7 +77,7 @@ jobs:
       # Windows checkout that failed to normalise would otherwise look like
       # tampering, or worse, mask real tampering.
       - name: Scoring digest portability (LF and CRLF checkouts)
-        run: python scripts/test_scorer_parity_digest_portability.py
+        run: python scripts/ci_gate_capture.py --gate "Scoring digest portability" -- python scripts/test_scorer_parity_digest_portability.py
 
       # The Tauri build script resolves `bundle.externalBin` to
       # `src-tauri/binaries/llama-server-x86_64-pc-windows-msvc.exe` and refuses
@@ -136,13 +136,13 @@ jobs:
           Write-Host "Sidecar layout OK ($count files)"
 
       - name: Every Rust target compiles
-        run: cargo check --all-targets --manifest-path src-tauri/Cargo.toml
+        run: python scripts/ci_gate_capture.py --gate "Every Rust target compiles" -- cargo check --all-targets --manifest-path src-tauri/Cargo.toml
 
       # Shared corpus, both verifiers, one command. The corpus is repository
       # files and the command fails when it is missing or short, so a skip
       # cannot be reported as a pass.
       - name: Shared contract parity (Python + Rust)
-        run: python scripts/check_parity.py
+        run: python scripts/ci_gate_capture.py --gate "Shared contract parity" -- python scripts/check_parity.py
 
       # Tier A/B LOD0 evidence is a claim about artifact *bytes*, and JSON can be
       # written by hand. `verify_lod0_evidence.py` re-hashes the artifact and
@@ -153,16 +153,16 @@ jobs:
       # is verified with
       #   python scripts/verify_lod0_evidence.py --report <report.json> --dir <artifacts>
       - name: LOD0 artifact verifier fixtures
-        run: python scripts/test_verify_lod0_evidence.py
+        run: python scripts/ci_gate_capture.py --gate "LOD0 artifact verifier fixtures" -- python scripts/test_verify_lod0_evidence.py
 
       - name: Rust contract verifier suite
-        run: python scripts/ci_rust_verify.py --filter blender_adapter --min-passed 60
+        run: python scripts/ci_gate_capture.py --gate "Rust contract verifier suite" -- python scripts/ci_rust_verify.py --filter blender_adapter --min-passed 60
 
       # Static contract for the frontend typecheck gate: the job installs from
       # the lockfile, runs the declared `tsc --noEmit`, and stays Node-only. It
       # does not replace the real typecheck, which the frontend job performs.
       - name: CI typecheck gate contract
-        run: python scripts/test_ci_typecheck_gate.py
+        run: python scripts/ci_gate_capture.py --gate "CI typecheck gate contract" -- python scripts/test_ci_typecheck_gate.py
 
       # The suite runners must fail closed: a crashed, timed-out, skipped or
       # truncated run must never look like a pass. These tests drive the real
@@ -332,30 +332,157 @@ jobs:
         id: rust-gate-contract
         run: python scripts/test_ci_rust_verify_gate.py
 
+      # The failure-reporting contract itself, and it is captured like the gates
+      # it describes: the wrapper must keep a gate's own exit status and write its
+      # log, the summary must name the failing gate and never fail the job, and
+      # every job in these workflows must keep a summary step that runs on
+      # every outcome plus a log artifact the summary links.
+      - name: CI gate summary contract
+        run: python scripts/ci_gate_capture.py --gate "CI gate summary contract" -- python scripts/test_ci_gate_summary.py
+
+      # The delivery gate's own orchestration contract: its 16 sub-gates run in
+      # order, every one of them runs even after an earlier failure, the parent
+      # step fails when any of them failed, and each one's exit status and log are
+      # recorded. The checks drive the real block from this file with a simulated
+      # sub-gate runner, because the failure being fixed only appears when a
+      # middle sub-gate fails and the last one passes.
+      - name: Delivery evidence gate contract
+        run: python scripts/ci_gate_capture.py --gate "Delivery evidence gate contract" -- python scripts/test_ci_delivery_gate.py
+
       # The delivery evidence gate. `publication_gate` proves the staging copy is
       # what gets verified and delivered; `r4q_adversarial_tests` attacks it with
       # hand-built hostile publications (hard links, self-expanding manifests,
       # stale attestations). Both are fixture-based, so no publication is needed.
+      # Sixteen independent sub-gates, one step. The hosted pwsh wrapper decides
+      # the step's status from the *last* native command it ran, so before this
+      # change an early sub-gate could fail -- with 15 checks still to run -- and
+      # the step stayed green as long as the final one passed. That is the hosted
+      # wrapper's default. `$ErrorActionPreference` does not help: it acts on
+      # PowerShell errors, never on a native process's exit code. So every
+      # sub-gate runs through the capture wrapper (which writes its own log and
+      # status record) and its exit status is read on the very next statement. No
+      # sub-gate is skipped on a
+      # failure: these are independent pieces of evidence about different
+      # publications, so stopping at the first would hide the rest. The step fails
+      # if any of them failed, names the first failure and lists them all.
       - name: Delivery evidence gate
         run: |
-          python scripts/ci_rust_verify.py --filter publication_gate --min-passed 13
-          python scripts/ci_rust_verify.py --filter r4q_adversarial --min-passed 9
-          python scripts/ci_rust_verify.py --filter r4r_escape_tests --min-passed 13
-          python scripts/ci_rust_verify.py --filter r4r_signature_tests --min-passed 11
+          $ErrorActionPreference = 'Continue'
+          $ran = 0
+          $failed = New-Object System.Collections.Generic.List[string]
+
+          python scripts/ci_gate_capture.py --gate "publication_gate" -- python scripts/ci_rust_verify.py --filter publication_gate --min-passed 13
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("publication_gate (exit $code)") }
+
+          python scripts/ci_gate_capture.py --gate "r4q_adversarial" -- python scripts/ci_rust_verify.py --filter r4q_adversarial --min-passed 9
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("r4q_adversarial (exit $code)") }
+
+          python scripts/ci_gate_capture.py --gate "r4r_escape_tests" -- python scripts/ci_rust_verify.py --filter r4r_escape_tests --min-passed 13
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("r4r_escape_tests (exit $code)") }
+
+          python scripts/ci_gate_capture.py --gate "r4r_signature_tests" -- python scripts/ci_rust_verify.py --filter r4r_signature_tests --min-passed 11
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("r4r_signature_tests (exit $code)") }
+
           # R-4s: the LOD0 tier is decided at the delivery boundary, not only at
           # publication time.
-          python scripts/ci_rust_verify.py --filter lod0_evidence --min-passed 15
-          python scripts/ci_rust_verify.py --filter r4s_tier_tests --min-passed 7
-          python scripts/ci_rust_verify.py --filter r4t_delivery_tests --min-passed 5
-          python scripts/ci_rust_verify.py --filter r4u_publication_tests --min-passed 14
-          python scripts/ci_rust_verify.py --filter r4v_journal_tests --min-passed 15
-          python scripts/ci_rust_verify.py --filter r4w_fault_tests --min-passed 16
-          python scripts/ci_rust_verify.py --filter r4x_retention_tests --min-passed 10
-          python scripts/ci_rust_verify.py --filter r4y_acl_tests --min-passed 6
-          python scripts/ci_rust_verify.py --filter r4z_marker_tests --min-passed 6
-          python scripts/ci_rust_verify.py --filter r4aa_orphan_tests --min-passed 9
-          python scripts/ci_rust_verify.py --filter r4ab_gap_tests --min-passed 5
-          python scripts/test_delivery_policy_scan.py
+          python scripts/ci_gate_capture.py --gate "lod0_evidence" -- python scripts/ci_rust_verify.py --filter lod0_evidence --min-passed 15
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("lod0_evidence (exit $code)") }
+
+          python scripts/ci_gate_capture.py --gate "r4s_tier_tests" -- python scripts/ci_rust_verify.py --filter r4s_tier_tests --min-passed 7
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("r4s_tier_tests (exit $code)") }
+
+          python scripts/ci_gate_capture.py --gate "r4t_delivery_tests" -- python scripts/ci_rust_verify.py --filter r4t_delivery_tests --min-passed 5
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("r4t_delivery_tests (exit $code)") }
+
+          python scripts/ci_gate_capture.py --gate "r4u_publication_tests" -- python scripts/ci_rust_verify.py --filter r4u_publication_tests --min-passed 14
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("r4u_publication_tests (exit $code)") }
+
+          python scripts/ci_gate_capture.py --gate "r4v_journal_tests" -- python scripts/ci_rust_verify.py --filter r4v_journal_tests --min-passed 15
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("r4v_journal_tests (exit $code)") }
+
+          python scripts/ci_gate_capture.py --gate "r4w_fault_tests" -- python scripts/ci_rust_verify.py --filter r4w_fault_tests --min-passed 16
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("r4w_fault_tests (exit $code)") }
+
+          python scripts/ci_gate_capture.py --gate "r4x_retention_tests" -- python scripts/ci_rust_verify.py --filter r4x_retention_tests --min-passed 10
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("r4x_retention_tests (exit $code)") }
+
+          python scripts/ci_gate_capture.py --gate "r4y_acl_tests" -- python scripts/ci_rust_verify.py --filter r4y_acl_tests --min-passed 6
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("r4y_acl_tests (exit $code)") }
+
+          python scripts/ci_gate_capture.py --gate "r4z_marker_tests" -- python scripts/ci_rust_verify.py --filter r4z_marker_tests --min-passed 6
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("r4z_marker_tests (exit $code)") }
+
+          python scripts/ci_gate_capture.py --gate "r4aa_orphan_tests" -- python scripts/ci_rust_verify.py --filter r4aa_orphan_tests --min-passed 9
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("r4aa_orphan_tests (exit $code)") }
+
+          python scripts/ci_gate_capture.py --gate "r4ab_gap_tests" -- python scripts/ci_rust_verify.py --filter r4ab_gap_tests --min-passed 5
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("r4ab_gap_tests (exit $code)") }
+
+          python scripts/ci_gate_capture.py --gate "delivery policy scan" -- python scripts/test_delivery_policy_scan.py
+          $code = $LASTEXITCODE; $ran += 1
+          if ($code -ne 0) { $failed.Add("delivery policy scan (exit $code)") }
+
+          # Aggregate after every sub-gate has run: the first failure is preserved
+          # as its own line, every failure is listed, and a later pass can never
+          # overwrite an earlier one. The per-sub-gate exit codes are already in
+          # ci-logs/gates/*.status, so the job summary names each one.
+          if ($failed.Count -gt 0) {
+            Write-Host "DELIVERY EVIDENCE FAILED: $($failed.Count) of $ran sub-gate(s) failed"
+            Write-Host "  first failure: $($failed[0])"
+            foreach ($entry in $failed) { Write-Host "  FAILED $entry" }
+            exit 1
+          }
+          Write-Host "DELIVERY EVIDENCE OK: all $ran sub-gate(s) passed"
+          exit 0
+
+      # One summary for the whole job, written even when an earlier step failed
+      # or the job was cancelled (`if: always()`). It names the failing gate from
+      # the exit status each captured step recorded, links the log artifact below,
+      # and reports a skipped step as skipped rather than failed. The five steps
+      # listed as console-only are the ones whose exact command lines are pinned
+      # by other gates here, so they cannot carry the capture wrapper: their
+      # diagnostics stay in the job console, and the summary says so instead of
+      # guessing which one failed. The step exits 0 on its own errors, because a
+      # reporting step must never add a second failure to a job.
+      - name: CI gate summary
+        if: always()
+        env:
+          GATE_JOB_STATUS: ${{ job.status }}
+          GATE_STEPS_JSON: ${{ toJSON(steps) }}
+          GATE_ARTIFACTS: evidence-contract-failure-logs
+          GATE_CONSOLE_GATES: Provision llama.cpp sidecar binaries; Assert sidecar layout matches tauri.conf.json; Suite runner hardening contract; CI failure-log archive contract; CI Rust gate contract
+        run: python scripts/ci_gate_summary.py --job "Evidence contract"
+
+      # Failure evidence for every captured gate in this job: the exact command,
+      # its working directory, its output and its exit status, plus the summary.
+      # The hardening archive keeps its own dedicated artifact above (conditioned
+      # on its own step), so it is excluded here rather than published twice. A
+      # passing job publishes nothing.
+      - name: Upload evidence-contract failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-contract-failure-logs
+          path: |
+            ci-logs/**
+            !ci-logs/suite-runner-hardening.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Frontend typecheck: the declared TypeScript compiler and the repository's
   # strict `tsconfig.json`, installed from the committed lockfile. Node only —
@@ -373,11 +500,50 @@ jobs:
           node-version: "22"
           cache: npm
 
+      # Both gates below tee their output into ci-logs/ so a failure has a
+      # downloadable diagnostic instead of a console line. `set -o pipefail` and
+      # the explicit `rc` hand-off are what keep the pipeline from swallowing the
+      # exit status: `bash -e` alone would report the tee's status. The status
+      # file is the same gate<TAB>exit<TAB>log record the capture wrapper writes,
+      # so the summary can attribute these two steps.
       - name: Install dependencies from the lockfile
-        run: npm ci
+        id: install
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs/gates
+          rc=0
+          npm ci 2>&1 | tee ci-logs/npm-ci.log || rc=$?
+          printf '%s\t%s\t%s\n' "Install dependencies from the lockfile" "$rc" ci-logs/npm-ci.log > ci-logs/gates/npm-ci.status
+          exit "$rc"
 
       - name: TypeScript typecheck (strict tsconfig)
-        run: npm run typecheck
+        id: typecheck
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs/gates
+          rc=0
+          npm run typecheck 2>&1 | tee ci-logs/typecheck.log || rc=$?
+          printf '%s\t%s\t%s\n' "TypeScript typecheck (strict tsconfig)" "$rc" ci-logs/typecheck.log > ci-logs/gates/typecheck.status
+          exit "$rc"
+
+      - name: CI gate summary
+        if: always()
+        env:
+          GATE_JOB_STATUS: ${{ job.status }}
+          GATE_STEPS_JSON: ${{ toJSON(steps) }}
+          GATE_ARTIFACTS: frontend-typecheck-failure-log
+        run: python3 scripts/ci_gate_summary.py --job "Frontend typecheck"
+
+      # The compiler output is the diagnostic: npm's own error for a lockfile
+      # mismatch, or tsc's first type error with its file and position.
+      - name: Upload frontend typecheck failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-typecheck-failure-log
+          path: ci-logs/**
+          if-no-files-found: ignore
+          retention-days: 7
 
   # The whole Rust library suite. `scripts/ci_rust_verify.py` requires a real
   # test summary with zero failures and a minimum number of passing tests, so a
@@ -499,6 +665,20 @@ jobs:
           echo "evaluator, scoring, adversarial) run locally via" >> $env:GITHUB_STEP_SUMMARY
           echo "python scripts/run_blender_suite.py scripts/<suite>.py" >> $env:GITHUB_STEP_SUMMARY
           echo "because the runner has no Blender installation." >> $env:GITHUB_STEP_SUMMARY
+
+      # Summary for this job, written before the log upload so its own report is
+      # part of `rust-gate-logs`. Each gate here already writes its own log via
+      # `--log-file`; this names the failing one, links the artifact and reports
+      # skipped steps as skipped. `if: always()` is what makes it run after a
+      # failure; it never fails the job itself.
+      - name: CI gate summary
+        if: always()
+        env:
+          GATE_JOB_STATUS: ${{ job.status }}
+          GATE_STEPS_JSON: ${{ toJSON(steps) }}
+          GATE_ARTIFACTS: rust-gate-logs
+          GATE_CONSOLE_GATES: Provision llama.cpp sidecar binaries; Assert sidecar layout matches tauri.conf.json; Record the Blender suites as a local requirement
+        run: python scripts/ci_gate_summary.py --job "Rust library suite"
 
       # Evidence: every gate above wrote its exact command, exit status and full
       # output into ci-logs/, and the console log carries the same. The upload is
