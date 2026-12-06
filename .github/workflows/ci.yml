@@ -462,12 +462,14 @@ jobs:
       # TaskDialogIndirect import fails and the process dies with
       # 0xc0000139 before main. `--through-manifest` runs the suite through
       # `scripts/fix_test_manifest.py`, the documented wrapper, and still
-      # requires a real libtest summary with zero failures and >= 2400 passes,
-      # so a patch that runs nothing cannot pass. The floor is the measured
-      # suite (2426) minus a small margin: a truncated or filtered run, or a
-      # Windows-gated module disappearing, drops below it.
+      # requires a real libtest summary with zero failures and >= 2181 passes,
+      # so a patch that runs nothing cannot pass. The floor is the ceiling this
+      # suite can reach as a clean checkout discovers it: hosted run 47610779273
+      # executed 2187 tests (6 ignored, 0 filtered out), so at most 2181 can
+      # pass. An earlier 2400 floor came from a local worktree whose untracked
+      # test modules no checkout contains; it was unreachable, not a margin.
       - name: Rust library test suite (manifest-patched)
-        run: python scripts/ci_rust_verify.py --through-manifest --min-passed 2400 --log-file ci-logs/lib-suite.log
+        run: python scripts/ci_rust_verify.py --through-manifest --min-passed 2181 --log-file ci-logs/lib-suite.log
 
       # Doc tests spawn no cargo test harness, so they need no manifest patch.
       # They still go through the summary gate (doc-tests.log is uploaded with

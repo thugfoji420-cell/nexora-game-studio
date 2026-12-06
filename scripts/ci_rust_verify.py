@@ -3,7 +3,7 @@
 
     python scripts/ci_rust_verify.py            # the whole library suite
     python scripts/ci_rust_verify.py --filter blender_adapter --min-passed 60
-    python scripts/ci_rust_verify.py --through-manifest --min-passed 2400
+    python scripts/ci_rust_verify.py --through-manifest --min-passed 2181
     python scripts/ci_rust_verify.py --through-manifest \
         --test-target respan_export --test-target workspace_boundary --min-passed 13
 
