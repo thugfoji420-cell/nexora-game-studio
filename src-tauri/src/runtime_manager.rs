@@ -2145,7 +2145,12 @@ impl RuntimeManager {
     }
 
     pub fn discover_a1111() -> Option<RuntimeConfig> {
-        let base_path = PathBuf::from(r"C:\AI\stable-diffusion-webui");
+        Self::discover_a1111_at(Path::new(r"C:\AI\stable-diffusion-webui"))
+    }
+
+    /// A1111 discovery over an explicit install root, so tests can point it at a
+    /// fixture tree instead of the machine's install.
+    fn discover_a1111_at(base_path: &Path) -> Option<RuntimeConfig> {
         let venv_python = base_path.join("venv").join("Scripts").join("python.exe");
         let launch_py = base_path.join("launch.py");
         let launcher = base_path.join("webui-user.bat");
@@ -2198,7 +2203,10 @@ impl RuntimeManager {
     }
 
     pub fn discover_hunyuan3d() -> Option<RuntimeConfig> {
-        let base_path = PathBuf::from(r"C:\AI\Hunyuan3D");
+        Self::discover_hunyuan3d_at(Path::new(r"C:\AI\Hunyuan3D"))
+    }
+
+    fn discover_hunyuan3d_at(base_path: &Path) -> Option<RuntimeConfig> {
         let entrypoint = base_path.join("api_server.py");
 
         if entrypoint.exists() {
@@ -2234,11 +2242,20 @@ impl RuntimeManager {
     /// install lives next to the other AI engines in `C:\AI\ComfyUI`, so it
     /// is discovered the same way and auto-started like A1111/Hunyuan3D.
     pub fn discover_comfyui() -> Option<RuntimeConfig> {
-        let base_path = PathBuf::from(r"C:\AI\ComfyUI");
+        Self::discover_comfyui_at(Path::new(r"C:\AI\ComfyUI"), comfyui_cuda_available)
+    }
+
+    /// ComfyUI discovery with an injected CUDA probe. The probe decides the
+    /// `--cpu` fallback, so tests can assert both verdicts deterministically
+    /// rather than reading the process-wide cache the production wrapper uses.
+    fn discover_comfyui_at(
+        base_path: &Path,
+        cuda_available: impl Fn(&Path) -> bool,
+    ) -> Option<RuntimeConfig> {
         let entrypoint = base_path.join("main.py");
 
         if entrypoint.exists() {
-            let python = find_service_python(&base_path)?;
+            let python = find_service_python(base_path)?;
             let mut startup_args = vec![
                 entrypoint.to_string_lossy().to_string(),
                 "--listen".to_string(),
@@ -2250,7 +2267,7 @@ impl RuntimeManager {
             // (`torch.cuda.current_device()` raises) unless `--cpu` is set.
             // Wan still works on CPU, just slowly, so probe the venv torch
             // once and fall back to CPU mode instead of crash-looping.
-            if !comfyui_cuda_available(&python) {
+            if !cuda_available(&python) {
                 startup_args.push("--cpu".to_string());
             }
             Some(RuntimeConfig {
@@ -2273,9 +2290,12 @@ impl RuntimeManager {
     }
 
     pub fn discover_blender() -> Option<RuntimeConfig> {
-        let executable =
-            PathBuf::from(r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe");
+        Self::discover_blender_at(Path::new(
+            r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe",
+        ))
+    }
 
+    fn discover_blender_at(executable: &Path) -> Option<RuntimeConfig> {
         if executable.exists() {
             Some(RuntimeConfig {
                 runtime_id: "blender".to_string(),
@@ -2511,20 +2531,69 @@ mod tests {
         assert!(state.process_id.is_none());
     }
 
+    /// A fixture file and its parent directories. Discovery only checks that the
+    /// path exists; whether it is a *usable* executable is `blender_readiness`'s
+    /// contract, not this layer's.
+    fn fixture_file(path: &Path) -> PathBuf {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, b"fixture").unwrap();
+        path.to_path_buf()
+    }
+
     #[test]
     fn test_discover_a1111() {
-        let config = RuntimeManager::discover_a1111();
-        assert!(config.is_some());
-        let config = config.unwrap();
+        // Nothing installed: None.
+        let empty = tempfile::tempdir().unwrap();
+        assert!(RuntimeManager::discover_a1111_at(empty.path()).is_none());
+
+        // venv python + launch.py, and it wins over webui-user.bat when both
+        // candidates are present.
+        let install = tempfile::tempdir().unwrap();
+        let venv_python =
+            fixture_file(&install.path().join("venv").join("Scripts").join("python.exe"));
+        std::fs::write(install.path().join("launch.py"), b"#").unwrap();
+        std::fs::write(install.path().join("webui-user.bat"), b"@echo off").unwrap();
+        let config = RuntimeManager::discover_a1111_at(install.path()).unwrap();
         assert_eq!(config.runtime_id, "automatic1111");
         assert_eq!(config.base_url, Some("http://127.0.0.1:7860".to_string()));
+        assert_eq!(config.health_endpoint, Some("/sdapi/v1/options".to_string()));
+        assert_eq!(
+            config.launcher_path.as_deref().map(Path::new),
+            Some(venv_python.as_path()),
+            "the venv interpreter must win over the launcher script"
+        );
+        assert!(config.startup_args.iter().any(|a| a == "--api"));
+
+        // Launcher-script-only install: still discovered, with the bat as launcher.
+        let launcher_only = tempfile::tempdir().unwrap();
+        std::fs::write(launcher_only.path().join("webui-user.bat"), b"@echo off").unwrap();
+        let config = RuntimeManager::discover_a1111_at(launcher_only.path()).unwrap();
+        let expected_launcher = launcher_only.path().join("webui-user.bat");
+        assert_eq!(
+            config.launcher_path.as_deref().map(Path::new),
+            Some(expected_launcher.as_path()),
+            "a launcher-script-only install launches through webui-user.bat"
+        );
     }
 
     #[test]
     fn test_discover_hunyuan3d() {
-        let config = RuntimeManager::discover_hunyuan3d();
-        assert!(config.is_some());
-        let config = config.unwrap();
+        // No entrypoint: None, even though the machine running the tests has
+        // python on PATH — the PATH fallback is consulted only after the
+        // entrypoint is found.
+        let empty = tempfile::tempdir().unwrap();
+        assert!(
+            RuntimeManager::discover_hunyuan3d_at(empty.path()).is_none(),
+            "a tree without api_server.py must not be discovered"
+        );
+
+        let install = tempfile::tempdir().unwrap();
+        std::fs::write(install.path().join("api_server.py"), b"#").unwrap();
+        let venv_python =
+            fixture_file(&install.path().join(".venv").join("Scripts").join("python.exe"));
+        let config = RuntimeManager::discover_hunyuan3d_at(install.path()).unwrap();
         assert_eq!(config.runtime_id, "hunyuan3d");
         assert_eq!(config.base_url, Some("http://127.0.0.1:8081".to_string()));
         assert!(
@@ -2533,35 +2602,91 @@ mod tests {
                 .iter()
                 .any(|a| a.contains("limit-model-concurrency"))
         );
+        assert_eq!(
+            config.launcher_path.as_deref().map(Path::new),
+            Some(venv_python.as_path()),
+            "the fixture venv interpreter must win over the PATH fallback"
+        );
+        // Coverage note: `find_service_python`'s `which python` fallback (taken
+        // only when the entrypoint exists but no venv does) is deliberately not
+        // asserted here — proving it would need a host without python on PATH,
+        // which is not reproducible. The venv-over-PATH precedence above is the
+        // part this layer guarantees deterministically.
     }
 
     #[test]
     fn test_discover_comfyui() {
-        let config = RuntimeManager::discover_comfyui();
-        assert!(config.is_some());
-        let config = config.unwrap();
-        assert_eq!(config.runtime_id, "comfyui");
-        assert_eq!(config.base_url, Some("http://127.0.0.1:8188".to_string()));
-        assert_eq!(config.health_endpoint, Some("/system_stats".to_string()));
-        assert_eq!(config.runtime_type, RuntimeType::Comfyui);
-        assert!(config.auto_start);
-        assert!(config.startup_args.iter().any(|a| a.ends_with("main.py")));
-        // The CPU fallback flag must track the actual CUDA probe result.
-        let python = Path::new(config.launcher_path.as_deref().unwrap());
-        assert_eq!(
-            config.startup_args.iter().any(|a| a == "--cpu"),
-            !comfyui_cuda_available(python)
+        let empty = tempfile::tempdir().unwrap();
+        assert!(RuntimeManager::discover_comfyui_at(empty.path(), |_| true).is_none());
+
+        let install = tempfile::tempdir().unwrap();
+        std::fs::write(install.path().join("main.py"), b"#").unwrap();
+        let venv_python =
+            fixture_file(&install.path().join(".venv").join("Scripts").join("python.exe"));
+
+        // No CUDA: the CPU fallback must be added, and the probe must have been
+        // asked about this install's service python exactly once.
+        let probed = std::cell::RefCell::new(Vec::new());
+        let cpu = RuntimeManager::discover_comfyui_at(install.path(), |python| {
+            probed.borrow_mut().push(python.to_path_buf());
+            false
+        })
+        .unwrap();
+        assert_eq!(cpu.runtime_id, "comfyui");
+        assert_eq!(cpu.base_url, Some("http://127.0.0.1:8188".to_string()));
+        assert_eq!(cpu.health_endpoint, Some("/system_stats".to_string()));
+        assert_eq!(cpu.runtime_type, RuntimeType::Comfyui);
+        assert!(cpu.auto_start);
+        assert!(cpu.startup_args.iter().any(|a| a.ends_with("main.py")));
+        assert!(
+            cpu.startup_args.iter().any(|a| a == "--cpu"),
+            "a probe that reports no CUDA must select the CPU fallback"
         );
+        assert_eq!(probed.borrow().len(), 1, "the probe runs exactly once");
+        assert_eq!(probed.borrow()[0].as_path(), venv_python.as_path());
+        assert_eq!(
+            cpu.launcher_path.as_deref().map(Path::new),
+            Some(venv_python.as_path())
+        );
+
+        // CUDA present: the probe decides *only* the fallback flag — every other
+        // part of the config is unchanged.
+        let gpu = RuntimeManager::discover_comfyui_at(install.path(), |_| true).unwrap();
+        assert!(
+            !gpu.startup_args.iter().any(|a| a == "--cpu"),
+            "a probe that reports CUDA must not force the CPU fallback"
+        );
+        assert_eq!(
+            gpu.startup_args,
+            cpu.startup_args
+                .iter()
+                .filter(|arg| arg.as_str() != "--cpu")
+                .cloned()
+                .collect::<Vec<String>>(),
+            "the CUDA verdict must change nothing but the fallback flag"
+        );
+        assert_eq!(gpu.launcher_path, cpu.launcher_path);
+        assert_eq!(gpu.base_url, cpu.base_url);
+        assert_eq!(gpu.health_endpoint, cpu.health_endpoint);
     }
 
     #[test]
     fn test_discover_blender() {
-        let config = RuntimeManager::discover_blender();
-        assert!(config.is_some());
-        let config = config.unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        assert!(RuntimeManager::discover_blender_at(&empty.path().join("blender.exe"))
+            .is_none());
+
+        let install = tempfile::tempdir().unwrap();
+        let executable = fixture_file(&install.path().join("Blender 5.2").join("blender.exe"));
+        let config = RuntimeManager::discover_blender_at(&executable).unwrap();
         assert_eq!(config.runtime_id, "blender");
         assert_eq!(config.kind, RuntimeKind::OnDemandExecutable);
         assert!(!config.auto_start);
+        assert_eq!(config.base_url, None);
+        assert_eq!(
+            config.launcher_path.as_deref().map(Path::new),
+            Some(executable.as_path())
+        );
     }
 
     #[test]

@@ -15126,9 +15126,21 @@ mod tests {
             },
         ));
 
+        // The claim-time readiness gate runs before the stubbed pass and reads
+        // `blender_manual_executable`. Hand it the same fixture executable the
+        // creation call already validated, exactly as the app's worker hands it
+        // the configured Blender path; without it the gate falls back to host
+        // discovery and refuses the queued job on a machine without Blender.
         assert!(
-            tick_with_configs(&project, "worker", TickInputs::default())
-                .expect("the worker must finish without an illegal transition"),
+            tick_with_configs(
+                &project,
+                "worker",
+                TickInputs {
+                    blender_manual_executable: Some(blender.clone()),
+                    ..Default::default()
+                },
+            )
+            .expect("the worker must finish without an illegal transition"),
             "the queued pass must be claimed and run"
         );
         let (status, completions, error_code): (String, i64, Option<String>) = project

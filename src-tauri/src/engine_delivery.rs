@@ -573,9 +573,6 @@ fn deliver_inner(
     if !destination_folder.starts_with(request.project_root) {
         return Err("destination resolves outside the project root".into());
     }
-    std::fs::create_dir_all(&destination_folder)
-        .map_err(|error| format!("could not create destination folder: {error}"))?;
-
     // Unreal cannot import glTF, so its delivered file is an FBX conversion.
     // It is converted **fresh** from the verified master in this call and never
     // taken from a cache: a cached FBX could belong to an older master, and its
@@ -608,6 +605,14 @@ fn deliver_inner(
     };
     let stem = safe_stem(request.filename, "asset");
     let target_path = destination_folder.join(format!("{stem}.{}", plan.target_format));
+
+    // The destination is created only now that the source — and, for Unreal, the
+    // FBX conversion — has been resolved: a refusal before this point must not
+    // leave an empty destination folder in the user's project. It must still come
+    // before `check_destination_identity`, which canonicalizes the folder and so
+    // needs it to exist.
+    std::fs::create_dir_all(&destination_folder)
+        .map_err(|error| format!("could not create destination folder: {error}"))?;
 
     // The destination must still be the approved one. A folder swapped for a
     // junction or symlink since it was created resolves outside the project, so
