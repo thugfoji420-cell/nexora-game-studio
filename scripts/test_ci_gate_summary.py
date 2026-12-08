@@ -805,13 +805,14 @@ def workflow_cases() -> None:
           sum(1 for step in evidence if "ci_gate_capture.py" in command(step)) >= 9,
           str(sum(1 for step in evidence if "ci_gate_capture.py" in command(step))))
 
-    # Frontend: the shell-only capture has to keep the exit status.
+    # Frontend: each shell-only capture has to keep the exit status.
     frontend = parsed["ci"]["frontend-typecheck"]
     frontend_run = "\n".join(step["run"] or "" for step in frontend)
     check("the frontend gates tee their output and keep the pipeline's exit status",
-          frontend_run.count("set -o pipefail") == 2
+          frontend_run.count("set -o pipefail") == 3
           and "tee ci-logs/typecheck.log || rc=$?" in frontend_run
-          and frontend_run.count('exit "$rc"') == 2, frontend_run[:300])
+          and "tee ci-logs/approval-guard.log || rc=$?" in frontend_run
+          and frontend_run.count('exit "$rc"') == 3, frontend_run[:300])
 
     # Rust suite: each verifier already writes its own log, and the unconditional
     # upload carries them all.

@@ -103,6 +103,18 @@ def main() -> int:
             "ci-logs/typecheck.log",
         ),
     )
+    # The approval guard's focused suite is the job's third captured gate. It has
+    # to be the reviewed direct runner invocation - never an npm script, which the
+    # forbidden-command check below rejects in this job - and it has to carry the
+    # same pipefail and `rc` hand-off, or a failing guard test would report green.
+    check(
+        "the job runs the approval guard suite directly through the log capture",
+        captured(
+            "Autonomous approval guard (focused suite)",
+            "./node_modules/.bin/vitest run src/pages/autonomousApprovalGuard.test.ts --configLoader runner",
+            "ci-logs/approval-guard.log",
+        ),
+    )
     check(
         "the captured frontend gates record their status for the job summary",
         block.count("ci-logs/gates/") >= 2

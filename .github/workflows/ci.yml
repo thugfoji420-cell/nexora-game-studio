@@ -502,12 +502,12 @@ jobs:
           node-version: "22"
           cache: npm
 
-      # Both gates below tee their output into ci-logs/ so a failure has a
+      # The three steps below tee their output into ci-logs/ so a failure has a
       # downloadable diagnostic instead of a console line. `set -o pipefail` and
       # the explicit `rc` hand-off are what keep the pipeline from swallowing the
       # exit status: `bash -e` alone would report the tee's status. The status
       # file is the same gate<TAB>exit<TAB>log record the capture wrapper writes,
-      # so the summary can attribute these two steps.
+      # so the summary can attribute the install, typecheck and guard steps.
       - name: Install dependencies from the lockfile
         id: install
         run: |
@@ -526,6 +526,22 @@ jobs:
           rc=0
           npm run typecheck 2>&1 | tee ci-logs/typecheck.log || rc=$?
           printf '%s\t%s\t%s\n' "TypeScript typecheck (strict tsconfig)" "$rc" ci-logs/typecheck.log > ci-logs/gates/typecheck.status
+          exit "$rc"
+
+      # The approval guard's focused suite uses the same shell-only capture as the
+      # two steps above: `set -o pipefail` and the explicit `rc` hand-off keep the
+      # runner's real exit status, and its log and gate record feed both the
+      # summary step and the failure-log upload. The reviewed invocation is the
+      # direct runner binary; the npm test scripts are deliberately not used in
+      # this job (scripts/test_ci_typecheck_gate.py rejects them here).
+      - name: Autonomous approval guard (focused suite)
+        id: approval-guard
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs/gates
+          rc=0
+          ./node_modules/.bin/vitest run src/pages/autonomousApprovalGuard.test.ts --configLoader runner 2>&1 | tee ci-logs/approval-guard.log || rc=$?
+          printf '%s\t%s\t%s\n' "Autonomous approval guard" "$rc" ci-logs/approval-guard.log > ci-logs/gates/approval-guard.status
           exit "$rc"
 
       - name: CI gate summary
