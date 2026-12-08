@@ -1,3 +1,4 @@
+# engine: required=blender reason=runs inside Blender because the processor imports bpy
 """Focused regression test for the mesh processor's quality score.
 
 The processor imports bpy at module level, so this runs inside Blender:

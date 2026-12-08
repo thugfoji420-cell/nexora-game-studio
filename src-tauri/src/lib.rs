@@ -5996,6 +5996,7 @@ mod startup_activation_tests {
     /// activation → provider_state). This pins the GLUE, not just the
     /// activation helper: the "provider is disabled" chat failure lived in
     /// the wiring between them.
+// engine: required=comfyui reason=live: needs the local ComfyUI install and service
     #[test]
     #[ignore = "live: needs the local ComfyUI install and service"]
     fn live_discovered_comfyui_activates_and_reports_compatible() {

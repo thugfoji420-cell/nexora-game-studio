@@ -3130,6 +3130,7 @@ mod tests {
     /// same `run_manifest_problem` the adapter and the deployment gate call and
     /// prints its exact answer. It asserts nothing about the verdict, constructs
     /// no adapter and starts no engine.
+// engine: free reason=offers a captured run to the verifier; constructs no adapter and starts no engine conditional=NEXORA_VERIFY_RUN_DIR
     #[test]
     fn captured_run_is_offered_to_the_production_verifier() {
         let Ok(directory) = std::env::var("NEXORA_VERIFY_RUN_DIR") else {
@@ -3147,6 +3148,7 @@ mod tests {
         }
     }
 
+// engine: free reason=verifies an already captured run directory conditional=NEXORA_RUN_DIR
     #[test]
     fn manifest_verifies_a_named_run_directory() {
         let Ok(dir) = std::env::var("NEXORA_RUN_DIR") else {

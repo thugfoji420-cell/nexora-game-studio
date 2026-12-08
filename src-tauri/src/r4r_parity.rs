@@ -14,6 +14,7 @@ use serde_json::json;
 
 use crate::publication_gate;
 
+// engine: free reason=replays a corpus that was captured elsewhere conditional=NEXORA_R4R_CORPUS
 #[test]
 fn writes_verdicts_for_the_parity_corpus() {
     let Ok(root) = std::env::var("NEXORA_R4R_CORPUS") else {

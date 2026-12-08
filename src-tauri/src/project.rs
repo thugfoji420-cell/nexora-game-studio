@@ -3475,6 +3475,7 @@ mod tests {
         );
     }
 
+// engine: free reason=lock helper child invoked with NEXORA_LOCK_HELPER conditional=NEXORA_LOCK_HELPER
     #[test]
     fn corrupt_lock_is_not_taken_over_automatically() {
         let dir = tempdir().unwrap();
@@ -4059,6 +4060,7 @@ mod tests {
 
     /// The second process. It is a no-op unless the driver sets
     /// `NEXORA_LOCK_HELPER`, so it costs nothing in an ordinary test run.
+// engine: free reason=lock helper child process re-entry point conditional=NEXORA_LOCK_HELPER
     #[test]
     fn lock_cross_process_helper() {
         let Ok(mode) = std::env::var("NEXORA_LOCK_HELPER") else {

@@ -114,6 +114,7 @@ fn run_child(root: &Path, mode: &str, crash: &str) -> std::process::Output {
 /// The child re-entry point. With `NEXORA_R4V_MODE=recover` it runs recovery and
 /// exits; otherwise it performs a real delivery that aborts at the named
 /// boundary, or completes normally when the boundary does not match.
+// engine: free reason=child re-entry point, re-invoked by its parent test through NEXORA_R4V_*
 #[test]
 #[ignore]
 pub(crate) fn crash_child() {

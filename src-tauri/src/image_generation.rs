@@ -3386,6 +3386,7 @@ mod tests {
         key.to_string()
     }
 
+// engine: required=gemini reason=live validation: burns real Gemini quota to induce an authentic 429 and generates one real A1111 image
     #[test]
     #[ignore = "live validation: burns real Gemini quota to induce an authentic 429 and generates one real A1111 image; set NEXORA_REAL_FAILOVER_PROJECT to a new evidence project path"]
     fn real_gemini_429_fails_over_to_local_a1111_in_one_attempt() {

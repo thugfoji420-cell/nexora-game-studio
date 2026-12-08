@@ -15,6 +15,7 @@ use serde_json::json;
 
 use crate::lod0_evidence;
 
+// engine: free reason=replays a corpus that was captured elsewhere conditional=NEXORA_R4T_CORPUS
 #[test]
 fn writes_lod0_verdicts_for_the_differential_corpus() {
     let Ok(root) = std::env::var("NEXORA_R4T_CORPUS") else {

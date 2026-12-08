@@ -1648,6 +1648,7 @@ mod tests {
     /// `NEXORA_LIVE_GLB` names a GLB file that the committed validator must
     /// accept. Skipped everywhere else — it asserts no fixture, only that
     /// the gate the pipeline enforces agrees with real approved bytes.
+// engine: free reason=validates a live master GLB when one is supplied conditional=NEXORA_LIVE_GLB
     #[test]
     fn committed_validator_accepts_real_master_bytes() {
         let Ok(path) = std::env::var("NEXORA_LIVE_GLB") else {

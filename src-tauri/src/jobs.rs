@@ -12205,6 +12205,7 @@ mod tests {
         .unwrap()
     }
 
+// engine: required=a1111 reason=requires a running local A1111 API and creates one real image
     #[test]
     #[ignore = "requires a running local A1111 API and creates one real image"]
     fn real_a1111_generation_persists_managed_asset() {
@@ -12365,6 +12366,7 @@ mod tests {
         );
     }
 
+// engine: required=comfyui reason=requires stock ComfyUI 0.33.0 Wan 2.1 models and creates one real video
     #[test]
     #[ignore = "requires stock ComfyUI 0.33.0 Wan 2.1 models and creates one real video"]
     fn real_comfyui_wan_t2v_persists_managed_asset() {
@@ -12539,6 +12541,7 @@ mod tests {
         );
     }
 
+// engine: required=comfyui reason=requires stock ComfyUI 0.33.0 Wan 2.1 models and creates one real video from a chat prompt
     #[test]
     #[ignore = "requires stock ComfyUI 0.33.0 Wan 2.1 models and creates one real video from a chat prompt"]
     fn real_chat_agent_video_prompt_lands_in_project_assets() {

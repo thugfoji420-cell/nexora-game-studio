@@ -2290,6 +2290,7 @@ mod deploy_quality_gate_tests {
     /// run is unchanged. It calls the same function the deployment path calls,
     /// with the report that run published, and prints the gate's own decision.
     /// It asserts nothing about the outcome and touches no approval state.
+// engine: free reason=prints the gate decision for an already captured run; asserts nothing and starts nothing conditional=NEXORA_GATE_RUN_DIR
     #[test]
     fn captured_run_gate_decision_is_reported() {
         let Ok(directory) = std::env::var("NEXORA_GATE_RUN_DIR") else {

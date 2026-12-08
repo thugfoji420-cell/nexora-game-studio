@@ -2255,6 +2255,7 @@ mod tests {
     /// own Blender processor cleans a generated model, the delivery adapter
     /// writes the processed master into an actual Blender project, and Blender
     /// itself imports the delivered file. Skipped when Blender is not installed.
+// engine: free reason=inspects a captured delivery directory, opens no Blender conditional=NEXORA_BLENDER_EVIDENCE_DIR
     #[test]
     fn processed_asset_reaches_a_blender_project() {
         let Some(blender) = blender_executable() else {
