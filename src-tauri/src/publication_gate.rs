@@ -91,7 +91,12 @@ fn plain_name(name: &str) -> bool {
 
 /// The physical identity of a file, so two names for one file can be refused.
 /// A manifest that names a hard link twice claims more artifacts than it ships.
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
+///
+/// Exposed to the crate because the conversion contract answers the same question
+/// for a publication receipt: a canonical path cannot tell a hard link from a copy,
+/// so "is this receipt already one of the publication's own files" needs the file
+/// index, not the spelling.
+pub(crate) fn file_identity(path: &Path) -> Option<(u64, u64)> {
     let meta = fs::metadata(path).ok()?;
     #[cfg(unix)]
     {

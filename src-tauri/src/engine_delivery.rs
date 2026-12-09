@@ -347,6 +347,34 @@ pub struct DeliveryOutcome {
     pub replaced_existing: bool,
     pub backup_path: Option<String>,
     pub import_confirmed: bool,
+    /// How the FBX twin's publication ended, when it was produced through the
+    /// converter contract. `None` means no contract publication took place — the
+    /// legacy derivation, or no twin at all — and never "assume finalised".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fbx_publication: Option<crate::conversion_contract::PublicationRecord>,
+}
+
+impl DeliveryOutcome {
+    /// Attach the record state of the FBX twin's publication, and say it in words.
+    ///
+    /// An unconfirmed record is **not** a failed publication: the file is in the
+    /// project, verified, and kept. `status` is deliberately left alone because it
+    /// drives `asset_delete`'s block list and the autopilot; the distinction is
+    /// carried by this field and by `message`, which `finalize_delivery` persists as
+    /// the delivery's verification note.
+    pub fn with_fbx_publication(
+        mut self,
+        record: Option<crate::conversion_contract::PublicationRecord>,
+    ) -> Self {
+        if record == Some(crate::conversion_contract::PublicationRecord::Unconfirmed) {
+            self.message.push_str(
+                "; the FBX twin is published and verified, but its publication journal was not \
+                 finalised — the published file is kept and will not be rolled back",
+            );
+        }
+        self.fbx_publication = record;
+        self
+    }
 }
 
 pub struct DeliveryRequest<'a> {
@@ -481,6 +509,20 @@ pub(crate) fn deliver_with_converter(
     convert_fbx: &dyn Fn(&Path) -> Result<PathBuf, String>,
 ) -> Result<DeliveryOutcome, String> {
     deliver_inner(request, &mut Hooks::none(), convert_fbx)
+}
+
+/// The delivery path with an injected FBX converter *and* the publication hooks
+/// (R-4u: the conversion runs offline while a file substituted at a publication
+/// boundary still has to be caught by the verified-byte check). Test-only like
+/// the two seams it combines: production always uses the real converter and
+/// [`Hooks::none()`].
+#[cfg(test)]
+pub(crate) fn deliver_with_converter_and_hooks(
+    request: &DeliveryRequest<'_>,
+    hooks: &mut Hooks<'_>,
+    convert_fbx: &dyn Fn(&Path) -> Result<PathBuf, String>,
+) -> Result<DeliveryOutcome, String> {
+    deliver_inner(request, hooks, convert_fbx)
 }
 
 /// The delivery body. `hooks` is empty in production; see [`Hooks`].
@@ -696,6 +738,7 @@ fn deliver_inner(
                 replaced_existing: false,
                 backup_path: None,
                 import_confirmed: import_confirmed(request.engine, &target_path),
+                fbx_publication: None,
             });
         }
         if !request.replace_existing {
@@ -993,6 +1036,9 @@ fn deliver_inner(
         replaced_existing,
         backup_path,
         import_confirmed,
+        // The twin's record state is attached by whoever publishes through the
+        // converter adapter; this path never used the contract.
+        fbx_publication: None,
     })
 }
 
@@ -1514,6 +1560,67 @@ pub fn engine_slug(engine: Engine) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The delivery result can represent a published-but-unfinalised conversion, and
+    /// saying so never changes `status` and never removes the published bytes.
+    #[test]
+    fn an_unconfirmed_publication_is_reported_without_becoming_a_failure() {
+        use crate::conversion_contract::PublicationRecord;
+        let base = || DeliveryOutcome {
+            engine: Engine::Godot,
+            project_root: "C:/Games/MyGame".into(),
+            destination_folder: "C:/Games/MyGame/assets/nexora".into(),
+            target_path: "C:/Games/MyGame/assets/nexora/sword.fbx".into(),
+            target_format: "fbx".into(),
+            conversion: Some("FBX twin".into()),
+            status: "ready_for_import".into(),
+            message: "the FBX twin is inside the Godot project".into(),
+            bytes_written: 9,
+            replaced_existing: true,
+            backup_path: Some("C:/Games/MyGame/assets/nexora/sword.glb.bak".into()),
+            import_confirmed: false,
+            fbx_publication: None,
+        };
+
+        let finalised = base().with_fbx_publication(Some(PublicationRecord::Finalised));
+        assert_eq!(finalised.fbx_publication, Some(PublicationRecord::Finalised));
+        assert_eq!(finalised.status, "ready_for_import");
+        assert_eq!(
+            finalised.message,
+            "the FBX twin is inside the Godot project",
+            "a finalised record says nothing extra"
+        );
+
+        let unconfirmed = base().with_fbx_publication(Some(PublicationRecord::Unconfirmed));
+        assert_eq!(
+            unconfirmed.fbx_publication,
+            Some(PublicationRecord::Unconfirmed)
+        );
+        assert_eq!(
+            unconfirmed.status, "ready_for_import",
+            "status drives delete-blocking and the autopilot, so it is never repurposed"
+        );
+        assert!(
+            unconfirmed.message.contains("not finalised")
+                && unconfirmed.message.contains("will not be rolled back"),
+            "the delivery note must say what happened: {}",
+            unconfirmed.message
+        );
+        assert_eq!(unconfirmed.bytes_written, 9);
+        assert_eq!(
+            unconfirmed.backup_path.as_deref(),
+            Some("C:/Games/MyGame/assets/nexora/sword.glb.bak"),
+            "the preserved bytes stay described"
+        );
+
+        // Absent means "no contract publication", and the serialized shape of every
+        // delivery that has one is unchanged.
+        let absent = serde_json::to_value(base()).unwrap();
+        assert!(absent.get("fbxPublication").is_none(), "{absent}");
+        let carried = serde_json::to_value(&unconfirmed).unwrap();
+        assert_eq!(carried["fbxPublication"], serde_json::json!("unconfirmed"));
+        assert_eq!(carried["status"], serde_json::json!("ready_for_import"));
+    }
 
     fn temp_project(markers: &[&str]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -2042,6 +2149,7 @@ mod tests {
             replaced_existing: false,
             backup_path: None,
             import_confirmed: false,
+            fbx_publication: None,
         };
         // Reserve first, then record: the row exists before the outcome is known.
         let reservation = begin_delivery(
@@ -2255,8 +2363,9 @@ mod tests {
     /// own Blender processor cleans a generated model, the delivery adapter
     /// writes the processed master into an actual Blender project, and Blender
     /// itself imports the delivered file. Skipped when Blender is not installed.
-// engine: free reason=inspects a captured delivery directory, opens no Blender conditional=NEXORA_BLENDER_EVIDENCE_DIR
+// engine: required=blender reason=launches the Blender mesh processor and imports the delivered GLB; needs a valid Blender install
     #[test]
+    #[ignore = "requires an installed Blender: launches the mesh processor and imports the delivered GLB"]
     fn processed_asset_reaches_a_blender_project() {
         let Some(blender) = blender_executable() else {
             return;
