@@ -108,6 +108,7 @@ fn outcome(status: &str, target: &str) -> DeliveryOutcome {
         replaced_existing: false,
         backup_path: None,
         import_confirmed: false,
+        fbx_publication: None,
     }
 }
 
