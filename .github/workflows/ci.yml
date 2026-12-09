@@ -643,6 +643,17 @@ jobs:
           $count = (Get-ChildItem src-tauri/binaries).Count
           Write-Host "Sidecar layout OK ($count files)"
 
+      # The floor below proves the suite ran *enough* tests; it cannot prove it ran
+      # *the same* tests. This gate compares the harness's own `--lib` listing and
+      # its `--list --ignored` output with the committed
+      # `scripts/rust-test-inventory.json`, and fails on a missing, unexpected,
+      # renamed or newly ignored test. It runs `--check`, which is read-only:
+      # accepting a changed inventory is a reviewed `--generate --write` in the
+      # change that caused it, never something CI does on its own.
+      - name: Rust test inventory matches the committed manifest
+        id: rust-test-inventory
+        run: python scripts/rust_test_inventory.py --check
+
       # Bare `cargo test` is not run on Windows: test-harness exes are linked
       # without the app manifest, so the loader resolves comctl32 v5, `tao`'s
       # TaskDialogIndirect import fails and the process dies with
