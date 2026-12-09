@@ -30,6 +30,7 @@ mod creation_factory;
 mod diagnostics;
 mod ecosystem;
 mod delivery_journal;
+mod conversion_contract;
 mod engine_delivery;
 mod engine_state;
 mod engine_timeline;
@@ -44,6 +45,8 @@ pub mod latency_evidence;
 pub mod llama_local;
 mod logging;
 mod orchestrator;
+#[cfg(test)]
+mod asset_pack;
 #[cfg(test)]
 mod orchestrator_tests;
 mod provider_readiness;
@@ -10314,6 +10317,12 @@ async fn tick_create_delivery(
                 replaced_existing: false,
                 backup_path: None,
                 import_confirmed: false,
+                // The twin's record state travels with the deployment result, so an
+                // unconfirmed publication journal is never shown as a finalised one.
+                fbx_publication: deployment
+                    .fbx_twin
+                    .as_ref()
+                    .and_then(asset_delivery::FbxTwin::record),
             };
             // The row was written before the copy, so finalization only records
             // the paths. If it fails the row stays `preparing` and the warning
@@ -10589,6 +10598,13 @@ struct UnityDeploymentDto {
     file_size: u64,
     bytes_written: u64,
     checksum: String,
+    /// The FBX twin's publication record, when the shared contract published it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fbx_publication: Option<conversion_contract::PublicationRecord>,
+    /// Why no twin was published, when the contract refused. Absent together with
+    /// `fbx_publication` means this deployment had no twin step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fbx_not_published: Option<String>,
     category: String,
 }
 
@@ -10694,16 +10710,29 @@ fn deploy_unity_with_history(
         destination_folder: deployment.destination_folder.to_string_lossy().into_owned(),
         target_path: deployment.deployed_path.to_string_lossy().into_owned(),
         target_format: "glb".into(),
-        conversion: Some("GLB + .meta + prefab; FBX twin when Blender is available".into()),
+        conversion: Some("GLB + .meta + prefab; FBX twin published through the shared contract".into()),
         status: "ready_for_import".into(),
-        message: format!(
-            "Unity files written to {}; open Unity to import them",
-            deployment.destination_folder.display()
-        ),
+        message: {
+            let mut message = format!(
+                "Unity files written to {}; open Unity to import them",
+                deployment.destination_folder.display()
+            );
+            if let Some(code) = deployment.fbx_twin.as_ref().and_then(asset_delivery::FbxTwin::refusal)
+            {
+                message.push_str(&format!(
+                    "; the FBX twin was not published ({code}) and no twin was copied"
+                ));
+            }
+            message
+        },
         bytes_written: deployment.bytes_written,
         replaced_existing: false,
         backup_path: None,
         import_confirmed: false,
+        fbx_publication: deployment
+            .fbx_twin
+            .as_ref()
+            .and_then(asset_delivery::FbxTwin::record),
     };
     engine_delivery::finalize_delivery(project, &reservation, &history).map_err(
         |error| {
@@ -10725,6 +10754,15 @@ fn deploy_unity_with_history(
         file_size: deployment.file_size,
         bytes_written: deployment.bytes_written,
         checksum: deployment.checksum,
+        fbx_publication: deployment
+            .fbx_twin
+            .as_ref()
+            .and_then(asset_delivery::FbxTwin::record),
+        fbx_not_published: deployment
+            .fbx_twin
+            .as_ref()
+            .and_then(asset_delivery::FbxTwin::refusal)
+            .map(str::to_string),
         category: format!("{:?}", cat),
     })
 }
@@ -10861,16 +10899,25 @@ fn deliver_asset_to_engine_inner(
             destination_folder: deployment.destination_folder.clone(),
             target_path: deployment.deployed_path.clone(),
             target_format: "glb".into(),
-            conversion: Some("GLB + .meta + prefab; FBX twin when Blender is available".into()),
+            conversion: Some("GLB + .meta + prefab; FBX twin published through the shared contract".into()),
             status: "ready_for_import".into(),
-            message: format!(
-                "Unity files written to {}; open Unity to import them",
-                deployment.destination_folder
-            ),
+            message: {
+                let mut message = format!(
+                    "Unity files written to {}; open Unity to import them",
+                    deployment.destination_folder
+                );
+                if let Some(code) = deployment.fbx_not_published.as_deref() {
+                    message.push_str(&format!(
+                        "; the FBX twin was not published ({code}) and no twin was copied"
+                    ));
+                }
+                message
+            },
             bytes_written: deployment.bytes_written,
             replaced_existing: false,
             backup_path: None,
             import_confirmed: false,
+            fbx_publication: deployment.fbx_publication,
         };
         return Ok(EngineDeliveryResult {
             delivery_id: deployment.delivery_id,
@@ -10898,10 +10945,27 @@ fn deliver_asset_to_engine_inner(
     }
     let mut fbx_twin =
         engine_delivery::fbx_twin_for(project, &approved.approved_job_id, &approved.master);
+    // How the twin's publication ended. `None` means no publication was attempted:
+    // an existing twin was delivered as it stands.
+    let mut fbx_publication: Option<conversion_contract::PublicationRecord> = None;
     if engine == engine_delivery::Engine::Unreal && fbx_twin.is_none() {
-        // Unreal has no native glTF importer: convert with Blender first. When
-        // Blender is unavailable this stays None and delivery refuses honestly.
-        fbx_twin = asset_delivery::convert_glb_to_fbx_for_unity(&approved.master);
+        // Unreal has no native glTF importer, so the twin is derived through the
+        // shared conversion contract: claim, journal, backup and staging belong to
+        // one publication, and a refusal is a refusal, never a substitute direct
+        // write. This route passes no evidence, so the contract still records the
+        // publication but writes no derivation receipt for it — that receipt
+        // belongs to the evidence-bearing Unity path.
+        let published =
+            asset_delivery::publish_fbx_twin_recording(&project.root, &approved.master, None);
+        fbx_publication = published.record();
+        fbx_twin = published.record().map(|_| asset_delivery::fbx_twin_path(&approved.master));
+        if fbx_twin.is_none() {
+            let code = published.refusal().unwrap_or("not published");
+            return Err(format!(
+                "Unreal delivery needs an FBX twin derived from the approved master through the \
+                 conversion contract, and it was not published ({code}); nothing was delivered"
+            ));
+        }
     }
 
     // 3. Reserve before any destination byte moves. `begin_delivery` re-checks
@@ -10948,7 +11012,9 @@ fn deliver_asset_to_engine_inner(
         // product, so claiming signer authenticity here would be false.
         policy: engine_delivery::DeliveryPolicy::IntegrityVerified,
     }) {
-        Ok(outcome) => outcome,
+        // The record travels with the result, so an unconfirmed publication journal
+        // is never reported as an ordinary fully-finalised delivery.
+        Ok(outcome) => outcome.with_fbx_publication(fbx_publication),
         Err(error) => {
             // The copy did not happen: the reservation must say so rather than
             // stay `preparing` or, worse, look successful.
@@ -12842,5 +12908,71 @@ mod asset_thumbnail_tests {
             !thumbnail.exists(),
             "no thumbnail is invented for a missing file"
         );
+    }
+
+    /// The UI's four FBX-twin states are read from these two fields only, so their
+    /// wire shape is part of the contract: camelCase names, the exact refusal code
+    /// (never prose), and both absent when the deployment had no twin step at all.
+    fn empty_unity_deployment_dto() -> UnityDeploymentDto {
+        UnityDeploymentDto {
+            delivery_id: String::new(),
+            asset_id: String::new(),
+            target_id: String::new(),
+            unity_project_root: String::new(),
+            destination_folder: String::new(),
+            deployed_path: String::new(),
+            meta_path: String::new(),
+            file_size: 0,
+            bytes_written: 0,
+            checksum: String::new(),
+            fbx_publication: None,
+            fbx_not_published: None,
+            category: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_unity_deployment_dto_carries_the_fbx_twin_state_on_the_wire() {
+        let base = UnityDeploymentDto {
+            delivery_id: "delivery-1".into(),
+            asset_id: "asset-1".into(),
+            target_id: "C:/project".into(),
+            unity_project_root: "C:/project".into(),
+            destination_folder: "Assets/Nexora".into(),
+            deployed_path: "Assets/Nexora/sword.glb".into(),
+            meta_path: "Assets/Nexora/sword.glb.meta".into(),
+            file_size: 4096,
+            bytes_written: 4096,
+            checksum: "abc".into(),
+            category: "prop".into(),
+            ..empty_unity_deployment_dto()
+        };
+
+        let legacy = serde_json::to_value(&base).unwrap();
+        assert!(
+            legacy.get("fbxPublication").is_none() && legacy.get("fbxNotPublished").is_none(),
+            "a deployment without a twin step claims nothing: {legacy}"
+        );
+
+        let refused = UnityDeploymentDto {
+            fbx_not_published: Some("converter_failed".into()),
+            ..base
+        };
+        let refused = serde_json::to_value(&refused).unwrap();
+        assert_eq!(refused["fbxNotPublished"], "converter_failed", "{refused}");
+        assert!(refused.get("fbxPublication").is_none(), "{refused}");
+
+        for (record, wire) in [
+            (conversion_contract::PublicationRecord::Finalised, "finalised"),
+            (conversion_contract::PublicationRecord::Unconfirmed, "unconfirmed"),
+        ] {
+            let published = UnityDeploymentDto {
+                fbx_publication: Some(record),
+                ..empty_unity_deployment_dto()
+            };
+            let json = serde_json::to_value(&published).unwrap();
+            assert_eq!(json["fbxPublication"], wire, "{json}");
+            assert!(json.get("fbxNotPublished").is_none(), "{json}");
+        }
     }
 }
