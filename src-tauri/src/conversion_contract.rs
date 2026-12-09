@@ -5884,7 +5884,7 @@ mod tests {
     /// while it still exists, and which is dead by the time this returns.
     #[cfg(windows)]
     fn spawn_briefly_live_process() -> (u32, u64) {
-        let mut child = std::process::Command::new("cmd")
+        let child = std::process::Command::new("cmd")
             .args(["/C", "ping", "-n", "2", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -5892,7 +5892,11 @@ mod tests {
             .expect("spawn a short-lived helper");
         let pid = child.id();
         let created = process_created(pid).expect("read the helper's creation time");
-        child.wait().expect("the helper finishes");
+        let (_, timed_out) = reap_workers_by(vec![child], WORKER_EXIT_TIMEOUT);
+        assert!(
+            timed_out.is_empty(),
+            "the short-lived helper did not exit within the deadline and was killed"
+        );
         (pid, created)
     }
 
@@ -6046,10 +6050,11 @@ mod tests {
                     .expect("spawn a recovery worker")
             })
             .collect();
-        let codes: Vec<i32> = children
-            .into_iter()
-            .map(|mut child| child.wait().expect("the worker finishes").code().unwrap_or(-1))
-            .collect();
+        let (codes, timed_out) = reap_workers_by(children, WORKER_EXIT_TIMEOUT);
+        assert!(
+            timed_out.is_empty(),
+            "the workers {timed_out:?} did not exit within the deadline and were killed"
+        );
 
         assert_eq!(
             codes.iter().filter(|code| **code == 0).count(),
@@ -6117,7 +6122,13 @@ mod tests {
 
     #[cfg(windows)]
     fn run_recovery_worker(lock: &Path) -> i32 {
-        spawn_recovery_worker(lock, None, None).wait().expect("the worker finishes").code().unwrap_or(-1)
+        let (codes, timed_out) =
+            reap_workers_by(vec![spawn_recovery_worker(lock, None, None)], WORKER_EXIT_TIMEOUT);
+        assert!(
+            timed_out.is_empty(),
+            "the worker did not exit within the deadline and was killed"
+        );
+        codes.first().copied().unwrap_or(-1)
     }
 
     /// Wait, bounded, until `count` workers reached a phase. On timeout the children
@@ -6606,10 +6617,11 @@ mod tests {
                     .expect("spawn a publisher")
             })
             .collect();
-        let codes: Vec<i32> = children
-            .into_iter()
-            .map(|mut child| child.wait().expect("the publisher finishes").code().unwrap_or(-1))
-            .collect();
+        let (codes, timed_out) = reap_workers_by(children, WORKER_EXIT_TIMEOUT);
+        assert!(
+            timed_out.is_empty(),
+            "the publishers {timed_out:?} did not exit within the deadline and were killed"
+        );
 
         assert_eq!(
             codes.iter().filter(|code| **code == 0).count(),
@@ -8329,10 +8341,11 @@ mod tests {
                     .expect("spawn a recovery worker")
             })
             .collect();
-        let codes: Vec<i32> = children
-            .into_iter()
-            .map(|mut child| child.wait().expect("the worker finishes").code().unwrap_or(-1))
-            .collect();
+        let (codes, timed_out) = reap_workers_by(children, WORKER_EXIT_TIMEOUT);
+        assert!(
+            timed_out.is_empty(),
+            "the workers {timed_out:?} did not exit within the deadline and were killed"
+        );
 
         assert_eq!(
             codes.iter().filter(|code| **code == 0).count(),
