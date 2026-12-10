@@ -67,10 +67,12 @@ import {
 import { renderJUnit } from "./junit.mjs";
 import { repairLockStages } from "./repair_lock.mjs";
 import { composerStages } from "./composer_stages.mjs";
+import { E2EFixtureError, resolveFixtureRoot } from "./fixture.mjs";
 
-let PROJECT_ROOT =
-  process.env.E2E_PROJECT_ROOT ||
-  "C:\\Users\\Mak Tech\\nexora-e2e\\E2E Test Game";
+// Resolved from E2E_PROJECT_ROOT below, before anything is launched. Never a
+// guess: a hard-coded developer path made a misconfigured machine report every
+// stage as skipped and exit 0, which reads exactly like a healthy run.
+let PROJECT_ROOT = null;
 
 const args = process.argv.slice(2);
 const appFlag = (() => {
@@ -106,6 +108,17 @@ if (args.includes("--help")) {
   process.exit(0);
 }
 
+// Fail before the app is launched, before any stage can report a skip, and with
+// a code that cannot be mistaken for "nothing to verify": exit 2 is a
+// configuration error, exit 1 is a failed check, exit 0 means stages really ran.
+try {
+  PROJECT_ROOT = resolveFixtureRoot();
+} catch (error) {
+  if (!(error instanceof E2EFixtureError)) throw error;
+  console.error(`e2e: ${error.message}`);
+  process.exit(2);
+}
+
 /** Rebuild and reinstall the desktop app so the stages drive this checkout.
  *
  *  Without this the suite attaches to whatever install is on the machine, which
@@ -114,17 +127,42 @@ if (args.includes("--help")) {
  *  bundle. Returns the installed exe's timestamp so the run can prove the
  *  binary it drove is newer than the build it asked for.
  *
- *  A running instance is closed first: it holds the CDP port the suite would
- *  otherwise attach to (the old build) and the files the installer replaces. */
+ *  A running instance is refused, not killed: it holds the files the installer
+ *  replaces, but it may be the developer's own window with their own project
+ *  open, and this harness never terminates a process it did not launch. Close it
+ *  and rerun.
+ */
+function runningAppPids() {
+  const out = spawnSync(
+    "powershell",
+    [
+      "-NoProfile",
+      "-Command",
+      "Get-Process -Name nexora-game-studio -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }",
+    ],
+    { encoding: "utf8" },
+  );
+  if (out.status !== 0) return [];
+  return String(out.stdout || "")
+    .split(/\s+/)
+    .map((value) => Number(value))
+    .filter((value) => Number.isInteger(value) && value > 0);
+}
+
 function buildAndInstall() {
   if (process.platform !== "win32") {
     return { ok: false, detail: "build+install is Windows-only" };
   }
   const startedAt = Date.now();
-  console.log("build: closing any running Nexora instance");
-  spawnSync("taskkill", ["/IM", "nexora-game-studio.exe", "/T", "/F"], {
-    stdio: "ignore",
-  });
+  const running = runningAppPids();
+  if (running.length) {
+    return {
+      ok: false,
+      detail:
+        `a Nexora instance is already running (pid ${running.join(", ")}). ` +
+        "This harness never terminates an instance it did not launch — close it and rerun --build.",
+    };
+  }
 
   console.log("build: npm run tauri build (this takes several minutes)");
   const built = spawnSync("npm", ["run", "tauri", "build"], {

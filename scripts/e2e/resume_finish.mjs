@@ -7,9 +7,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import { OUT_DIR, connectPage, ensureApp, openProject, sleepFor } from "./lib.mjs";
+import { E2EFixtureError, resolveFixtureRoot } from "./fixture.mjs";
 
-const PROJECT_ROOT =
-  process.env.E2E_PROJECT_ROOT || "C:\\Users\\Mak Tech\\nexora-e2e\\E2E Test Game";
+// Same rule as resume.mjs: an explicit, validated fixture or a fatal error.
+const PROJECT_ROOT = (() => {
+  try {
+    return resolveFixtureRoot();
+  } catch (error) {
+    if (!(error instanceof E2EFixtureError)) throw error;
+    console.error(`resume finish: ${error.message}`);
+    process.exit(2);
+  }
+})();
 const JOB_ID =
   process.env.E2E_RESUME_JOB || "01a1e8b6-9ac0-7a2e-9d8d-2ef0b6b5bd1a";
 

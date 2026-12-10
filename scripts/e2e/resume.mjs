@@ -11,7 +11,6 @@
 //      exactly one `completed` event.
 //
 // Run: node scripts/e2e/resume.mjs
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { chromium } from "playwright-core";
@@ -22,9 +21,19 @@ import {
   openProject,
   sleepFor,
 } from "./lib.mjs";
+import { E2EFixtureError, resolveFixtureRoot } from "./fixture.mjs";
 
-const PROJECT_ROOT =
-  process.env.E2E_PROJECT_ROOT || "C:\\Users\\Mak Tech\\nexora-e2e\\E2E Test Game";
+// The fixture is named, never guessed: a hard-coded path made a misconfigured
+// machine look like a machine with nothing to test.
+const PROJECT_ROOT = (() => {
+  try {
+    return resolveFixtureRoot();
+  } catch (error) {
+    if (!(error instanceof E2EFixtureError)) throw error;
+    console.error(`resume: ${error.message}`);
+    process.exit(2);
+  }
+})();
 const JOB_TYPE = "model3d.generate";
 const PROMPT =
   process.env.E2E_RESUME_PROMPT ||
@@ -82,11 +91,18 @@ async function waitFor(what, fn, timeoutMs = READY_TIMEOUT_MS, everyMs = 1_000) 
   throw new Error(`timed out waiting for ${what}`);
 }
 
-function killApp() {
-  spawnSync("taskkill", ["/IM", "nexora-game-studio.exe", "/T", "/F"], {
-    stdio: "ignore",
-  });
-}
+/**
+ * Kill only the instance this script launched.
+ *
+ * This used to be `taskkill /IM nexora-game-studio.exe /T /F`, which also killed
+ * any Nexora window the developer had open — a different process, with a
+ * different project, that this proof has no business touching. `app.stop()`
+ * targets the child pid recorded when ensureApp launched it.
+ */
+const killOwnedApp = async (app) => {
+  if (!app?.stop) throw new Error("no owned app instance to stop");
+  await app.stop();
+};
 
 const main = async () => {
   const started = Date.now();
@@ -96,7 +112,7 @@ const main = async () => {
     .get().n;
   previous.close();
 
-  await ensureApp();
+  let app = await ensureApp();
   let { browser, page } = await connectPage(chromium);
   await openProject(page, PROJECT_ROOT);
 
@@ -116,7 +132,7 @@ const main = async () => {
   record("submit returned and persisted its server uid", Boolean(uid), uid);
 
   // ---- 3) kill the worker while the render is in flight -------------------
-  killApp();
+  await killOwnedApp(app);
   await sleepFor(4_000);
   const killed = jobRow(handle, jobId);
   record(
@@ -128,7 +144,7 @@ const main = async () => {
   record("the surviving server uid is still on disk", uidAtKill === uid, String(uidAtKill));
 
   // ---- 4) relaunch: recovery must requeue, not restart --------------------
-  await ensureApp();
+  app = await ensureApp();
   ({ browser, page } = await connectPage(chromium));
   await openProject(page, PROJECT_ROOT);
 

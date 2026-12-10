@@ -243,9 +243,26 @@ async function cdpOwnerMatches(port, webview2Dir) {
   return command.toLowerCase().includes(path.resolve(webview2Dir).toLowerCase());
 }
 
+/**
+ * Terminate exactly one process and its own tree.
+ *
+ * By PID, never by image name: a developer's Nexora window is a different
+ * process with a different project open, and `taskkill /IM` cannot tell them
+ * apart. A pid that already exited is not an error — the goal state is "gone".
+ *
+ * @param {number|string|null|undefined} pid
+ * @returns {boolean} true when a termination was attempted for a real pid
+ */
+export function stopOwnedTree(pid) {
+  const numeric = Number(pid);
+  if (!Number.isInteger(numeric) || numeric <= 0) return false;
+  spawnSync("taskkill", ["/PID", String(numeric), "/T", "/F"], { stdio: "ignore" });
+  return true;
+}
+
 /** Stop only the child this run spawned, then clear its own webview litter. */
 function stopOwnedApp(child, webview2Dir) {
-  if (child?.pid) spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"]);
+  if (child?.pid) stopOwnedTree(child.pid);
   if (webview2Dir) clearStaleAppWebview(webview2Dir);
 }
 
@@ -353,6 +370,7 @@ export async function ensureApp() {
         }
         return {
           startedByUs: true,
+          pid: child.pid,
           profileDir,
           dataDir,
           webview2Dir: webview2,

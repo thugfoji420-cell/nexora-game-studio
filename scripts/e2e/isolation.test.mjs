@@ -11,7 +11,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import {
   listRunManifests,
@@ -24,6 +24,13 @@ import {
   writeRunManifest,
 } from "./runcontext.mjs";
 import { isPortFree, listenerPid, reserveLoopbackPort, withVerifiedPort } from "./ports.mjs";
+import { stopOwnedTree } from "./lib.mjs";
+import {
+  E2EFixtureError,
+  PROJECT_MANIFEST,
+  isValidFixture,
+  resolveFixtureRoot,
+} from "./fixture.mjs";
 
 const checks = [];
 const record = (name, ok, detail, evidence = null) =>
@@ -202,6 +209,114 @@ const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "nexora-isolation-"));
     cleaned && !fs.existsSync(half.outDir),
     `run ${half.runId} removed after partial initialisation`,
     { half, cleaned },
+  );
+}
+
+// --------------------------------------------- app process ownership ----
+{
+  // A harness may only stop the process it launched. The regression this proves:
+  // cleanup used `taskkill /IM nexora-game-studio.exe`, which also killed a
+  // developer's own Nexora window. Two throwaway children stand in for the two
+  // instances — killing one must leave the other alive.
+  const startChild = () =>
+    spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore" });
+  const alive = (pid) => {
+    if (!pid) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const waitDead = async (pid, timeoutMs = 10_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!alive(pid)) return true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return false;
+  };
+
+  const owned = startChild();
+  const foreign = startChild();
+  const bothUp = (await waitDead(owned.pid, 3000)) === false && alive(foreign.pid);
+  const attempted = stopOwnedTree(owned.pid);
+  const ownedGone = await waitDead(owned.pid);
+  const foreignSurvived = alive(foreign.pid);
+  record(
+    "cleanup stops only the owned child and never a foreign instance",
+    bothUp && attempted === true && ownedGone && foreignSurvived,
+    `owned pid ${owned.pid} gone: ${ownedGone}; foreign pid ${foreign.pid} alive: ${foreignSurvived}`,
+    { owned: owned.pid, foreign: foreign.pid },
+  );
+
+  // No pid, a zero pid and a negative pid are not "kill everything": they are
+  // no-ops, and an already-exited child can be stopped again without throwing.
+  const noops = [stopOwnedTree(null), stopOwnedTree(undefined), stopOwnedTree(0), stopOwnedTree(-1)];
+  let reStopThrew = false;
+  let reStopResult = null;
+  try {
+    reStopResult = stopOwnedTree(owned.pid);
+  } catch {
+    reStopThrew = true;
+  }
+  record(
+    "a missing, zero or already-exited pid is a safe no-op",
+    noops.every((value) => value === false) && !reStopThrew && reStopResult === true && alive(foreign.pid),
+    `no-ops ${JSON.stringify(noops)}; re-stop of a dead pid returned ${reStopResult} without throwing`,
+    { noops, reStopResult },
+  );
+  stopOwnedTree(foreign.pid);
+  await waitDead(foreign.pid);
+}
+
+// ------------------------------------------------- fixture configuration ----
+{
+  const empty = path.join(tmpBase, "fixture-empty");
+  fs.mkdirSync(empty, { recursive: true });
+  const asFile = path.join(tmpBase, "fixture-file.txt");
+  fs.writeFileSync(asFile, "not a project");
+
+  const capture = (env) => {
+    try {
+      return { value: resolveFixtureRoot(env) };
+    } catch (error) {
+      return { error };
+    }
+  };
+  const unset = capture({});
+  const blank = capture({ E2E_PROJECT_ROOT: "   " });
+  const absent = capture({ E2E_PROJECT_ROOT: path.join(tmpBase, "does-not-exist") });
+  const notDirectory = capture({ E2E_PROJECT_ROOT: asFile });
+  const notProject = capture({ E2E_PROJECT_ROOT: empty });
+  const allFatal = [unset, blank, absent, notDirectory, notProject];
+  record(
+    "a missing or unusable fixture is a fatal configuration error, not a skip",
+    allFatal.every((entry) => entry.error instanceof E2EFixtureError && !entry.value),
+    `unset/blank/missing/file/no-manifest all threw E2EFixtureError`,
+    { messages: allFatal.map((entry) => entry.error?.message.split("\n")[0]) },
+  );
+
+  fs.writeFileSync(path.join(empty, PROJECT_MANIFEST), "{}\n");
+  const valid = capture({ E2E_PROJECT_ROOT: empty });
+  record(
+    "a real project directory resolves to its absolute path",
+    !valid.error && valid.value === path.resolve(empty) && isValidFixture(valid.value),
+    `resolved ${valid.value}`,
+    { value: valid.value },
+  );
+
+  // The suite entry point itself must exit nonzero before launching anything:
+  // a configuration error may never come back as "every stage skipped, exit 0".
+  const env = { ...process.env };
+  delete env.E2E_PROJECT_ROOT;
+  const suite = spawnSync(process.execPath, ["scripts/e2e/suite.mjs"], { env, encoding: "utf8", timeout: 60_000 });
+  record(
+    "the suite exits 2 when E2E_PROJECT_ROOT is unset",
+    suite.status === 2 && /E2E_PROJECT_ROOT/.test(`${suite.stdout}${suite.stderr}`),
+    `exit ${suite.status}: ${`${suite.stderr}`.trim().split("\n")[0]}`,
+    { status: suite.status },
   );
 }
 
