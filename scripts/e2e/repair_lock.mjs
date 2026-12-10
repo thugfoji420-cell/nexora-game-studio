@@ -584,12 +584,14 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
           recoveries: ["restore_manifest"],
           forceUnlockConfirmation: null,
         });
-        const staleConfirmation = confirmationFrom(missing.error);
+        // A live owner's refusal carries no digest at all: a running session is
+        // never displaced, so there is nothing an operator could confirm.
+        const firstConfirmation = confirmationFrom(missing.error);
         check(
-          "missing confirmation refused",
-          !missing.ok && hashFile(manifestPath(root)) === broken,
+          "missing confirmation refused, and a live owner offers no digest",
+          !missing.ok && firstConfirmation === null && hashFile(manifestPath(root)) === broken,
           String(missing.error).slice(0, 140),
-          { confirmationOffered: staleConfirmation },
+          { confirmationOffered: firstConfirmation },
         );
 
         const wrong = await ipc(page, "open_project", {
@@ -604,26 +606,58 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
           String(wrong.error).slice(0, 140),
         );
 
-        // Stale: the lock changes after the confirmation was printed.
-        const replaced = writeLiveForeignLock(root, { acquiredAtMs: Date.now() - 5000 });
-        const stale = await ipc(page, "open_project", {
+        // The rule this stage exists to protect: force plus a digest cannot
+        // displace an owner that is still running.
+        const liveForced = await ipc(page, "open_project", {
           root,
           engineScope: null,
           recoveries: ["restore_manifest", "force_unlock"],
-          forceUnlockConfirmation: staleConfirmation,
+          forceUnlockConfirmation: "f".repeat(32),
         });
         check(
-          "stale confirmation refused",
-          !stale.ok && hashFile(manifestPath(root)) === broken && recoveryEvidence(root).files.length === 0,
-          String(stale.error).slice(0, 140),
-          { holderPid: replaced.holderPid },
+          "a live lock is refused even with force and a digest",
+          !liveForced.ok &&
+            /live owner cannot be taken over/i.test(String(liveForced.error)) &&
+            hashFile(manifestPath(root)) === broken &&
+            lockEvidence(root).digest === lockBefore.digest &&
+            recoveryEvidence(root).files.length === 0,
+          String(liveForced.error).slice(0, 140),
         );
 
-        // Cross-project: another lock's confirmation must not fit this one.
+        // Changed lock: a digest printed for one lock record must not fit a
+        // different record of the same project.
+        const corruptBytes = "{ not a lock record";
+        const rewrittenBytes = "{ not a lock record, rewritten";
+        fs.writeFileSync(lockPath(root), corruptBytes);
+        const firstCorrupt = await ipc(page, "open_project", {
+          root,
+          engineScope: null,
+          recoveries: ["restore_manifest"],
+          forceUnlockConfirmation: null,
+        });
+        const corruptDigest = confirmationFrom(firstCorrupt.error);
+        fs.writeFileSync(lockPath(root), rewrittenBytes);
+        const changed = await ipc(page, "open_project", {
+          root,
+          engineScope: null,
+          recoveries: ["restore_manifest", "force_unlock"],
+          forceUnlockConfirmation: corruptDigest,
+        });
+        check(
+          "confirmation printed for a changed lock is refused",
+          !changed.ok &&
+            corruptDigest !== null &&
+            hashFile(manifestPath(root)) === broken &&
+            recoveryEvidence(root).files.length === 0,
+          String(changed.error).slice(0, 140),
+          { printedDigest: corruptDigest },
+        );
+
+        // Cross-project: both locks are corrupt, so the only difference between
+        // them is the digest. A refusal here is the binding, not the lock state.
         const other = await makeProject(page, fixtureSpace(), "E-OtherProject");
         fs.writeFileSync(manifestPath(other), "{ damaged elsewhere");
-        writeLiveForeignLock(other);
-        await ipc(page, "open_project", { root: other, engineScope: null, recoveries: ["restore_manifest"], forceUnlockConfirmation: null });
+        fs.writeFileSync(lockPath(other), "{ not a lock record elsewhere");
         const otherRefusal = await ipc(page, "open_project", {
           root: other,
           engineScope: null,
@@ -637,14 +671,37 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
           recoveries: ["restore_manifest", "force_unlock"],
           forceUnlockConfirmation: otherConfirmation,
         });
+        // The refusal must be the digest mismatch, not a live owner or any other
+        // blocking reason: the message names the value this lock expects, that
+        // value is not the one sent, and it is this lock's own digest.
+        const crossExpected = confirmationFrom(cross.error);
+        // The same bytes were refused twice (once for the earlier digest, once
+        // for the other project's): both refusals must name this lock's digest,
+        // and that value must not be the one that was sent.
+        const lockOwnDigest = confirmationFrom(changed.error);
         check(
           "confirmation for another project's lock refused",
-          !cross.ok && hashFile(manifestPath(root)) === broken,
+          !cross.ok &&
+            otherConfirmation !== null &&
+            otherConfirmation !== corruptDigest &&
+            /was not confirmed for this lock/i.test(String(cross.error)) &&
+            !/live owner cannot be taken over/i.test(String(cross.error)) &&
+            crossExpected !== null &&
+            crossExpected === lockOwnDigest &&
+            crossExpected !== otherConfirmation &&
+            hashFile(manifestPath(root)) === broken,
           String(cross.error).slice(0, 140),
-          { otherProjectConfirmation: otherConfirmation },
+          {
+            otherProjectConfirmation: otherConfirmation,
+            expectedForThisLock: crossExpected,
+            previousRefusalNamed: lockOwnDigest,
+          },
         );
 
         // The fixture is needed by the replay case below: take it over for real.
+        // A live owner is never displaced (checked above), so the takeover is
+        // proven on a CORRUPT record, the only state whose confirmation
+        // authorises anything.
         const currentRefusal = await ipc(page, "open_project", {
           root,
           engineScope: null,
@@ -652,6 +709,12 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
           forceUnlockConfirmation: null,
         });
         const currentConfirmation = confirmationFrom(currentRefusal.error);
+        check(
+          "a corrupt lock is refused with the digest that authorises a takeover",
+          !currentRefusal.ok && currentConfirmation !== null && hashFile(manifestPath(root)) === broken,
+          String(currentRefusal.error).slice(0, 140),
+          { confirmation: currentConfirmation },
+        );
         const takeover = await ipc(page, "open_project", {
           root,
           engineScope: null,
@@ -659,7 +722,52 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
           forceUnlockConfirmation: currentConfirmation,
         });
         check("valid confirmation accepted", takeover.ok, takeover.ok ? "open succeeded" : String(takeover.error).slice(0, 140));
-        const recoveryAfter = recoveryEvidence(root).files.length;
+
+        // A takeover must record what it displaced, before it moves the lock.
+        // The pair is matched by event id, and the digests are compared against
+        // the bytes this stage wrote — so the check cannot pass on unrelated
+        // files or on a record of some other lock.
+        const displacedSha = sha256(rewrittenBytes);
+        const recovery = recoveryEvidence(root);
+        const readRecord = (name) => {
+          try {
+            return JSON.parse(fs.readFileSync(path.join(recoveryDir(root), name), "utf8"));
+          } catch {
+            return null;
+          }
+        };
+        const records = recovery.files.filter((name) => name.endsWith(".json")).map(readRecord).filter(Boolean);
+        const intents = records.filter((record) => record.phase === "intent");
+        const results = records.filter((record) => record.phase === "result");
+        const recordedEvent = results.find((result) =>
+          intents.some((intent) => intent.event_id === result.event_id && intent.lock_path === result.lock_path),
+        );
+        const thisIntent = intents.find((intent) => intent.event_id === recordedEvent?.event_id);
+        const backups = fs
+          .readdirSync(root)
+          .filter((name) => /^nexora\.project\.json\.broken-\d+$/.test(name));
+        const displacedManifest =
+          backups.length === 1 ? fs.readFileSync(path.join(root, backups[0]), "utf8") : null;
+        check(
+          "the takeover recorded what it displaced",
+          takeover.ok &&
+            Boolean(recordedEvent) &&
+            Boolean(thisIntent) &&
+            recordedEvent.lock_state === "corrupt" &&
+            thisIntent.lock_state === "corrupt" &&
+            recordedEvent.authorization?.method === "user-approved-force-unlock" &&
+            recordedEvent.lock_identity?.sha256 === displacedSha &&
+            recordedEvent.lock_identity?.confirmation === currentConfirmation &&
+            recordedEvent.result?.displaced_lock_sha256 === displacedSha &&
+            recordedEvent.previous_owner?.lock_file_sha256 === displacedSha &&
+            String(recordedEvent.target_project_dir).toLowerCase() === root.toLowerCase() &&
+            displacedManifest === "{ damaged before the takeover",
+          `${recovery.files.length} recovery file(s); event ${recordedEvent?.event_id ?? "none"}; ` +
+            `displaced sha ${recordedEvent?.result?.displaced_lock_sha256?.slice(0, 16) ?? "none"}; ` +
+            `manifest backup ${backups.join(", ") || "none"}`,
+          { records: recovery.files, displacedSha, backups },
+        );
+        const recoveryAfter = recovery.files.length;
         await closeProject(page);
         await sleepFor(400);
 
