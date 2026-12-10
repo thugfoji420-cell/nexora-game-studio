@@ -375,6 +375,38 @@ mod tests {
     }
 
     #[test]
+    fn guard_decides_nothing_about_a_quiet_port() {
+        // The third side of the same production decision: A1111 was running, but
+        // the port answers nothing, so there is no occupant to decide about.
+        // The port is one the OS just handed out and took back: bind on 0, read
+        // the port, close the listener. Nothing of this test stays bound, so the
+        // decision cannot be reading a listener this test owns.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_ne!(port, A1111_PORT, "the ephemeral port must not be 7860");
+        drop(listener);
+        // Proof, taken before the decision, that the port really is quiet. If a
+        // stray process had rebound it, this assertion fails first and names the
+        // reason, instead of the decision looking wrong.
+        assert!(
+            !port_listening(port),
+            "the port must answer nothing before the decision is taken"
+        );
+
+        assert_eq!(
+            external_occupant_decision(true, port),
+            None,
+            "a quiet port gives the guard no occupant to decide about"
+        );
+
+        // The quiet port stays quiet: the decision probed it and changed nothing.
+        assert!(
+            !port_listening(port),
+            "the decision must not leave anything listening on the port"
+        );
+    }
+
+    #[test]
     fn a_claimed_job_marks_work_active_without_parking_a1111() {
         let before = ACTIVE_JOBS.load(Ordering::SeqCst);
         {
