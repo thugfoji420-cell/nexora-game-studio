@@ -3418,6 +3418,7 @@ mod ownership_process_tests {
 
     /// The child side. Runs only when the parent asks for it; otherwise it is an
     /// ordinary no-op test so a normal `cargo test` stays green.
+    // engine: free reason=child side of the cross-process pack test, re-invoked by its parent with NEXORA_PROCESS_MODE and ROOT set conditional=NEXORA_PROCESS_MODE
     #[test]
     fn child_helper() {
         let Ok(mode) = std::env::var("NEXORA_PROCESS_MODE") else {
