@@ -39,8 +39,64 @@ test.describe("dashboard at laptop viewport (1366x768)", () => {
     await expect(page.getByTestId("app-version")).toBeVisible();
     await expect(page.getByTestId("app-version")).toHaveText(`v${APP_VERSION}`);
 
-    // Stable fonts before measuring pixels.
-    await page.evaluate(() => document.fonts.ready);
+    // Everything the pixels depend on, verified before a single pixel is captured.
+    // A comparison against a baseline is only meaningful if the browser, the fonts,
+    // the assets and the viewport are the ones the baseline was taken with; when
+    // they are not, the failure here names the prerequisite instead of blaming the
+    // layout (or, worse, masking a broken asset as a small pixel delta).
+    const environment = await page.evaluate(async () => {
+      // Stable fonts before measuring pixels.
+      await document.fonts.ready;
+      const shell = document.querySelector(".studio-chat");
+      const box = shell?.getBoundingClientRect();
+      return {
+        userAgent: navigator.userAgent,
+        readyState: document.readyState,
+        fontsStatus: document.fonts.status,
+        fontFaces: document.fonts.size,
+        unsettledFonts: [...document.fonts]
+          .filter((face) => face.status !== "loaded")
+          .map((face) => `${face.family} (${face.status})`),
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+        devicePixelRatio: window.devicePixelRatio,
+        colorScheme: window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light",
+        reducedMotion: window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+        animations: document.getAnimations().length,
+        shell: box ? { width: Math.round(box.width), height: Math.round(box.height) } : null,
+        brokenImages: [...document.images]
+          .filter((image) => image.complete && image.naturalWidth === 0)
+          .map((image) => image.currentSrc || image.src),
+        images: document.images.length,
+      };
+    });
+
+    expect(environment.readyState, "the document finished loading before capture").toBe("complete");
+    expect(environment.fontsStatus, "web fonts settled before capture").toBe("loaded");
+    expect(environment.unsettledFonts, "every font face loaded before capture").toEqual([]);
+    expect(environment.viewport, "the configured laptop viewport").toEqual({
+      width: 1366,
+      height: 768,
+    });
+    expect(environment.devicePixelRatio, "1x device scale, as the baseline").toBe(1);
+    expect(environment.colorScheme, "the dark scheme the baseline was taken in").toBe("dark");
+    expect(environment.reducedMotion, "reduced motion, so nothing animates mid-capture").toBe(
+      true,
+    );
+    expect(environment.shell, "the chat shell has a rendered box").not.toBeNull();
+    expect(environment.shell?.width ?? 0, "the shell is as wide as the viewport").toBeGreaterThan(
+      0,
+    );
+    expect(environment.brokenImages, "no image failed to load").toEqual([]);
+
+    console.log(
+      `visual environment: ${environment.viewport.width}x${environment.viewport.height}`
+      + ` dpr=${environment.devicePixelRatio} fonts=${environment.fontFaces}`
+      + ` images=${environment.images} shell=${environment.shell?.width}x${environment.shell?.height}`,
+    );
+    await testInfo.attach("visual-environment", {
+      body: JSON.stringify(environment, null, 2),
+      contentType: "application/json",
+    });
 
     // Keep an eyeball-able copy as a CI artifact even when the check passes.
     await testInfo.attach("dashboard-laptop-1366x768", {

@@ -1,0 +1,213 @@
+// Isolation tests for the E2E run context and launcher.
+//
+// These run without the desktop app: they prove the properties that make two
+// concurrent suite invocations safe — distinct ports, distinct run identities,
+// distinct evidence directories and WebView2 profiles, ownership-scoped cleanup,
+// and the import order that lets lib.mjs see the allocated values.
+//
+//   node scripts/e2e/isolation.test.mjs
+
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+import {
+  listRunManifests,
+  makeRunId,
+  ownsDirectory,
+  prepareRunDirectories,
+  removeOwnRunDirectory,
+  reserveRunPort,
+  resolveRunPaths,
+  writeRunManifest,
+} from "./runcontext.mjs";
+import { isPortFree, listenerPid, reserveLoopbackPort, withVerifiedPort } from "./ports.mjs";
+
+const checks = [];
+const record = (name, ok, detail, evidence = null) =>
+  checks.push({ name, ok, detail, ...(evidence ? { evidence } : {}) });
+
+const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "nexora-isolation-"));
+
+// ---------------------------------------------------------------- ports ----
+{
+  const first = await reserveLoopbackPort();
+  const second = await reserveLoopbackPort();
+  record(
+    "two concurrent reservations get distinct ports",
+    first.port !== second.port && first.port > 0 && second.port > 0,
+    `${first.port} vs ${second.port}`,
+    { ports: [first.port, second.port] },
+  );
+  await first.release();
+  await second.release();
+}
+
+// A preoccupied port must never be handed out, and its process must survive.
+{
+  const occupant = net.createServer();
+  await new Promise((resolve) => occupant.listen(0, "127.0.0.1", resolve));
+  const occupiedPort = occupant.address().port;
+  const handed = [];
+  for (let i = 0; i < 12; i += 1) handed.push(await reserveRunPort());
+  const stolen = handed.includes(occupiedPort);
+  const occupiedNow = (await isPortFree(occupiedPort)) === false;
+  const ownerPid = listenerPid(occupiedPort);
+  const selfAlive = (() => {
+    try {
+      process.kill(ownerPid ?? -1, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  record(
+    "a preoccupied port is never handed out or killed",
+    !stolen && occupiedNow && selfAlive && ownerPid === process.pid,
+    `occupied ${occupiedPort} kept by pid ${ownerPid}; allocations ${handed.slice(0, 4).join(",")}…`,
+    { occupiedPort, handed, ownerPid },
+  );
+  await new Promise((resolve) => occupant.close(resolve));
+}
+
+// ------------------------------------------------------- run identity ----
+{
+  const a = resolveRunPaths({ runId: makeRunId(), base: path.join(tmpBase, "ids") });
+  const b = resolveRunPaths({ runId: makeRunId(), base: path.join(tmpBase, "ids") });
+  prepareRunDirectories(a);
+  prepareRunDirectories(b);
+  record(
+    "each run gets a distinct id, evidence dir, WebView2 profile and manifest",
+    a.runId !== b.runId &&
+      a.outDir !== b.outDir &&
+      a.profileDir !== b.profileDir &&
+      a.manifestPath !== b.manifestPath &&
+      fs.existsSync(path.join(a.profileDir)) &&
+      fs.existsSync(path.join(b.profileDir)),
+    `${a.runId} vs ${b.runId}`,
+    { a, b },
+  );
+
+  // Ownership-scoped cleanup: removing A must leave B untouched.
+  fs.writeFileSync(path.join(a.outDir, "results.json"), "{}");
+  fs.writeFileSync(path.join(b.outDir, "results.json"), "{}");
+  const removedA = removeOwnRunDirectory(a.outDir, a.runId);
+  const bIntact = fs.existsSync(path.join(b.outDir, "results.json")) && fs.existsSync(path.join(b.profileDir));
+  record(
+    "cleanup removes only the owning run's directory",
+    removedA && !fs.existsSync(a.outDir) && bIntact,
+    `removed ${a.runId}; ${b.runId} intact: ${bIntact}`,
+    { removedA, bIntact },
+  );
+
+  const crossedRemove = removeOwnRunDirectory(b.outDir, a.runId);
+  const crossedIntact = fs.existsSync(path.join(b.outDir, "results.json"));
+  record(
+    "one run cannot delete another run's evidence",
+    crossedRemove === false && crossedIntact && !ownsDirectory(b.outDir, a.runId),
+    `cross-id cleanup refused; ${b.runId} still present`,
+    { crossedRemove, crossedIntact },
+  );
+
+  writeRunManifest(b, { startedAt: new Date().toISOString(), exitCode: 0 });
+  const listed = listRunManifests(path.join(tmpBase, "ids"));
+  record(
+    "the run index lists invocations from their manifests",
+    listed.some((entry) => entry.runId === b.runId),
+    `${listed.length} manifest(s) listed`,
+    { listed },
+  );
+}
+
+// ----------------------------------------------------- import ordering ----
+{
+  const contextUrl = pathToFileURL(path.resolve("scripts/e2e/runcontext.mjs")).href;
+  const libUrl = pathToFileURL(path.resolve("scripts/e2e/lib.mjs")).href;
+  const script = `
+    // With node -e, argv starts at the first user argument (no script path).
+    const [contextUrl, libUrl, base] = process.argv.slice(-3);
+    const rc = await import(contextUrl);
+    const runId = rc.makeRunId();
+    const port = await rc.reserveRunPort();
+    const paths = rc.resolveRunPaths({ runId, base });
+    rc.prepareRunDirectories(paths);
+    process.env.E2E_RUN_ID = runId;
+    process.env.E2E_OUT_DIR = paths.outDir;
+    process.env.E2E_PROFILE_DIR = paths.profileDir;
+    process.env.E2E_CDP_URL = "http://127.0.0.1:" + port;
+    const lib = await import(libUrl);
+    console.log(JSON.stringify({ runId, port, outDir: lib.OUT_DIR, cdp: lib.CDP_URL, profile: process.env.E2E_PROFILE_DIR }));
+  `;
+  const run = (args) => spawnSync(process.execPath, ["--input-type=module", "-e", script, ...args], { encoding: "utf8" });
+  const first = run([contextUrl, libUrl, path.join(tmpBase, "order")]);
+  const second = run([contextUrl, libUrl, path.join(tmpBase, "order")]);
+  let a = null;
+  let b = null;
+  try {
+    a = JSON.parse(first.stdout.trim().split("\n").pop());
+    b = JSON.parse(second.stdout.trim().split("\n").pop());
+  } catch {
+    /* handled by the assertion below */
+  }
+  const parsed = Boolean(a && b);
+  record(
+    "the launcher allocates before import: lib sees this run's out dir and port",
+    parsed && a.cdp === `http://127.0.0.1:${a.port}` && a.outDir.includes(a.runId) && path.isAbsolute(a.outDir),
+    parsed ? `run ${a.runId} port ${a.port} -> lib cdp ${a.cdp}` : `child failed: ${first.stderr.slice(0, 200)}`,
+    { a, b },
+  );
+  record(
+    "two launcher children resolve to different runs and ports",
+    parsed && a.runId !== b.runId && a.port !== b.port && a.outDir !== b.outDir,
+    parsed ? `${a.runId}/${a.port} vs ${b.runId}/${b.port}` : "children did not report",
+    { a, b },
+  );
+}
+
+// ------------------------------------------------ failure / partial init ----
+{
+  const before = await reserveLoopbackPort();
+  const candidate = before.port;
+  await before.release();
+  let threw = null;
+  try {
+    await withVerifiedPort({
+      attempts: 2,
+      launch: async () => {
+        throw new Error("launch failed");
+      },
+      verify: async () => true,
+    });
+  } catch (error) {
+    threw = error;
+  }
+  const stillFree = await isPortFree(candidate);
+  record(
+    "a failed launch does not leave the candidate port listening",
+    Boolean(threw) && stillFree,
+    threw ? `launch threw, port ${candidate} free: ${stillFree}` : "launch did not throw",
+    { candidate, stillFree },
+  );
+
+  // Partial initialisation: a directory created and then abandoned by the same
+  // run is removable by that run, and nothing else is affected.
+  const half = resolveRunPaths({ runId: makeRunId(), base: path.join(tmpBase, "partial") });
+  prepareRunDirectories(half);
+  fs.writeFileSync(path.join(half.outDir, "results.json"), JSON.stringify([{ name: "stage", ok: false }]));
+  const cleaned = removeOwnRunDirectory(half.outDir, half.runId);
+  record(
+    "a partially initialised run can be cleaned up by its owner",
+    cleaned && !fs.existsSync(half.outDir),
+    `run ${half.runId} removed after partial initialisation`,
+    { half, cleaned },
+  );
+}
+
+fs.rmSync(tmpBase, { recursive: true, force: true });
+
+for (const check of checks) console.log(`${check.ok ? "PASS" : "FAIL"}  ${check.name} — ${check.detail}`);
+const failed = checks.filter((check) => !check.ok);
+console.log(`\n${checks.length - failed.length}/${checks.length} isolation checks passed`);
+process.exit(failed.length ? 1 : 0);

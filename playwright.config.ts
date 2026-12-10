@@ -1,4 +1,15 @@
-import { defineConfig } from "@playwright/test";
+import { defineConfig, type ReporterDescription } from "@playwright/test";
+
+// A failed comparison gets a diagnosis, not just a verdict: the reporter reads the
+// expected/actual images Playwright already wrote and records the changed-pixel
+// counts, percentage, bounding box and per-region breakdown in
+// `ci-logs/visual-diff-report.md`. It runs locally too, so a developer sees the same
+// numbers the runner would. It never changes pass or fail.
+const reporters: ReporterDescription[] = [
+  ["list"],
+  ["./tests/visual/diff-reporter.ts", {}],
+];
+if (process.env.CI) reporters.push(["html", { open: "never" }]);
 
 /**
  * Visual regression check: screenshots the dashboard at a classic laptop
@@ -20,7 +31,7 @@ export default defineConfig({
   retries: 0,
   workers: 1,
   timeout: 60_000,
-  reporter: process.env.CI ? [["list"], ["html", { open: "never" }]] : "list",
+  reporter: reporters,
   expect: {
     toHaveScreenshot: {
       // Font rasterization differs slightly between machines; real layout

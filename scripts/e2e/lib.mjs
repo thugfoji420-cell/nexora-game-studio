@@ -13,12 +13,24 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+// Cycle on purpose: composer.mjs reads OUT_DIR from this module at call time,
+// and every send in this module runs the guard before it clicks.
+import { guardComposer } from "./composer.mjs";
+import { commandLineOf, listenerPid, reserveLoopbackPort } from "./ports.mjs";
 
 // The suite always launches its own instance. The developer's own app commonly
-// holds 9222 (it was opened with the debug port for devtools), so the private
-// instance gets a port of its own; E2E_CDP_URL overrides it.
-export const CDP_URL = process.env.E2E_CDP_URL || "http://127.0.0.1:9344";
+// holds 9222 (it was opened with the debug port for devtools), so each run gets a
+// port of its own: scripts/e2e/run.mjs reserves one and exports it as
+// E2E_CDP_URL before this module is imported. E2E_CDP_URL still overrides that
+// (single-run/legacy use). The binding is `let` so a detected collision can move
+// the run to a freshly reserved port instead of failing outright.
+export let CDP_URL = process.env.E2E_CDP_URL || "http://127.0.0.1:9344";
+/** Point this run at another port (used after a launch-time collision). */
+export function setCdpUrl(url) {
+  CDP_URL = url;
+}
 export const OUT_DIR = process.env.E2E_OUT_DIR || "test-results/e2e";
+export const RUN_ID = process.env.E2E_RUN_ID || null;
 
 const APP_RELATIVE_EXE = path.join(
   "Programs",
@@ -215,6 +227,28 @@ export function seedAppData(dataDir, developerRoot = process.env.LOCALAPPDATA) {
   return copied;
 }
 
+/** Bounded count of launch attempts when the reserved port is taken between
+ *  reservation and the consumer's bind. The port owner is verified after launch:
+ *  the debug socket belongs to a WebView2 child, whose command line names this
+ *  run's unique profile directory. */
+const APP_PORT_ATTEMPTS = 3;
+
+/** Does the listener on `port` belong to THIS run's WebView2 profile? Answers
+ *  true when the owner cannot be queried (recorded, not treated as a collision). */
+async function cdpOwnerMatches(port, webview2Dir) {
+  const pid = listenerPid(port);
+  if (!pid) return true;
+  const command = commandLineOf(pid);
+  if (!command) return true;
+  return command.toLowerCase().includes(path.resolve(webview2Dir).toLowerCase());
+}
+
+/** Stop only the child this run spawned, then clear its own webview litter. */
+function stopOwnedApp(child, webview2Dir) {
+  if (child?.pid) spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"]);
+  if (webview2Dir) clearStaleAppWebview(webview2Dir);
+}
+
 /**
  * Make sure a debuggable app instance is reachable on CDP_URL — always one this
  * run started itself, with NEXORA_DATA_DIR and a WebView2 profile of its own, so
@@ -226,20 +260,6 @@ export function seedAppData(dataDir, developerRoot = process.env.LOCALAPPDATA) {
  * we started.
  */
 export async function ensureApp() {
-  const up = await cdpUp();
-  if (attachDecision({ cdpUp: up }) === "refuse") {
-    // Deliberately does NOT clear anything: that instance is the developer's,
-    // and killing its webview would lose the session this refusal protects.
-    throw new E2EAppRefused(
-      `CDP at ${CDP_URL} is already held by an instance this run did not start.\n` +
-        "The suite never attaches: test prompts would land in that window's real\n" +
-        "conversation and project.\n" +
-        "Close that instance, or point the suite at a free port with\n" +
-        "  E2E_CDP_URL=http://127.0.0.1:9444\n" +
-        "Nothing was run and nothing on that port was touched."
-    );
-  }
-
   const exe = appExePath();
   if (!fs.existsSync(exe)) {
     throw new Error(
@@ -263,7 +283,6 @@ export async function ensureApp() {
         "A green run against it would not describe the current tree."
     );
   }
-  const port = new URL(CDP_URL).port || "9344";
   const profileDir = path.resolve(process.env.E2E_PROFILE_DIR || path.join(OUT_DIR, "profile"));
   // NEXORA_DATA_DIR is the app's own override for config, logs, history and
   // provider config; LOCALAPPDATA cannot do it (dirs reads the Windows known
@@ -279,45 +298,85 @@ export async function ensureApp() {
   const seeded = seedAppData(dataDir);
   console.log(`e2e: launching a private instance, profile ${profileDir}`);
   if (seeded) console.log(`e2e: seeded ${seeded} config file(s) from the developer profile`);
-  const child = spawn(exe, [], {
-    detached: true,
-    stdio: "ignore",
-    env: {
-      ...process.env,
-      // Private state: no history to match against and no prompts in the
-      // developer's thread.
-      NEXORA_DATA_DIR: dataDir,
-      // Permits the fixture commands; it never seeds by itself. The harness
-      // invokes seeding explicitly and clears it before teardown.
-      NEXORA_E2E_FIXTURES: "1",
-      WEBVIEW2_USER_DATA_FOLDER: webview2,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
-    },
-  });
-  child.unref();
-  // Wait for the app's own page, not just the port: WebView2 opens the debug
-  // socket before it navigates, so an early return hands `connectPage` an
-  // about:blank target and the whole suite reports itself skipped.
-  for (let i = 0; i < 45; i += 1) {
-    if (await appTargetUp()) {
-      return {
-        startedByUs: true,
-        profileDir,
-        dataDir,
-        webview2Dir: webview2,
-        exePath: exe,
-        exeMtime,
-        stop: async () => {
-          spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"]);
-          // Its webviews can outlive the app and keep the port; clear this
-          // profile's only, so the next run starts from a free port.
-          clearStaleAppWebview(webview2);
-        },
-      };
+  const collisions = [];
+  for (let attempt = 1; attempt <= APP_PORT_ATTEMPTS; attempt += 1) {
+    const port = new URL(CDP_URL).port || "9344";
+    if (attachDecision({ cdpUp: await cdpUp() }) === "refuse") {
+      // Deliberately does NOT clear anything: that instance is the developer's,
+      // and killing its webview would lose the session this refusal protects.
+      throw new E2EAppRefused(
+        `CDP at ${CDP_URL} is already held by an instance this run did not start.\n` +
+          "The suite never attaches: test prompts would land in that window's real\n" +
+          "conversation and project.\n" +
+          "Close that instance, or point the suite at a free port with\n" +
+          "  E2E_CDP_URL=http://127.0.0.1:<free port>\n" +
+          "Nothing was run and nothing on that port was touched."
+      );
     }
-    await sleep(1000);
+    const child = spawn(exe, [], {
+      detached: true,
+      stdio: "ignore",
+      env: {
+        ...process.env,
+        // Private state: no history to match against and no prompts in the
+        // developer's thread.
+        NEXORA_DATA_DIR: dataDir,
+        // Permits the fixture commands; it never seeds by itself. The harness
+        // invokes seeding explicitly and clears it before teardown.
+        NEXORA_E2E_FIXTURES: "1",
+        WEBVIEW2_USER_DATA_FOLDER: webview2,
+        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
+      },
+    });
+    child.unref();
+    console.log(`e2e: app pid ${child.pid} on ${CDP_URL} (attempt ${attempt}/${APP_PORT_ATTEMPTS})`);
+    let collided = false;
+    // Wait for the app's own page, not just the port: WebView2 opens the debug
+    // socket before it navigates, so an early return hands `connectPage` an
+    // about:blank target and the whole suite reports itself skipped.
+    for (let i = 0; i < 45; i += 1) {
+      if (await appTargetUp()) {
+        // The listening socket must belong to the instance this run started; a
+        // foreign owner means another process won the reservation race.
+        if (!(await cdpOwnerMatches(port, webview2))) {
+          collisions.push(port);
+          stopOwnedApp(child, webview2);
+          const replacement = await reserveLoopbackPort();
+          const nextPort = replacement.port;
+          await replacement.release();
+          setCdpUrl(`http://127.0.0.1:${nextPort}`);
+          console.log(
+            `e2e: port ${port} was taken by a process this run does not own; retrying on ${nextPort}`
+          );
+          collided = true;
+          break;
+        }
+        return {
+          startedByUs: true,
+          profileDir,
+          dataDir,
+          webview2Dir: webview2,
+          exePath: exe,
+          exeMtime,
+          cdpPort: port,
+          collisions,
+          stop: async () => stopOwnedApp(child, webview2),
+        };
+      }
+      await sleep(1000);
+    }
+    if (collided) continue;
+    stopOwnedApp(child, webview2);
+    throw new Error(
+      `app launched but no Nexora page appeared on ${CDP_URL} after 45s` +
+        (collisions.length ? ` (ports taken by other processes: ${collisions.join(", ")})` : "")
+    );
   }
-  throw new Error(`app launched but no Nexora page appeared on ${CDP_URL}`);
+  throw new E2EAppRefused(
+    `could not establish a private CDP port after ${APP_PORT_ATTEMPTS} attempts` +
+      (collisions.length ? ` (collided on ${collisions.join(", ")})` : "") +
+      ". Nothing of another process was touched; rerun when the machine is idle or set E2E_CDP_URL to a free port."
+  );
 }
 
 /** Connect over CDP and return the Tauri app page.
@@ -456,14 +515,10 @@ async function sendOnce(page, prompt, idleTimeout) {
   await waitForSettle(page, 300_000);
   // Text first: the Send button enables only with input.
   await page.locator('[aria-label="Message Nexora"]').fill(prompt);
-  await page.waitForFunction(
-    () => {
-      const b = document.querySelector('[aria-label="Send"]');
-      return b && !b.disabled;
-    },
-    null,
-    { timeout: 30_000 }
-  );
+  // Every automated send passes the composer guard before the click: it hit-tests
+  // the rendered composer and throws (with geometry + screenshot) instead of
+  // clicking a control that is disabled, covered or scrolled out of view.
+  await guardComposer(page, { label: `send: ${prompt.slice(0, 40)}` });
   const before = await convText(page);
   await page.locator('[aria-label="Send"]').click();
   // Phase A: the send must land (the log grows with this exchange).
