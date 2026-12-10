@@ -24,6 +24,7 @@ import {
   deliverAssetToEngine,
   detectEngineProject,
   presentDeliveryStatus,
+  presentFbxPublication,
   verifyEngineDelivery,
   type DeliveryEngine,
   type EngineDeliveryResult,
@@ -792,6 +793,21 @@ export function Model3dReviewPage() {
                               {deploymentResult.conversion ? ` — ${deploymentResult.conversion}` : ""}
                             </dd>
                           </div>
+                          {presentFbxPublication(deploymentResult.fbxPublication) && (
+                            <div>
+                              <dt>Publication:</dt>
+                              <dd
+                                style={{
+                                  color:
+                                    deploymentResult.fbxPublication === "unconfirmed"
+                                      ? "#ffcc80"
+                                      : undefined,
+                                }}
+                              >
+                                {presentFbxPublication(deploymentResult.fbxPublication)}
+                              </dd>
+                            </div>
+                          )}
                           <div>
                             <dt>Written:</dt>
                             <dd>

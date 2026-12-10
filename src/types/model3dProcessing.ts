@@ -197,5 +197,9 @@ export interface UnityDeploymentDto {
   fileSize: number;
   bytesWritten: number;
   checksum: string;
+  /** The FBX twin's publication record, when the shared contract published it. */
+  fbxPublication?: "finalised" | "unconfirmed" | null;
+  /** Why no twin was published, when the contract refused. */
+  fbxNotPublished?: string | null;
   category: string;
 }

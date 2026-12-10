@@ -10658,7 +10658,16 @@ textarea:focus,
 .studio-chat__header { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 8px 4px 14px; border-bottom: 1px solid var(--nx-border); }
 .studio-chat__header h1 { font-size: 20px; margin: 0 0 4px; }
 .studio-chat__header p { margin: 0; color: var(--nx-text-tertiary); font-size: 14px; }
-.studio-chat__log-wrap { position: relative; flex: 1; min-height: 0; display: flex; }
+/* flex-basis auto (not 0): the workspace view gives the chat an auto height, so a
+   0 basis collapsed this wrapper to 0px and the 90px message box spilled over the
+   composer — the suggestion chips then swallowed clicks on Send. overflow:hidden
+   keeps any future collapse from painting over the composer again.
+
+   The floor is a share of the chat viewport, not a pixel height: it is what stops
+   the empty-state cards (~700px of them) from squeezing the conversation to
+   nothing and clipping the welcome bubble and its example chips. When the cards
+   are gone the log simply takes all the space the composer leaves. */
+.studio-chat__log-wrap { position: relative; flex: 1 1 auto; min-height: 40%; display: flex; overflow: hidden; }
 .studio-chat__messages { flex: 1; min-height: 0; overflow-y: auto; scroll-behavior: smooth; padding: 15px 10px 15px 4px; display: flex; flex-direction: column; gap: 12px; }
 /* Scroll-position indicator: slim track overlaying the log's right edge,
    thumb sized/placed by --thumb-top/---thumb-height (chatScrollThumb). */
@@ -10754,7 +10763,10 @@ textarea:focus,
 .unity-launch__root { color: #9ca3af; font-size: 12px; font-family: 'Cascadia Code', Consolas, monospace; overflow-wrap: anywhere; margin-bottom: 6px; }
 .unity-launch__status { margin-top: 8px; color: #c8d2dd; font-size: 12.5px; }
 .unity-launch__log { margin: 6px 0 0; padding: 8px 10px; border-radius: 8px; background: rgba(0, 0, 0, 0.28); color: #e5caca; font-family: 'Cascadia Code', Consolas, monospace; font-size: 11.5px; max-height: 140px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
-.studio-chat__composer { border-top: 1px solid var(--nx-border); padding: 12px 0 6px; }
+/* Sticky to the chat's scrollport: with content-sized history the conversation
+   scrolls and the composer stays put. Opaque so scrolled content cannot show
+   through it and cannot take the pointer. */
+.studio-chat__composer { position: sticky; bottom: 0; z-index: 2; background: var(--nx-bg-root, #0b1015); border-top: 1px solid var(--nx-border); padding: 12px 0 6px; }
 .studio-chat__quick { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
 .studio-chat__chip { background: var(--nx-bg-base, #161c24); border: 1px solid var(--nx-border); color: var(--nx-text-secondary, #c8d2dd); border-radius: 999px; padding: 6px 14px; font-size: 13.5px; cursor: pointer; }
 .studio-chat__chip:hover { border-color: var(--nx-accent, #00d4ff); color: var(--nx-text-primary, #e8edf5); background: rgba(0, 212, 255, 0.05); }
@@ -10990,9 +11002,14 @@ textarea:focus,
 /* Fit the laptop window: the dashboard fills the workspace and only the
    conversation scrolls. Outer scrolling stays as the short-window safety
    net so the composer always remains reachable. */
-.workspace__body:has(.studio-chat) { overflow-y: auto; display: block; padding: 10px 14px 12px; }
-.workspace__body:has(.studio-chat) .workspace-view { display: block; height: 100%; overflow: visible; }
-.workspace__body:has(.studio-chat) .studio-chat { display: flex; min-height: 0; height: 100%; }
+/* Durable chat height chain. Exactly one element owns the workspace height and
+   exactly one owns the vertical scrolling: the body clips, the chat fills it and
+   scrolls, the conversation keeps its own overflow so it can scroll on its own,
+   and the composer is sticky to the bottom of the chat's scrollport — so a long
+   history can never push it out of view and no outer scrollbar competes with it. */
+.workspace__body:has(.studio-chat) { overflow: hidden; display: block; padding: 10px 14px 12px; }
+.workspace__body:has(.studio-chat) .workspace-view { display: block; height: 100%; min-height: 0; overflow: hidden; }
+.workspace__body:has(.studio-chat) .studio-chat { display: flex; flex-direction: column; min-height: 0; height: 100%; overflow-y: auto; overscroll-behavior: contain; }
 .studio-chat__messages { flex: 1 1 auto; min-height: 90px; }
 @media (max-width: 900px) {
   .app, .app.app--sidebar-collapsed { grid-template-columns: 64px minmax(0, 1fr); }

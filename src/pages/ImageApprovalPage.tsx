@@ -34,7 +34,7 @@ export function ImageApprovalPage() {
   }, [selected]);
 
   const approve = async () => {
-    if (!selected) return;
+    if (!selected || busy) return;
     setBusy(true);
     setError("");
     try {

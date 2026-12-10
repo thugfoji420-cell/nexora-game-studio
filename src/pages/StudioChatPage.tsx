@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { FbxTwinNote } from "../components/FbxTwinNote";
+import { presentUnityFbxTwin, type UnityFbxTwinPresentation } from "../services/engineDelivery";
 import { StudioOperationsPanel } from "../components/StudioOperationsPanel";
 import { SmartBrainImagePanel } from "../components/SmartBrainImagePanel";
 import {
@@ -9,6 +11,11 @@ import {
   grantAutonomyConsent,
   revokeAutonomyConsent,
 } from "../services/approval";
+import {
+  describeApprovalLifecycle,
+  getAssetApprovalState,
+  type AssetApprovalState,
+} from "../services/orchestrator";
 import {
   chatImageProvider,
   cloudSwitchPrompt,
@@ -285,6 +292,8 @@ interface ImageRetryContext {
 interface ResultCard {
   kind: "image" | "video" | "model3d" | "code" | "maintenance" | "game_preview" | "unity_launcher" | "consent";
   status: "working" | "ready" | "approved" | "deployed" | "error";
+  /** What the deployment reported about its FBX twin, shown under the Unity line. */
+  fbxNote?: UnityFbxTwinPresentation | null;
   label: string;
   assetId?: string;
   jobId?: string;
@@ -1591,12 +1600,17 @@ export function reconcileCardWithJob(card: ResultCard, job: JobInfo | null): Res
 export function AssetCardActions({
   card,
   assetGone,
+  lifecycle,
   onApprove,
   onMake3d,
   onDeployUnity,
 }: {
   card: Pick<ResultCard, "kind" | "status" | "busy">;
   assetGone: boolean;
+  /** The backend's current account of this asset — approval, authorization and
+   *  deliveries that happened. Absent until the read answers, in which case the
+   *  card behaves exactly as before. */
+  lifecycle?: AssetApprovalState | null;
   onApprove: () => void;
   onMake3d: () => void;
   onDeployUnity: () => void;
@@ -1609,6 +1623,23 @@ export function AssetCardActions({
       </div>
     );
   }
+  const described = lifecycle ? describeApprovalLifecycle(lifecycle) : null;
+  const lifecycleNote = described ? (
+    <div
+      className={described.tone === "warning" ? "studio-chat-card__stale" : "studio-chat-card__ok"}
+      role={described.tone === "warning" ? "status" : undefined}
+    >
+      <strong>{described.headline}.</strong> {described.text}
+    </div>
+  ) : null;
+  // A retired authorization would make the click fail: the backend refuses a
+  // deployment it no longer accepts, so the button is not offered while that is
+  // the case. Re-approval stays available (that is what `nextAction` means).
+  // A card that already shipped shows the deploy action again only when the
+  // backend confirms the approval is still current — the card's own `deployed`
+  // status says what happened once, not what is allowed now.
+  const authorized = lifecycle ? lifecycle.state === "approved" : undefined;
+  const deployable = card.status === "deployed" ? authorized === true : authorized !== false;
   if (card.kind === "image" && card.status === "ready") {
     return (
       <>
@@ -1618,29 +1649,51 @@ export function AssetCardActions({
         <button className="btn btn--primary" disabled={card.busy} onClick={onMake3d}>
           🧊 Make a 3D asset from this
         </button>
+        {lifecycleNote}
       </>
     );
   }
   if (card.kind === "image" && card.status === "approved") {
     // The approval is done, the concept is not: escalate re-confirms the
-    // approval (idempotent) and runs the 3D chain from the same asset.
-    return (
-      <button className="btn btn--primary" disabled={card.busy} onClick={onMake3d}>
-        🧊 Continue to 3D
-      </button>
-    );
-  }
-  if (card.kind === "model3d" && (card.status === "ready" || card.status === "approved")) {
+    // approval (idempotent) and runs the 3D chain from the same asset. Offered
+    // only while the backend still accepts that re-confirmation — a retired or
+    // expired authorization would make the click fail.
     return (
       <>
-        {card.status === "ready" && (
+        {authorized !== false ? (
+          <button className="btn btn--primary" disabled={card.busy} onClick={onMake3d}>
+            🧊 Continue to 3D
+          </button>
+        ) : (
+          // The approval is history, not permission. Re-approving is a human
+          // decision (it needs no grant), so the honest action stays available
+          // instead of leaving the card with nothing to click.
           <button className="btn" disabled={card.busy} onClick={onApprove}>
-            ✅ Approve
+            ✅ Approve again
           </button>
         )}
-        <button className="btn btn--primary" disabled={card.busy} onClick={onDeployUnity}>
-          🎮 Send to Unity
-        </button>
+        {lifecycleNote}
+      </>
+    );
+  }
+  if (
+    card.kind === "model3d" &&
+    (card.status === "ready" || card.status === "approved" || card.status === "deployed")
+  ) {
+    return (
+      <>
+        {(card.status === "ready" ||
+          (card.status === "approved" && lifecycle?.nextAction === "approve_again")) && (
+          <button className="btn" disabled={card.busy} onClick={onApprove}>
+            {card.status === "ready" ? "✅ Approve" : "✅ Approve again"}
+          </button>
+        )}
+        {deployable && (
+          <button className="btn btn--primary" disabled={card.busy} onClick={onDeployUnity}>
+            🎮 Send to Unity
+          </button>
+        )}
+        {lifecycleNote}
       </>
     );
   }
@@ -1665,6 +1718,28 @@ export function StudioChatPage({
   /** Asset ids a restored card points at that the project no longer has.
    *  Empty until the existence check after the history load answers. */
   const [missingAssetIds, setMissingAssetIds] = useState<string[]>([]);
+  /** What the backend says about each card's asset right now: the approval
+   *  decision, whether its authorization is still live (and why not), and the
+   *  deliveries that actually happened. A card's own `status` is only what the
+   *  last click did — the two are deliberately kept apart. */
+  const [approvalStates, setApprovalStates] = useState<Record<string, AssetApprovalState | null>>({});
+  /** The newest lifecycle read *started* for each asset. Reads can resolve out of
+   *  order — a mount-time restore, an unawaited approve, and the refresh after a
+   *  retirement can all be in flight for one card — and the backend state only
+   *  moves forward, so a newer read is always the truer one. Without this, a
+   *  slow pre-retirement answer could land last and re-show "Authorized" (and
+   *  its "Send to Unity" button) on a grant that no longer exists. Keyed by
+   *  asset, so one card's answer can never be written onto another's. */
+  const approvalReadSeq = useRef<Record<string, number>>({});
+  const refreshApprovalState = useCallback(async (assetId?: string | null) => {
+    if (!assetId) return;
+    const seq = (approvalReadSeq.current[assetId] ?? 0) + 1;
+    approvalReadSeq.current[assetId] = seq;
+    const state = await getAssetApprovalState(assetId).catch(() => null);
+    // A newer read answered while this one was in flight: its answer wins.
+    if (approvalReadSeq.current[assetId] !== seq) return;
+    setApprovalStates((prev) => ({ ...prev, [assetId]: state }));
+  }, []);
   // Code Studio merged into the dashboard: a docked file tree/editor/build
   // workspace that auto-opens when a prompt starts coding work.
   const [codeDockOpen, setCodeDockOpen] = useState(false);
@@ -2106,6 +2181,15 @@ export function StudioChatPage({
             .catch(() => undefined);
         }
         const cardAssetIds = uniqueCardAssetIds(restored);
+        // The saved card says "approved" or "delivered" because that is what
+        // the click did at the time. Ask the backend what is true now: a retired
+        // consent can have invalidated the authorization since, and a delivery
+        // that happened must stay visible either way.
+        for (const assetId of cardAssetIds) {
+          // Through the same guarded read as every other refresh, so this
+          // restore answer cannot overwrite a newer one either.
+          void refreshApprovalState(assetId);
+        }
         if (cardAssetIds.length > 0) {
           splitExistingAssets(cardAssetIds)
             .then((existence) => {
@@ -2997,22 +3081,27 @@ export function StudioChatPage({
       return;
     }
     let consentId: string | null = null;
+    let completed = false;
+    let finalAssetId: string | null = null;
     try {
       const consent = await grantAutonomyConsent(AUTONOMY_SCOPE_ASSET_PIPELINE, msgId);
       consentId = consent.consentId;
       if (request.flow === "asset_pack") {
-        await runAssetPack(request.plan, msgId, consent.consentId);
+        finalAssetId = await runAssetPack(request.plan, msgId, consent.consentId);
       } else if (request.flow === "full_pipeline") {
-        await runFullPipeline(request.plan, msgId, consent.consentId);
+        const pipelinedAssetId = await runFullPipeline(request.plan, msgId, consent.consentId);
+        finalAssetId = pipelinedAssetId ?? null;
       } else {
-        await runFullGame(
+        const deliveredAssetId = await runFullGame(
           request.plan,
           msgId,
           request.prompt ?? "",
           request.highEnd ?? false,
           consent.consentId,
         );
+        finalAssetId = deliveredAssetId ?? null;
       }
+      completed = true;
     } catch (error) {
       const message = describeError(error);
       updateMsg(msgId, {
@@ -3021,8 +3110,18 @@ export function StudioChatPage({
       });
     } finally {
       // The grant authorized this plan, not the session: retire it now so a
-      // later press cannot silently reuse it.
-      if (consentId) void revokeAutonomyConsent(consentId).catch(() => undefined);
+      // later press cannot silently reuse it. The reason is recorded with the
+      // retirement so the approvals it authorized can be explained later
+      // ("the run finished" is not "you revoked it"), and retiring it still
+      // invalidates them — nothing here makes an approval usable again.
+      if (consentId) {
+        const reason = completed ? "flow_completed" : "flow_failed";
+        await revokeAutonomyConsent(consentId, reason).catch(() => undefined);
+      }
+      // The card must show what the backend says *now*: the flow just retired the
+      // grant and may have recorded a delivery, so a card left stale would claim
+      // (or hide) an authorization that no longer exists until the next reload.
+      if (finalAssetId) await refreshApprovalState(finalAssetId);
     }
   };
 
@@ -3067,10 +3166,14 @@ export function StudioChatPage({
       const root = await discoverUnityProject();
       if (root) {
         const { unity } = detectCategory(plan.subject);
-        await deployModel3dToUnity(assetId3d, root, unity);
-        updateCard(msgId, { status: "deployed", unityRoot: root });
+        const unityDeployment = await deployModel3dToUnity(assetId3d, root, unity);
+        updateCard(msgId, {
+          status: "deployed",
+          unityRoot: root,
+          fbxNote: presentUnityFbxTwin(unityDeployment),
+        });
         updateMsg(msgId, { text: `${stepLog.join("  ")}\n🏁 Asset pack complete — deployed to Unity!` });
-        return;
+        return assetId3d;
       }
       updateMsg(msgId, {
         text: `${stepLog.join("  ")}\n🏁 Asset pack complete! (Unity project not found — use the 🎮 Send to Unity button on the card when ready.)`,
@@ -3080,6 +3183,7 @@ export function StudioChatPage({
         text: `${stepLog.join("  ")}\n🏁 Asset pack complete! (Unity deploy failed — use the 🎮 Send to Unity button on the card to retry.)`,
       });
     }
+    return assetId3d;
   };
 
   /**
@@ -3240,7 +3344,7 @@ ${graphicsReport}`,
 
     updateMsg(msgId, { text: `${stepLog.join("  ")}\nStep 5/5 — Deploying the hero 3D asset into the project…` });
     const { unity } = detectCategory(plan.subject);
-    await deployModel3dToUnity(assetId3d, root, unity);
+    const unityDeployment = await deployModel3dToUnity(assetId3d, root, unity);
     updateCard(msgId, {
       kind: "model3d",
       status: "deployed",
@@ -3249,6 +3353,7 @@ ${graphicsReport}`,
       label: plan.subject,
       unityRoot: root,
       busy: false,
+      fbxNote: presentUnityFbxTwin(unityDeployment),
     });
     mark(5, total, "Step 5/5 ✓ Hero asset deployed.");
     updateMsg(msgId, {
@@ -3268,6 +3373,7 @@ ${graphicsReport}`,
         unityRoot: root,
       },
     );
+    return assetId3d;
   };
 
   /**
@@ -3922,6 +4028,7 @@ ${graphicsReport}`,
         previewUrl: concept.previewUrl,
       },
     });
+    return assetId;
   };
 
   const handleApproveImage = async (msgId: string, card: ResultCard) => {
@@ -3930,6 +4037,7 @@ ${graphicsReport}`,
     try {
       await approveImageAsset(card.assetId, card.jobId ?? null);
       updateCard(msgId, { status: "approved", busy: false });
+      void refreshApprovalState(card.assetId);
     } catch (err) {
       updateCard(msgId, { busy: false, error: err instanceof Error ? err.message : String(err) });
     }
@@ -3971,6 +4079,7 @@ ${graphicsReport}`,
     try {
       await approveModel3dAsset({ assetId: card.assetId, processingJobId: card.processingJobId });
       updateCard(msgId, { status: "approved", busy: false });
+      void refreshApprovalState(card.assetId);
     } catch (err) {
       updateCard(msgId, { busy: false, error: err instanceof Error ? err.message : String(err) });
     }
@@ -3983,8 +4092,14 @@ ${graphicsReport}`,
       const root = await discoverUnityProject();
       if (!root) throw new Error("Unity project not found — set the project path in Settings");
       const { unity } = detectCategory(card.label);
-      await deployModel3dToUnity(card.assetId, root, unity);
-      updateCard(msgId, { status: "deployed", unityRoot: root, busy: false });
+      const unityDeployment = await deployModel3dToUnity(card.assetId, root, unity);
+      updateCard(msgId, {
+        status: "deployed",
+        unityRoot: root,
+        busy: false,
+        fbxNote: presentUnityFbxTwin(unityDeployment),
+      });
+      void refreshApprovalState(card.assetId);
     } catch (err) {
       updateCard(msgId, { busy: false, error: err instanceof Error ? err.message : String(err) });
     }
@@ -4391,6 +4506,7 @@ ${graphicsReport}`,
         {card.status === "deployed" && card.unityRoot && (
           <div className="studio-chat-card__ok">Unity ✓ {card.unityRoot}</div>
         )}
+        {card.status === "deployed" && <FbxTwinNote note={card.fbxNote} />}
         <div className="studio-chat-card__actions">
           {card.kind === "consent" && card.consent && (
             <>
@@ -4424,6 +4540,7 @@ ${graphicsReport}`,
           <AssetCardActions
             card={card}
             assetGone={assetGone}
+            lifecycle={card.assetId ? approvalStates[card.assetId] ?? null : null}
             onApprove={() =>
               void (card.kind === "model3d" ? handleApprove3d(msg.id, card) : handleApproveImage(msg.id, card))
             }
@@ -4462,8 +4579,12 @@ ${graphicsReport}`,
 
   return (
     <div className="studio-chat">
-      <StudioOperationsPanel />
-      <SmartBrainImagePanel />
+      {/* The command-center cards are the empty state. Once there is a real
+          conversation they would take the whole workspace height and squeeze the
+          log to its 90px minimum, so the history — not the composer — ended up
+          below the fold. Hide them while a conversation exists. */}
+      {messages.length <= 1 && <StudioOperationsPanel />}
+      {messages.length <= 1 && <SmartBrainImagePanel />}
       {browserPreview && <div className="studio-chat__notice" role="status">Design preview · Desktop tools and saved history are unavailable in this browser.</div>}
       {uiError && <div className="studio-chat__notice studio-chat__notice--error" role="alert">{uiError}</div>}
       <div className="studio-chat__log-wrap">

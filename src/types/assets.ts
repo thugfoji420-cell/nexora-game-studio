@@ -12,6 +12,14 @@ export interface Model3dMetadata {
   boundsMax: [number, number, number] | null;
 }
 
+export type AssetApprovalStateName =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "revoked"
+  | "invalid_consent"
+  | "legacy_requires_reapproval";
+
 export interface AssetInfo {
   assetId: string;
   originalFilename: string;
@@ -37,7 +45,17 @@ export interface AssetInfo {
   modelMetadataSchemaVersion: number | null;
   modelMetadata?: Model3dMetadata | null;
   processingStatus?: string | null;
-  approvalStatus?: "pending" | "approved" | "rejected" | null;
+  /**
+   * The asset's *current* approval state, from the backend's lifecycle view:
+   * `approved` means the backend would act on it. A retired or expired consent
+   * reads as `invalid_consent`, never as a stale approval.
+   */
+  approvalStatus?: AssetApprovalStateName | null;
+  /**
+   * The decision recorded at the gate, independent of whether it still
+   * authorizes anything. Kept apart so history is never hidden.
+   */
+  approvalDecision?: "pending" | "approved" | "rejected" | null;
   sourceType?: string | null;
   /** False when the managed master file is gone from disk. */
   managedMasterExists?: boolean;

@@ -58,10 +58,21 @@ describe("autonomy consent bindings", () => {
     ]);
   });
 
-  it("revokes by id and sends nothing else", async () => {
+  it("revokes by id, and says why without asking the backend to trust it", async () => {
     invoke.mockResolvedValue(undefined);
     await revokeAutonomyConsent("c-1");
-    expect(invoke.mock.calls).toEqual([["revoke_autonomy_consent", { consentId: "c-1" }]]);
+    // Default retirement is the user's own: no flow claims credit for it.
+    expect(invoke.mock.calls).toEqual([
+      ["revoke_autonomy_consent", { consentId: "c-1", reason: "user_revoked" }],
+    ]);
+
+    invoke.mockClear();
+    await revokeAutonomyConsent("c-2", "flow_completed");
+    // The reason is metadata for the audit trail: the payload carries the id
+    // and the reason, never an actor, a role or a validity claim.
+    expect(invoke.mock.calls).toEqual([
+      ["revoke_autonomy_consent", { consentId: "c-2", reason: "flow_completed" }],
+    ]);
   });
 
   it("never lets the webview choose an actor or a decision source", async () => {

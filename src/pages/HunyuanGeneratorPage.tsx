@@ -46,11 +46,14 @@ import {
   deliverAssetToEngine,
   detectEngineProject,
   presentDeliveryStatus,
+  presentFbxPublication,
+  presentUnityFbxTwin,
   verifyEngineDelivery,
   type DeliveryEngine,
   type EngineDeliveryResult,
   type EngineProjectEvidence,
 } from "../services/engineDelivery";
+import { FbxTwinNote } from "../components/FbxTwinNote";
 import type { Model3dProcessingProfile, Model3dProcessingResult, ProcessingReport, UnityDeploymentDto } from "../types/model3dProcessing";
 import { checkRuntimeHealth, listProviders, listRuntimes, refreshProviderHealth } from "../services/providers";
 import { Model3dViewer } from "../components/Model3dViewer";
@@ -340,6 +343,9 @@ export function HunyuanGeneratorPage({
   const [reviewDeploying, setReviewDeploying] = useState(false);
   const [reviewDeploymentResult, setReviewDeploymentResult] = useState<UnityDeploymentDto | null>(null);
   const [reviewDeploymentSuccess, setReviewDeploymentSuccess] = useState(false);
+  // The Unity deploy card's FBX twin line, derived from the deployment's structured
+  // fields (never from its message text).
+  const reviewFbxTwin = presentUnityFbxTwin(reviewDeploymentResult);
 
   const loadWorkspaceData = async () => {
     try {
@@ -1971,6 +1977,18 @@ export function HunyuanGeneratorPage({
                   Previous file kept at <code>{deploymentResult.backupPath}</code>
                 </p>
               )}
+              {presentFbxPublication(deploymentResult?.fbxPublication) && (
+                <p
+                  style={{
+                    color:
+                      deploymentResult?.fbxPublication === "unconfirmed" ? "#ffcc80" : "#9cb0c6",
+                    fontSize: 12,
+                    marginTop: 8,
+                  }}
+                >
+                  {presentFbxPublication(deploymentResult?.fbxPublication)}
+                </p>
+              )}
               {deploymentResult?.message && (
                 <p style={{ color: "#9cb0c6", fontSize: 12, marginTop: 8 }}>{deploymentResult.message}</p>
               )}
@@ -2407,6 +2425,7 @@ export function HunyuanGeneratorPage({
                                     <dd><code>{reviewDeploymentResult.destinationFolder}</code></dd>
                                   </div>
                                 </dl>
+                                <FbxTwinNote note={reviewFbxTwin} />
                               </div>
                             )}
                           </div>

@@ -40,9 +40,20 @@ export const grantAutonomyConsent = (
     planRef: planRef ?? null,
   });
 
-/** Revoke a grant. The audit row is kept; only future decisions are refused. */
-export const revokeAutonomyConsent = (consentId: string): Promise<void> =>
-  invoke("revoke_autonomy_consent", { consentId });
+/**
+ * Retire a grant. The audit row is kept; only future decisions are refused.
+ *
+ * `reason` describes the retirement and never changes what it means: the backend
+ * treats an unknown value exactly like `user_revoked`. The autonomous flows say
+ * `flow_completed` / `flow_failed` so the lifecycle can be explained later,
+ * instead of leaving every retired approval looking identically revoked.
+ */
+export type ConsentRetirementReason = "flow_completed" | "flow_failed" | "user_revoked";
+
+export const revokeAutonomyConsent = (
+  consentId: string,
+  reason: ConsentRetirementReason = "user_revoked",
+): Promise<void> => invoke("revoke_autonomy_consent", { consentId, reason });
 
 /**
  * Approve the concept image as a system decision inside a recorded consent.

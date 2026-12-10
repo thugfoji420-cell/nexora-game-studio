@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Model3dViewer } from "../components/Model3dViewer";
 import { RematerializePanel } from "../components/RematerializePanel";
 import { listAssets } from "../services/assets";
+import { describeAssetReview } from "../services/assetReview";
 import {
   approveTexturedAsset,
   createMaterialTextureJob,
@@ -36,6 +37,23 @@ import {
 
 const formatBytes = (bytes: number): string =>
   bytes > 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(2)} MB` : `${Math.round(bytes / 1024)} KB`;
+
+/**
+ * The approval state a materials card may show.
+ *
+ * `invalid_consent` and `legacy_requires_reapproval` are machine tokens, not
+ * English: the card shows what the state means, and the caller's fallback when
+ * nothing is known — never the backend's raw value.
+ */
+export function AssetApprovalLabel({
+  asset,
+  fallback = "",
+}: {
+  asset: AssetInfo;
+  fallback?: string;
+}) {
+  return <>{describeAssetReview(asset).label || fallback}</>;
+}
 
 export function MaterialStudioPage() {
   const [assets, setAssets] = useState<AssetInfo[]>([]);
@@ -285,7 +303,7 @@ export function MaterialStudioPage() {
                     <code>{asset.assetId}</code>
                     <span>
                       {formatBytes(asset.fileSize)} · {asset.processingStatus || "no processing state"}
-                      {asset.approvalStatus ? ` · ${asset.approvalStatus}` : ""}
+                      {asset.approvalStatus ? <> · <AssetApprovalLabel asset={asset} /></> : null}
                     </span>
                   </button>
                 </li>
@@ -395,7 +413,7 @@ export function MaterialStudioPage() {
                     <strong>{asset.originalFilename}</strong>
                     <code>{asset.assetId}</code>
                     <span>
-                      {formatBytes(asset.fileSize)} · {asset.approvalStatus || "unreviewed"}
+                      {formatBytes(asset.fileSize)} · <AssetApprovalLabel asset={asset} fallback="unreviewed" />
                     </span>
                   </button>
                 </li>
