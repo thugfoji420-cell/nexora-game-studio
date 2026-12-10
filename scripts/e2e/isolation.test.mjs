@@ -12,7 +12,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   listRunManifests,
   makeRunId,
@@ -267,8 +267,100 @@ const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "nexora-isolation-"));
     `no-ops ${JSON.stringify(noops)}; re-stop of a dead pid returned ${reStopResult} without throwing`,
     { noops, reStopResult },
   );
+  // Pid reuse: the number alone is not proof of ownership. A live pid whose
+  // command line names a different executable must be refused, and that process
+  // must survive the refusal.
+  const guarded = startChild();
+  await waitDead(guarded.pid, 3000);
+  const refused = stopOwnedTree(guarded.pid, path.join(tmpBase, "other-app.exe"));
+  const survivedRefusal = alive(guarded.pid);
+  const accepted = stopOwnedTree(guarded.pid, process.execPath);
+  const diedWhenOwned = await waitDead(guarded.pid);
+  record(
+    "a recycled pid is refused, and only the launched executable is stopped",
+    refused === false && survivedRefusal && accepted === true && diedWhenOwned,
+    `refused ${refused}; survived ${survivedRefusal}; launched exe accepted ${accepted}; stopped ${diedWhenOwned}`,
+    { guarded: guarded.pid },
+  );
+
   stopOwnedTree(foreign.pid);
   await waitDead(foreign.pid);
+}
+
+// -------------------------------------------- termination source contract ----
+// Sources of the harness modules, comments stripped: a commented-out `taskkill
+// /IM` is documentation, a live one is the regression.
+const e2eDir = path.dirname(fileURLToPath(import.meta.url));
+const readE2eSource = (name) =>
+  fs
+    .readFileSync(path.join(e2eDir, name), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:])\/\/.*$/gm, "$1");
+
+{
+  // The image name is not an identity. These two forms end every Nexora process
+  // on the machine, including a developer's own window, so neither may come back:
+  //   taskkill ... /IM nexora-game-studio.exe ...
+  //   Stop-Process -Name nexora-game-studio ...
+  // Detection (`Get-Process -Name …` without Stop-Process) is allowed and used by
+  // suite.mjs --build, which refuses to install over a running instance.
+  const offenses = [];
+  for (const file of fs.readdirSync(e2eDir).filter((name) => name.endsWith(".mjs"))) {
+    if (file === "isolation.test.mjs") continue;
+    const source = readE2eSource(file);
+    if (/taskkill\b[\s\S]{0,200}?["'`]\/?IM["'`]/i.test(source)) {
+      offenses.push(`${file}: taskkill with an image-wide flag`);
+    }
+    if (/Stop-Process[\s\S]{0,200}?-Name\s+["'`]?nexora/i.test(source)) {
+      offenses.push(`${file}: Stop-Process by image name`);
+    }
+  }
+  record(
+    "no harness module terminates by image name",
+    offenses.length === 0,
+    offenses.length ? offenses.join("; ") : "no /IM and no Stop-Process -Name nexora in scripts/e2e/*.mjs",
+    { scanned: fs.readdirSync(e2eDir).filter((name) => name.endsWith(".mjs")).length },
+  );
+
+  // The safe form must not be caught by that scan.
+  const ownedKill = readE2eSource("lib.mjs");
+  record(
+    "the owned-process implementation stays pid-scoped",
+    /taskkill[\s\S]{0,120}["'`]\/PID["'`]/.test(ownedKill) && /["'`]\/T["'`]/.test(ownedKill),
+    "taskkill is called with /PID <pid> /T /F",
+    {},
+  );
+}
+
+// --------------------------------------------------- cleanup contracts ----
+{
+  const resume = readE2eSource("resume.mjs");
+  record(
+    "resume.mjs closes its own browser and stops the app it launched",
+    !/\bbrowser2\b/.test(resume) &&
+      /await browser\.close\(\)/.test(resume) &&
+      /killOwnedApp\(owns\.app\)/.test(resume) &&
+      /finally\s*\{/.test(resume),
+    "no undefined browser handle; browser.close() and killOwnedApp(owns.app) run in a finally",
+    {},
+  );
+
+  const finish = readE2eSource("resume_finish.mjs");
+  record(
+    "resume_finish.mjs keeps the app handle and stops it on every path",
+    /ownedApp\s*=\s*await ensureApp\(\)/.test(finish) &&
+      /ownedApp\.stop\(\)/.test(finish) &&
+      /finally\s*\{/.test(finish),
+    "ensureApp() result retained; ownedApp.stop() runs in a finally",
+    {},
+  );
+
+  record(
+    "neither entry point falls back to an image-wide kill",
+    !/taskkill|Stop-Process/.test(resume) && !/taskkill|Stop-Process/.test(finish),
+    "both stop the app only through the handle ensureApp() returned",
+    {},
+  );
 }
 
 // ------------------------------------------------- fixture configuration ----

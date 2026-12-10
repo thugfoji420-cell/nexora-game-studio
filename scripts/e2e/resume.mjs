@@ -104,6 +104,10 @@ const killOwnedApp = async (app) => {
   await app.stop();
 };
 
+// Handles this run owns, kept outside main() so cleanup runs on every exit path:
+// a failed wait, a thrown error, a timeout, or a plain success.
+const owns = { app: null, browser: null };
+
 const main = async () => {
   const started = Date.now();
   const previous = await db();
@@ -112,8 +116,9 @@ const main = async () => {
     .get().n;
   previous.close();
 
-  let app = await ensureApp();
+  let app = (owns.app = await ensureApp());
   let { browser, page } = await connectPage(chromium);
+  owns.browser = browser;
   await openProject(page, PROJECT_ROOT);
 
   // ---- 1) start a real text-to-3D generation from the 3D workspace --------
@@ -133,6 +138,10 @@ const main = async () => {
 
   // ---- 3) kill the worker while the render is in flight -------------------
   await killOwnedApp(app);
+  // Its CDP connection died with it: close the browser object before relaunch.
+  await browser.close().catch(() => {});
+  owns.app = null;
+  owns.browser = null;
   await sleepFor(4_000);
   const killed = jobRow(handle, jobId);
   record(
@@ -144,8 +153,9 @@ const main = async () => {
   record("the surviving server uid is still on disk", uidAtKill === uid, String(uidAtKill));
 
   // ---- 4) relaunch: recovery must requeue, not restart --------------------
-  app = await ensureApp();
+  app = owns.app = await ensureApp();
   ({ browser, page } = await connectPage(chromium));
+  owns.browser = browser;
   await openProject(page, PROJECT_ROOT);
 
   const requeued = await waitFor(
@@ -206,12 +216,34 @@ const main = async () => {
     JSON.stringify({ results, passed, total: results.length }, null, 2),
   );
   console.log(`\n=== resume: ${passed}/${results.length} checks passed ===`);
-  await browser.close();
-  await browser2.close();
-  process.exit(passed === results.length ? 0 : 1);
+  await browser.close().catch(() => {});
+  owns.browser = null;
 };
 
-main().catch((error) => {
-  console.error(`resume run failed: ${error.message}`);
-  process.exit(1);
-});
+// Cleanup belongs here, not at the end of main(): it must run when the proof
+// throws as well. Both handles are the run's own — the browser it opened and the
+// app it launched — and the app is stopped by pid through app.stop().
+const withOwnedCleanup = async () => {
+  try {
+    await main();
+  } finally {
+    await owns.browser?.close().catch(() => {});
+    if (owns.app) {
+      await killOwnedApp(owns.app).catch((error) => {
+        // A refused or failed stop must be visible, not fatal: the proof's own
+        // result already decided the exit code.
+        console.error(`resume: could not stop the owned app: ${error.message}`);
+      });
+    }
+  }
+};
+
+withOwnedCleanup()
+  .then(() => {
+    const passed = results.filter((r) => r.ok).length;
+    process.exit(results.length > 0 && passed === results.length ? 0 : 1);
+  })
+  .catch((error) => {
+    console.error(`resume run failed: ${error.message}`);
+    process.exit(1);
+  });

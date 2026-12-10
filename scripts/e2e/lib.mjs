@@ -250,19 +250,75 @@ async function cdpOwnerMatches(port, webview2Dir) {
  * process with a different project open, and `taskkill /IM` cannot tell them
  * apart. A pid that already exited is not an error — the goal state is "gone".
  *
+ * With `exePath`, the pid must still run that executable before anything is
+ * stopped: Windows reuses pids, and a recycled one belongs to some other
+ * process. When ownership cannot be proven, nothing is killed and the refusal is
+ * printed.
+ *
  * @param {number|string|null|undefined} pid
- * @returns {boolean} true when a termination was attempted for a real pid
+ * @param {string|null} exePath executable the pid must still be running
+ * @returns {boolean} true when the process is gone or a kill was issued, false
+ *   when the pid was refused or was never a real pid
  */
-export function stopOwnedTree(pid) {
+export function stopOwnedTree(pid, exePath = null) {
   const numeric = Number(pid);
   if (!Number.isInteger(numeric) || numeric <= 0) return false;
+  // Already gone: the goal state is reached, and asking taskkill about a pid that
+  // may now belong to another process would be the very risk this guards against.
+  if (!pidAlive(numeric)) return true;
+  const ownership = ownsPid(numeric, exePath);
+  if (!ownership.owned) {
+    // Refuse rather than risk a recycled pid. Loud, because a refused stop can
+    // leave an instance behind and the next run will not have the port.
+    console.log(`e2e: not stopping pid ${numeric}: ${ownership.reason}`);
+    return false;
+  }
   spawnSync("taskkill", ["/PID", String(numeric), "/T", "/F"], { stdio: "ignore" });
   return true;
 }
 
+/** Does a process with this pid still exist? Signal 0 tests without touching it. */
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM means it exists but belongs to someone else: still alive.
+    return error?.code === "EPERM";
+  }
+}
+
+/**
+ * Is `pid` still the process this run launched?
+ *
+ * Windows recycles process ids. A child that exited while the run was busy can
+ * have its pid handed to an unrelated process, and `taskkill /PID` would then
+ * end that process instead. The launch records the executable path, and the
+ * process's own command line is the only trustworthy link back to it.
+ *
+ * @returns {{owned: boolean, reason: string}}
+ */
+export function ownsPid(pid, exePath = null) {
+  const numeric = Number(pid);
+  if (!Number.isInteger(numeric) || numeric <= 0) {
+    return { owned: false, reason: "not a real pid" };
+  }
+  if (!exePath) return { owned: true, reason: "no expected executable given" };
+  if (!pidAlive(numeric)) return { owned: false, reason: "the process already exited" };
+  const command = commandLineOf(numeric);
+  if (command === null) {
+    return { owned: false, reason: "its command line could not be read" };
+  }
+  const expected = path.resolve(String(exePath)).toLowerCase();
+  if (!command.toLowerCase().includes(expected)) {
+    return { owned: false, reason: "it now runs a different executable" };
+  }
+  return { owned: true, reason: "its command line names the launched executable" };
+}
+
 /** Stop only the child this run spawned, then clear its own webview litter. */
-function stopOwnedApp(child, webview2Dir) {
-  if (child?.pid) stopOwnedTree(child.pid);
+function stopOwnedApp(child, webview2Dir, exePath = null) {
+  if (child?.pid) stopOwnedTree(child.pid, exePath);
   if (webview2Dir) clearStaleAppWebview(webview2Dir);
 }
 
@@ -357,7 +413,7 @@ export async function ensureApp() {
         // foreign owner means another process won the reservation race.
         if (!(await cdpOwnerMatches(port, webview2))) {
           collisions.push(port);
-          stopOwnedApp(child, webview2);
+          stopOwnedApp(child, webview2, exe);
           const replacement = await reserveLoopbackPort();
           const nextPort = replacement.port;
           await replacement.release();
@@ -378,13 +434,13 @@ export async function ensureApp() {
           exeMtime,
           cdpPort: port,
           collisions,
-          stop: async () => stopOwnedApp(child, webview2),
+          stop: async () => stopOwnedApp(child, webview2, exe),
         };
       }
       await sleep(1000);
     }
     if (collided) continue;
-    stopOwnedApp(child, webview2);
+    stopOwnedApp(child, webview2, exe);
     throw new Error(
       `app launched but no Nexora page appeared on ${CDP_URL} after 45s` +
         (collisions.length ? ` (ports taken by other processes: ${collisions.join(", ")})` : "")

@@ -63,12 +63,16 @@ async function waitFor(what, fn, timeoutMs = 45 * 60_000, everyMs = 2_000) {
   throw new Error(`timed out waiting for ${what}`);
 }
 
+// The handle of the instance this entry point launched, kept outside main() so
+// it can be stopped whether the proof passes, fails or throws.
+let ownedApp = null;
+
 const main = async () => {
   const jobId = await jobIdFromDb();
   const uidAtKill = pendingUid(jobId);
   record("the killed attempt left its server uid on disk", Boolean(uidAtKill), String(uidAtKill));
 
-  await ensureApp();
+  ownedApp = await ensureApp();
   const { browser, page } = await connectPage(chromium);
   await openProject(page, PROJECT_ROOT);
 
@@ -124,10 +128,29 @@ const main = async () => {
   );
   console.log(`\n=== resume finish: ${passed}/${results.length} checks passed ===`);
   await browser.close().catch(() => {});
-  process.exit(passed === results.length ? 0 : 1);
 };
 
-main().catch((error) => {
-  console.error(`resume finish failed: ${error.message}`);
-  process.exit(1);
-});
+// Stop only the instance this entry point launched, by its retained handle, and
+// do it on failure too. A Nexora window the developer opened is a different
+// process and is never touched.
+const withOwnedCleanup = async () => {
+  try {
+    await main();
+  } finally {
+    if (ownedApp) {
+      await ownedApp.stop().catch((error) => {
+        console.error(`resume finish: could not stop the owned app: ${error.message}`);
+      });
+    }
+  }
+};
+
+withOwnedCleanup()
+  .then(() => {
+    const passed = results.filter((r) => r.ok).length;
+    process.exit(results.length > 0 && passed === results.length ? 0 : 1);
+  })
+  .catch((error) => {
+    console.error(`resume finish failed: ${error.message}`);
+    process.exit(1);
+  });
