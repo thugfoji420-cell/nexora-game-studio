@@ -682,8 +682,10 @@ jobs:
       # inventory and the gate describe the same run. The checker never writes the
       # manifest - accepting a new inventory is a reviewed `--generate --write` -
       # and a failure here stops the job before it spends time running a suite whose
-      # composition changed.
-      - name: Rust test inventory contract
+      # composition changed. This is the secured branch's gate `rust-test-inventory`
+      # in the same place in the job; the capture wrapper is this checkout's, so the
+      # log and status reach the gate summary.
+      - name: Rust test inventory matches the committed manifest
         id: rust-test-inventory
         run: python scripts/ci_gate_capture.py --gate "Rust test inventory contract" -- python scripts/rust_test_inventory.py --check
 
