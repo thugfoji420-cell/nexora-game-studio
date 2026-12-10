@@ -213,7 +213,10 @@ const flow = (
     timeline.push("approve-3d");
     return null;
   },
-  discover_unity_project: () => null,
+  discover_unity_project: () => {
+    timeline.push("discover");
+    return null;
+  },
   revoke_autonomy_consent: () => {
     timeline.push("revoke");
     return options.revoke ? options.revoke() : Promise.resolve();
@@ -444,7 +447,10 @@ describe("F-06: autonomy retirement refreshes the affected asset's lifecycle", (
         progress: 100,
       }),
       approve_model3d_asset_autonomous: () => null,
-      discover_unity_project: () => null,
+      discover_unity_project: () => {
+    timeline.push("discover");
+    return null;
+  },
       revoke_autonomy_consent: () => {
         timeline.push("revoke");
         return Promise.resolve();
@@ -634,5 +640,50 @@ describe("F-06: autonomy retirement refreshes the affected asset's lifecycle", (
       read.resolve(approvalState("pack-1-final"));
     });
     await flush();
+  });
+});
+
+describe("F-06b: a full-game run with no Unity project still refreshes the asset", () => {
+  /** A consent card for the full-game flow (image → 3D → code → Unity). */
+  const gameConsentRow = (id: string, time: number): Row => ({
+    id,
+    role: "agent",
+    text: "This game can be built autonomously (image → 3D → code → Unity).",
+    time,
+    card: {
+      kind: "consent",
+      status: "ready",
+      label: "Full game",
+      consent: { flow: "full_game", plan: PLAN, prompt: "a neon crate game", highEnd: false },
+    },
+  });
+
+  /** The game-code model: one well-formed, runtime-only file per pass. */
+  const gameBuilder = () => ({
+    content: "// FILE: Assets/Scripts/Nexora/NexoraGameBootstrap.cs\npublic class Boot { }",
+  });
+
+  it("reads the approved asset once after retirement when no Unity project is found", async () => {
+    rows = [plainRow("m-plain", 0), gameConsentRow("m-game", 1)];
+    routes = { ...flow("pack-1"), llm_chat_command: gameBuilder };
+
+    const { container } = await renderPage();
+    await flushUntil(() => autonomousButtons(container).length === 1);
+    // Nothing is read before the run: the consent card owns no asset yet.
+    expect(timeline.filter((entry) => entry.startsWith("state:"))).toEqual([]);
+
+    await click(autonomousButtons(container)[0]);
+
+    // The run ends on the no-Unity branch, whose message is unchanged.
+    await flushUntil(() => container.textContent?.includes("No Unity project found") ?? false);
+    expect(container.textContent).toContain("the hero asset is safe in the Assets library");
+
+    // ...and the lifecycle is still refreshed, exactly once, after retirement.
+    await flushUntil(() => timeline.includes("state:pack-1-final"));
+    expect(timeline.filter((entry) => entry.startsWith("state:"))).toEqual(["state:pack-1-final"]);
+    expect(timeline.filter((entry) => entry === "state:pack-1-final")).toHaveLength(1);
+    expect(timeline.indexOf("revoke")).toBeLessThan(timeline.indexOf("state:pack-1-final"));
+    // Unity discovery happened once for the run and is not repeated by the refresh.
+    expect(timeline.filter((entry) => entry === "discover")).toHaveLength(1);
   });
 });

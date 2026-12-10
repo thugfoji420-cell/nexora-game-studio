@@ -3317,7 +3317,11 @@ export function StudioChatPage({
 ${graphicsReport}`,
       });
       updateCard(msgId, { kind: "code", status: "ready", label: files[0].fileName, fileName: files[0].fileName, content: files[0].content, busy: false });
-      return;
+      // The hero asset exists and its grant is about to be retired, so the
+      // caller must still refresh its lifecycle: returning nothing here would
+      // leave that asset's approval state stale until the next reload. The
+      // message above and the control flow stay exactly as they were.
+      return assetId3d;
     }
     updateMsg(msgId, { text: `${stepLog.join("  ")}\nStep 4/5 — Installing the NexoraKit graphics kit${highEnd ? " + URP high-end upgrade pass" : ""} + game scripts into the Unity project…` });
     for (const kitFile of UNITY_GAME_KIT) {
