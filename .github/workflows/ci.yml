@@ -343,6 +343,36 @@ jobs:
       - name: CI gate summary contract
         run: python scripts/ci_gate_capture.py --gate "CI gate summary contract" -- python scripts/test_ci_gate_summary.py
 
+      # The inventory contract: every gate the workflows declare has a stable id,
+      # a log or a documented console-only status, and the declaration order,
+      # floors and artifacts it reports are the ones the YAML actually carries. It
+      # reads the workflows rather than a second copy of the gate list, so a gate
+      # added without evidence fails here.
+      - name: CI gate inventory contract
+        id: ci-gate-inventory
+        run: python scripts/ci_gate_capture.py --gate "CI gate inventory contract" -- python scripts/test_ci_gate_inventory.py
+
+      # The engine boundary, stated once and checked: every ignored test carries
+      # `engine: required=<engine>` or `engine: free`, every engine-required test
+      # is ignored so the engine-free run cannot reach it, and every Blender suite
+      # says so. The markers live next to the tests; the policy reads the
+      # committed 2189-test inventory for the authoritative list. It starts no
+      # engine, needs no toolchain and writes only its report, so it cannot change
+      # what the suite runs or launch anything.
+      - name: Engine test classification policy
+        id: engine-policy
+        run: python scripts/ci_gate_capture.py --gate "Engine test classification policy" -- python scripts/engine_test_policy.py --check --report ci-logs/engine-policy.md
+
+      # The policy's own contract, run beside `--check` rather than instead of it:
+      # the check classifies this corpus, this proves the rules it applies still
+      # detect the drift they exist for (and that the gate cannot launch an engine).
+      # The rules are exercised on a synthetic corpus with the real checker
+      # functions, so the suite reads no inventory it does not build and needs no
+      # toolchain.
+      - name: Engine test policy contract
+        id: engine-policy-contract
+        run: python scripts/ci_gate_capture.py --gate "Engine test policy contract" -- python scripts/test_engine_test_policy.py
+
       # The delivery gate's own orchestration contract: its 16 sub-gates run in
       # order, every one of them runs even after an earlier failure, the parent
       # step fails when any of them failed, and each one's exit status and log are
@@ -643,17 +673,43 @@ jobs:
           $count = (Get-ChildItem src-tauri/binaries).Count
           Write-Host "Sidecar layout OK ($count files)"
 
+      # The committed inventory, checked before the suite runs: the exact test
+      # names this checkout discovers under this build configuration. `--min-passed`
+      # proves the suite ran enough tests; this proves it ran the same ones, so a
+      # deleted, renamed or newly-ignored test fails here even while the remaining
+      # count still clears the floor. The listing is the harness's own (`--list`,
+      # `--list --ignored`) through the same manifest patch the suite uses, so the
+      # inventory and the gate describe the same run. The checker never writes the
+      # manifest - accepting a new inventory is a reviewed `--generate --write` -
+      # and a failure here stops the job before it spends time running a suite whose
+      # composition changed.
+      - name: Rust test inventory contract
+        id: rust-test-inventory
+        run: python scripts/ci_gate_capture.py --gate "Rust test inventory contract" -- python scripts/rust_test_inventory.py --check
+
+      # The checker's own contract, beside the `--check` above rather than instead
+      # of it: the step above proves the manifest matches this checkout, this
+      # proves the checker would notice if it did not. Every case is a synthetic
+      # listing - no cargo, no toolchain, no network - so it runs here before the
+      # suite and cannot be mistaken for another run of the inventory.
+      - name: Rust test inventory contract suite
+        id: rust-test-inventory-contract-suite
+        run: python scripts/ci_gate_capture.py --gate "Rust test inventory contract suite" -- python scripts/test_rust_test_inventory.py
+
       # Bare `cargo test` is not run on Windows: test-harness exes are linked
       # without the app manifest, so the loader resolves comctl32 v5, `tao`'s
       # TaskDialogIndirect import fails and the process dies with
       # 0xc0000139 before main. `--through-manifest` runs the suite through
       # `scripts/fix_test_manifest.py`, the documented wrapper, and still
       # requires a real libtest summary with zero failures and >= 2181 passes,
-      # so a patch that runs nothing cannot pass. The floor is the ceiling this
-      # suite can reach as a clean checkout discovers it: hosted run 47610779273
-      # executed 2187 tests (6 ignored, 0 filtered out), so at most 2181 can
-      # pass. An earlier 2400 floor came from a local worktree whose untracked
-      # test modules no checkout contains; it was unreachable, not a margin.
+      # so a patch that runs nothing cannot pass. The floor is measured: hosted
+      # run 47629410207 at 783600f discovered 2189 tests with 6 ignored and 0
+      # filtered out, so at most 2183 could pass and 2181 kept a two-test margin.
+      # The inventory now ignores 7 of those 2189, so at most 2182 can pass and
+      # 2181 keeps a one-test margin.
+      # An earlier 2400 floor came from a local worktree whose untracked test
+      # modules no checkout contains; it was unreachable, not a margin.
+      # `scripts/rust-test-inventory.json` pins the exact names those 2189 are.
       # Each verifier carries a stable id, so the job summary can name the one
       # that failed from `toJSON(steps)` instead of saying it cannot be
       # identified. These gates already write their own `--log-file`; the id is
