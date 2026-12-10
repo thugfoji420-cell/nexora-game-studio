@@ -51,6 +51,26 @@ async function clearConversation(page) {
   await invoke(page, "chat_history_clear", { mode: SEED_MODE }).catch(() => {});
 }
 
+/** Put the app on the chat workspace and prove it is there.
+ *
+ *  The suite drives one page, and the app's route is hash-driven: a stage that
+ *  assumes the chat inherits whatever route the previous stage left. This
+ *  navigates explicitly and waits for the real chat elements, so a composer
+ *  stage can never pass or fail on another workspace's DOM. */
+async function gotoChat(page) {
+  const before = await page.evaluate(() => window.location.hash || "(none)");
+  const splash = page.getByRole("button", { name: /Continue to studio/i });
+  if (await splash.count().catch(() => 0)) {
+    await splash.first().click({ timeout: 10_000 }).catch(() => {});
+  }
+  await page.evaluate(() => (window.location.hash = "studio-chat"));
+  await page.waitForFunction(() => window.location.hash === "#studio-chat", null, { timeout: 15_000 });
+  await page.locator('[role="log"]').waitFor({ state: "visible", timeout: 60_000 });
+  await page.locator('[aria-label="Message Nexora"]').waitFor({ state: "visible", timeout: 30_000 });
+  const after = await page.evaluate(() => window.location.hash);
+  return { before, after };
+}
+
 /** Geometry of everything the composer guarantee depends on. */
 async function layoutSnapshot(page) {
   return page.evaluate(() => {
@@ -167,7 +187,7 @@ export function composerStages() {
         try {
           await seedLongConversation(page);
           await page.reload();
-          await page.waitForSelector('[role="log"]', { timeout: 60_000 });
+          const route = await gotoChat(page);
           await page.waitForFunction(
             () => document.querySelector('[role="log"]')?.innerText.includes("seed question 0"),
             null,
@@ -214,7 +234,7 @@ export function composerStages() {
             detail: `seeded ${bottom.bubbles} bubbles · history overflows: ${overflows ? "yes" : "no"} · scroll moved: ${
               scrolled ? "yes" : "no"
             } · composer stable: ${composerStable ? "yes" : "no"} · ${bottomVerdict.detail}`,
-            evidence: { bottom, top, back, verdicts: { bottomVerdict: bottomVerdict.detail, topVerdict: topVerdict.detail, backVerdict: backVerdict.detail } },
+            evidence: { route, bottom, top, back, verdicts: { bottomVerdict: bottomVerdict.detail, topVerdict: topVerdict.detail, backVerdict: backVerdict.detail } },
           };
         } finally {
           await clearComposer(page).catch(() => {});
@@ -232,7 +252,9 @@ export function composerStages() {
           { width: 1400, height: 900, label: "large" },
         ];
         const results = [];
+        let route = null;
         try {
+          route = await gotoChat(page);
           await prepareComposer(page);
           for (const size of sizes) {
             await page.setViewportSize({ width: size.width, height: size.height });
@@ -253,7 +275,7 @@ export function composerStages() {
             failed.length === 0
               ? results.map((entry) => `${entry.size}: ${entry.verdict.detail}`).join(" | ")
               : failed.map((entry) => `${entry.size}: ${entry.verdict.detail}`).join(" | "),
-          evidence: { results },
+          evidence: { route, results },
         };
       },
     },
@@ -263,6 +285,7 @@ export function composerStages() {
         try {
           await invoke(page, "chat_history_clear", { mode: SEED_MODE });
           await page.reload();
+          const route = await gotoChat(page);
           await page.waitForSelector(".studio-chat__chips", { timeout: 60_000 });
           await sleepFor(800);
           // The cards are the empty state, so the conversation sits below them:
@@ -341,7 +364,7 @@ export function composerStages() {
             } · keyboard: ${keyboardOk ? "typing + Shift+Enter ok, nothing sent" : "failed"} · Send centre hits ${
               diag.geometry.topAtCenter?.tag ?? "?"
             }`,
-            evidence: { geometry, chipsOverlapSend, chipsVisible, keyboardOk, guardOk: diag.ok, guardFailures: diag.failures },
+            evidence: { route, geometry, chipsOverlapSend, chipsVisible, keyboardOk, guardOk: diag.ok, guardFailures: diag.failures },
           };
         } finally {
           await clearComposer(page).catch(() => {});
@@ -351,6 +374,7 @@ export function composerStages() {
     {
       name: "composer: guarded send gets a real model reply",
       run: async (page) => {
+        const route = await gotoChat(page);
         const before = await inspectComposer(page).catch(() => null);
         const prompt = "Reply with exactly: composer guard ok";
         const sent = await sendAndSettle(page, prompt);
@@ -363,6 +387,7 @@ export function composerStages() {
               )}`
             : `no settled reply (${sent.timeoutMs}ms, tail ${JSON.stringify((sent.tail ?? "").slice(-80))})`,
           evidence: {
+            route,
             guardGeometry: before?.geometry ?? null,
             reply: sent.text.trim().slice(0, 200),
             settled: sent.settled,

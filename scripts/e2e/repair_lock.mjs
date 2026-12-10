@@ -314,6 +314,21 @@ async function readPanel(page) {
 const clickPanelOption = (page, index = 0) =>
   panelOption(page, index).locator("button").click({ timeout: 20_000 });
 
+/** Close the Open Project modal if it is open. Never throws: it runs in a
+ *  `finally`, where a failed repair must not leave the panel covering the
+ *  projects page for the stages that follow. */
+async function closeRepairPanel(page) {
+  const cancel = page.locator(".project-recovery").getByRole("button", { name: /^Cancel$/ });
+  if (await cancel.count().catch(() => 0)) {
+    await cancel.first().click({ timeout: 5_000 }).catch(() => {});
+  }
+  const overlay = page.locator(".modal-overlay");
+  if (await overlay.count().catch(() => 0)) {
+    await overlay.first().click({ position: { x: 4, y: 4 }, timeout: 5_000 }).catch(() => {});
+  }
+  await page.locator(".modal-overlay").waitFor({ state: "detached", timeout: 10_000 }).catch(() => {});
+}
+
 const confirmationFrom = (message) => (String(message).match(/\b([0-9a-f]{32})\b/) ?? [])[1] ?? null;
 
 /** A lock that classifies as LIVE for this app: a real running PID, this
@@ -823,78 +838,204 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
         const projectId = await seedAssetRow(root);
         const registered = await registerRecent(page, root);
         fs.writeFileSync(manifestPath(root), "{ damaged, repair needed");
+        const brokenManifest = hashFile(manifestPath(root));
         const holder = writeLiveForeignLock(root);
         const lockBefore = lockEvidence(root);
         const watch = await logWatch(page);
-        const open = await openViaPicker(page, root);
-        const panel = open.status === "recovery" ? await readPanel(page) : null;
-        if (panel) {
-          await clickPanelOption(page, 0);
-          await waitForOpen(page, root, 90_000);
-        }
-        const log = watch.since();
-        const lockAfter = lockEvidence(root);
-        const recovery = recoveryEvidence(root);
+        let livePanel = null;
+        let panel = null;
+        let corruptDigest = null;
+        let liveRefused = false;
+        let offered = false;
+        let reopened = false;
+        let lockAfter = null;
+        let recovery = null;
         let repaired = null;
+        let takeoverLines = [];
+        let eventId = null;
+        let recordCorrelated = false;
+        let recordedEvent = null;
+        let thisIntent = null;
+        let displacedSha = null;
+        let backups = [];
+        let plainReopen = null;
+        let plainOk = false;
+        let recoveryCount = 0;
         try {
-          repaired = JSON.parse(fs.readFileSync(manifestPath(root), "utf8"));
-        } catch {
-          repaired = null;
+          // 1. A live owner is never displaced. The panel must offer no
+          //    takeover, and force plus a digest must be refused with the lock
+          //    and the damaged manifest untouched.
+          const liveOpen = await openViaPicker(page, root);
+          livePanel = liveOpen.status === "recovery" ? await readPanel(page) : null;
+          const liveForced = await ipc(page, "open_project", {
+            root,
+            engineScope: null,
+            recoveries: ["restore_manifest", "force_unlock"],
+            forceUnlockConfirmation: "f".repeat(32),
+          });
+          // The app auto-opens its own scratch project on a reload, so the
+          // meaningful claim is that THIS project did not open.
+          const liveCurrentRoot = await currentRoot(page);
+          liveRefused =
+            liveOpen.status === "recovery" &&
+            Boolean(livePanel) &&
+            livePanel.options.length === 1 &&
+            livePanel.options[0].danger === false &&
+            !/taken over first/i.test(livePanel.options[0].detail) &&
+            livePanel.options[0].confirmationShown === false &&
+            new RegExp(`pid ${holder.holderPid}\\b`).test(livePanel.summary) &&
+            /cannot be taken over while it is running/i.test(livePanel.summary) &&
+            !liveForced.ok &&
+            /live owner cannot be taken over/i.test(String(liveForced.error)) &&
+            hashFile(manifestPath(root)) === brokenManifest &&
+            lockEvidence(root).digest === lockBefore.digest &&
+            recoveryEvidence(root).files.length === 0 &&
+            normalize(liveCurrentRoot ?? "") !== normalize(root);
+          // The live panel must not obstruct the corrupt-lock scenario below.
+          await closeRepairPanel(page);
+
+          // 2. A corrupt record is the only lock state whose confirmation
+          //    authorises a takeover. The digest comes from the app's own
+          //    refusal and the panel must carry the same one back.
+          const corruptBytes = "{ not a lock record";
+          fs.writeFileSync(lockPath(root), corruptBytes);
+          displacedSha = sha256(corruptBytes);
+          const refused = await ipc(page, "open_project", {
+            root,
+            engineScope: null,
+            recoveries: ["restore_manifest"],
+            forceUnlockConfirmation: null,
+          });
+          corruptDigest = confirmationFrom(refused.error);
+          const corruptOpen = await openViaPicker(page, root);
+          panel = corruptOpen.status === "recovery" ? await readPanel(page) : null;
+          offered =
+            !refused.ok &&
+            corruptDigest !== null &&
+            corruptOpen.status === "recovery" &&
+            Boolean(panel) &&
+            panel.options.length === 1 &&
+            panel.options[0].danger === true &&
+            /must be taken over first/i.test(panel.options[0].detail) &&
+            /corrupt lock is never taken over automatically/i.test(panel.options[0].detail) &&
+            /lock file is unreadable/i.test(panel.summary) &&
+            lockEvidence(root).digest === sha256(corruptBytes).slice(0, 16);
+
+          if (offered) {
+            await clickPanelOption(page, 0);
+            reopened = await waitForOpen(page, root, 90_000);
+          }
+
+          const log = watch.since();
+          lockAfter = lockEvidence(root);
+          recovery = recoveryEvidence(root);
+          try {
+            repaired = JSON.parse(fs.readFileSync(manifestPath(root), "utf8"));
+          } catch {
+            repaired = null;
+          }
+          takeoverLines = log
+            .split(/\r?\n/)
+            .filter((line) => /project_force_unlock/.test(line))
+            .map((line) => line.replace(/"host":"[^"]*"/g, '"host":"<redacted>"'));
+          eventId = takeoverLines.length
+            ? (takeoverLines[0].match(/event=([0-9a-f]{32})/) ?? [])[1] ?? null
+            : null;
+          recordCorrelated = Boolean(
+            eventId && recovery.files.some((name) => name.includes(eventId)),
+          );
+          const readRecord = (name) => {
+            try {
+              return JSON.parse(fs.readFileSync(path.join(recoveryDir(root), name), "utf8"));
+            } catch {
+              return null;
+            }
+          };
+          const records = recovery.files
+            .filter((name) => name.endsWith(".json"))
+            .map(readRecord)
+            .filter(Boolean);
+          const intents = records.filter((record) => record.phase === "intent");
+          const results = records.filter((record) => record.phase === "result");
+          recordedEvent =
+            results.find((result) =>
+              intents.some(
+                (intent) => intent.event_id === result.event_id && intent.lock_path === result.lock_path,
+              ),
+            ) ?? null;
+          thisIntent = intents.find((intent) => intent.event_id === recordedEvent?.event_id) ?? null;
+          backups = fs
+            .readdirSync(root)
+            .filter((name) => /^nexora\.project\.json\.broken-\d+$/.test(name));
+          const displacedManifest =
+            backups.length === 1 ? fs.readFileSync(path.join(root, backups[0]), "utf8") : null;
+
+          const tookOver =
+            offered &&
+            reopened &&
+            normalize((await currentRoot(page)) ?? "") === normalize(root) &&
+            lockAfter.present &&
+            !lockAfter.unparsable &&
+            lockAfter.pid !== holder.holderPid &&
+            recovery.files.some((name) => name.endsWith(".intent.json")) &&
+            recovery.files.some((name) => name.endsWith(".result.json")) &&
+            takeoverLines.length === 1 &&
+            recordCorrelated &&
+            repaired?.projectId === projectId &&
+            Boolean(recordedEvent) &&
+            Boolean(thisIntent) &&
+            recordedEvent.lock_state === "corrupt" &&
+            thisIntent.lock_state === "corrupt" &&
+            recordedEvent.authorization?.method === "user-approved-force-unlock" &&
+            recordedEvent.lock_identity?.sha256 === displacedSha &&
+            recordedEvent.lock_identity?.confirmation === corruptDigest &&
+            recordedEvent.result?.displaced_lock_sha256 === displacedSha &&
+            recordedEvent.previous_owner?.lock_file_sha256 === displacedSha &&
+            String(recordedEvent.target_project_dir).toLowerCase() === root.toLowerCase() &&
+            displacedManifest === "{ damaged, repair needed";
+
+          await closeProject(page);
+          await sleepFor(500);
+          recoveryCount = recovery.files.length;
+          plainReopen = await openViaForm(page, root);
+          plainOk =
+            plainReopen.status === "opened" &&
+            recoveryEvidence(root).files.length === recoveryCount;
+          await closeProject(page);
+          await sleepFor(300);
+
+          return {
+            ok: liveRefused && tookOver && plainOk,
+            detail: `live owner refused (panel: ${livePanel?.options.length ?? 0} option(s), no takeover; force+digest refused); corrupt lock offered the takeover with digest ${corruptDigest?.slice(0, 8) ?? "none"}…, took over (lock pid ${lockBefore.pid} → ${lockAfter?.pid ?? "?"}), wrote intent+result records${recordCorrelated ? " correlated to the record id" : " (record correlation missing)"}, kept project id ${repaired?.projectId ?? "?"}; plain open after: ${plainReopen?.status ?? "not reached"}`,
+            evidence: {
+              ui: "Open Project modal → live refusal → corrupt lock → dangerous option → Fix & Open, then a plain open",
+              registeredOpen: registered,
+              livePanel,
+              liveRefused,
+              liveCurrentRoot,
+              corruptDigest,
+              panel,
+              offered,
+              reopened,
+              lockBefore,
+              lockAfter,
+              recovery,
+              eventId,
+              recordCorrelated,
+              appLogTakeoverLines: takeoverLines,
+              projectIdKept: repaired?.projectId ?? null,
+              displacedSha,
+              backups,
+              plainReopen: plainReopen?.status ?? null,
+            },
+          };
+        } finally {
+          // A failed assertion or a timeout must not leave the repair panel
+          // covering the projects page for the stages that follow.
+          await closeRepairPanel(page).catch(() => {});
+          await closeProject(page).catch(() => {});
+          await sleepFor(300);
         }
-        const takeoverLines = log
-          .split(/\r?\n/)
-          .filter((line) => /project_force_unlock/.test(line))
-          .map((line) => line.replace(/"host":"[^"]*"/g, '"host":"<redacted>"'));
-        const eventId = takeoverLines.length
-          ? (takeoverLines[0].match(/event=([0-9a-f]{32})/) ?? [])[1] ?? null
-          : null;
-        const recordCorrelated = Boolean(
-          eventId && recovery.files.some((name) => name.includes(eventId)),
-        );
-        const tookOver =
-          open.status === "recovery" &&
-          Boolean(panel) &&
-          panel.options.length === 1 &&
-          panel.options[0].danger === true &&
-          /taken over first/i.test(panel.options[0].detail) &&
-          new RegExp(`pid ${holder.holderPid}\\b`).test(panel.options[0].detail) &&
-          panel.options[0].confirmationShown === false &&
-          normalize((await currentRoot(page)) ?? "") === normalize(root) &&
-          lockAfter.pid !== holder.holderPid &&
-          recovery.files.some((name) => name.endsWith(".intent.json")) &&
-          recovery.files.some((name) => name.endsWith(".result.json")) &&
-          takeoverLines.length === 1 &&
-          recordCorrelated &&
-          repaired?.projectId === projectId;
-
-        await closeProject(page);
-        await sleepFor(500);
-        const recoveryCount = recovery.files.length;
-        const reopen = await openViaForm(page, root);
-        const plainOk =
-          reopen.status === "opened" && recoveryEvidence(root).files.length === recoveryCount;
-        await closeProject(page);
-        await sleepFor(300);
-
-        return {
-          ok: tookOver && plainOk,
-          detail: panel
-            ? `dangerous repair named holder pid ${holder.holderPid}, took over (lock pid ${lockBefore.pid} → ${lockAfter.pid}), wrote intent+result records, logged project_force_unlock${recordCorrelated ? " correlated to the record id" : " (record correlation missing)"}; plain open after: ${reopen.status}`
-            : `no recovery panel: ${open.status} ${open.error ?? ""}`,
-          evidence: {
-            ui: "Open Project modal → dangerous option → Fix & Open, then a plain open",
-            registeredOpen: registered,
-            panel,
-            lockBefore,
-            lockAfter,
-            recovery,
-            eventId,
-            recordCorrelated,
-            appLogTakeoverLines: takeoverLines,
-            projectIdKept: repaired?.projectId ?? null,
-            plainReopen: reopen.status,
-          },
-        };
       },
     },
     {
@@ -1144,9 +1285,11 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
         await sleepFor(800);
         const otherLock = lockEvidence(otherRoot);
 
-        // Existing recovery contract: the held record is displaced only with the
-        // identity-bound confirmation the diagnosis printed.
-        const takeover = confirmation
+        // The lock the injected failure left behind is owned by THIS still-running
+        // process. The live-owner rule applies to it exactly as it does to any
+        // other live owner: force plus the digest the diagnosis printed is
+        // refused, and that confirmation authorizes nothing.
+        const liveTakeover = confirmation
           ? await ipc(page, "open_project", {
               root,
               engineScope: null,
@@ -1154,9 +1297,38 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
               forceUnlockConfirmation: confirmation,
             })
           : { ok: false, error: "the diagnosis printed no confirmation" };
+        const liveTakeoverRefused =
+          !liveTakeover.ok &&
+          /live owner cannot be taken over/i.test(String(liveTakeover.error ?? ""));
+        const lockAfterLiveRefusal = lockEvidence(root);
+
+        // Recovery is a takeover, so it can only be proven on a corrupt record:
+        // the one lock state whose confirmation authorises a takeover. The digest
+        // comes from the app's own refusal, never from the test.
+        const corruptBytes = "{ not a lock record";
+        fs.writeFileSync(lockPath(root), corruptBytes);
+        const corruptRefusal = await ipc(page, "open_project", {
+          root,
+          engineScope: null,
+          recoveries: ["restore_manifest"],
+          forceUnlockConfirmation: null,
+        });
+        const corruptConfirmation = confirmationFrom(corruptRefusal.error);
+        const takeover = corruptConfirmation
+          ? await ipc(page, "open_project", {
+              root,
+              engineScope: null,
+              recoveries: ["force_unlock"],
+              forceUnlockConfirmation: corruptConfirmation,
+            })
+          : { ok: false, error: "the corrupt refusal printed no confirmation" };
         // Read the reopened project BEFORE closing it again: after the close the
         // current project is null by contract, so a later poll proves nothing.
         const reopened = takeover.ok && (await waitForOpen(page, root, 30_000));
+        const recovery = recoveryEvidence(root);
+        const recoveryRecorded =
+          recovery.files.some((name) => name.endsWith(".intent.json")) &&
+          recovery.files.some((name) => name.endsWith(".result.json"));
         const afterTakeover = lockEvidence(root);
         await closeProject(page);
         await sleepFor(800);
@@ -1200,6 +1372,10 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
           reopenRefused &&
           lockState === "live" &&
           Boolean(confirmation) &&
+          liveTakeoverRefused &&
+          corruptConfirmation !== null &&
+          corruptConfirmation !== confirmation &&
+          recoveryRecorded &&
           recovered &&
           released &&
           otherOpen.status === "opened" &&
@@ -1209,7 +1385,7 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
         return {
           ok,
           detail: failureReported
-            ? `release refused at the Rust boundary ("${String(closed.error).slice(0, 80)}"): the lock kept pid ${afterFailure.pid} with the same digest, a later open was refused (diagnosis: ${lockState}), an unarmed project still released, and the identity-bound takeover recovered it (released: ${released})`
+            ? `release refused at the Rust boundary ("${String(closed.error).slice(0, 80)}"): the lock kept pid ${afterFailure.pid} with the same digest, a later open was refused (diagnosis: ${lockState}), force plus that digest was refused too, an unarmed project still released, and the identity-bound takeover of the corrupt record recovered it (released: ${released})`
             : `the injected release did not fail as required: ${JSON.stringify(closed)}`,
           evidence: {
             ui: "real IPC close_project → release boundary; second app instance for cross-process scope",
@@ -1227,6 +1403,13 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
             currentAfterClose,
             reopenError: reopen.error ?? null,
             diagnosis: { lockState, confirmation: confirmation ? `${confirmation.slice(0, 8)}…` : null },
+            liveTakeover: { ok: liveTakeover.ok, error: liveTakeover.error ?? null },
+            liveTakeoverRefused,
+            lockAfterLiveRefusal,
+            corruptConfirmation,
+            corruptLockDigest: sha256(corruptBytes).slice(0, 16),
+            recovery,
+            recoveryRecorded,
             secondInstance: {
               error: secondError,
               port: second?.port ?? null,
@@ -1290,6 +1473,30 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
         const repeat = await ipc(page, "close_project", {});
         const bannerStillThere = (await page.locator(".close-failure").count()) === 1;
 
+        // The lock is held by this still-running process, so a takeover is
+        // refused even with force and the digest the diagnosis printed.
+        const liveDiagnosis = await ipc(page, "project_open_diagnose", { root });
+        const liveConfirmation = liveDiagnosis.ok
+          ? liveDiagnosis.result?.lock?.confirmation ?? null
+          : null;
+        const liveTakeover = liveConfirmation
+          ? await ipc(page, "open_project", {
+              root,
+              engineScope: null,
+              recoveries: ["force_unlock"],
+              forceUnlockConfirmation: liveConfirmation,
+            })
+          : { ok: false, error: "the diagnosis printed no confirmation" };
+        const liveTakeoverRefused =
+          !liveTakeover.ok &&
+          /live owner cannot be taken over/i.test(String(liveTakeover.error ?? ""));
+
+        // Recovery is a takeover, and a live owner is never displaced (proved
+        // above). The panel is therefore proven on a corrupt record — the only
+        // state whose confirmation authorises a takeover.
+        fs.writeFileSync(lockPath(root), "{ not a lock record");
+        const corruptLock = lockEvidence(root);
+
         // Recovery uses the existing diagnosis panel, reached from the banner.
         const recoverButton = page.getByRole("button", { name: /Recover project/ });
         await recoverButton.click({ timeout: 20_000 });
@@ -1326,6 +1533,10 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
           await clickPanelOption(page, 0);
           recovered = await waitForOpen(page, root, 60_000);
         }
+        const recovery = recoveryEvidence(root);
+        const recoveryRecorded =
+          recovery.files.some((name) => name.endsWith(".intent.json")) &&
+          recovery.files.some((name) => name.endsWith(".result.json"));
 
         // After recovery the normal close works again and reports success once.
         await page.evaluate(() => (window.location.hash = "projects"));
@@ -1390,6 +1601,8 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
           bannerGoneAfterRecover &&
           rowFound &&
           panelSeen &&
+          liveTakeoverRefused &&
+          recoveryRecorded &&
           recoveredAndClosed;
 
         return {
@@ -1415,6 +1628,11 @@ const repairLockStages = ({ outDir = OUT_DIR, context = {} } = {}) => {
             bannerGoneAfterRecover,
             rowFound,
             panelSeen,
+            liveTakeover: { ok: liveTakeover.ok, error: liveTakeover.error ?? null },
+            liveTakeoverRefused,
+            corruptLock,
+            recovery,
+            recoveryRecorded,
             recovered,
             successAfterRecovery,
             lockAtEnd: finalLock,
