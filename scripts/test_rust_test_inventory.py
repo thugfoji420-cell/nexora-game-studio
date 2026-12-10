@@ -14,7 +14,10 @@ Two properties are proven rather than asserted in prose:
   passed-test floor, because the inventory and the floor are independent;
 * `--check` never writes the manifest, and `--generate` without `--write` refuses
   to accept a changed inventory, so regenerating by accident cannot look like a
-  passing check.
+  passing check;
+* every unusable `--from-file` path - no value, missing, a directory, unreadable,
+  or not a path at all - is rejected with a diagnostic and a non-zero exit, and
+  never with a Python traceback.
 
 Run: python scripts/test_rust_test_inventory.py
 """
@@ -92,6 +95,19 @@ class Fixture:
         with contextlib.redirect_stdout(buffer):
             code = inventory.main(argv)
         self.output = buffer.getvalue()
+        return code
+
+    def _run_cli(self, argv: list[str]) -> int:
+        """Run the checker keeping stdout and stderr apart, tracebacks and all.
+
+        `main` is called in-process on purpose: the point of these cases is what
+        the CLI itself prints and returns, so the test must see both streams
+        instead of a subprocess's merged output.
+        """
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = inventory.main(argv)
+        self.output, self.error = out.getvalue(), err.getvalue()
         return code
 
     def verify(self) -> int:
@@ -270,9 +286,132 @@ def deletion_above_floor_case(root: pathlib.Path) -> None:
           f"remaining={len(remaining)}")
 
 
+def assert_rejected(name: str, code: int, output: str, error: str,
+                    expected: str, expected_code: int) -> None:
+    """A rejection must name the problem, exit non-zero and never traceback."""
+    check(f"{name} exits {expected_code}", code == expected_code,
+          f"exit={code} stdout={output[-200:]!r} stderr={error[-200:]!r}")
+    check(f"{name} says what is wrong", expected in output or expected in error,
+          f"stdout={output[-400:]!r} stderr={error[-400:]!r}")
+    combined = output + error
+    check(f"{name} emits no traceback",
+          "Traceback (most recent call last)" not in combined
+          and "most recent call last" not in combined, combined[-400:])
+
+
+def cli_diagnostic_cases(root: pathlib.Path) -> None:
+    """F-2: invalid --from-file usage is a diagnostic, not a crash."""
+    fixture = Fixture(root / "cli", BASE)
+    fixture.write_manifest(BASE, ignored=[])
+    listing_path = str(fixture.listing)
+    manifest = str(fixture.manifest)
+    baseline = fixture.manifest.read_bytes()
+
+    # 1. the flag with no value used to index past the end of argv (IndexError).
+    code = fixture._run_cli(["--check", "--from-file"])
+    assert_rejected("--from-file with no value", code, fixture.output, fixture.error,
+                    "--from-file", 2)
+    check("--from-file with no value prints usage, not a verdict",
+          "usage: rust_test_inventory.py" in fixture.error
+          and "FAIL" not in fixture.output, fixture.output[-200:])
+
+    # 1b. a following flag is a missing value too, not a path named `--manifest`.
+    code = fixture._run_cli(["--check", "--from-file", "--manifest", manifest])
+    assert_rejected("--from-file followed by another flag", code, fixture.output,
+                    fixture.error, "--from-file", 2)
+
+    # 1c. an empty value would otherwise resolve to the working directory.
+    code = fixture._run_cli(["--check", "--from-file", ""])
+    assert_rejected("--from-file with an empty value", code, fixture.output,
+                    fixture.error, "--from-file", 2)
+
+    # 1d. the other two path flags take the same route.
+    code = fixture._run_cli(["--check", "--ignored-from-file"])
+    assert_rejected("--ignored-from-file with no value", code, fixture.output,
+                    fixture.error, "--ignored-from-file", 2)
+    code = fixture._run_cli(["--check", "--manifest"])
+    assert_rejected("--manifest with no value", code, fixture.output, fixture.error,
+                    "--manifest", 2)
+
+    # 2. a path that does not exist (FileNotFoundError).
+    missing = str(fixture.directory / "no-such-listing.txt")
+    code = fixture._run_cli(["--check", "--from-file", missing, "--manifest", manifest])
+    assert_rejected("a nonexistent --from-file", code, fixture.output, fixture.error,
+                    "does not exist", 1)
+
+    # 3. a directory (IsADirectoryError on POSIX, PermissionError on Windows).
+    code = fixture._run_cli(["--check", "--from-file", str(fixture.directory),
+                             "--manifest", manifest])
+    assert_rejected("a directory passed to --from-file", code, fixture.output,
+                    fixture.error, "is a directory", 1)
+
+    # 4. a permission problem, injected so the case is deterministic on Windows.
+    original_read_text = pathlib.Path.read_text
+
+    def deny(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(self))
+
+    pathlib.Path.read_text = deny
+    try:
+        code = fixture._run_cli(["--check", "--from-file", listing_path,
+                                 "--manifest", manifest])
+    finally:
+        pathlib.Path.read_text = original_read_text
+    assert_rejected("an unreadable --from-file", code, fixture.output, fixture.error,
+                    "could not be read", 1)
+
+    # 4b. a path the OS cannot open at all (embedded NUL -> ValueError).
+    code = fixture._run_cli(["--check", "--from-file", listing_path + "\x00x",
+                             "--manifest", manifest])
+    assert_rejected("an unopenable --from-file path", code, fixture.output,
+                    fixture.error, "could not be opened", 1)
+
+    # 5. malformed, empty and truncated listings still fail closed through the CLI.
+    fixture.write_listing(BASE[:1], declared=4)
+    code = fixture._run_cli(["--check", "--from-file", listing_path, "--manifest", manifest])
+    assert_rejected("a truncated --from-file listing", code, fixture.output,
+                    fixture.error, "truncated", 1)
+    fixture.write_listing([], declared=0)
+    code = fixture._run_cli(["--check", "--from-file", listing_path, "--manifest", manifest])
+    assert_rejected("an empty --from-file listing", code, fixture.output,
+                    fixture.error, "empty", 1)
+    fixture.write_listing(BASE, extra=["not a test path at all: test"])
+    code = fixture._run_cli(["--check", "--from-file", listing_path, "--manifest", manifest])
+    assert_rejected("a malformed --from-file listing", code, fixture.output,
+                    fixture.error, "malformed", 1)
+
+    # 6. valid input keeps its exact behaviour, stays read-only and is repeatable.
+    fixture.write_listing(BASE)
+    argv = ["--check", "--from-file", listing_path,
+            "--ignored-from-file", str(fixture.ignored_listing), "--manifest", manifest]
+    code = fixture._run_cli(argv)
+    first_stdout, first_stderr = fixture.output, fixture.error
+    check("a valid --from-file listing still passes", code == 0
+          and "match the committed manifest" in fixture.output,
+          f"exit={code} stdout={fixture.output[-200:]!r}")
+    check("a valid --check writes nothing to stderr", fixture.error == "", repr(fixture.error))
+    code_again = fixture._run_cli(argv)
+    check("the CLI is deterministic across two identical runs",
+          code_again == code and fixture.output == first_stdout
+          and fixture.error == first_stderr, "output or exit code changed")
+    check("no CLI case rewrote the manifest",
+          fixture.manifest.read_bytes() == baseline, "the manifest was modified")
+
+    # 7. the exit-code contract itself: 2 for usage, 1 for bad input, 0 for a match.
+    codes = {
+        "usage": fixture._run_cli(["--check", "--from-file"]),
+        "bad input": fixture._run_cli(["--check", "--from-file", missing,
+                                       "--manifest", manifest]),
+        "match": fixture._run_cli(argv),
+    }
+    check("exit codes are 2 (usage), 1 (bad input) and 0 (match)",
+          codes == {"usage": 2, "bad input": 1, "match": 0}, str(codes))
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as temporary:
         root = pathlib.Path(temporary)
+        cli_diagnostic_cases(root)
         mutation_cases(root)
         deletion_above_floor_case(root)
     independence_cases()

@@ -28,6 +28,10 @@ the manifest cannot be read or has a different schema. It never writes the
 manifest: accepting a changed inventory is an explicit `--generate --write` in a
 reviewed change. `--from-file` / `--ignored-from-file` let the checker work on a
 captured listing, which is how the mutation tests drive it without cargo.
+
+A bad command line or an unusable captured listing is reported as a diagnostic
+with a non-zero exit, never as a Python traceback: this is a gate, and a gate
+that crashes does not say what is wrong.
 """
 
 from __future__ import annotations
@@ -75,6 +79,32 @@ BUILD = {
 
 class InvalidListing(Exception):
     """The listing cannot be trusted: malformed, truncated or contradictory."""
+
+
+class Usage(Exception):
+    """The command line cannot be acted on; nothing was read and nothing ran."""
+
+
+def read_listing_file(path: str, label: str) -> str:
+    """Read one captured listing, or fail closed with a diagnostic.
+
+    Every way this can go wrong is a property of the path the user gave, not a
+    bug in the checker, so none of it may surface as a traceback: a missing file,
+    a directory, a permission problem or a path the OS cannot open at all must all
+    say which path was unusable and why, and exit non-zero.
+    """
+    target = pathlib.Path(path)
+    if target.is_dir():
+        raise InvalidListing("the %s is a directory, not a file: %s" % (label, path))
+    try:
+        return target.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        raise InvalidListing("the %s does not exist: %s" % (label, path))
+    except OSError as error:
+        raise InvalidListing("the %s could not be read (%s): %s" % (label, error, path))
+    except ValueError as error:
+        # e.g. an embedded NUL byte: pathlib refuses the path before opening it.
+        raise InvalidListing("the %s could not be opened (%s): %r" % (label, error, path))
 
 
 def parse_listing(text: str, allow_empty: bool = False) -> dict:
@@ -166,14 +196,12 @@ def run_listing(arguments: list[str]) -> str:
 def harvest(options: dict) -> dict:
     """The current inventory, from captured files or from the real harness."""
     if options.get("from_file"):
-        text = pathlib.Path(options["from_file"]).read_text(encoding="utf-8", errors="replace")
-        parsed = parse_listing(text)
+        parsed = parse_listing(read_listing_file(options["from_file"], "--from-file listing"))
     else:
         parsed = parse_listing(run_listing(["--list"]))
     if options.get("ignored_from_file"):
-        ignored_text = pathlib.Path(options["ignored_from_file"]).read_text(
-            encoding="utf-8", errors="replace")
-        ignored = parse_ignored(ignored_text)
+        ignored = parse_ignored(
+            read_listing_file(options["ignored_from_file"], "--ignored-from-file listing"))
     elif options.get("from_file"):
         ignored = []
     else:
@@ -303,6 +331,22 @@ def render(manifest: dict) -> str:
     return json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
 
 
+def option_value(argv: list[str], index: int, flag: str) -> str:
+    """The path that follows a flag, or a usage error naming the flag.
+
+    A trailing flag used to be read as `argv[index + 1]` and raised IndexError,
+    which is a traceback where a one-line usage error belongs. A following flag
+    (`--from-file --check`) is treated the same way as nothing at all, which is
+    what argparse does and what the user meant.
+    """
+    if index + 1 >= len(argv):
+        raise Usage("%s needs a file path" % flag)
+    value = argv[index + 1]
+    if not value or value.startswith("--"):
+        raise Usage("%s needs a file path, not %r" % (flag, value))
+    return value
+
+
 def parse_args(argv: list[str]) -> dict:
     options = {"check": False, "generate": False, "write": False}
     index = 0
@@ -315,23 +359,38 @@ def parse_args(argv: list[str]) -> dict:
         elif flag == "--write":
             options["write"] = True
         elif flag == "--from-file":
-            options["from_file"] = argv[index + 1]
+            options["from_file"] = option_value(argv, index, flag)
             index += 1
         elif flag == "--ignored-from-file":
-            options["ignored_from_file"] = argv[index + 1]
+            options["ignored_from_file"] = option_value(argv, index, flag)
             index += 1
         elif flag == "--manifest":
-            options["manifest"] = argv[index + 1]
+            options["manifest"] = option_value(argv, index, flag)
             index += 1
         index += 1
     return options
 
 
+USAGE = ("usage: rust_test_inventory.py --check | --generate [--write] "
+         "[--from-file PATH] [--ignored-from-file PATH] [--manifest PATH]")
+
+
+def print_usage(error: str) -> None:
+    """Usage errors go to stderr with exit 2: stdout stays the check's verdict."""
+    print(USAGE, file=sys.stderr)
+    if error:
+        print("error: %s" % error, file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    options = parse_args(argv)
+    try:
+        options = parse_args(argv)
+    except Usage as error:
+        print_usage(str(error))
+        return 2
     if not options["check"] and not options["generate"]:
-        print("usage: rust_test_inventory.py --check | --generate [--write]")
+        print_usage("")
         return 2
     manifest_path = pathlib.Path(options["manifest"]) if options.get("manifest") else MANIFEST
 
