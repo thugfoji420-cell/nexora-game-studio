@@ -11,7 +11,6 @@
 //! only if A1111 was actually running when the first guard was acquired.
 
 use std::net::TcpStream;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -76,43 +75,59 @@ pub fn install(runtime_manager: Arc<RuntimeManager>) {
     mark_activity();
 }
 
-/// Cheap TCP probe of the Automatic1111 API port. Used by the router so image
-/// generation is only offered when the server is actually answering.
-pub(crate) fn a1111_listening() -> bool {
+/// Cheap TCP probe of one loopback port: true when something accepts there.
+fn port_listening(port: u16) -> bool {
     TcpStream::connect_timeout(
-        &format!("127.0.0.1:{A1111_PORT}").parse().unwrap(),
+        &format!("127.0.0.1:{port}").parse().unwrap(),
         Duration::from_millis(400),
     )
     .is_ok()
 }
 
-/// Find and force-kill whichever process is listening on the A1111 port.
-/// Used when A1111 was started outside Nexora (so the runtime manager holds
-/// no child handle for it).
-fn kill_port_owner(port: u16) -> Option<u32> {
-    let output = Command::new("netstat")
-        .args(["-ano", "-p", "TCP"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() >= 5
-            && fields[1].ends_with(&format!(":{port}"))
-            && fields[3] == "LISTENING"
-            && let Ok(pid) = fields[4].parse::<u32>()
-        {
-            let _ = Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .output();
-            return Some(pid);
-        }
-    }
-    None
+/// Cheap TCP probe of the Automatic1111 API port. Used by the router so image
+/// generation is only offered when the server is actually answering.
+pub(crate) fn a1111_listening() -> bool {
+    port_listening(A1111_PORT)
 }
 
-/// Park A1111: suppress the watchdog for it, then stop it whether Nexora
-/// spawned it or it was running externally.
+/// What the guard may do about a port occupant it does not own.
+///
+/// Only `LeaveAlone` exists: terminating an external process would require
+/// verified executable identity plus explicit user consent, and no consent
+/// mechanism exists in this path (consent waiting must never hold the
+/// worker, locks, or reservations). Killing by PID is additionally unsafe
+/// because the PID can be recycled between inspection and `taskkill`, which
+/// could destroy an unrelated process. If an external occupant keeps VRAM
+/// too low, Hunyuan creation/claim admission refuses fail-closed instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExternalOccupantPolicy {
+    LeaveAlone,
+}
+
+fn external_occupant_policy() -> ExternalOccupantPolicy {
+    ExternalOccupantPolicy::LeaveAlone
+}
+
+/// The guard's only cleanup decision for a port occupant it does not own, taken
+/// after the managed runtime was stopped: what to do about `port` when A1111 was
+/// listening before the park began (`was_running`).
+///
+/// The port and the pre-park fact are parameters so this decision can be
+/// exercised without an installed runtime and without touching the fixed A1111
+/// port; `park_a1111` calls it with the A1111 port and the recorded state.
+/// `None` means "no occupant to decide about".
+fn external_occupant_decision(was_running: bool, port: u16) -> Option<ExternalOccupantPolicy> {
+    if was_running && port_listening(port) {
+        Some(external_occupant_policy())
+    } else {
+        None
+    }
+}
+
+/// Park A1111: suppress the watchdog for it, then stop the runtime Nexora
+/// manages. An occupant Nexora did not start is NEVER terminated: without
+/// verified identity and explicit consent the only safe action is to leave
+/// it alone and let resource admission refuse generations that do not fit.
 fn park_a1111(ctx: &GpuGuardContext) {
     let manager = ctx.runtime_manager.clone();
     tauri::async_runtime::block_on(async move {
@@ -121,11 +136,12 @@ fn park_a1111(ctx: &GpuGuardContext) {
         // Ready flag for a live process.
         let _ = manager.stop_runtime(A1111_RUNTIME_ID).await;
     });
-    if A1111_WAS_RUNNING.load(Ordering::SeqCst)
-        && a1111_listening()
-        && let Some(pid) = kill_port_owner(A1111_PORT)
-    {
-        println!("[gpu-guard] parked external A1111 (pid {pid}) for generation");
+    let was_running = A1111_WAS_RUNNING.load(Ordering::SeqCst);
+    match external_occupant_decision(was_running, A1111_PORT) {
+        Some(ExternalOccupantPolicy::LeaveAlone) => println!(
+            "[gpu-guard] port 7860 still occupied by an external process; leaving it alone (termination requires verified identity and explicit consent)"
+        ),
+        None => {}
     }
 }
 
@@ -284,6 +300,78 @@ mod tests {
     fn a1111_port_probe_handles_closed_port() {
         // Must not panic whether or not something listens on 7860.
         let _ = a1111_listening();
+    }
+
+    #[test]
+    fn guard_leaves_a_live_external_listener_alone() {
+        // A stand-in "external" occupant on an ephemeral loopback port: never
+        // the fixed A1111 port, so this test cannot collide with a real A1111,
+        // another test, or anything already bound on 7860.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_ne!(port, A1111_PORT, "the ephemeral port must not be 7860");
+        assert!(port_listening(port), "the occupant accepts before the park");
+
+        // The production decision park_a1111 takes about an occupant it does
+        // not own, with the same pre-park fact it passes in.
+        let decision = external_occupant_decision(true, port);
+        assert_eq!(
+            decision,
+            Some(ExternalOccupantPolicy::LeaveAlone),
+            "the only policy is to leave the external occupant alone"
+        );
+
+        // The occupant survives the decision: it is still bound, still
+        // accepting, and still on the same port. Nothing killed it, because
+        // this path has no process termination left in it.
+        assert!(
+            port_listening(port),
+            "the occupant still accepts after the park"
+        );
+        let stream = TcpStream::connect_timeout(
+            &format!("127.0.0.1:{port}").parse().unwrap(),
+            Duration::from_millis(400),
+        );
+        assert!(
+            stream.is_ok(),
+            "the occupant still accepts a real connection"
+        );
+        drop(stream);
+        assert_eq!(listener.local_addr().unwrap().port(), port);
+    }
+
+    #[test]
+    fn guard_decides_nothing_about_an_occupant_that_was_not_running() {
+        // The other side of the same production decision: the port answers, but
+        // A1111 was not running when the park began, so the guard must not even
+        // take a decision about it. The listener stays live throughout, so the
+        // `None` can only come from `was_running`, never from a closed port.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_ne!(port, A1111_PORT, "the ephemeral port must not be 7860");
+        assert!(port_listening(port), "the occupant accepts before the park");
+
+        assert_eq!(
+            external_occupant_decision(false, port),
+            None,
+            "no occupant is decided about when A1111 was not running"
+        );
+
+        // The listener is untouched: still bound, still accepting, same port.
+        assert!(
+            port_listening(port),
+            "the occupant still accepts after the park"
+        );
+        let stream = TcpStream::connect_timeout(
+            &format!("127.0.0.1:{port}").parse().unwrap(),
+            Duration::from_millis(400),
+        );
+        assert!(
+            stream.is_ok(),
+            "the occupant still accepts a real connection"
+        );
+        drop(stream);
+        assert_eq!(listener.local_addr().unwrap().port(), port);
     }
 
     #[test]
