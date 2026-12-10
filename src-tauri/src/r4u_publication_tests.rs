@@ -627,18 +627,23 @@ fn the_injected_converter_is_inert_for_a_glb_delivery() {
 
 #[test]
 fn a_same_size_fbx_substitution_is_refused() {
-    if crate::blender::discover_blender()
-        .into_iter()
-        .next()
-        .is_none()
-    {
-        eprintln!("SKIP same-size FBX substitution: no Blender available to derive a twin");
-        return;
-    }
     let publication = publication();
     let project = unreal_project();
     let master = publication.path().join("clean_master.glb");
     let checksum = sha(&fs::read(&master).unwrap());
+    // The twin comes from the delivery's converter seam rather than Blender, so
+    // this test runs on a machine that has none. The substitution below corrupts
+    // the *delivered copy* after verification, which is the property under test;
+    // where the twin's bytes came from does not enter it. What the injected
+    // converter must not do is pretend a conversion succeeded where the real one
+    // would fail — that refusal is exercised through the same seam by
+    // `a_refused_unreal_conversion_leaves_no_destination_folder` above.
+    let convert = |verified_master: &Path| -> Result<PathBuf, String> {
+        let twin = verified_master.with_extension("fbx");
+        fs::write(&twin, b"twin bytes from the injected converter, not a Blender export")
+            .map_err(|error| format!("could not write the twin: {error}"))?;
+        Ok(twin)
+    };
     let mut hooks = Hooks::none();
     let mut substitute = |temp: &Path| {
         // Same length, different bytes: a size-only check would accept this.
@@ -648,9 +653,10 @@ fn a_same_size_fbx_substitution_is_refused() {
         fs::write(temp, rogue).unwrap();
     };
     hooks.after_close = Some(&mut substitute);
-    let error = engine_delivery::deliver_with_hooks(
+    let error = engine_delivery::deliver_with_converter_and_hooks(
         &unreal_request(project.path(), &master, &checksum, publication.path()),
         &mut hooks,
+        &convert,
     )
     .unwrap_err();
     assert!(

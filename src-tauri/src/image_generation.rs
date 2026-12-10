@@ -277,6 +277,12 @@ pub(crate) fn verified_local_probe_for_tests(
     ImageProviderConfig,
     crate::provider_readiness::VerifiedA1111,
 ) {
+    // Serialize the probe against the shared test lock: this helper is the
+    // funnel for direct (non-worker-path) test probes, so holding the lock
+    // here closes the isolation gap for exact-count cache tests without
+    // touching call sites. The guard drops before returning, so it can
+    // never overlap a join in the caller.
+    let _cache_serial = crate::provider_readiness::probe_cache_test_lock();
     let answer = test_support::ok_response(
         &serde_json::to_vec(&serde_json::json!({
             "sd_model_checkpoint": "fixture.safetensors",

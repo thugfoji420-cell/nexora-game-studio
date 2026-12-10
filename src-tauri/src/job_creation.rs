@@ -884,9 +884,14 @@ mod tests {
 
     #[test]
     fn hunyuan_job_creation_without_execution_evidence_is_refused() {
+        // Deterministic refusal: the endpoint-parameterized path against a
+        // closed loopback port, so the verdict never depends on ambient
+        // port-8081 state. Same sealed admission path as production.
+        let _guard = crate::provider_readiness::probe_cache_test_lock();
+        crate::provider_readiness::clear_hunyuan_cache();
         let (_dir, project) = project();
         let registry = ProviderRegistry::phase8(false, true).unwrap();
-        let result = jobs::create_hunyuan_generation(
+        let result = jobs::create_hunyuan_generation_with_endpoint(
             &project,
             &registry,
             &HardwareSnapshot::unknown(),
@@ -894,6 +899,12 @@ mod tests {
                 request: hunyuan_request(),
                 provider_id: Some("local.hunyuan".into()),
             },
+            "local.hunyuan",
+            Capability::HunyuanTextTo3d,
+            "hunyuan.text_to_3d",
+            "http://127.0.0.1:9",
+            crate::provider_readiness::HUNYUAN_PROBE_TIMEOUT_SECS,
+            crate::provider_readiness::HUNYUAN_MODEL_IDENTIFIER,
         );
         assert_canonical_refusal_creates_no_jobs(
             &project,
@@ -1257,10 +1268,16 @@ mod tests {
 
     #[test]
     fn hunyuan_image_to_3d_creation_without_execution_evidence_is_refused() {
+        // Deterministic refusal: the endpoint-parameterized path against a
+        // closed loopback port, so the verdict never depends on ambient
+        // port-8081 state. Same sealed admission, resource gate, registry
+        // fit and insert path as production.
+        let _guard = crate::provider_readiness::probe_cache_test_lock();
+        crate::provider_readiness::clear_hunyuan_cache();
         let (_dir, project) = project();
         seed_approved_hunyuan_source(&project);
         let registry = ProviderRegistry::phase8(false, true).unwrap();
-        let result = jobs::create_hunyuan_generation(
+        let result = jobs::create_hunyuan_generation_with_endpoint(
             &project,
             &registry,
             &HardwareSnapshot::unknown(),
@@ -1268,6 +1285,12 @@ mod tests {
                 request: hunyuan_image_request(),
                 provider_id: Some("local.hunyuan".into()),
             },
+            "local.hunyuan",
+            Capability::HunyuanImageTo3d,
+            "hunyuan.image_to_3d",
+            "http://127.0.0.1:9",
+            crate::provider_readiness::HUNYUAN_PROBE_TIMEOUT_SECS,
+            crate::provider_readiness::HUNYUAN_MODEL_IDENTIFIER,
         );
         assert_canonical_refusal_creates_no_jobs(
             &project,
@@ -1279,10 +1302,12 @@ mod tests {
 
     #[test]
     fn hunyuan_image_to_3d_resource_blocking_is_not_reached_without_evidence() {
+        let _guard = crate::provider_readiness::probe_cache_test_lock();
+        crate::provider_readiness::clear_hunyuan_cache();
         let (_dir, project) = project();
         seed_approved_hunyuan_source(&project);
         let registry = ProviderRegistry::phase8(false, true).unwrap();
-        let result = jobs::create_hunyuan_generation(
+        let result = jobs::create_hunyuan_generation_with_endpoint(
             &project,
             &registry,
             &HardwareSnapshot::unknown(),
@@ -1290,6 +1315,12 @@ mod tests {
                 request: hunyuan_image_request(),
                 provider_id: Some("local.hunyuan".into()),
             },
+            "local.hunyuan",
+            Capability::HunyuanImageTo3d,
+            "hunyuan.image_to_3d",
+            "http://127.0.0.1:9",
+            crate::provider_readiness::HUNYUAN_PROBE_TIMEOUT_SECS,
+            crate::provider_readiness::HUNYUAN_MODEL_IDENTIFIER,
         );
         assert_canonical_refusal_creates_no_jobs(
             &project,
@@ -1301,10 +1332,12 @@ mod tests {
 
     #[test]
     fn hunyuan_image_to_3d_without_provider_facts_is_refused() {
+        let _guard = crate::provider_readiness::probe_cache_test_lock();
+        crate::provider_readiness::clear_hunyuan_cache();
         let (_dir, project) = project();
         seed_approved_hunyuan_source(&project);
         let registry = ProviderRegistry::phase8(false, true).unwrap();
-        let result = jobs::create_hunyuan_generation(
+        let result = jobs::create_hunyuan_generation_with_endpoint(
             &project,
             &registry,
             &HardwareSnapshot::unknown(),
@@ -1312,6 +1345,12 @@ mod tests {
                 request: hunyuan_image_request(),
                 provider_id: Some("local.hunyuan".into()),
             },
+            "local.hunyuan",
+            Capability::HunyuanImageTo3d,
+            "hunyuan.image_to_3d",
+            "http://127.0.0.1:9",
+            crate::provider_readiness::HUNYUAN_PROBE_TIMEOUT_SECS,
+            crate::provider_readiness::HUNYUAN_MODEL_IDENTIFIER,
         );
         assert_canonical_refusal_creates_no_jobs(
             &project,
