@@ -687,7 +687,7 @@ jobs:
       # log and status reach the gate summary.
       - name: Rust test inventory matches the committed manifest
         id: rust-test-inventory
-        run: python scripts/ci_gate_capture.py --gate "Rust test inventory contract" -- python scripts/rust_test_inventory.py --check
+        run: python scripts/ci_gate_capture.py --gate "Rust test inventory matches the committed manifest" -- python scripts/rust_test_inventory.py --check
 
       # The checker's own contract, beside the `--check` above rather than instead
       # of it: the step above proves the manifest matches this checkout, this
