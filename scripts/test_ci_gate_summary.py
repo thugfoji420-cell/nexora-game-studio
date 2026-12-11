@@ -32,6 +32,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -62,6 +63,11 @@ CONSOLE_ONLY = {
     # (41 gates, `CONTRACT_GATES`). Its output stays in the job console and the
     # summary reports the step outcome by its id instead.
     "Blender resource layout contract",
+    # The visual job's reporter path contract is a unit check with no log or
+    # status file to point at; wrapping it would add gate 42 to the pinned
+    # inventory. It is listed here so the console-only policy names every such
+    # step, in the job that actually runs it.
+    "Visual report path contract",
 }
 
 # The artifact each job publishes its failure evidence through. Spelled out here
@@ -675,9 +681,17 @@ def order_cases(base: pathlib.Path) -> None:
 # --------------------------------------------------------------- gitignore ---
 
 
+# Repository-scope ignore queries. A machine-wide excludes file is consulted
+# after the repository rules, so it can mask a correct `.gitignore` entry: a
+# developer with `ci-logs/` in their global ignore list would see these checks
+# fail on an unmodified tree. Only `core.excludesFile` is neutralised;
+# `.gitignore` and `.git/info/exclude` still apply normally.
+GIT_IGNORE_QUERY = ("-c", "core.excludesFile=", "check-ignore")
+
+
 def ignored(path: str) -> bool:
-    return subprocess.run(["git", "check-ignore", "-q", path],
-                          cwd=str(ROOT)).returncode == 0
+    return subprocess.run(["git", *GIT_IGNORE_QUERY, "-q", "--", path],
+                          cwd=str(ROOT), capture_output=True).returncode == 0
 
 
 def gitignore_cases() -> None:
@@ -711,9 +725,90 @@ def gitignore_cases() -> None:
     patterns = sorted(line.strip() for line in
                       (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
                       if line.strip().startswith("ci-logs/"))
-    check("the ci-logs ignore rules cover only the three generated shapes",
-          patterns == ["ci-logs/*.log", "ci-logs/gate-summary.md", "ci-logs/gates/*.status"],
+    # Four shapes, not three: the visual diff reporter (`tests/visual/diff-reporter.ts`)
+    # writes `ci-logs/visual-diff-report.md` on a failed screenshot comparison, and
+    # that rule landed (2026-12-10) after this pin was first written. The pin lists
+    # exactly the generated shapes; a new rule still has to be added here on purpose.
+    check("the ci-logs ignore rules cover only the generated shapes",
+          patterns == ["ci-logs/*.log", "ci-logs/gate-summary.md", "ci-logs/gates/*.status",
+                       "ci-logs/visual-diff-report.md"],
           str(patterns))
+    # The fourth rule hides one exact path. Prove it with git itself instead of
+    # trusting the list above: a broad `*.md` or `ci-logs/*.md` rule would satisfy
+    # a list check whose author updated it, but it would also hide source docs,
+    # and an unrelated rule (a global excludes file, `.git/info/exclude`) would
+    # hide the report while leaving this repository's contract wrong. The queries
+    # are read-only: `check-ignore` creates no file and needs no failed screenshot.
+    def ignore_query(path: str) -> subprocess.CompletedProcess:
+        # Neutralise only the global excludes file: a developer's global rule
+        # (e.g. `ci-logs/`) is consulted after the repository rules and would be
+        # reported as the match, failing this check on a correct checkout. The
+        # repository .gitignore is still matched, and so is `.git/info/exclude`.
+        return subprocess.run(
+            ["git", *GIT_IGNORE_QUERY, "-v", "--", path],
+            cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+    report = "ci-logs/visual-diff-report.md"
+    positive = ignore_query(report)
+    fields = positive.stdout.strip().split(SEPARATOR)
+    rule_source, rule_name = "", ""
+    if len(fields) == 2 and fields[1] == report:
+        rule_source, _, rule_name = fields[0].rsplit(":", 2)
+    matched = pathlib.Path(rule_source)
+    matched = (matched if matched.is_absolute() else ROOT / matched).resolve()
+    check("git check-ignore confirms the visual diff report is ignored",
+          positive.returncode == 0 and fields[1:] == [report],
+          f"exit={positive.returncode} {positive.stdout.strip() or positive.stderr.strip()}")
+    check("the visual diff report is hidden by the repository .gitignore, not a global exclude",
+          matched == (ROOT / ".gitignore").resolve(), f"rule source={rule_source or 'none'}")
+    check("the rule is the exact report path, never a broad markdown pattern",
+          rule_name == report, f"rule={rule_name or 'none'}")
+    negative = ignore_query("ci-logs/unrelated.md")
+    check("the visual diff rule does not hide other ci-logs markdown",
+          negative.returncode == 1 and not negative.stdout.strip(),
+          f"exit={negative.returncode} {negative.stdout.strip()}")
+
+    # The global rule above is a developer's machine, not this test's, so prove
+    # the neutralisation on a scratch repository the test owns: the same rule set,
+    # once with a global exclude that masks the repository rule and once through
+    # `GIT_IGNORE_QUERY`, which must report the repository rule.
+    scratch = pathlib.Path(tempfile.mkdtemp(prefix="nexora-ignore-contract-"))
+    try:
+        subprocess.run(["git", "init", "-q", str(scratch)], check=True, capture_output=True)
+        (scratch / ".gitignore").write_text("ci-logs/visual-diff-report.md\n", encoding="utf-8")
+        global_exclude = scratch / "global-exclude"
+        global_exclude.write_text("ci-logs/\n", encoding="utf-8")
+
+        def scratch_query(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["git", *args], cwd=str(scratch), capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace")
+
+        masked = scratch_query("-c", f"core.excludesFile={global_exclude}",
+                               "check-ignore", "-v", "--", "ci-logs/visual-diff-report.md")
+        scoped = scratch_query(*GIT_IGNORE_QUERY, "-v", "--", "ci-logs/visual-diff-report.md")
+        control = scratch_query(*GIT_IGNORE_QUERY, "-v", "--", "ci-logs/unrelated.md")
+        check("a global excludes file masks the repository rule when it is not neutralised",
+              masked.returncode == 0 and "global-exclude" in masked.stdout,
+              f"exit={masked.returncode} {masked.stdout.strip()}")
+        check("the repository query restores the exact repository rule",
+              scoped.returncode == 0
+              and scoped.stdout.startswith(".gitignore:")
+              and "ci-logs/visual-diff-report.md" in scoped.stdout,
+              scoped.stdout.strip())
+        check("the repository query still leaves an unrelated path unignored",
+              control.returncode == 1 and not control.stdout.strip(),
+              f"exit={control.returncode} {control.stdout.strip()}")
+
+        (scratch / ".gitignore").write_text("ci-logs/*.md\n", encoding="utf-8")
+        broad = scratch_query(*GIT_IGNORE_QUERY, "-v", "--", "ci-logs/unrelated.md")
+        broad_report = scratch_query(*GIT_IGNORE_QUERY, "-v", "--", "ci-logs/visual-diff-report.md")
+        check("a broad repository rule fails the exact-rule contract",
+              broad.returncode == 0 and "ci-logs/*.md" in broad.stdout
+              and "ci-logs/*.md" in broad_report.stdout,
+              f"broad={broad.stdout.strip()} report={broad_report.stdout.strip()}")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
     # Uploads read the runner's filesystem and never consult .gitignore, so the
     # artifact keeps every ignored file. Pinned here because it is the reason the
     # ignore rules are safe.

@@ -19,13 +19,36 @@ import type { FullResult, Reporter, TestCase, TestResult } from "@playwright/tes
  * uploads as `visual-failure-log` on failure, so it travels with the images.
  */
 
-const ANALYZER = path.resolve(process.cwd(), "scripts", "visual_diff_report.mjs");
-const REPORT_DIR = path.resolve(process.cwd(), "ci-logs");
-const REPORT = path.join(REPORT_DIR, "visual-diff-report.md");
+type VisualDiffReporterOptions = {
+  /** Absolute report path, supplied by `playwright.config.ts`. */
+  outputFile?: string;
+  /** Absolute analyser script path, supplied by `playwright.config.ts`. */
+  analyzer?: string;
+};
+
+/**
+ * Resolve the report and analyser paths. Configured absolute paths win, so the
+ * output stays in the repository's `ci-logs/` even when Playwright is started
+ * from another directory; `process.cwd()` is only a standalone fallback.
+ */
+export function resolveReportPaths(options: VisualDiffReporterOptions = {}): {
+  report: string;
+  analyzer: string;
+} {
+  return {
+    report: path.resolve(options.outputFile ?? path.join(process.cwd(), "ci-logs", "visual-diff-report.md")),
+    analyzer: path.resolve(options.analyzer ?? path.join(process.cwd(), "scripts", "visual_diff_report.mjs")),
+  };
+}
 
 class VisualDiffReporter implements Reporter {
   private sections: string[] = [];
   private failures = 0;
+  private readonly paths: { report: string; analyzer: string };
+
+  constructor(options: VisualDiffReporterOptions = {}) {
+    this.paths = resolveReportPaths(options);
+  }
 
   onBegin(): void {
     this.sections = [];
@@ -56,7 +79,7 @@ class VisualDiffReporter implements Reporter {
     try {
       const output = execFileSync(
         process.execPath,
-        [ANALYZER, "--dir", directory, "--name", test.title, "--allowance", "0.02"],
+        [this.paths.analyzer, "--dir", directory, "--name", test.title, "--allowance", "0.02"],
         { encoding: "utf8", timeout: 30_000 },
       );
       const trimmed = output.trim();
@@ -83,9 +106,9 @@ class VisualDiffReporter implements Reporter {
       "",
     ].join("\n");
     try {
-      mkdirSync(REPORT_DIR, { recursive: true });
-      writeFileSync(REPORT, `${header}\n${this.sections.join("\n---\n\n")}\n`, "utf8");
-      console.log(`visual diff: report written to ${path.relative(process.cwd(), REPORT)}`);
+      mkdirSync(path.dirname(this.paths.report), { recursive: true });
+      writeFileSync(this.paths.report, `${header}\n${this.sections.join("\n---\n\n")}\n`, "utf8");
+      console.log(`visual diff: report written to ${this.paths.report}`);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       console.warn(`visual diff: the report could not be written (${reason})`);

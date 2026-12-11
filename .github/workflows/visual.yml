@@ -17,14 +17,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 22.18 is the first Node 22 release that strips TypeScript types by
+      # default, which the reporter path contract below needs (it imports the
+      # TypeScript config and reporter) and the summary step's Python does not.
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: "22.18"
           cache: npm
 
       - name: Install frontend dependencies
         id: visual-install-deps
         run: npm ci
+
+      # The reporter is the only writer of `ci-logs/visual-diff-report.md`, and
+      # its path is now anchored to `playwright.config.ts` rather than the
+      # caller's cwd. This loads the real config and the real reporter class from
+      # a temporary directory and fails if either path drifts into it. It is
+      # console-only on purpose: wrapping it would add gate 42 and change the
+      # pinned inventory, and a unit check writes no diagnostic that a status
+      # record would point at.
+      - name: Visual report path contract
+        run: node scripts/test_visual_report_path.mjs
 
       - name: Install Playwright Chromium
         id: visual-install-browser
@@ -56,6 +69,7 @@ jobs:
           GATE_JOB_STATUS: ${{ job.status }}
           GATE_STEPS_JSON: ${{ toJSON(steps) }}
           GATE_ARTIFACTS: dashboard-screenshots; visual-failure-log
+          GATE_CONSOLE_GATES: Visual report path contract
         run: python scripts/ci_gate_summary.py --job "Dashboard screenshot"
 
       - name: Upload screenshots and diffs

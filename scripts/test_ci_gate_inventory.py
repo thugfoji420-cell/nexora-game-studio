@@ -242,7 +242,8 @@ def main() -> int:
                for body in jobs.values() for entry in body["order"]]
     console = [entry["name"] for entry in entries if entry["kind"] == "console-step"]
     check("a step that can only speak in the console is recorded as such",
-          console == ["Record the Blender suites as a local requirement"], str(console))
+          console == ["Record the Blender suites as a local requirement",
+                     "Visual report path contract"], str(console))
     check("the inventory reports no contradiction in the real workflows",
           inventory.problems(report) == [], str(inventory.problems(report)))
 

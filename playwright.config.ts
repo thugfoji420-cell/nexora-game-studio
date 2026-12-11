@@ -1,4 +1,12 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig, type ReporterDescription } from "@playwright/test";
+
+// The config file's own directory is the repository root. Anchoring the
+// reporter's output here, instead of in `process.cwd()`, means a run started
+// from another directory still writes its diagnosis to `<repo>/ci-logs/` rather
+// than into the caller's tree.
+const root = path.dirname(fileURLToPath(import.meta.url));
 
 // A failed comparison gets a diagnosis, not just a verdict: the reporter reads the
 // expected/actual images Playwright already wrote and records the changed-pixel
@@ -7,7 +15,10 @@ import { defineConfig, type ReporterDescription } from "@playwright/test";
 // numbers the runner would. It never changes pass or fail.
 const reporters: ReporterDescription[] = [
   ["list"],
-  ["./tests/visual/diff-reporter.ts", {}],
+  ["./tests/visual/diff-reporter.ts", {
+    outputFile: path.join(root, "ci-logs", "visual-diff-report.md"),
+    analyzer: path.join(root, "scripts", "visual_diff_report.mjs"),
+  }],
 ];
 if (process.env.CI) reporters.push(["html", { open: "never" }]);
 
