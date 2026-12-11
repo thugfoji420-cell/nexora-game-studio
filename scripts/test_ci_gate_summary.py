@@ -57,6 +57,11 @@ CONSOLE_ONLY = {
     "Suite runner hardening contract",
     "CI failure-log archive contract",
     "CI Rust gate contract",
+    # The Blender resource-manifest check runs as a named step on purpose: wrapping
+    # it in the capture wrapper would add a gate and change the pinned inventory
+    # (41 gates, `CONTRACT_GATES`). Its output stays in the job console and the
+    # summary reports the step outcome by its id instead.
+    "Blender resource layout contract",
 }
 
 # The artifact each job publishes its failure evidence through. Spelled out here

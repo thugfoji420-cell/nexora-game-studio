@@ -157,6 +157,17 @@ jobs:
       - name: LOD0 artifact verifier fixtures
         run: python scripts/ci_gate_capture.py --gate "LOD0 artifact verifier fixtures" -- python scripts/test_verify_lod0_evidence.py
 
+      # The packaged app runs the Blender scripts from `<exe dir>/blender`, and
+      # the processor puts only that directory on `sys.path`, so a local helper
+      # that is imported but missing from `bundle.resources` fails with
+      # `ModuleNotFoundError` only after packaging. This is the explicit Blender
+      # resource-manifest check: it derives the required set from the processor's
+      # own imports instead of a second list. It is a named step, not a captured
+      # gate, so the gate inventory stays at its pinned count and contract list.
+      - name: Blender resource layout contract
+        id: blender-resource-layout
+        run: python scripts/test_blender_resource_layout.py
+
       - name: Rust contract verifier suite
         run: python scripts/ci_gate_capture.py --gate "Rust contract verifier suite" -- python scripts/ci_rust_verify.py --filter blender_adapter --min-passed 60
 
