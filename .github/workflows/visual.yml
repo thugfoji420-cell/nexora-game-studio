@@ -89,6 +89,10 @@ jobs:
           path: test-results/visual/**
           if-no-files-found: ignore
           retention-days: 7
+          # A re-run of the same workflow run tries to publish this name again;
+          # without `overwrite` upload-artifact@v4 rejects the second attempt and
+          # the failure images are lost exactly when someone asked for them.
+          overwrite: true
 
       # Failure evidence: the gate log and the summary, kept apart from the
       # screenshot artifact so an ordinary passing run publishes nothing here.
@@ -100,3 +104,4 @@ jobs:
           path: ci-logs/**
           if-no-files-found: ignore
           retention-days: 7
+          overwrite: true

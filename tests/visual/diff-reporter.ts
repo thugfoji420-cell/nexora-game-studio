@@ -41,6 +41,28 @@ export function resolveReportPaths(options: VisualDiffReporterOptions = {}): {
   };
 }
 
+// Written where an analyser section would go. A failed comparison that produced no
+// analyser output must not read like a report of zero failures: the images exist and
+// something went wrong, but this report has no numbers to add.
+const NO_ANALYSER_NOTE = [
+  "## No analyser data",
+  "",
+  "At least one screenshot comparison failed, but no analyser output was recorded for",
+  "it: the comparison had no image pair, or the analyser printed nothing or failed.",
+  "The screenshots and diffs Playwright wrote, and the gate log, are the evidence for",
+  "this run. This is not a zero-failure report.",
+].join("\n");
+
+// A run that failed for a reason other than a screenshot comparison: the list is empty
+// and nothing was analysed, which is a real result and not missing data.
+const ZERO_FAILURE_NOTE = [
+  "## No failed screenshot comparisons",
+  "",
+  "No screenshot comparison failed in this run, so the failure list is empty and there",
+  "is no analyser data to record. The job did not pass for another reason; the gate log",
+  "and the step summary name it.",
+].join("\n");
+
 class VisualDiffReporter implements Reporter {
   private sections: string[] = [];
   private failures = 0;
@@ -94,7 +116,12 @@ class VisualDiffReporter implements Reporter {
   }
 
   onEnd(result: FullResult): void {
-    if (!this.sections.length) return;
+    // A passing run with no failed comparison and no analysis has nothing to say, so
+    // it writes nothing rather than leaving a report for the next run or artifact.
+    // Every other outcome is worth a file: a normal failure with analyser sections,
+    // a failure whose analyser produced nothing, and a failed run with no failed
+    // comparison at all each get their own honest text below.
+    if (result.status === "passed" && this.failures === 0 && this.sections.length === 0) return;
     const header = [
       "# Visual diff diagnostics",
       "",
@@ -105,9 +132,14 @@ class VisualDiffReporter implements Reporter {
       "threshold, which is the count the ratio is measured against.",
       "",
     ].join("\n");
+    const detail = this.sections.length
+      ? this.sections.join("\n---\n\n")
+      : this.failures > 0
+        ? NO_ANALYSER_NOTE
+        : ZERO_FAILURE_NOTE;
     try {
       mkdirSync(path.dirname(this.paths.report), { recursive: true });
-      writeFileSync(this.paths.report, `${header}\n${this.sections.join("\n---\n\n")}\n`, "utf8");
+      writeFileSync(this.paths.report, `${header}\n${detail}\n`, "utf8");
       console.log(`visual diff: report written to ${this.paths.report}`);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);

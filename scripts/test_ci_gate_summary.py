@@ -951,6 +951,21 @@ def workflow_cases() -> None:
           and shot[0]["with"].get("if-no-files-found") == "ignore"
           and shot[0]["with"].get("retention-days") == "7",
           str(shot[0]["with"]) if shot else "missing")
+    # A re-run inside the same workflow run publishes the same artifact name;
+    # without `overwrite` upload-artifact@v4 rejects the second attempt.
+    check("the screenshot artifact accepts a re-run of the same name",
+          len(shot) == 1 and shot[0]["with"].get("overwrite") == "true",
+          str(shot[0]["with"]) if shot else "missing")
+    visual_log = [step for step in screenshots if step["with"].get("name") == "visual-failure-log"]
+    check("the visual failure log keeps its path, 7-day retention and failure-only condition",
+          len(visual_log) == 1
+          and visual_log[0]["with"].get("path") == "ci-logs/**"
+          and visual_log[0]["with"].get("retention-days") == "7"
+          and visual_log[0]["fields"].get("if") == "failure()",
+          str(visual_log[0]["with"]) if visual_log else "missing")
+    check("the visual failure log accepts a re-run of the same name",
+          len(visual_log) == 1 and visual_log[0]["with"].get("overwrite") == "true",
+          str(visual_log[0]["with"]) if visual_log else "missing")
     rust_logs = [step for step in parsed["ci"]["rust-suite"]
                  if step["with"].get("name") == "rust-gate-logs"]
     check("the rust log artifact keeps its unconditional, unretened upload",

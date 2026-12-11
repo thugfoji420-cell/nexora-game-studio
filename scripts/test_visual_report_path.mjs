@@ -1,24 +1,35 @@
 #!/usr/bin/env node
 /**
  * The visual diff reporter must write to the repository's `ci-logs/` even when
- * Playwright is started from another directory, and it must write the report it
- * promises.
+ * Playwright is started from another directory, and it must write a report that
+ * describes the run it actually had.
  *
  * The reporter resolves its paths from the options `playwright.config.ts` passes
  * it. This test loads the real config and the real reporter class from a
  * temporary working directory and checks the paths they produce: the repository
  * copy, never the caller's tree.
  *
- * It also drives the real `onBegin` -> `onTestEnd` -> `onEnd` sequence with a
- * temporary `outputFile` and a stub analyser that prints a fixed diagnostic, so
- * the writing path is exercised without a browser, a screenshot failure or a
- * real image. The stub analyser is test input, not a substitute for the real
- * one; the analyser's own behaviour is covered by its own fixtures. A mutated
- * copy of the reporter with its `writeFileSync` line removed must produce no
- * file, which proves the writing checks are not vacuous.
+ * It then drives the real `onBegin` -> `onTestEnd` -> `onEnd` sequence with a
+ * temporary `outputFile` and a stub analyser, in three states:
  *
- * Nothing is written into the repository: the only report this test can reach
- * is under its temp directory, which it removes in `finally` even on failure.
+ *   1. a failed screenshot comparison with analyser output (the normal report);
+ *   2. a failed screenshot comparison whose analyser printed nothing and failed
+ *      (no analyser data, one failed comparison);
+ *   3. a failed run in which no screenshot comparison failed (an explicit
+ *      zero-failure result with an empty failure list).
+ *
+ * Each state must produce a readable report at its own configured path, and the
+ * three bodies must say different things: "no analyser data" is not "zero
+ * failures". Two mutants back the checks up: one with its `writeFileSync` line
+ * removed (proves the writing checks are not vacuous) and one with the current
+ * "a passing run writes nothing" guard replaced by the old "no sections, no
+ * report" guard (proves cases 2 and 3 are not passing by accident).
+ *
+ * The stub analyser is test input, not a substitute for the real one; the
+ * analyser's own behaviour is covered by its own fixtures.
+ *
+ * Nothing is written into the repository: the only reports this test can reach
+ * are under its temp directory, which it removes in `finally` even on failure.
  *
  * Run: node scripts/test_visual_report_path.mjs
  */
@@ -62,11 +73,9 @@ console.log(JSON.stringify({
 `;
 
 /**
- * Drives the real reporter end to end with a temporary output file, then repeats
- * the same sequence with a mutated copy whose `writeFileSync` line is removed.
- * The JSON on the last stdout line carries both bodies (null when no file
- * appeared), so the outer checks can compare a writing reporter with a
- * non-writing one.
+ * Drives the real reporter through the three report states, then repeats them
+ * with two mutated copies. The JSON on the last stdout line carries each body
+ * (null when no file appeared), so the outer checks can compare.
  */
 const writeProbe = `
 const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
@@ -75,42 +84,80 @@ const { fileURLToPath, pathToFileURL } = await import("node:url");
 
 const base = ${JSON.stringify("__WRITER__")};
 const artifacts = path.join(base, "artifacts");
-const analyzer = path.join(base, "stub-analyzer.mjs");
+const goodAnalyzer = path.join(base, "stub-analyzer.mjs");
+const brokenAnalyzer = path.join(base, "broken-analyzer.mjs");
 
-const drive = (ReporterClass, outputFile) => {
+const read = (file) => (existsSync(file) ? readFileSync(file, "utf8") : null);
+
+const screenshotFailure = {
+  status: "failed",
+  attachments: [
+    { name: "shot-1-expected.png", path: path.join(artifacts, "shot-1-expected.png") },
+    { name: "shot-1-actual.png", path: path.join(artifacts, "shot-1-actual.png") },
+  ],
+};
+const nonVisualFailure = { status: "failed", attachments: [] };
+
+const drive = (ReporterClass, { outputFile, analyzer, results }) => {
   const reporter = new ReporterClass({ outputFile, analyzer });
   reporter.onBegin();
-  reporter.onTestEnd(
-    { title: "dashboard visual stub" },
-    {
-      status: "failed",
-      attachments: [
-        { name: "shot-1-expected.png", path: path.join(artifacts, "shot-1-expected.png") },
-        { name: "shot-1-actual.png", path: path.join(artifacts, "shot-1-actual.png") },
-      ],
-    },
-  );
+  for (const result of results) {
+    reporter.onTestEnd({ title: "dashboard visual stub" }, result);
+  }
   reporter.onEnd({ status: "failed" });
-  return existsSync(outputFile) ? readFileSync(outputFile, "utf8") : null;
+  return read(outputFile);
 };
 
 const mod = await import(${JSON.stringify(REPORTER_URL)});
-const outputFile = path.join(base, "ci-logs", "visual-diff-report.md");
-const body = drive(mod.default, outputFile);
+const file = (name) => path.join(base, "ci-logs", name);
+const cases = {
+  normal: {
+    file: file("visual-diff-report.md"),
+    body: drive(mod.default, { outputFile: file("visual-diff-report.md"), analyzer: goodAnalyzer, results: [screenshotFailure] }),
+  },
+  noAnalyser: {
+    file: file("no-analyser-report.md"),
+    body: drive(mod.default, { outputFile: file("no-analyser-report.md"), analyzer: brokenAnalyzer, results: [screenshotFailure] }),
+  },
+  zero: {
+    file: file("zero-failure-report.md"),
+    body: drive(mod.default, { outputFile: file("zero-failure-report.md"), analyzer: goodAnalyzer, results: [nonVisualFailure] }),
+  },
+};
 
 const source = readFileSync(fileURLToPath(${JSON.stringify(REPORTER_URL)}), "utf8");
-const mutated = source
+
+// Mutant 1: no report write at all.
+const noWrite = source
   .split("\\n")
   .filter((line) => !line.includes("writeFileSync(this.paths.report"))
   .join("\\n");
-if (mutated === source) throw new Error("the mutation did not remove the report write");
-const mutantFile = path.join(base, "mutant-reporter.ts");
-writeFileSync(mutantFile, mutated);
-const mutant = await import(pathToFileURL(mutantFile).href);
-const mutatedOutput = path.join(base, "ci-logs", "mutated-report.md");
-const mutatedBody = drive(mutant.default, mutatedOutput);
+if (noWrite === source) throw new Error("the mutation did not remove the report write");
+const noWriteFile = path.join(base, "mutant-no-write.ts");
+writeFileSync(noWriteFile, noWrite);
+const noWriteMod = await import(pathToFileURL(noWriteFile).href);
+const mutantNoWrite = {
+  normal: drive(noWriteMod.default, { outputFile: file("mutant-no-write.md"), analyzer: goodAnalyzer, results: [screenshotFailure] }),
+};
 
-console.log(JSON.stringify({ outputFile, body, mutatedOutput, mutatedBody }));
+// Mutant 2: the old "no analyser section means no report" guard, which silently
+// dropped exactly the two states this test now covers.
+const guard = 'if (result.status === "passed" && this.failures === 0 && this.sections.length === 0) return;';
+const oldGuard = source
+  .split("\\n")
+  .map((line) => (line.includes(guard) ? "    if (!this.sections.length) return;" : line))
+  .join("\\n");
+if (oldGuard === source) throw new Error("the guard mutation found no line to replace");
+const oldGuardFile = path.join(base, "mutant-old-guard.ts");
+writeFileSync(oldGuardFile, oldGuard);
+const oldGuardMod = await import(pathToFileURL(oldGuardFile).href);
+const mutantOldGuard = {
+  normal: drive(oldGuardMod.default, { outputFile: file("mutant-guard-normal.md"), analyzer: goodAnalyzer, results: [screenshotFailure] }),
+  noAnalyser: drive(oldGuardMod.default, { outputFile: file("mutant-guard-no-analyser.md"), analyzer: brokenAnalyzer, results: [screenshotFailure] }),
+  zero: drive(oldGuardMod.default, { outputFile: file("mutant-guard-zero.md"), analyzer: goodAnalyzer, results: [nonVisualFailure] }),
+};
+
+console.log(JSON.stringify({ cases, mutantNoWrite, mutantOldGuard }));
 `;
 
 const temporary = mkdtempSync(path.join(os.tmpdir(), "nexora-report-path-"));
@@ -124,9 +171,18 @@ try {
   mkdirSync(path.join(writer, "artifacts"), { recursive: true });
   writeFileSync(path.join(writer, "artifacts", "shot-1-expected.png"), "expected", "utf8");
   writeFileSync(path.join(writer, "artifacts", "shot-1-actual.png"), "actual", "utf8");
+  // Built line by line so the fixture is plain JavaScript: a stray escape at the
+  // end of the file is a syntax error, which would look like "no analyser output".
   writeFileSync(
     path.join(writer, "stub-analyzer.mjs"),
-    "process.stdout.write('## stub diagnostic\\nchanged pixels: 123\\n');\n",
+    ['process.stdout.write("## stub diagnostic\\nchanged pixels: 123\\n");', ""].join("\n"),
+    "utf8",
+  );
+  // Exits non-zero with nothing on stdout: the reporter treats this as "no
+  // analyser output" and must still write a report for the failed comparison.
+  writeFileSync(
+    path.join(writer, "broken-analyzer.mjs"),
+    ['process.stderr.write("stub analyser is broken\\n");', "process.exit(1);", ""].join("\n"),
     "utf8",
   );
 
@@ -181,7 +237,7 @@ try {
     encoding: "utf8",
     timeout: 120_000,
   });
-  check("driving the reporter through onEnd succeeds",
+  check("driving the reporter through all three states succeeds",
     writing.status === 0, `exit=${writing.status} ${(writing.stderr || "").trim().slice(-600)}`);
 
   let written = null;
@@ -190,32 +246,84 @@ try {
   } catch {
     written = null;
   }
-  check("the writing probe reports its output path", written !== null, (writing.stdout || "").slice(-600));
+  check("the writing probe reports all three cases", written !== null, (writing.stdout || "").slice(-600));
 
-  const outputFile = String(written?.outputFile ?? "");
-  const body = typeof written?.body === "string" ? written.body : null;
-  const expectedOutput = path.join(writer, "ci-logs", "visual-diff-report.md");
-  check("the report is written to the configured temporary output file",
-    outputFile === expectedOutput && body !== null, `path=${outputFile} body=${body === null ? "missing" : `${body.length} bytes`}`);
-  check("the report is written beneath the test's temporary directory",
-    path.relative(temporary, outputFile).startsWith("..") === false,
-    `relative=${path.relative(temporary, outputFile)}`);
-  check("the report opens with the diagnostic title",
+  const cases = written?.cases ?? {};
+  const normal = cases.normal ?? {};
+  const noAnalyser = cases.noAnalyser ?? {};
+  const zero = cases.zero ?? {};
+  const body = typeof normal.body === "string" ? normal.body : null;
+  const noAnalyserBody = typeof noAnalyser.body === "string" ? noAnalyser.body : null;
+  const zeroBody = typeof zero.body === "string" ? zero.body : null;
+
+  check("the normal report is written to the configured temporary output file",
+    normal.file === path.join(writer, "ci-logs", "visual-diff-report.md") && body !== null,
+    `path=${normal.file} body=${body === null ? "missing" : `${body.length} bytes`}`);
+  check("the normal report is written beneath the test's temporary directory",
+    typeof normal.file === "string" && path.relative(temporary, normal.file).startsWith("..") === false,
+    `relative=${path.relative(temporary, normal.file ?? "")}`);
+  check("the normal report opens with the diagnostic title",
     typeof body === "string" && body.startsWith("# Visual diff diagnostics\n"), (body ?? "").slice(0, 80));
-  check("the report records the job result and the failure count",
+  check("the normal report records the job result and the failure count",
     typeof body === "string" && body.includes("Job result: failed. 1 screenshot comparison(s) failed."),
     (body ?? "").split("\n")[2] ?? "");
-  check("the report carries the analyser's diagnostic section",
+  check("the normal report carries the analyser's diagnostic section",
     typeof body === "string"
       && body.includes("## stub diagnostic")
       && body.includes("changed pixels: 123"),
     (body ?? "").slice(-140));
-  check("the report ends with a newline", typeof body === "string" && body.endsWith("\n"),
-    JSON.stringify((body ?? "").slice(-8)));
+  check("the normal report ends with a newline",
+    typeof body === "string" && body.endsWith("\n"), JSON.stringify((body ?? "").slice(-8)));
 
-  const mutatedBody = written?.mutatedBody;
+  check("a failed comparison with no analyser output still writes a report",
+    noAnalyser.file === path.join(writer, "ci-logs", "no-analyser-report.md") && noAnalyserBody !== null,
+    `path=${noAnalyser.file} body=${noAnalyserBody === null ? "missing" : `${noAnalyserBody.length} bytes`}`);
+  check("the no-analyser report counts the failed comparison and names missing analyser data",
+    typeof noAnalyserBody === "string"
+      && noAnalyserBody.startsWith("# Visual diff diagnostics\n")
+      && noAnalyserBody.includes("Job result: failed. 1 screenshot comparison(s) failed.")
+      && noAnalyserBody.includes("## No analyser data"),
+    (noAnalyserBody ?? "").slice(0, 200));
+  check("the no-analyser report never claims zero failures or invents a diagnostic",
+    typeof noAnalyserBody === "string"
+      && !noAnalyserBody.includes("0 screenshot comparison(s) failed")
+      && !noAnalyserBody.includes("## stub diagnostic")
+      && !noAnalyserBody.includes("changed pixels: 123"),
+    (noAnalyserBody ?? "").slice(-160));
+
+  check("a failed run with no failed comparison writes a zero-failure report",
+    zero.file === path.join(writer, "ci-logs", "zero-failure-report.md") && zeroBody !== null,
+    `path=${zero.file} body=${zeroBody === null ? "missing" : `${zeroBody.length} bytes`}`);
+  check("the zero-failure report states the result and an empty failure list",
+    typeof zeroBody === "string"
+      && zeroBody.startsWith("# Visual diff diagnostics\n")
+      && zeroBody.includes("Job result: failed. 0 screenshot comparison(s) failed.")
+      && zeroBody.includes("## No failed screenshot comparisons")
+      && zeroBody.includes("failure list is empty"),
+    (zeroBody ?? "").slice(0, 220));
+  check("the zero-failure report does not borrow the no-analyser wording",
+    typeof zeroBody === "string" && !zeroBody.includes("## No analyser data"),
+    (zeroBody ?? "").slice(-160));
+  check("every report the reporter wrote ends with a newline",
+    [body, noAnalyserBody, zeroBody].every((text) => typeof text === "string" && text.endsWith("\n")),
+    JSON.stringify([body, noAnalyserBody, zeroBody].map((text) => (text ?? "").slice(-4))));
+
+  // ---- mutations: each must be detected -------------------------------------
+  const mutantNoWrite = written?.mutantNoWrite ?? {};
   check("a reporter that does not write its configured output is detected (mutant wrote nothing)",
-    mutatedBody === null, `mutated=${mutatedBody === null ? "missing as expected" : "wrote a file"}`);
+    mutantNoWrite.normal === null,
+    `mutated=${mutantNoWrite.normal === null ? "missing as expected" : "wrote a file"}`);
+
+  const mutantOldGuard = written?.mutantOldGuard ?? {};
+  check("a reporter that skips the no-analyser report is detected (old guard wrote nothing)",
+    mutantOldGuard.noAnalyser === null,
+    `mutated=${mutantOldGuard.noAnalyser === null ? "missing as expected" : "wrote a file"}`);
+  check("a reporter that skips the zero-failure report is detected (old guard wrote nothing)",
+    mutantOldGuard.zero === null,
+    `mutated=${mutantOldGuard.zero === null ? "missing as expected" : "wrote a file"}`);
+  check("the old-guard mutation still writes the normal report (the detection is targeted)",
+    typeof mutantOldGuard.normal === "string" && mutantOldGuard.normal.includes("## stub diagnostic"),
+    (mutantOldGuard.normal ?? "").slice(0, 80));
 
   const reportAfter = statSync(EXPECTED_REPORT);
   check("the repository visual report was not written or altered",
