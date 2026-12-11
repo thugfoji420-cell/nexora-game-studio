@@ -34,7 +34,7 @@
  * Run: node scripts/test_visual_report_path.mjs
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -98,8 +98,8 @@ const screenshotFailure = {
 };
 const nonVisualFailure = { status: "failed", attachments: [] };
 
-const drive = (ReporterClass, { outputFile, analyzer, results }) => {
-  const reporter = new ReporterClass({ outputFile, analyzer });
+const drive = (ReporterClass, { outputFile, analyzer, results, write }) => {
+  const reporter = new ReporterClass({ outputFile, analyzer, write });
   reporter.onBegin();
   for (const result of results) {
     reporter.onTestEnd({ title: "dashboard visual stub" }, result);
@@ -127,10 +127,10 @@ const cases = {
 
 const source = readFileSync(fileURLToPath(${JSON.stringify(REPORTER_URL)}), "utf8");
 
-// Mutant 1: no report write at all.
+// Mutant 1: no report write at all (the seam the reporter now writes through).
 const noWrite = source
   .split("\\n")
-  .filter((line) => !line.includes("writeFileSync(this.paths.report"))
+  .filter((line) => !line.includes("this.write(this.paths.report"))
   .join("\\n");
 if (noWrite === source) throw new Error("the mutation did not remove the report write");
 const noWriteFile = path.join(base, "mutant-no-write.ts");
@@ -160,12 +160,77 @@ const mutantOldGuard = {
 console.log(JSON.stringify({ cases, mutantNoWrite, mutantOldGuard }));
 `;
 
+/**
+ * The failing write, caught, so its error and process signal can be inspected.
+ *
+ * It runs in its own process because `onEnd` sets `process.exitCode = 1`: in the
+ * probe above that would make an otherwise healthy run look failed. The writer
+ * throws through the reporter's own seam rather than relying on a read-only
+ * directory, which behaves differently on Windows and Linux.
+ */
+const writeFailureCaughtProbe = `
+const { existsSync } = await import("node:fs");
+const path = (await import("node:path")).default;
+const base = ${JSON.stringify("__WRITER__")};
+const mod = await import(${JSON.stringify(REPORTER_URL)});
+const outputFile = path.join(base, "ci-logs", "write-failure-report.md");
+let result;
+try {
+  const reporter = new mod.default({
+    outputFile,
+    analyzer: path.join(base, "stub-analyzer.mjs"),
+    write: () => { throw new Error("simulated write failure"); },
+  });
+  reporter.onBegin();
+  reporter.onTestEnd({ title: "dashboard visual stub" }, { status: "failed", attachments: [] });
+  reporter.onEnd({ status: "failed" });
+  result = { threw: false, message: "", exitCode: process.exitCode ?? 0, wrote: true };
+} catch (error) {
+  result = {
+    threw: true,
+    message: String(error && error.message ? error.message : error),
+    exitCode: process.exitCode ?? 0,
+    wrote: existsSync(outputFile),
+  };
+}
+console.log(JSON.stringify(result));
+// The signal is what the assertions read, not what this harness needs to report:
+// leaving it set would make the probe exit 1 for a case it handled on purpose.
+process.exitCode = 0;
+`;
+
+/**
+ * The same failing write in a process that does not catch it.
+ *
+ * `ci_gate_capture.py` reads the gate's exit status, so the reporter's failure has
+ * to leave the process non-zero on its own. This probe prints a marker only if
+ * `onEnd` returns, which lets the parent prove the run never reached it.
+ */
+const writeFailureProbe = `
+const path = (await import("node:path")).default;
+const base = ${JSON.stringify("__WRITER__")};
+const mod = await import(${JSON.stringify(REPORTER_URL)});
+const reporter = new mod.default({
+  outputFile: path.join(base, "ci-logs", "unwritable-report.md"),
+  analyzer: path.join(base, "stub-analyzer.mjs"),
+  write: () => { throw new Error("simulated write failure"); },
+});
+reporter.onBegin();
+reporter.onTestEnd({ title: "dashboard visual stub" }, { status: "failed", attachments: [] });
+reporter.onEnd({ status: "failed" });
+console.log("unreachable: onEnd returned after the write failed");
+`;
+
 const temporary = mkdtempSync(path.join(os.tmpdir(), "nexora-report-path-"));
 const caller = path.join(temporary, "caller");
 const writer = path.join(temporary, "writer");
 let reportBefore = null;
 try {
-  reportBefore = statSync(EXPECTED_REPORT);
+  // The report is gitignored, so a clean checkout has none. Its absence is the
+  // normal state on a runner and on a fresh clone; only its presence carries a
+  // size and mtime to compare, and "absent before, absent after" is the check
+  // there. Assuming the file exists crashed the first real CI run.
+  reportBefore = existsSync(EXPECTED_REPORT) ? statSync(EXPECTED_REPORT) : null;
 
   mkdirSync(caller, { recursive: true });
   mkdirSync(path.join(writer, "artifacts"), { recursive: true });
@@ -325,10 +390,64 @@ try {
     typeof mutantOldGuard.normal === "string" && mutantOldGuard.normal.includes("## stub diagnostic"),
     (mutantOldGuard.normal ?? "").slice(0, 80));
 
-  const reportAfter = statSync(EXPECTED_REPORT);
+  // ---- a failed write must fail the run -------------------------------------
+  const caughtScript = writeFailureCaughtProbe.replaceAll("__WRITER__", () => writer.split("\\").join("\\\\"));
+  const caught = spawnSync(process.execPath, ["--input-type=module", "-e", caughtScript], {
+    cwd: caller,
+    encoding: "utf8",
+    timeout: 120_000,
+  });
+  check("the caught write-failure probe completes", caught.status === 0,
+    `exit=${caught.status} ${(caught.stderr || "").trim().slice(-300)}`);
+  let writeFailure = {};
+  try {
+    writeFailure = JSON.parse((caught.stdout || "").trim().split("\n").pop());
+  } catch {
+    writeFailure = {};
+  }
+  check("a failed write surfaces as an error from onEnd instead of a warning",
+    writeFailure.threw === true
+      && String(writeFailure.message).includes("could not be written")
+      && String(writeFailure.message).includes("simulated write failure"),
+    JSON.stringify(writeFailure));
+  check("the reporter never claims a report it did not write",
+    writeFailure.wrote === false
+      && !(caught.stdout || "").includes("visual diff: report written to"),
+    `wrote=${writeFailure.wrote} stdout=${(caught.stdout || "").slice(0, 80)}`);
+  check("the failed write sets the process signal even if a runner catches the error",
+    writeFailure.exitCode === 1, String(writeFailure.exitCode));
+  check("the failed write produced no report file",
+    !existsSync(path.join(writer, "ci-logs", "write-failure-report.md")), "file appeared");
+
+  const failureScript = writeFailureProbe.replaceAll("__WRITER__", () => writer.split("\\").join("\\\\"));
+  const failing = spawnSync(process.execPath, ["--input-type=module", "-e", failureScript], {
+    cwd: caller,
+    encoding: "utf8",
+    timeout: 120_000,
+  });
+  check("an unwritable report makes the reporter process exit nonzero",
+    typeof failing.status === "number" && failing.status !== 0,
+    `exit=${failing.status} ${(failing.stderr || "").trim().slice(-300)}`);
+  check("the failing process prints the write error on stderr",
+    (failing.stderr || "").includes("could not be written")
+      && (failing.stderr || "").includes("simulated write failure"),
+    (failing.stderr || "").trim().slice(-200));
+  check("the failing process never runs past onEnd",
+    !(failing.stdout || "").includes("unreachable"),
+    (failing.stdout || "").slice(-120));
+  check("the failed write leaves no report file behind",
+    !existsSync(path.join(writer, "ci-logs", "unwritable-report.md")), "file appeared");
+
+  const reportAfter = existsSync(EXPECTED_REPORT) ? statSync(EXPECTED_REPORT) : null;
   check("the repository visual report was not written or altered",
-    reportAfter.size === reportBefore.size && reportAfter.mtimeMs === reportBefore.mtimeMs,
-    `before=${reportBefore.size}/${reportBefore.mtimeMs} after=${reportAfter.size}/${reportAfter.mtimeMs}`);
+    reportBefore === null
+      ? reportAfter === null
+      : reportAfter !== null
+        && reportAfter.size === reportBefore.size
+        && reportAfter.mtimeMs === reportBefore.mtimeMs,
+    reportBefore === null
+      ? `absent before, ${reportAfter === null ? "absent" : "created"} after`
+      : `before=${reportBefore.size}/${reportBefore.mtimeMs} after=${reportAfter?.size}/${reportAfter?.mtimeMs}`);
   check("no visual report was created in the repository outside ci-logs",
     !readdirSync(ROOT).includes("visual-diff-report.md"), "stray report in the repo root");
 } finally {

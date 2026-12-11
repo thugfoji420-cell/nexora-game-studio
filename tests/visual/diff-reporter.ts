@@ -13,9 +13,12 @@ import type { FullResult, Reporter, TestCase, TestResult } from "@playwright/tes
  * `scripts/visual_diff_report.mjs`, which reports the changed-pixel counts, the
  * percentage, the bounding box of the change and a per-region breakdown.
  *
- * It never changes the verdict: the analyser's exit status is ignored, and a
+ * It never changes a test's verdict: the analyser's exit status is ignored, and a
  * diagnostic error is printed rather than thrown, so a visual failure stays the
- * only failure. The report lands in `ci-logs/`, which the visual job already
+ * only failure. Writing the report is different: a report this run promised and
+ * could not write throws from `onEnd`, after Playwright has already printed the
+ * test result, so the run fails because its evidence is missing and not because a
+ * comparison changed. The report lands in `ci-logs/`, which the visual job already
  * uploads as `visual-failure-log` on failure, so it travels with the images.
  */
 
@@ -24,6 +27,12 @@ type VisualDiffReporterOptions = {
   outputFile?: string;
   /** Absolute analyser script path, supplied by `playwright.config.ts`. */
   analyzer?: string;
+  /**
+   * How the report is written. Defaults to `writeFileSync`; the regression test
+   * injects a writer that throws so a failed write can be provoked without a
+   * permission setup that differs between Windows and Linux.
+   */
+  write?: (file: string, body: string) => void;
 };
 
 /**
@@ -67,9 +76,11 @@ class VisualDiffReporter implements Reporter {
   private sections: string[] = [];
   private failures = 0;
   private readonly paths: { report: string; analyzer: string };
+  private readonly write: (file: string, body: string) => void;
 
   constructor(options: VisualDiffReporterOptions = {}) {
     this.paths = resolveReportPaths(options);
+    this.write = options.write ?? ((file, body) => writeFileSync(file, body, "utf8"));
   }
 
   onBegin(): void {
@@ -139,11 +150,19 @@ class VisualDiffReporter implements Reporter {
         : ZERO_FAILURE_NOTE;
     try {
       mkdirSync(path.dirname(this.paths.report), { recursive: true });
-      writeFileSync(this.paths.report, `${header}\n${detail}\n`, "utf8");
+      this.write(this.paths.report, `${header}\n${detail}\n`);
       console.log(`visual diff: report written to ${this.paths.report}`);
     } catch (error) {
+      // A report this run promised and did not write is a failure of the run, not a
+      // warning: the diagnosis someone will look for is not there. The original test
+      // result is untouched — Playwright already printed it, and this error is added
+      // after it — so a red run stays red for its own reason and a green run cannot
+      // reach this branch. `process.exitCode` is set before the throw so the signal
+      // survives a runner that catches reporter errors, and the throw makes it
+      // visible in the runner's own output.
       const reason = error instanceof Error ? error.message : String(error);
-      console.warn(`visual diff: the report could not be written (${reason})`);
+      process.exitCode = 1;
+      throw new Error(`visual diff: the report could not be written to ${this.paths.report}: ${reason}`);
     }
   }
 }
