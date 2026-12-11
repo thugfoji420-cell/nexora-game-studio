@@ -164,9 +164,16 @@ jobs:
       # resource-manifest check: it derives the required set from the processor's
       # own imports instead of a second list. It is a named step, not a captured
       # gate, so the gate inventory stays at its pinned count and contract list.
+      #
+      # `-u` keeps the check's per-case lines unbuffered, so they are in the step
+      # log before a crash and stay in step order next to the traceback on stderr.
+      # No artifact is attached: every line this check prints, including the
+      # failing case and its detail, is already in the Actions step log, which is
+      # where a reviewer reads it. A `ci-logs/` log would duplicate that log for
+      # one short check and would have to be uploaded separately.
       - name: Blender resource layout contract
         id: blender-resource-layout
-        run: python scripts/test_blender_resource_layout.py
+        run: python -u scripts/test_blender_resource_layout.py
 
       - name: Rust contract verifier suite
         run: python scripts/ci_gate_capture.py --gate "Rust contract verifier suite" -- python scripts/ci_rust_verify.py --filter blender_adapter --min-passed 60

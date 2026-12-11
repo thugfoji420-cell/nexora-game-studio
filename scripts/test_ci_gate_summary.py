@@ -935,10 +935,22 @@ def workflow_cases() -> None:
     # new artifact must not have quietly rewritten what a passing run publishes.
     screenshots = parsed["visual"]["dashboard-screenshot"]
     shot = [step for step in screenshots if step["with"].get("name") == "dashboard-screenshots"]
-    check("the screenshot artifact keeps its paths and an unconditional upload",
+    shot_span = step_span(job_text("visual"), "Upload screenshots and diffs")
+    # Packaged run output only. The committed baseline and the tracked evidence
+    # screenshots are repository files: uploading them made a passing run retain
+    # a copy of its own baseline, and the retry that a reviewer needs is always
+    # `git checkout`. The path is one scalar, so the parsed value is the path.
+    check("the screenshot artifact uploads only Playwright's own output directory",
+          len(shot) == 1 and shot[0]["with"].get("path") == "test-results/visual/**"
+          and "snapshots" not in shot_span, str(shot[0]["with"]) if shot else "missing")
+    # `always()` is what uploads the failure images when the gate above failed or
+    # was skipped; the retention is explicit so the evidence does not inherit a
+    # long repository default.
+    check("the screenshot artifact keeps an unconditional upload and a 7-day retention",
           len(shot) == 1 and shot[0]["fields"].get("if") == "always()"
           and shot[0]["with"].get("if-no-files-found") == "ignore"
-          and "retention-days" not in shot[0]["with"], str(shot[0]["with"]) if shot else "missing")
+          and shot[0]["with"].get("retention-days") == "7",
+          str(shot[0]["with"]) if shot else "missing")
     rust_logs = [step for step in parsed["ci"]["rust-suite"]
                  if step["with"].get("name") == "rust-gate-logs"]
     check("the rust log artifact keeps its unconditional, unretened upload",

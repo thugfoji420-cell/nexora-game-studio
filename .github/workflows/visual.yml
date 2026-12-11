@@ -72,15 +72,23 @@ jobs:
           GATE_CONSOLE_GATES: Visual report path contract
         run: python scripts/ci_gate_summary.py --job "Dashboard screenshot"
 
+      # Run output only. Playwright writes its failure images, traces and
+      # attachments under its own `outputDir` (`test-results/visual`); the
+      # committed baseline in `tests/visual/dashboard.visual.ts-snapshots/` and
+      # the tracked evidence under `test-results/fresh-install/` are repository
+      # files, not output of this run, so they are not uploaded: a reviewer reads
+      # them from git, and a passing run publishes nothing here because
+      # `if-no-files-found: ignore` keeps an empty upload from failing or
+      # creating an artifact. `always()` is what makes the upload run when the
+      # gate above failed or was skipped.
       - name: Upload screenshots and diffs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: dashboard-screenshots
-          path: |
-            test-results/**
-            tests/visual/**-snapshots/**
+          path: test-results/visual/**
           if-no-files-found: ignore
+          retention-days: 7
 
       # Failure evidence: the gate log and the summary, kept apart from the
       # screenshot artifact so an ordinary passing run publishes nothing here.
