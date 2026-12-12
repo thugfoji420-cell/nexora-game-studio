@@ -1468,11 +1468,136 @@ def report_evidence_problems(report):
             if not (expected * 0.9 <= ratio <= expected * 1.1):
                 problems.append("%s holds %.4f of the master's triangles, outside the "
                                 "%.0f%% intent" % (level, ratio, expected * 100.0))
-        _int(artifact.get("materials"), "%s.materials" % level, problems, minimum=1)
-        if not isinstance(artifact.get("uv_channels"), list) or not artifact.get("uv_channels"):
+        # Material parity with the master, not an absolute count. A master that
+        # carries no material cannot hand one to its derivative: requiring one
+        # failed the packaged E2E on a geometry-only Hunyuan3D asset while the
+        # master itself passed. A derivative that invents a material is still a
+        # contradiction, and so is dropping one the master has.
+        lod_materials = _int(artifact.get("materials"), "%s.materials" % level, problems)
+        master_materials = artifact.get("master_materials")
+        if master_materials is None:
+            # Evidence from before the parity rule: no baseline was recorded, so
+            # the strict rule stays in force rather than being relaxed blindly.
+            if lod_materials is not None and lod_materials < 1:
+                problems.append("%s carries no material evidence" % level)
+        else:
+            baseline = _int(master_materials, "%s.master_materials" % level, problems)
+            if baseline is not None and lod_materials is not None:
+                if baseline > 0 and lod_materials < 1:
+                    problems.append("%s carries no material although the master "
+                                    "carries %d" % (level, baseline))
+                elif lod_materials > baseline:
+                    problems.append("%s carries %d material(s), more than the "
+                                    "master's %d" % (level, lod_materials, baseline))
+                elif lod_materials != baseline:
+                    problems.append("%s carries %d of the master's %d "
+                                    "material(s)" % (level, lod_materials, baseline))
+        channels = artifact.get("uv_channels")
+        if not isinstance(channels, list) or not channels:
             problems.append("%s carries no UV channel evidence" % level)
+        else:
+            # Only names count. A report is JSON read from disk, so a nested list
+            # must be reported, not thrown at the set arithmetic below.
+            named = [c for c in channels if isinstance(c, str)]
+            if len(named) != len(channels):
+                problems.append("%s records a UV channel that is not a name" % level)
+            master_channels = artifact.get("master_uv_channels")
+            if isinstance(master_channels, list):
+                wanted = [c for c in master_channels if isinstance(c, str)]
+                if len(wanted) != len(master_channels):
+                    problems.append("%s records a master UV channel that is not a "
+                                    "name" % level)
+                missing = sorted(set(wanted) - set(named))
+                if missing:
+                    problems.append("%s drops the master's UV channel(s) %s"
+                                    % (level, ", ".join(missing)))
         if not _is_hex64(artifact.get("sha256")):
             problems.append("%s artifact digest is not a sha256" % level)
+
+    # --- one material verdict -------------------------------------------
+    # The producer records one material verdict for the run. When it is there,
+    # it must agree with itself and with the headline the report publishes: a
+    # geometry-only asset is geometry-correct, never production-ready. Reports
+    # written before this block existed are not reread under a stricter rule.
+    material_profile = report.get("material_profile")
+    if isinstance(material_profile, dict):
+        geometry_only = material_profile.get("geometry_only")
+        profile_master = _int(material_profile.get("master_materials"),
+                              "material_profile.master_materials", problems)
+        if not isinstance(geometry_only, bool):
+            problems.append("the material profile does not say whether the source "
+                            "is geometry-only")
+        if material_profile.get("parity") is not True:
+            problems.append("the material profile does not report LOD material parity")
+        if geometry_only is True and profile_master not in (None, 0):
+            problems.append("the material profile calls a master with %d "
+                            "material(s) geometry-only" % profile_master)
+        if geometry_only is False and profile_master == 0:
+            # The flag says the master carries material and the count says it
+            # carries none. That is the contradiction; readiness is not claimed.
+            problems.append("the material profile is not geometry-only, yet its "
+                            "master carries no material")
+        claimed = report.get("quality_rating")
+        if geometry_only is True and claimed in ("PRODUCTION_READY", "AAA_GAME_READY"):
+            problems.append("a geometry-only asset is reported as %r" % (claimed,))
+        # Production readiness is a claim about the whole run, so the report must
+        # already carry the evidence for it. A block that says "ready" while the
+        # rating says NEEDS_REVIEW, while parity is incomplete, or without an
+        # accepted geometry verdict is contradicted here.
+        if material_profile.get("production_ready") is True:
+            if geometry_only is True:
+                problems.append("the material profile calls a geometry-only asset "
+                                "production-ready")
+            if material_profile.get("parity") is not True:
+                problems.append("the material profile calls an asset production-ready "
+                                "without complete LOD material parity")
+            basis = _dict(material_profile.get("readiness_basis"))
+            if not basis:
+                # Readiness is a claim about the whole run, so the evidence for
+                # it must be there. An absent or empty basis is not a pass.
+                problems.append("the material profile claims production readiness "
+                                "without a readiness basis")
+            else:
+                if basis.get("geometry_accepted") is not True:
+                    problems.append("the material profile calls an asset production-ready "
+                                    "without an accepted geometry verdict")
+                if basis.get("parity_complete") is not True:
+                    problems.append("the material profile calls an asset production-ready "
+                                    "without complete LOD material parity")
+            if claimed not in ("PRODUCTION_READY", "AAA_GAME_READY"):
+                problems.append("the material profile calls an asset production-ready "
+                                "while the quality rating is %r" % (claimed,))
+        # The run-level verdict and the per-artifact measurements describe the
+        # same files. A report that carries both and disagrees with itself is
+        # contradicted here instead of letting a reader pick the kinder number.
+        profile_levels = _dict(material_profile.get("levels"))
+        profile_channels = material_profile.get("master_uv_channels")
+        for level in LOD_LEVELS:
+            artifact_row = _dict(_dict(_dict(cleanup.get("levels")).get(level)).get("artifact"))
+            level_row = _dict(profile_levels.get(level))
+            if not level_row:
+                problems.append("the material profile omits %s" % level)
+                continue
+            if level_row.get("parity") is not True:
+                problems.append("the material profile records a %s parity failure "
+                                "(- a run-level parity of true contradicts it)" % level)
+            if artifact_row:
+                if artifact_row.get("materials") != level_row.get("materials"):
+                    problems.append("the material profile records %r material(s) for %s, "
+                                    "the artifact %r" % (level_row.get("materials"), level,
+                                                         artifact_row.get("materials")))
+                artifact_master = artifact_row.get("master_materials")
+                if artifact_master is not None and profile_master is not None \
+                        and artifact_master != profile_master:
+                    problems.append("the material profile records %d master material(s), "
+                                    "the %s artifact %r"
+                                    % (profile_master, level, artifact_master))
+                artifact_channels = artifact_row.get("master_uv_channels")
+                if isinstance(artifact_channels, list) and isinstance(profile_channels, list) \
+                        and artifact_channels != profile_channels:
+                    problems.append("the material profile records master UV channels %r, "
+                                    "the %s artifact %r"
+                                    % (profile_channels, level, artifact_channels))
 
     # --- AO gate and bake ------------------------------------------------
     gate = _dict(_dict(stages.get("atlas_gate")).get("state"))

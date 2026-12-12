@@ -28,6 +28,7 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src-tauri" / "blender"))
 
 import nexora_evidence as ev
+import nexora_lod_materials as lm  # noqa: E402
 import nexora_lod_visual as lv  # noqa: E402
 
 FAILURES = []
@@ -1662,7 +1663,7 @@ def test_material_parity_reader():
     # --- material parity against the master ------------------------------
     expect("material parity: an artifact that carries the master's count passes",
            counts(15, 15), [])
-    expect("material parity: a count equal to the master's is accepted",
+    expect("material parity: fewer materials than the master is reported",
            counts(15, 16),
            ["lod1 carries 15 of the master's 16 material(s)",
             "lod2 carries 15 of the master's 16 material(s)"])
@@ -1756,6 +1757,28 @@ def test_material_parity_reader():
 
     expect("profile: a profile that matches the artifacts passes",
            with_profile(profile()), [])
+
+    # The producer's own builder, not a hand-written dict: material_state() is
+    # what writes report["material_profile"], so this control fails if the
+    # reader and the producer drift apart.
+    producer = modern_report()
+    master_profile = lm.master_profile(["M%d" % index for index in range(15)],
+                                       ["TEXCOORD_0", "TEXCOORD_1"], 2, 0)
+    derivatives = {}
+    for name in ev.LOD_LEVELS:
+        artifact = levels(producer)[name]["artifact"]
+        artifact.update({"materials": 15, "master_materials": 15,
+                         "master_uv_channels": ["TEXCOORD_0", "TEXCOORD_1"],
+                         "material_indices": list(range(15))})
+        derivatives[name] = lm.profile_from_measured(artifact)
+    producer["quality_rating"] = "PRODUCTION_READY"
+    producer["material_profile"] = lm.material_state(
+        master_profile, derivatives, "asset", geometry_accepted=True,
+        quality_rating="PRODUCTION_READY", blocking_failures=[],
+        required_levels=lm.REQUIRED_LOD_LEVELS)
+    check("profile: the producer's own material_state profile passes the reader",
+          ev.report_evidence_problems(producer) == [],
+          ev.report_evidence_problems(producer))
     expect("profile: a geometry-only flag over a materialised master is contradicted",
            with_profile(profile(geometry_only=True, production_ready=False),
                         rating="NEEDS_REVIEW"),
@@ -1767,11 +1790,12 @@ def test_material_parity_reader():
                                     for name in ev.LOD_LEVELS}),
                         master=0, materials=0),
            ["a geometry-only asset is reported as 'PRODUCTION_READY'"])
-    expect("profile: a material-less master is never called ready",
+    expect("profile: a material-less master that is not geometry-only is contradicted",
            with_profile(profile(master_materials=0, production_ready=False, levels={
                name: {"materials": 0, "parity": True} for name in ev.LOD_LEVELS}),
                         master=0, materials=0),
-           ["the material profile calls a material-less master production-ready"])
+           ["the material profile is not geometry-only, yet its master carries "
+            "no material"])
     expect("profile: readiness without an accepted geometry verdict is contradicted",
            with_profile(profile(readiness_basis={"geometry_accepted": False,
                                                  "parity_complete": True})),
@@ -1782,6 +1806,16 @@ def test_material_parity_reader():
                                                  "parity_complete": False})),
            ["the material profile calls an asset production-ready without complete "
             "LOD material parity"])
+    # A readiness claim must carry the basis it rests on. An absent basis is not
+    # a pass, and neither is one that is not an object at all.
+    expect("profile: readiness claimed with no readiness basis is contradicted",
+           with_profile(profile(readiness_basis=None)),
+           ["the material profile claims production readiness without a "
+            "readiness basis"])
+    expect("profile: a basis that is not an object is the same contradiction",
+           with_profile(profile(readiness_basis="accepted")),
+           ["the material profile claims production readiness without a "
+            "readiness basis"])
     expect("profile: readiness beside a review rating is contradicted",
            with_profile(profile(), rating="NEEDS_REVIEW"),
            ["the material profile calls an asset production-ready while the quality "
