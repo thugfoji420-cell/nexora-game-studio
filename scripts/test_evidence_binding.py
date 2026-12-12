@@ -12,6 +12,8 @@ Two groups:
 2. ``nexora-run-manifest/1.0`` - a valid run must be accepted and every
    adversarial mutation of source, artifacts, report, manifest or publication
    marker must be rejected with the stated reason.
+3. The reader's material parity, UV preservation and one-verdict profile rules,
+   including legacy evidence that carries none of the new fields.
 """
 
 import json
@@ -1618,6 +1620,223 @@ def test_publication_contract():
           and ev.verify_publication(root) != [])
 
 
+# ---------------------------------------------------------------------------
+# Group 3: the reader's material parity contract
+# ---------------------------------------------------------------------------
+
+def test_material_parity_reader():
+    """Material parity, UV preservation and the one material verdict.
+
+    The fixtures take the modern positive control and add the fields a current
+    producer records. A report that carries none of them must keep the older
+    strict rule, and malformed evidence must be reported, never raised.
+    """
+    def levels(report):
+        return report["stages"]["lod_generation"]["stats"]["lod_cleanup"]["levels"]
+
+    def artifacts(report):
+        return [levels(report)[name]["artifact"] for name in ev.LOD_LEVELS]
+
+    def expect(name, mutate, expected):
+        report = modern_report()
+        mutate(report)
+        problems = ev.report_evidence_problems(report)
+        check(name, problems == expected, problems)
+
+    def counts(materials, master):
+        def apply(report):
+            for artifact in artifacts(report):
+                artifact["materials"] = materials
+                if master is not None:
+                    artifact["master_materials"] = master
+        return apply
+
+    def channels(lod_channels, master_channels):
+        def apply(report):
+            for artifact in artifacts(report):
+                artifact["uv_channels"] = lod_channels
+                if master_channels is not None:
+                    artifact["master_uv_channels"] = master_channels
+        return apply
+
+    # --- material parity against the master ------------------------------
+    expect("material parity: an artifact that carries the master's count passes",
+           counts(15, 15), [])
+    expect("material parity: a count equal to the master's is accepted",
+           counts(15, 16),
+           ["lod1 carries 15 of the master's 16 material(s)",
+            "lod2 carries 15 of the master's 16 material(s)"])
+    expect("material parity: more materials than the master is a contradiction",
+           counts(17, 15),
+           ["lod1 carries 17 material(s), more than the master's 15",
+            "lod2 carries 17 material(s), more than the master's 15"])
+    expect("material parity: no material against a materialised master is a problem",
+           counts(0, 15),
+           ["lod1 carries no material although the master carries 15",
+            "lod2 carries no material although the master carries 15"])
+    expect("material parity: a geometry-only master accepts a material-less LOD",
+           counts(0, 0), [])
+    expect("material parity: legacy evidence with no materials keeps the strict rule",
+           counts(0, None),
+           ["lod1 carries no material evidence", "lod2 carries no material evidence"])
+    expect("material parity: legacy evidence with materials still passes",
+           counts(15, None), [])
+    expect("material parity: a master count that is not an integer is reported",
+           counts(15, "15"),
+           ["lod1.master_materials is not an integer ('15')",
+            "lod2.master_materials is not an integer ('15')"])
+    expect("material parity: a material count that is not an integer is reported",
+           counts("15", 15),
+           ["lod1.materials is not an integer ('15')",
+            "lod2.materials is not an integer ('15')"])
+
+    # --- UV channel preservation -----------------------------------------
+    expect("uv: an artifact that keeps both master channels passes",
+           channels(["TEXCOORD_0", "TEXCOORD_1"], ["TEXCOORD_0", "TEXCOORD_1"]), [])
+    expect("uv: a dropped master channel is a problem",
+           channels(["TEXCOORD_0"], ["TEXCOORD_0", "TEXCOORD_1"]),
+           ["lod1 drops the master's UV channel(s) TEXCOORD_1",
+            "lod2 drops the master's UV channel(s) TEXCOORD_1"])
+    # The contract only forbids dropping a master channel; an extra channel on
+    # the derivative is not a contradiction, so this pins that reading.
+    expect("uv: an extra channel on the derivative is allowed",
+           channels(["TEXCOORD_0", "TEXCOORD_1", "TEXCOORD_2"],
+                    ["TEXCOORD_0", "TEXCOORD_1"]), [])
+    expect("uv: no channel evidence at all is a problem",
+           channels([], ["TEXCOORD_0"]),
+           ["lod1 carries no UV channel evidence", "lod2 carries no UV channel evidence"])
+    expect("uv: channels that are not a list are a problem",
+           channels("TEXCOORD_0", ["TEXCOORD_0"]),
+           ["lod1 carries no UV channel evidence", "lod2 carries no UV channel evidence"])
+
+    for label, lod_channels, master_channels, expected in (
+        ("a nested master channel is reported, never raised",
+         ["TEXCOORD_0", "TEXCOORD_1"], [[1], "TEXCOORD_0", "TEXCOORD_1"],
+         ["lod1 records a master UV channel that is not a name",
+          "lod2 records a master UV channel that is not a name"]),
+        ("a nested artifact channel is reported with the channel it drops",
+         [["TEXCOORD_0"], "TEXCOORD_1"], ["TEXCOORD_0", "TEXCOORD_1"],
+         ["lod1 records a UV channel that is not a name",
+          "lod1 drops the master's UV channel(s) TEXCOORD_0",
+          "lod2 records a UV channel that is not a name",
+          "lod2 drops the master's UV channel(s) TEXCOORD_0"]),
+    ):
+        report = modern_report()
+        channels(lod_channels, master_channels)(report)
+        try:
+            problems = ev.report_evidence_problems(report)
+        except Exception as exc:  # noqa: BLE001 - the failure is the point
+            check("uv: " + label, False, "%s: %s" % (type(exc).__name__, exc))
+        else:
+            check("uv: " + label, problems == expected, problems)
+
+    # --- the one material verdict ----------------------------------------
+    good_levels = {name: {"materials": 15, "parity": True,
+                          "uv_channels": ["TEXCOORD_0", "TEXCOORD_1"]}
+                   for name in ev.LOD_LEVELS}
+
+    def profile(**overrides):
+        value = {"geometry_only": False, "master_materials": 15, "parity": True,
+                 "production_ready": True,
+                 "readiness_basis": {"geometry_accepted": True, "parity_complete": True},
+                 "master_uv_channels": ["TEXCOORD_0", "TEXCOORD_1"],
+                 "levels": json.loads(json.dumps(good_levels))}
+        value.update(overrides)
+        return value
+
+    def with_profile(value, master=15, materials=15, rating="PRODUCTION_READY"):
+        def apply(report):
+            for artifact in artifacts(report):
+                artifact["materials"] = materials
+                artifact["master_materials"] = master
+                artifact["master_uv_channels"] = ["TEXCOORD_0", "TEXCOORD_1"]
+            report["quality_rating"] = rating
+            report["material_profile"] = value
+        return apply
+
+    expect("profile: a profile that matches the artifacts passes",
+           with_profile(profile()), [])
+    expect("profile: a geometry-only flag over a materialised master is contradicted",
+           with_profile(profile(geometry_only=True, production_ready=False),
+                        rating="NEEDS_REVIEW"),
+           ["the material profile calls a master with 15 material(s) geometry-only"])
+    expect("profile: a geometry-only asset is never rated production-ready",
+           with_profile(profile(geometry_only=True, master_materials=0,
+                                production_ready=False, levels={
+                                    name: {"materials": 0, "parity": True}
+                                    for name in ev.LOD_LEVELS}),
+                        master=0, materials=0),
+           ["a geometry-only asset is reported as 'PRODUCTION_READY'"])
+    expect("profile: a material-less master is never called ready",
+           with_profile(profile(master_materials=0, production_ready=False, levels={
+               name: {"materials": 0, "parity": True} for name in ev.LOD_LEVELS}),
+                        master=0, materials=0),
+           ["the material profile calls a material-less master production-ready"])
+    expect("profile: readiness without an accepted geometry verdict is contradicted",
+           with_profile(profile(readiness_basis={"geometry_accepted": False,
+                                                 "parity_complete": True})),
+           ["the material profile calls an asset production-ready without an "
+            "accepted geometry verdict"])
+    expect("profile: readiness without complete parity in the basis is contradicted",
+           with_profile(profile(readiness_basis={"geometry_accepted": True,
+                                                 "parity_complete": False})),
+           ["the material profile calls an asset production-ready without complete "
+            "LOD material parity"])
+    expect("profile: readiness beside a review rating is contradicted",
+           with_profile(profile(), rating="NEEDS_REVIEW"),
+           ["the material profile calls an asset production-ready while the quality "
+            "rating is 'NEEDS_REVIEW'"])
+    expect("profile: a per-level parity failure contradicts the run verdict",
+           with_profile(profile(levels={
+               "lod1": {"materials": 15, "parity": False},
+               "lod2": {"materials": 15, "parity": True}})),
+           ["the material profile records a lod1 parity failure "
+            "(- a run-level parity of true contradicts it)"])
+    expect("profile: a per-level material count that differs from the artifact's",
+           with_profile(profile(levels={
+               "lod1": {"materials": 3, "parity": True},
+               "lod2": {"materials": 15, "parity": True}})),
+           ["the material profile records 3 material(s) for lod1, the artifact 15"])
+    expect("profile: a profile that omits a required level is contradicted",
+           with_profile(profile(levels={
+               "lod1": {"materials": 15, "parity": True}})),
+           ["the material profile omits lod2"])
+    expect("profile: a master count that differs from the artifact's is contradicted",
+           with_profile(profile(master_materials=3)),
+           ["the material profile records 3 master material(s), "
+            "the lod1 artifact 15",
+            "the material profile records 3 master material(s), "
+            "the lod2 artifact 15"])
+    expect("profile: master UV channels that differ from the artifact's are contradicted",
+           with_profile(profile(master_uv_channels=["TEXCOORD_0"])),
+           ["the material profile records master UV channels ['TEXCOORD_0'], "
+            "the lod1 artifact ['TEXCOORD_0', 'TEXCOORD_1']",
+            "the material profile records master UV channels ['TEXCOORD_0'], "
+            "the lod2 artifact ['TEXCOORD_0', 'TEXCOORD_1']"])
+    expect("profile: a profile that does not state geometry-only is reported",
+           with_profile(profile(geometry_only=None, production_ready=False)),
+           ["the material profile does not say whether the source is geometry-only"])
+    expect("profile: a profile that does not claim parity is reported",
+           with_profile(profile(parity=False, production_ready=False)),
+           ["the material profile does not report LOD material parity"])
+    expect("profile: readiness claimed for a geometry-only asset is contradicted",
+           with_profile(profile(geometry_only=True, master_materials=0,
+                                levels={name: {"materials": 0, "parity": True}
+                                        for name in ev.LOD_LEVELS}),
+                        master=0, materials=0, rating="NEEDS_REVIEW"),
+           ["the material profile calls a geometry-only asset production-ready",
+            "the material profile calls an asset production-ready while the quality "
+            "rating is 'NEEDS_REVIEW'"])
+
+    # Compatibility: the block is inert for a report that carries no profile,
+    # and a profile that is not an object is owned by the readiness audit, not
+    # by this reader, so it is ignored here rather than guessed at.
+    expect("profile: a report with no profile keeps the older rule",
+           counts(15, None), [])
+    expect("profile: a profile that is not an object is ignored, not raised",
+           with_profile("ready"), [])
+
+
 def main():
     test_degeneracy()
     test_report_evidence_gate()
@@ -1629,6 +1848,7 @@ def main():
     test_ao_provenance_gate()
     test_lod_visual_gate()
     test_glb_triangle_semantics()
+    test_material_parity_reader()
     test_manifest()
     test_publication_contract()
     for status, name, detail in ROWS:
