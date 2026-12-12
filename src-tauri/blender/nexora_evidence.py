@@ -448,6 +448,11 @@ def measure_glb_degeneracy(path, detail_limit=25):
         "primitives": 0,
         "indexed_primitives": 0,
         "materials": 0,
+        # Which material indices the file actually references, and how many
+        # primitives reference none. A count alone cannot tell a derivative that
+        # keeps the master's two materials from one that keeps a different two.
+        "material_indices": [],
+        "primitives_without_material": 0,
         "uv_channels": [],
         "non_finite_triangles": 0,
         "below": {bucket_label(edge): 0 for edge in DEGENERACY_BUCKETS},
@@ -483,6 +488,8 @@ def measure_glb_degeneracy(path, detail_limit=25):
             material = primitive.get("material")
             if isinstance(material, int) and not isinstance(material, bool) and material >= 0:
                 material_slots.add(material)
+            else:
+                result["primitives_without_material"] += 1
             for key, value in attributes.items():
                 if key.startswith("TEXCOORD_") and isinstance(key, str):
                     uv_channels.add(key)
@@ -553,6 +560,7 @@ def measure_glb_degeneracy(path, detail_limit=25):
                     })
         result["objects"].append(row)
     result["materials"] = len(material_slots)
+    result["material_indices"] = sorted(material_slots)
     result["uv_channels"] = sorted(uv_channels)
     result["exported_triangle_count"] = result["triangles"]
     return result
