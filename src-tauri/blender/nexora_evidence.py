@@ -453,6 +453,11 @@ def measure_glb_degeneracy(path, detail_limit=25):
         # keeps the master's two materials from one that keeps a different two.
         "material_indices": [],
         "primitives_without_material": 0,
+        # A reference the file cannot honour: the wrong type, a negative index,
+        # or an index past the end of its own `materials` array. It is neither an
+        # unassigned primitive nor a material the file carries, and counting it as
+        # either would let a malformed artifact look faithful.
+        "material_references_invalid": 0,
         "uv_channels": [],
         "non_finite_triangles": 0,
         "below": {bucket_label(edge): 0 for edge in DEGENERACY_BUCKETS},
@@ -463,6 +468,12 @@ def measure_glb_degeneracy(path, detail_limit=25):
     }
     material_slots = set()
     uv_channels = set()
+    # Only indices that name an entry in the file's own materials array count
+    # as materials. The array is read once, so every primitive is checked
+    # against the same length.
+    declared_materials = gltf.get("materials")
+    declared_materials = (len(declared_materials)
+                          if isinstance(declared_materials, list) else 0)
     for instance in instances:
         mesh = meshes[instance["mesh"]]
         primitives = mesh.get("primitives") if isinstance(mesh, dict) else None
@@ -486,10 +497,13 @@ def measure_glb_degeneracy(path, detail_limit=25):
             if "indices" in primitive:
                 result["indexed_primitives"] += 1
             material = primitive.get("material")
-            if isinstance(material, int) and not isinstance(material, bool) and material >= 0:
+            if material is None:
+                result["primitives_without_material"] += 1
+            elif (isinstance(material, int) and not isinstance(material, bool)
+                  and 0 <= material < declared_materials):
                 material_slots.add(material)
             else:
-                result["primitives_without_material"] += 1
+                result["material_references_invalid"] += 1
             for key, value in attributes.items():
                 if key.startswith("TEXCOORD_") and isinstance(key, str):
                     uv_channels.add(key)

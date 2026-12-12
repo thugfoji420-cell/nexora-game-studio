@@ -55,13 +55,21 @@ def rating_for_score(score):
     return "NEEDS_REVIEW"
 
 
-def profile(materials, indices, primitives, primitives_without_material, uv_channels):
+def profile(materials, indices, primitives, primitives_without_material, uv_channels,
+            material_references_invalid=0):
     """One normalized profile for a master or a derivative.
 
     `materials` is the number of distinct materials the file (or the scene the
     file was exported from) assigns, `indices` the material indices any
     primitive references, `primitives` the primitive count and
     `primitives_without_material` how many of those reference no material.
+
+    `material_references_invalid` counts the references a file cannot honour: a
+    value that is not a non-negative integer, or an index past the end of its own
+    materials array. They are kept apart from both of the other counts on
+    purpose. A malformed reference reported as an ordinary unassigned primitive
+    would read as a faithful untextured mesh, and one reported as a material
+    would read as parity the file does not have.
     """
     return {
         "policy": MATERIAL_PARITY_POLICY,
@@ -69,6 +77,7 @@ def profile(materials, indices, primitives, primitives_without_material, uv_chan
         "indices": sorted(int(index) for index in indices),
         "primitives": int(primitives),
         "primitives_without_material": int(primitives_without_material),
+        "material_references_invalid": int(material_references_invalid),
         "uv_channels": sorted(str(channel) for channel in uv_channels),
     }
 
@@ -81,6 +90,7 @@ def profile_from_measured(measured):
         measured.get("primitives") or 0,
         measured.get("primitives_without_material") or 0,
         measured.get("uv_channels") or [],
+        measured.get("material_references_invalid") or 0,
     )
 
 
@@ -104,6 +114,18 @@ def master_profile(material_names, uv_channels, primitives, primitives_without_m
 def material_problems(derivative, master, role):
     """Every way a derivative's materials disagree with its master's."""
     problems = []
+    # A reference the file cannot honour is a defect of that file, not a
+    # disagreement with the master, so it is reported before any parity rule and
+    # whatever the master carries. A geometry-only master does not excuse it.
+    for holder, subject in ((master, "the master artifact"),
+                            (derivative, "the %s artifact" % role)):
+        invalid = holder.get("material_references_invalid") or 0
+        if invalid:
+            problems.append(
+                "%s carries %d material reference(s) it cannot honour (an index "
+                "outside its own materials array, or not a non-negative integer)"
+                % (subject, invalid)
+            )
     derivative_count = derivative["materials"]
     master_count = master["materials"]
     if master_count == 0:

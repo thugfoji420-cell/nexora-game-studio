@@ -284,6 +284,89 @@ def main():
               [image.get("uri") for image in gltf_ext["images"]] == ["paint.png", "glass.png"],
               gltf_ext["images"])
 
+        # --- a material reference the file cannot honour --------------------
+        # The reader must not turn an index it cannot resolve into a faithful
+        # material, nor into an ordinary unassigned primitive: either reading
+        # lets a malformed artifact pass parity. Each case is a real GLB whose
+        # materials array is shorter than the index a primitive references, or
+        # whose reference is not an index at all.
+        one_material = MATERIALS_TWO[:1]
+        dangling = glb(work / "dangling.glb", [(TRIANGLE, 0), (TRIANGLE, 1)],
+                       materials=one_material)
+        m_dangling = measured(dangling)
+        check("a dangling material index is not counted as a material",
+              m_dangling["materials"] == 1 and m_dangling["material_indices"] == [0],
+              m_dangling["material_indices"])
+        check("a dangling material index is invalid, not an unassigned primitive",
+              m_dangling["material_references_invalid"] == 1
+              and m_dangling["primitives_without_material"] == 0, m_dangling)
+        problems = lod_materials.material_problems(
+            lod_materials.profile_from_measured(m_dangling), master_two_counted, "lod1")
+        check("a dangling material index fails parity with an actionable reason",
+              any("cannot honour" in problem for problem in problems), problems)
+
+        wrong_type = glb(work / "wrong_type.glb", [(TRIANGLE, "0")],
+                         materials=one_material)
+        m_wrong_type = measured(wrong_type)
+        check("a string material reference is invalid, not an unassigned primitive",
+              m_wrong_type["material_references_invalid"] == 1
+              and m_wrong_type["primitives_without_material"] == 0, m_wrong_type)
+
+        negative = glb(work / "negative.glb", [(TRIANGLE, -1)], materials=one_material)
+        m_negative = measured(negative)
+        check("a negative material reference is invalid and counts no material",
+              m_negative["material_references_invalid"] == 1
+              and m_negative["primitives_without_material"] == 0
+              and m_negative["materials"] == 0, m_negative)
+
+        unassigned = glb(work / "unassigned.glb", [(TRIANGLE, None)])
+        m_unassigned = measured(unassigned)
+        check("a genuinely unassigned primitive is not an invalid reference",
+              m_unassigned["primitives_without_material"] == 1
+              and m_unassigned["material_references_invalid"] == 0, m_unassigned)
+
+        geometry_only = glb(work / "geometry_only.glb", [(TRIANGLE, None), (TRIANGLE, None)])
+        m_geometry_only = measured(geometry_only)
+        check("a geometry-only GLB stays valid",
+              m_geometry_only["materials"] == 0
+              and m_geometry_only["material_references_invalid"] == 0, m_geometry_only)
+        geometry_master = lod_materials.master_profile([], {"TEXCOORD_0", "TEXCOORD_1"}, 2)
+        check("geometry-only parity stays green with the guard in place",
+              lod_materials.material_problems(
+                  lod_materials.profile_from_measured(m_geometry_only), geometry_master,
+                  "lod1") == [])
+
+        # The verdict, not only the reader: a malformed derivative is never READY.
+        state = lod_materials.material_state(
+            master_two_counted,
+            {"lod1": lod_materials.profile_from_measured(m_dangling),
+             "lod2": lod_materials.profile_from_measured(m_lod2)},
+            "asset", geometry_accepted=True, quality_rating="PRODUCTION_READY",
+            required_levels=lod_materials.REQUIRED_LOD_LEVELS)
+        check("a dangling reference is never production-ready",
+              state["production_ready"] is False and state["parity"] is False,
+              state["not_ready_reasons"])
+        check("the readiness basis names the LOD with the invalid reference",
+              state["readiness_basis"]["parity_unproven_levels"] == ["lod1"],
+              state["readiness_basis"]["parity_unproven_levels"])
+        check("the level problem names the reference it cannot honour",
+              any("cannot honour" in problem
+                  for problem in state["levels"]["lod1"]["problems"]),
+              state["levels"]["lod1"]["problems"])
+
+        # The guard holds for a geometry-only master too: zero materials does not
+        # make a broken reference acceptable.
+        malformed_on_geometry = glb(work / "malformed_geometry.glb", [(TRIANGLE, "0")])
+        m_malformed_geometry = measured(malformed_on_geometry)
+        state = lod_materials.material_state(
+            geometry_master,
+            {"lod1": lod_materials.profile_from_measured(m_malformed_geometry),
+             "lod2": lod_materials.profile_from_measured(m_geometry_only)},
+            "asset", geometry_accepted=True, quality_rating="PRODUCTION_READY",
+            required_levels=lod_materials.REQUIRED_LOD_LEVELS)
+        check("a geometry-only master does not excuse an invalid reference",
+              state["parity"] is False and state["production_ready"] is False, state)
+
         # --- degenerate geometry is still rejected -------------------------
         degenerate = glb(work / "degenerate.glb",
                          [(DEGENERATE, 0), (TRIANGLE, 1)], materials=MATERIALS_TWO)
