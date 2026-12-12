@@ -25,6 +25,23 @@ jobs:
           node-version: "22.18"
           cache: npm
 
+      # The pin above is a range, not a promise: setup-node resolves "22.18" and a
+      # changed runner image, cache or mirror could satisfy it with another
+      # runtime. The reporter path contract below needs the exact release (22.18
+      # strips TypeScript types by default), so the job fails here, before any
+      # install or test, when `node --version` is not exactly v22.18.0. bash is
+      # the shell GitHub provides on windows-latest as well.
+      - name: Assert the Node runtime is exactly v22.18.0
+        id: visual-node-runtime
+        shell: bash
+        run: |
+          actual="$(node --version)"
+          echo "node --version: $actual"
+          if [ "$actual" != "v22.18.0" ]; then
+            echo "::error::this job requires Node v22.18.0, but the runtime is $actual"
+            exit 1
+          fi
+
       - name: Install frontend dependencies
         id: visual-install-deps
         run: npm ci

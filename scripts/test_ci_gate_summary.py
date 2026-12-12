@@ -996,6 +996,64 @@ def workflow_cases() -> None:
           "toBeVisible()" in visual and "toHaveText(`v${APP_VERSION}`)" in visual, "")
 
 
+# ------------------------------------------------------ node runtime pin ---
+
+# The visual job's Node pin, asserted as a contract instead of trusted from the
+# YAML prose: setup-node asks for an exact minor, and a step directly after it
+# fails the job unless the runtime is exactly v22.18.0, before the reporter path
+# contract and the screenshot gate run. The reporter path test needs that exact
+# release (22.18 strips TypeScript types by default), so a floating value or a
+# later assertion would leave the thing it protects unproven.
+NODE_PIN = "22.18"
+NODE_RUNTIME = "v22.18.0"
+REPORTER_STEP = "Visual report path contract"
+VISUAL_GATE_STEP = "Visual regression check (dashboard @ 1366x768)"
+
+
+def node_pin_cases() -> None:
+    text = WORKFLOWS["visual"].read_text(encoding="utf-8")
+    steps = archive.parse_jobs(text).get("dashboard-screenshot", [])
+    setup_at = [index for index, step in enumerate(steps)
+                if (step["fields"].get("uses") or "").startswith("actions/setup-node")]
+    setup = steps[setup_at[0]] if len(setup_at) == 1 else {}
+    # The reader keeps the scalar's quotes; the contract is about the value.
+    pinned = setup.get("with", {}).get("node-version", "").strip("'\"")
+
+    check("the visual job pins Node through exactly one setup-node step",
+          len(setup_at) == 1, str(len(setup_at)))
+    check("setup-node asks for the exact minor %s" % NODE_PIN,
+          pinned == NODE_PIN, repr(pinned))
+    check("the Node pin is not a floating version",
+          re.fullmatch(r"\d+\.\d+", pinned or "") is not None
+          and pinned not in {"22", "latest", "lts/*", "*"}, repr(pinned))
+    check("the visual workflow carries one Node version only",
+          text.count("node-version:") == 1, str(text.count("node-version:")))
+
+    assert_at = archive.only_id(steps, "visual-node-runtime")
+    check("the runtime assertion is one step with a stable id", assert_at >= 0, str(assert_at))
+    assertion = steps[assert_at] if assert_at >= 0 else {}
+    check("the runtime assertion runs immediately after setup-node",
+          len(setup_at) == 1 and assert_at == setup_at[0] + 1, str(assert_at))
+    body = archive.step_command(assertion) if assertion else ""
+    check("the assertion prints the runtime version", "node --version" in body, body[:200])
+    check("the assertion compares against exactly %s" % NODE_RUNTIME,
+          NODE_RUNTIME in body, body[:200])
+    check("the assertion fails the job when the runtime differs",
+          "exit 1" in body, body[:200])
+
+    reporter_at = archive.only_name(steps, REPORTER_STEP)
+    gate_at = archive.only_name(steps, VISUAL_GATE_STEP)
+    check("the reporter contract and the screenshot gate run in the same job",
+          reporter_at >= 0 and gate_at >= 0, f"reporter={reporter_at} gate={gate_at}")
+    check("the runtime assertion precedes the reporter contract",
+          assert_at >= 0 and reporter_at > assert_at, f"{assert_at} -> {reporter_at}")
+    check("the runtime assertion precedes the screenshot gate",
+          assert_at >= 0 and gate_at > assert_at, f"{assert_at} -> {gate_at}")
+    check("the screenshot gate still runs the visual test",
+          gate_at >= 0 and "npm run test:visual" in archive.step_command(steps[gate_at]),
+          archive.step_command(steps[gate_at])[:200] if gate_at >= 0 else "missing")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as temporary:
         base = pathlib.Path(temporary)
@@ -1005,6 +1063,7 @@ def main() -> int:
         console_naming_cases(base)
         order_cases(base)
     workflow_cases()
+    node_pin_cases()
     gitignore_cases()
     failed = [name for name, ok, _ in CHECKS if not ok]
     print(f"\nci gate summary: {len(CHECKS) - len(failed)} checks, {len(failed)} failed")
