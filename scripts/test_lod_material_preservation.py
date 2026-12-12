@@ -372,13 +372,26 @@ def main():
         # would happily treat as 1, a float that is not an index, an index with
         # no materials array at all, several bad references in one file, and a
         # file that mixes one good reference with a broken one.
+        # Two materials are declared here, so index 1 is inside the array: the
+        # bool exclusion is the only rule that can reject `true`. The integer 1
+        # in the same shape is the control that proves the range test alone would
+        # accept it, so this case cannot pass for the wrong reason.
         boolean_index = glb(work / "boolean_index.glb", [(TRIANGLE, True)],
-                            materials=one_material)
+                            materials=MATERIALS_TWO)
         m_boolean = measured(boolean_index)
         check("a boolean material reference is not accepted as an index",
               m_boolean["material_references_invalid"] == 1
               and m_boolean["materials"] == 0
+              and m_boolean["material_indices"] == []
               and m_boolean["primitives_without_material"] == 0, m_boolean)
+        boolean_control = glb(work / "boolean_control.glb", [(TRIANGLE, 1)],
+                              materials=MATERIALS_TWO)
+        m_boolean_control = measured(boolean_control)
+        check("the integer 1 in the same shape is a valid material reference",
+              m_boolean_control["materials"] == 1
+              and m_boolean_control["material_indices"] == [1]
+              and m_boolean_control["material_references_invalid"] == 0,
+              m_boolean_control)
         check("a boolean material reference fails parity",
               bool(lod_materials.material_problems(
                   lod_materials.profile_from_measured(m_boolean),
@@ -423,14 +436,57 @@ def main():
         check("the diagnostic names the number of bad references",
               any("3 material reference(s)" in problem for problem in many_problems),
               many_problems)
+        # --- the guard as the only reason a LOD fails ----------------------
+        # Three fixtures whose materials match the master exactly: same count,
+        # same indices, no unassigned primitive. The single bad reference is the
+        # only thing that can stop parity, so nothing here can be explained by a
+        # count mismatch. The clean file of the same shape is the control.
+        guard_only_clean = glb(work / "guard_only_clean.glb",
+                               [(TRIANGLE, 0), (TRIANGLE, 1)], materials=MATERIALS_TWO)
+        guard_only_string = glb(work / "guard_only_string.glb",
+                                [(TRIANGLE, 0), (TRIANGLE, 1), (TRIANGLE, "x")],
+                                materials=MATERIALS_TWO)
+        guard_only_dangling = glb(work / "guard_only_dangling.glb",
+                                  [(TRIANGLE, 0), (TRIANGLE, 1), (TRIANGLE, 5)],
+                                  materials=MATERIALS_TWO)
+        m_guard_clean = measured(guard_only_clean)
+        m_guard_string = measured(guard_only_string)
+        m_guard_dangling = measured(guard_only_dangling)
+        check("the clean control of this shape passes parity",
+              lod_materials.material_problems(
+                  lod_materials.profile_from_measured(m_guard_clean),
+                  master_two_counted, "lod1") == [])
+        check("materials still match the master with one bad reference present",
+              m_guard_string["materials"] == master_two_counted["materials"]
+              and m_guard_string["material_indices"] == master_two_counted["indices"]
+              and m_guard_string["primitives_without_material"] == 0, m_guard_string)
+        guard_problems = lod_materials.material_problems(
+            lod_materials.profile_from_measured(m_guard_string),
+            master_two_counted, "lod1")
+        check("the invalid reference is the only problem left",
+              len(guard_problems) == 1 and "cannot honour" in guard_problems[0],
+              guard_problems)
         state = lod_materials.material_state(
             master_two_counted,
-            {"lod1": lod_materials.profile_from_measured(m_many_invalid),
+            {"lod1": lod_materials.profile_from_measured(m_guard_string),
              "lod2": lod_materials.profile_from_measured(m_lod2)},
             "asset", geometry_accepted=True, quality_rating="PRODUCTION_READY",
-            required_levels=lod_materials.REQUIRED_LOD_LEVELS)
-        check("three invalid references keep the asset out of READY",
-              state["production_ready"] is False and state["parity"] is False, state)
+            blocking_failures=[], required_levels=lod_materials.REQUIRED_LOD_LEVELS)
+        check("the guard alone keeps a matching LOD out of READY",
+              state["production_ready"] is False and state["parity"] is False
+              and state["readiness_basis"]["parity_unproven_levels"] == ["lod1"],
+              state["readiness_basis"])
+        state_dangling = lod_materials.material_state(
+            master_two_counted,
+            {"lod1": lod_materials.profile_from_measured(m_guard_dangling),
+             "lod2": lod_materials.profile_from_measured(m_lod2)},
+            "asset", geometry_accepted=True, quality_rating="PRODUCTION_READY",
+            blocking_failures=[], required_levels=lod_materials.REQUIRED_LOD_LEVELS)
+        check("a dangling index alone keeps a matching LOD out of READY",
+              state_dangling["production_ready"] is False
+              and state_dangling["parity"] is False
+              and state_dangling["readiness_basis"]["parity_unproven_levels"] == ["lod1"],
+              state_dangling["readiness_basis"])
 
         mixed = glb(work / "mixed.glb", [(TRIANGLE, 0), (TRIANGLE, "1")],
                     materials=MATERIALS_TWO)
@@ -446,14 +502,18 @@ def main():
               any("cannot honour" in problem for problem in mixed_problems)
               and any("never references the master's material index(es) 1" in problem
                       for problem in mixed_problems), mixed_problems)
+        # The same guard on the second required level: lod1 is faithful here, so
+        # only lod2's dangling reference can keep the asset out of READY.
         state = lod_materials.material_state(
             master_two_counted,
-            {"lod1": lod_materials.profile_from_measured(m_mixed),
-             "lod2": lod_materials.profile_from_measured(m_lod2)},
+            {"lod1": lod_materials.profile_from_measured(m_lod1),
+             "lod2": lod_materials.profile_from_measured(m_guard_dangling)},
             "asset", geometry_accepted=True, quality_rating="PRODUCTION_READY",
-            required_levels=lod_materials.REQUIRED_LOD_LEVELS)
-        check("a mixed file is never production-ready",
-              state["production_ready"] is False and state["parity"] is False, state)
+            blocking_failures=[], required_levels=lod_materials.REQUIRED_LOD_LEVELS)
+        check("the guard blocks READY on the second level too",
+              state["production_ready"] is False
+              and state["readiness_basis"]["parity_unproven_levels"] == ["lod2"],
+              state["readiness_basis"])
 
         # --- degenerate geometry is still rejected -------------------------
         degenerate = glb(work / "degenerate.glb",
