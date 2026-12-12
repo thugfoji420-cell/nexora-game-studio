@@ -68,6 +68,11 @@ CONSOLE_ONLY = {
     # inventory. It is listed here so the console-only policy names every such
     # step, in the job that actually runs it.
     "Visual report path contract",
+    # The three Blender helper suites are one named step for the same reason: a
+    # captured gate per suite would move the pinned inventory from 41 to 44. Each
+    # suite prints its own check count and failure detail in the step log, and the
+    # summary reports the step outcome by its id.
+    "Blender helper module contracts",
 }
 
 # The artifact each job publishes its failure evidence through. Spelled out here

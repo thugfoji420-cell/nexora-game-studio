@@ -175,6 +175,39 @@ jobs:
         id: blender-resource-layout
         run: python -u scripts/test_blender_resource_layout.py
 
+      # The three bpy-free helper suites: the evaluator readiness contract, the
+      # LOD material preservation rules and the AO bake staging path. Each one
+      # imports the shipping module from `src-tauri/blender` and writes only to a
+      # temp directory, so no Blender, GPU or engine is involved. They run as one
+      # named step, not as three captured gates, so the pinned gate inventory and
+      # its contract list do not change.
+      #
+      # Every suite runs even when an earlier one fails, so a single run reports
+      # every failure, and the step fails the job if any suite exits non-zero.
+      # Each suite prints its own `<name>: N checks, M failed` line, so the three
+      # are distinguishable in the log.
+      - name: Blender helper module contracts
+        id: blender-helper-contracts
+        shell: pwsh
+        run: |
+          $suites = @(
+            "scripts/test_evaluator_material_readiness_contract.py",
+            "scripts/test_lod_material_preservation.py",
+            "scripts/test_ao_staging_path.py"
+          )
+          $failed = @()
+          foreach ($suite in $suites) {
+            Write-Host "::group::$suite"
+            python -u $suite
+            if ($LASTEXITCODE -ne 0) { $failed += "$suite (exit $LASTEXITCODE)" }
+            Write-Host "::endgroup::"
+          }
+          if ($failed.Count -gt 0) {
+            Write-Host "Blender helper contracts: $($failed -join ', ') failed"
+            exit 1
+          }
+          Write-Host "Blender helper contracts: all $($suites.Count) suites passed"
+
       - name: Rust contract verifier suite
         run: python scripts/ci_gate_capture.py --gate "Rust contract verifier suite" -- python scripts/ci_rust_verify.py --filter blender_adapter --min-passed 60
 
