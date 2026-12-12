@@ -1,7 +1,10 @@
 """Packaged Blender resources: every local import must be in the manifest.
 
-The processor runs inside Blender from ``<exe dir>/blender/`` and puts only that
-directory on ``sys.path`` (``nexora_mesh_processor.py:41``). A local helper that
+The packaged processor executes in the Blender subprocess from
+``<exe dir>/blender/`` and puts only that directory on ``sys.path``
+(``nexora_mesh_processor.py:41``). This check itself needs no engine: it reads
+the import graph with ``ast`` and starts nothing, so it is engine-free by
+default and carries no ``engine:`` marker. A local helper that
 is imported but not listed in ``src-tauri/tauri.conf.json`` therefore raises
 ``ModuleNotFoundError`` in the packaged app and only there. The CI sidecar check
 skips ``blender/*.py`` keys on purpose (it validates binary provenance), so this
