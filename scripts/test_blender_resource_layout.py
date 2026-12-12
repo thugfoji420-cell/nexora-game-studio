@@ -39,6 +39,8 @@ MANIFEST = SRC_TAURI / "tauri.conf.json"
 # A Blender script name as the Rust source writes it: a path segment or a bare
 # file name, always `nexora_<name>.py`.
 RUST_SCRIPT = re.compile(r"nexora_[a-z0-9_]+\.py")
+# A local module name, as an import statement spells it.
+MODULE_NAME = re.compile(r"nexora_[a-z0-9_]+")
 
 CHECKS = [0]
 FAILURES = []
@@ -68,19 +70,27 @@ def local_module_names():
 
 
 def imports_of(path, local):
-    """Local module names this file imports (absolute imports only)."""
+    """Local module names this file imports (absolute imports only).
+
+    A `nexora_*` name is reported even when no file matches it. Filtering by the
+    on-disk module list would hide exactly the defect this check exists for: an
+    import of a helper that nobody committed, which fails with
+    `ModuleNotFoundError` only inside the packaged app. The name is checked for
+    existence in `absent_from_tree` instead of being dropped here. Prose is not
+    an import: only `import` statements are read, never string literals.
+    """
     tree = ast.parse(path.read_text(encoding="utf-8"))
     found = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".")[0]
-                if root in local:
+                if root in local or MODULE_NAME.fullmatch(root):
                     found.add(root)
         elif isinstance(node, ast.ImportFrom):
             if node.level == 0 and node.module:
                 root = node.module.split(".")[0]
-                if root in local:
+                if root in local or MODULE_NAME.fullmatch(root):
                     found.add(root)
     return found
 
@@ -180,7 +190,7 @@ def main():
     check("runtime: the processor launches a child script that exists",
           bool(children) and not absent_from_tree(children),
           sorted(absent_from_tree(children)))
-    check("runtime: every named module the tree ships is in the required set",
+    check("runtime: every referenced module has a file in the tree",
           not absent_from_tree(required), sorted(absent_from_tree(required)))
     check("layout: every Blender script the Rust app launches is packaged",
           not missing_from(manifest, entries), missing_from(manifest, entries))
@@ -214,6 +224,25 @@ def main():
           absent_from_tree({"nexora_mesh_processor", "nexora_not_committed"})
           == ["nexora_not_committed"],
           sorted(absent_from_tree({"nexora_mesh_processor", "nexora_not_committed"})))
+
+    # The discovery itself, on a source file rather than on the helpers: an
+    # import of a module with no file must be seen (so it can be reported), and
+    # a mention in prose must not be mistaken for one.
+    probes = Path(tempfile.mkdtemp(prefix="nexora-probe-"))
+    try:
+        missing = probes / "imports_missing.py"
+        missing.write_text("import nexora_helper_that_is_not_committed\n", encoding="utf-8")
+        check("discovery: an import of a module with no file is still found",
+              imports_of(missing, local) == {"nexora_helper_that_is_not_committed"},
+              sorted(imports_of(missing, local)))
+        prose = probes / "mentions_in_prose.py"
+        prose.write_text('"""See nexora_quality_evaluator.py for details."""\n'
+                         "import nexora_uv_packing\n", encoding="utf-8")
+        check("discovery: a script named in prose is not a dependency",
+              imports_of(prose, local) == {"nexora_uv_packing"},
+              sorted(imports_of(prose, local)))
+    finally:
+        shutil.rmtree(probes, ignore_errors=True)
 
     # --- 4. the installed layout, simulated ------------------------------
     installed = Path(tempfile.mkdtemp(prefix="nexora-install-")) / "blender"
