@@ -367,6 +367,94 @@ def main():
         check("a geometry-only master does not excuse an invalid reference",
               state["parity"] is False and state["production_ready"] is False, state)
 
+        # --- the remaining invalid forms -----------------------------------
+        # The same guard, with the cases a reviewer tries next: a bool Python
+        # would happily treat as 1, a float that is not an index, an index with
+        # no materials array at all, several bad references in one file, and a
+        # file that mixes one good reference with a broken one.
+        boolean_index = glb(work / "boolean_index.glb", [(TRIANGLE, True)],
+                            materials=one_material)
+        m_boolean = measured(boolean_index)
+        check("a boolean material reference is not accepted as an index",
+              m_boolean["material_references_invalid"] == 1
+              and m_boolean["materials"] == 0
+              and m_boolean["primitives_without_material"] == 0, m_boolean)
+        check("a boolean material reference fails parity",
+              bool(lod_materials.material_problems(
+                  lod_materials.profile_from_measured(m_boolean),
+                  master_two_counted, "lod1")))
+
+        float_index = glb(work / "float_index.glb", [(TRIANGLE, 1.0)],
+                          materials=MATERIALS_TWO)
+        m_float = measured(float_index)
+        check("a floating-point material reference is not accepted as index 1",
+              m_float["material_references_invalid"] == 1
+              and m_float["material_indices"] == []
+              and m_float["materials"] == 0, m_float)
+        check("a floating-point material reference fails parity",
+              any("carries no material" in problem for problem in
+                  lod_materials.material_problems(
+                      lod_materials.profile_from_measured(m_float),
+                      master_two_counted, "lod1")))
+
+        # No materials array at all, and the primitive still names index 0.
+        empty_array = glb(work / "empty_array_index.glb", [(TRIANGLE, 0)])
+        m_empty_array = measured(empty_array)
+        check("an index against an empty materials array is invalid",
+              m_empty_array["material_references_invalid"] == 1
+              and m_empty_array["primitives_without_material"] == 0
+              and m_empty_array["materials"] == 0, m_empty_array)
+        check("the geometry-only early return does not skip it",
+              any("cannot honour" in problem for problem in
+                  lod_materials.material_problems(
+                      lod_materials.profile_from_measured(m_empty_array),
+                      geometry_master, "lod1")))
+
+        many_invalid = glb(work / "many_invalid.glb",
+                           [(TRIANGLE, "0"), (TRIANGLE, -1), (TRIANGLE, 5)],
+                           materials=one_material)
+        m_many_invalid = measured(many_invalid)
+        check("every invalid reference is counted, not just the first",
+              m_many_invalid["material_references_invalid"] == 3
+              and m_many_invalid["primitives_without_material"] == 0
+              and m_many_invalid["primitives"] == 3, m_many_invalid)
+        many_problems = lod_materials.material_problems(
+            lod_materials.profile_from_measured(m_many_invalid), master_two_counted, "lod1")
+        check("the diagnostic names the number of bad references",
+              any("3 material reference(s)" in problem for problem in many_problems),
+              many_problems)
+        state = lod_materials.material_state(
+            master_two_counted,
+            {"lod1": lod_materials.profile_from_measured(m_many_invalid),
+             "lod2": lod_materials.profile_from_measured(m_lod2)},
+            "asset", geometry_accepted=True, quality_rating="PRODUCTION_READY",
+            required_levels=lod_materials.REQUIRED_LOD_LEVELS)
+        check("three invalid references keep the asset out of READY",
+              state["production_ready"] is False and state["parity"] is False, state)
+
+        mixed = glb(work / "mixed.glb", [(TRIANGLE, 0), (TRIANGLE, "1")],
+                    materials=MATERIALS_TWO)
+        m_mixed = measured(mixed)
+        check("a valid reference beside an invalid one is still counted",
+              m_mixed["materials"] == 1 and m_mixed["material_indices"] == [0], m_mixed)
+        check("the invalid reference beside it stays separate",
+              m_mixed["material_references_invalid"] == 1
+              and m_mixed["primitives_without_material"] == 0, m_mixed)
+        mixed_problems = lod_materials.material_problems(
+            lod_materials.profile_from_measured(m_mixed), master_two_counted, "lod1")
+        check("the mixed file fails parity for both reasons",
+              any("cannot honour" in problem for problem in mixed_problems)
+              and any("never references the master's material index(es) 1" in problem
+                      for problem in mixed_problems), mixed_problems)
+        state = lod_materials.material_state(
+            master_two_counted,
+            {"lod1": lod_materials.profile_from_measured(m_mixed),
+             "lod2": lod_materials.profile_from_measured(m_lod2)},
+            "asset", geometry_accepted=True, quality_rating="PRODUCTION_READY",
+            required_levels=lod_materials.REQUIRED_LOD_LEVELS)
+        check("a mixed file is never production-ready",
+              state["production_ready"] is False and state["parity"] is False, state)
+
         # --- degenerate geometry is still rejected -------------------------
         degenerate = glb(work / "degenerate.glb",
                          [(DEGENERATE, 0), (TRIANGLE, 1)], materials=MATERIALS_TWO)
